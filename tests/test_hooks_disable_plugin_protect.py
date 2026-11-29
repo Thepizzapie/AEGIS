@@ -1141,3 +1141,32 @@ def test_hash_inside_word_is_not_comment():
     # sanitized (head excludes `#`), so this fails safe (deny)
     cmd = "git commit -m \"$(cat <<'EOF'\nissue #12: claude --bare docs\nEOF\n)\""
     assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect"
+
+
+# ---- QA round 9 (bypass hunt) ------------------------------------------------
+
+@pytest.mark.parametrize("pre", [
+    "echo ${x:- #}; ", "x=a; echo ${x## #}; ", "(( 1 #2 )); ", "echo {#,a}; ",
+])
+@pytest.mark.parametrize("launch,rule", [
+    ('claude -p "a; b" --bare', "hooks-disable-protect"),
+    ('claude -p "a; b" --setting-sources user', "hooks-disable-protect"),
+    ("claude -p \"a; b\" --settings '{\"disableAllHooks\":true}'", "hooks-disable-protect"),
+    ('claude -p "a; b" plugin install x@y', "claude-plugin-protect"),
+])
+def test_round9_hash_not_a_comment(pre, launch, rule):
+    d = evaluate(_shell(pre + launch), EMPTY)
+    assert d.action != Action.ALLOW and d.rule == rule, (pre + launch, d.rule)
+
+
+def test_round9_comment_naming_launch_fails_closed():
+    from aegis import patterns
+    tails, _ = patterns.claude_cli_analysis(["ls # claude --bare"])
+    assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
+
+
+def test_round9_dollar_hash_forms_parse():
+    from aegis import patterns
+    for c in ['echo $# ${#x}; claude -p "a; b" --bare', "echo $((1 + 2)) #c\nclaude --bare"]:
+        tails, _ = patterns.claude_cli_analysis([c])
+        assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails), c

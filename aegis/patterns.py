@@ -13391,6 +13391,8 @@ _CP_RUN_FILE_RE = re.compile(
     r"|^\s*(\.{1,2}/\S+|/\S+\.(?:sh|bash|zsh))(?=\s|$)",
     re.IGNORECASE)
 _CP_WRITE_FILE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
+_CP_COMMENT_RISK_RE = re.compile(r"--(?:bare|safe-mode|restricted|setting|plugin-)|\bplugins?\b",
+                                 re.IGNORECASE)
 _CP_MAX_DEPTH = 8
 _CP_MAX_SEGS = 512
 
@@ -13657,11 +13659,29 @@ def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None
             buf.append(s[i:j + 1])
             i = j + 1
             continue
-        if q is None and c == "#" and (i == 0 or s[i - 1] in " \t\n;&|("):
+        if q != "'" and (s.startswith("${", i) or (q is None and (s.startswith("$((", i)
+                                                                  or s.startswith("((", i)))):
+            # `${...}` and arithmetic are one word to bash: a `#` inside is
+            # never a comment (QA round 9: `${x:- #}`, `${x## #}`, `(( 1 #2 ))`)
+            close = "}" if s.startswith("${", i) else "))"
+            j = s.find(close, i + 2)
+            j = n if j < 0 else j + len(close)
+            buf.append(s[i:j])
+            word = True
+            i = j
+            continue
+        if q is None and c == "#" and (i == 0 or s[i - 1] in " \t\n;&|()<>"):
             # a comment runs to end of line: a `$(`/`<<` after it is text
-            # (QA round 8: `git commit #"$(cat <<'EOF'` opened nothing)
+            # (QA round 8: `git commit #"$(cat <<'EOF'` opened nothing).
+            # Only at a token start, as bash does (not after `{` or `,`).
             j = s.find("\n", i)
-            i = n if j < 0 else j
+            j = n if j < 0 else j
+            ctext = s[i + 1:j]
+            if _CLAUDE_ANY_RE.search(ctext) and _CP_COMMENT_RISK_RE.search(ctext):
+                # fail closed: a comment naming claude with a hooks-off flag
+                # or a plugin verb is read as a launch anyway (QA round 9)
+                out.append((ctext, True, (depth, -1, -1), 0))
+            i = j
             continue
         if q is None:
             if c == "|" and not s.startswith("||", i):
