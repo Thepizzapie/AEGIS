@@ -13657,6 +13657,12 @@ def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None
             buf.append(s[i:j + 1])
             i = j + 1
             continue
+        if q is None and c == "#" and (i == 0 or s[i - 1] in " \t\n;&|("):
+            # a comment runs to end of line: a `$(`/`<<` after it is text
+            # (QA round 8: `git commit #"$(cat <<'EOF'` opened nothing)
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
         if q is None:
             if c == "|" and not s.startswith("||", i):
                 flush(False)
@@ -13810,9 +13816,9 @@ _BS_INERT_HEREDOC_RE = re.compile(
     # terminator bash accepts but this body match would not -- QA round 6),
     # and the terminator line must be EXACTLY the delimiter, as bash requires.
     r"\A(?P<head>[ \t]*" + r"(?:cd[ \t]+[\w./~+-]+[ \t]*&&[ \t]*)?"
-    r"(?:git[ \t]+(?:add|status|diff|rm|mv)\b[^\n;&|`$<>()'\"\\]*(?:&&|;)[ \t]*){0,4}"
+    r"(?:git[ \t]+(?:add|status|diff|rm|mv)\b[^\n;&|`$<>()'\"\\#{}!]*(?:&&|;)[ \t]*){0,4}"
     r"(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag|notes[ \t]+add)"
-    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment))\b[^\n;&|`$<>()'\"\\]*?"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment))\b[^\n;&|`$<>()'\"\\#{}!]*?"
     r"\"\$\(cat[ \t]+<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
     r"(?P<body>(?:(?!(?P=d)\n)[^\n]*\n){0,2000}?)"
     r"(?P=d)\n(?P<close>[ \t]*\)\")")
@@ -13821,8 +13827,8 @@ _BS_INERT_HEREDOC_RE = re.compile(
 # `git commit -F - <<'EOF'` / `gh pr create --body-file - <<'EOF'`: the body
 # is the message on stdin, the delimiter quoted, nothing else on the line.
 _BS_INERT_STDIN_HEREDOC_RE = re.compile(
-    r"\A(?P<head>[ \t]*(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag)\b[^\n;&|`$<>()'\"\\]*?[ \t]-F[ \t]*-"
-    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment)\b[^\n;&|`$<>()'\"\\]*?[ \t]--body-file[ \t]*-)"
+    r"\A(?P<head>[ \t]*(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag)\b[^\n;&|`$<>()'\"\\#{}!]*?[ \t]-F[ \t]*-"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment)\b[^\n;&|`$<>()'\"\\#{}!]*?[ \t]--body-file[ \t]*-)"
     r"[ \t]*<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
     r"(?P<body>(?:(?!(?P=d)(?:\n|$))[^\n]*\n){0,2000}?)"
     r"(?P=d)(?=\n|$)")

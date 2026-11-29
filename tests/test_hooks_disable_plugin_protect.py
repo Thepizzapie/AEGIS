@@ -1108,3 +1108,36 @@ def test_round7_design_false_positives(cmd):
 ])
 def test_round7_design_relaxations_stay_safe(cmd):
     assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd
+
+
+# ---- QA round 8 (bypass hunt) ------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    'claude --bare -p x; : "',
+    'for f in --bare; do claude $f -p x; done; : "',
+    'read -r f <<< --bare; claude $f -p x; : "',
+    'echo claude --bare -p x | (sh); : "',
+])
+@pytest.mark.parametrize("head", ["git commit --allow-empty #", "cd . && git commit --allow-empty #"])
+def test_round8_comment_hides_opener_denied(head, body):
+    cmd = head + "\"$(cat <<'EOF'\n" + body + "\nEOF\n)\""
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd
+
+
+def test_round8_stdin_shape_comment_denied():
+    cmd = "git commit --allow-empty #x -F - <<'EOF'\nfor f in --bare; do claude $f -p x; done\nEOF"
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY
+
+
+def test_round8_parser_alone_treats_comment_as_text():
+    from aegis import patterns
+    cmd = "git commit --allow-empty #\"$(cat <<'EOF'\nclaude --bare -p x; : \"\nEOF\n)\""
+    tails, _ = patterns.claude_cli_analysis([cmd])
+    assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
+
+
+def test_hash_inside_word_is_not_comment():
+    # `a#b` is one word in bash; a commit form with `#` inside a word is not
+    # sanitized (head excludes `#`), so this fails safe (deny)
+    cmd = "git commit -m \"$(cat <<'EOF'\nissue #12: claude --bare docs\nEOF\n)\""
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect"
