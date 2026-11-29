@@ -13173,3 +13173,906 @@ def la_default_forms(t: str) -> list:
             break
         out.append(nxt)
     return out
+
+
+# ---- Claude Code hooks-disable + plugin-surface protection --------------------
+# (`rules.rule_hooks_disable_protect`, `rules.rule_claude_plugin_protect`)
+#
+# `disableAllHooks` switches EVERY Claude Code hook off -- Aegis's own
+# PreToolUse/PostToolUse/lifecycle hooks included. `.claude/settings.json` is
+# already non-escapably self-protected, but `.claude/settings.local.json`
+# (gitignored, merged ON TOP of it) was gated only for its other dangerous
+# keys, so `{"disableAllHooks": true}` written there turned Aegis off for
+# every later session in the project with no diff and no review.
+#
+# `enabledPlugins` / `extraKnownMarketplaces` make Claude Code fetch and turn
+# on plugins, and a plugin ships its own hooks, MCP servers, agents and
+# commands -- arbitrary code with the human's privileges, through a file
+# nothing else here reads. The installed plugin tree itself
+# (`~/.claude/plugins/**`) is the same thing one step later: editing an
+# installed plugin's `hooks/hooks.json` or a script it calls runs on the next
+# session.
+CLAUDE_DISABLE_HOOKS_KEY_RE = re.compile(
+    r"[\"']disableAllHooks[\"']\s*:\s*(?:true\b|[\"']\s*true\s*[\"']|1\b)",
+    re.IGNORECASE,
+)
+# Shell form (jq / python / node / sed assignments): the key name followed by
+# an assignment to a truthy value within the same simple command.
+CLAUDE_DISABLE_HOOKS_SHELL_RE = re.compile(
+    r"disableAllHooks[\"'\]]?\s*(?:[:=]|\|=)\s*[\"']?\s*(?:true\b|1\b|True\b)",
+    re.IGNORECASE,
+)
+CLAUDE_PLUGIN_SETTINGS_KEY_RE = re.compile(
+    r"[\"'](?:enabledPlugins|extraKnownMarketplaces)[\"']\s*:",
+    re.IGNORECASE,
+)
+CLAUDE_PLUGIN_SETTINGS_WORD_RE = re.compile(
+    r"\b(?:enabledPlugins|extraKnownMarketplaces)\b",
+    re.IGNORECASE,
+)
+# Claude Code's installed-plugin tree (marketplace clones, the version cache,
+# installed_plugins.json / known_marketplaces.json).
+CLAUDE_PLUGIN_TREE_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=~])\.claude" + _WIN_TRIM + _SEP + r"plugins" + _CI_END,
+    re.IGNORECASE,
+)
+# A repo's own plugin / marketplace manifest: whoever adds this repo as a
+# marketplace installs what it names.
+CLAUDE_PLUGIN_MANIFEST_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.claude-plugin" + _WIN_TRIM + _SEP
+    + r"(?:plugin|marketplace)\.json" + _CI_END,
+    re.IGNORECASE,
+)
+# The `claude` CLI forms are matched per simple command, on the text after
+# its first `claude` word (`claude_cli_analysis`) -- never with a
+# `\bclaude\b[^|;&\n]*` prefix, which restarts at every `claude` and went
+# quadratic (QA round 1).
+#
+# Which segments count (QA rounds 2-4, both reviewers; see
+# `claude_cli_analysis` below for the parser that implements it): requiring
+# `claude` in
+# COMMAND position reopened every wrapper (`$(...)`, `then`, `xargs`,
+# `find -exec`, `sudo -u X`, `os.system(...)`, shell functions). So any
+# `claude` word counts, EXCEPT in a segment run by a text-only command
+# (`echo`, `grep`, `git commit -m`, ...), which is what made commit messages
+# and greps false-deny -- and even those count when the line feeds a shell
+# (`echo claude --bare | sh`, `eval`, `xargs`, `source`).
+_CLAUDE_ANY_RE = re.compile(r"\bclaude(?:-code)?(?:@[\w.\-]+)?(?=[\s\"'`);|&]|$)", re.IGNORECASE)
+_CLAUDE_SEGMENT_SPLIT_RE = re.compile(
+    r"[|;&\n`]|\$\(|<\(|>\(|[()]|(?:^|(?<=\s))[{}](?=\s|$)"
+    r"|(?:^|(?<=\s))(?:then|do|else|elif|if|while|until)(?=\s)")
+_CLAUDE_TEXT_ONLY_CMD_RE = re.compile(
+    r"^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|print|grep|egrep|fgrep|rg|ag|ack|cat|less|more"
+    r"|head|tail|man|wc|sort|uniq|diff|"
+    r"git\s+(?:-C\s+\S+\s+)?(?:commit|log|tag|notes|show|grep|blame|diff|status)"
+    r"|gh\s+(?:pr|issue|release)\s+(?:create|comment|edit|view|list))(?=\s|$)",
+    re.IGNORECASE)
+_CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z\-])")
+_CLAUDE_IFS_RE = re.compile(r"\$\{?IFS\}?")
+_CLAUDE_LINE_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+_CLAUDE_BRACE_LIST_RE = re.compile(r"\{([^{},\s]{1,200}(?:,[^{},\s]{0,200}){1,32})\}")
+
+
+def claude_prep(text: str) -> str:
+    """Shell spellings that hide a word or flag from these guards, undone
+    (QA rounds 3-5): line continuations, ``$IFS``/``${IFS}`` as a separator,
+    brace lists (``{claude,--bare}``), backslash before a letter or dash
+    (``cl\\aude``, ``-\\-bare``, ``SAFE_\\MODE``)."""
+    if "\\" in text:
+        # only an UNESCAPED backslash-newline continues a line: `echo \\`
+        # then a newline is a literal backslash and the newline ends the
+        # command (QA round 12)
+        text = _CLAUDE_LINE_CONT_RE.sub(lambda m: m.group(1), text)
+        text = _CLAUDE_BS_LETTER_RE.sub("", text)
+    if "IFS" in text:
+        text = _CLAUDE_IFS_RE.sub(" ", text)
+    if "{" in text and "," in text:
+        text = _CLAUDE_BRACE_LIST_RE.sub(lambda m: m.group(1).replace(",", " "), text)
+    return text
+
+
+# `claude plugin install|enable|update|marketplace add ...` (and `plugins`),
+# `claude --plugin-dir DIR`.
+# The subcommand must be the first non-option word (QA: `claude -p "why do
+# plugins install slowly?"` asked); `--plugin-url URL` fetches a remote
+# plugin zip; `plugin eval --trust-plugin` runs the plugin's code.
+# Leading options may each take one value (`--model opus plugin install`).
+_CLAUDE_LEAD_OPTS = (r"(?:\s+--?[\w-]+(?:=\S*)?(?:\s+(?:\"[^\"\n]{0,400}\"|'[^'\n]{0,400}'"
+                     r"|[^\s\-][^\s]*))??){0,8}?")
+CLAUDE_PLUGIN_CLI_TAIL_RE = re.compile(
+    r"^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+"
+    r"(?:install|i|enable|update|upgrade|marketplace\s+(?:add|update))\b"
+    r"|^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+eval\b(?=[^\n]*--trust-plugin\b)"
+    # the subcommand itself from an expansion (`for s in install; do claude
+    # plugin $s ...`, QA round 7): cannot be read, so it asks
+    r"|^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+[\"']?(?:\$|`)"
+    r"|\s--plugin-(?:dir|url)\b",
+    re.IGNORECASE,
+)
+# `claude --settings '<json or file>'` / `--setting-sources user` launch a
+# session whose hook set is not the one Aegis was installed into.
+CLAUDE_SETTINGS_FLAG_TAIL_RE = re.compile(r"\s--settings(?:=|\s)", re.IGNORECASE)
+CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE = re.compile(r"\s--setting-sources(?:=|\s)", re.IGNORECASE)
+# `--bare` ("skips hooks"), `--safe-mode` (hooks, plugins, MCP servers off)
+# and `--restricted` (ignores user/project/local settings files) start a
+# session with no Aegis at all; so do the env forms.
+# `(?<![\w])` rather than whitespace: `f=--bare`, `${X:---bare}` (QA round 3).
+CLAUDE_NO_HOOKS_FLAG_TAIL_RE = re.compile(
+    r"(?<!\w)--(?:bare|safe-mode|restricted)\b(?!-)"
+    # a glob the shell expands to the flag when such a file exists
+    # (`--bar?`, `--bar[e]`, `--safe-m*`) (QA round 3)
+    r"|(?<!\w)--(?=[\w\-]{0,12}[?*\[])(?:b[\w?*\[\]]{0,6}|s[\w?*\[\]\-]{0,10}|r[\w?*\[\]]{0,12})(?=\s|$|[\"');|&])",
+    re.IGNORECASE)
+CLAUDE_NO_HOOKS_ENV_RE = re.compile(
+    r"(?:^|[\s;&|(\"'])(?:export\s+|set\s+|setenv\s+|\$env:)?"
+    r"CLAUDE_CODE_(?:SAFE_MODE|SIMPLE)\s*=\s*[\"']?(?!0\b|false\b|[\"']|\s|$)",
+    re.IGNORECASE)
+
+
+# Shell verbs that write/replace files under the plugin tree, matched per
+# simple command (never with a `\bgit\b[^|;&\n]*` prefix -- that restarts at
+# every `git` and went quadratic, QA). Redirects/cp/mv/sed -i into `.claude/`
+# are already denied by self-protect.
+_PLUGIN_GIT_WORD_RE = re.compile(r"\bgit\b", re.IGNORECASE)
+_PLUGIN_GIT_WRITE_TAIL_RE = re.compile(
+    r"\b(?:clone|pull|checkout|switch|reset|apply|am|merge|restore|fetch|submodule)\b",
+    re.IGNORECASE)
+_PLUGIN_WRITE_VERB_RE = re.compile(
+    r"(?<![.\w/-])(?:unzip|bsdtar|7z|curl|wget|rsync|sponge|patch|touch|chmod|npm|pip|uv"
+    r"|cp|mv|ln|install|dd|tee|rm|rmdir)\b"
+    r"|(?<![.\w/-])tar\b(?!\s+(?:-?[a-zA-Z]*t[a-zA-Z]*|--list)(?=\s|$))"   # `tar tf` only lists
+    r"|>{1,2}",
+    re.IGNORECASE)
+_PLUGIN_CD_RE = re.compile(
+    r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?[^\s;&|\"']{0,200}\.claude"
+    + _WIN_TRIM + _SEP + r"plugins\b", re.IGNORECASE)
+
+
+# `cd ~/.claude && cd plugins/...` (QA round 2)
+_CLAUDE_DIR_CD_RE = re.compile(
+    r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?[^\s;&|\"']{0,200}\.claude" + _WIN_TRIM
+    + r"[/\\]?[\"']?(?=\s|$)", re.IGNORECASE)
+_PLUGIN_CD_REL_RE = re.compile(
+    r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?(?:\./)?plugins\b", re.IGNORECASE)
+
+
+def _plugin_seg_writes(seg: str) -> bool:
+    if _PLUGIN_WRITE_VERB_RE.search(seg) or INPLACE_WRITE_RE.search(seg):
+        return True
+    m = _PLUGIN_GIT_WORD_RE.search(seg)
+    return bool(m and _PLUGIN_GIT_WRITE_TAIL_RE.search(seg, m.end()))
+
+
+def plugin_tree_shell_write(cmd: str) -> bool:
+    """A simple command that names the installed-plugin tree or a
+    `.claude-plugin` manifest AND writes (same command), or any write after
+    a `cd` into the plugin tree earlier in the line. Linear in ``cmd``."""
+    low = cmd.lower()
+    if ".claude" not in low:
+        return False
+    in_tree = in_claude = False
+    for seg in _CLAUDE_SEGMENT_SPLIT_RE.split(cmd):
+        named = bool(CLAUDE_PLUGIN_TREE_PATH_RE.search(seg)
+                     or CLAUDE_PLUGIN_MANIFEST_PATH_RE.search(seg))
+        if _PLUGIN_CD_RE.search(seg) or (in_claude and _PLUGIN_CD_REL_RE.search(seg)):
+            in_tree = True
+            continue
+        if _CLAUDE_DIR_CD_RE.search(seg):
+            in_claude = True
+            continue
+        if (named or in_tree) and _plugin_seg_writes(seg):
+            return True
+    return False
+
+
+# ---- quote/heredoc/substitution-aware command analysis (QA round 4) ----------
+# The regex splitter above could not tell `claude -p "please do it" --bare`
+# (a prompt containing a keyword) from two commands, nor a commit message's
+# `$(cat <<'EOF' ... EOF)` from executed text. This small linear parser
+# splits on operators only OUTSIDE quotes, keeps a command's `$(...)`/backtick
+# text inline (so `claude -p x $(echo --bare)` sees the flag after `claude`),
+# parses every substitution body as commands of its own, treats heredoc
+# bodies as data unless a shell reads them, and records which text-only
+# commands feed a shell (pipe into sh/bash/perl/node/xargs, executed
+# substitution, process substitution read by a shell).
+_CP_KEYWORDS = ("then", "do", "else", "elif", "if", "while", "until", "{", "}", "!")
+_CP_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "busybox"}
+_CP_INTERP = _CP_SHELLS | {"perl", "node", "nodejs", "python", "python2", "python3", "ruby",
+                           "php", "deno", "bun", "lua", "xargs", "eval", "source", ".", "exec",
+                           "parallel", "env", "sudo", "doas", "su", "watch", "nohup", "setsid",
+                           "script", "tmux", "screen", "timeout", "nice", "time"}
+_CP_ASSIGN_RE = re.compile(r"^\s*(?:(?:export|local|declare|typeset|readonly)(?:\s+-\w+)*\s+)?"
+                           r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
+_CP_SETARGS_RE = re.compile(r"^\s*set\s+--(?:\s|$)")
+_CP_FUNCDEF_RE = re.compile(r"(?:^|[\s;&|])(?:function\s+[\w.:-]+|[\w.:-]+\s*\(\s*\))\s*[({]"
+                            r"|(?:^|[\s;&|])alias\s+[\w.:-]+=")
+_CP_POSARGS_RE = re.compile(r"\$(?:@|\*|\d|\{[@*\d])")
+_CP_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_CP_RUN_FILE_RE = re.compile(
+    r"^\s*(?:[^\s;&|()<>'\"]*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|^\s*(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"|^\s*(?:source|\.)\s+(\S+)"
+    r"|^\s*(\.{1,2}/\S+|/\S+\.(?:sh|bash|zsh))(?=\s|$)",
+    re.IGNORECASE)
+_CP_WRITE_FILE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
+_CP_COMMENT_RISK_RE = re.compile(r"--(?:bare|safe-mode|restricted|setting|plugin-)|\bplugins?\b",
+                                 re.IGNORECASE)
+_CP_MAX_DEPTH = 8
+_CP_MAX_SEGS = 512
+
+
+def _cp_first_word(seg: str) -> str:
+    """The command word of a simple command: leading assignments and
+    `sudo`/`env`-style prefixes are NOT skipped (text-only checks use the
+    regex), only whitespace and grouping; path prefixes are dropped."""
+    t = seg.strip().lstrip("({!").strip()
+    m = re.match(r"(?:[A-Za-z_]\w*=\S*\s+)*([^\s;&|()<>]+)", t)
+    if not m:
+        return ""
+    w = m.group(1).strip("\"'")
+    return w.rsplit("/", 1)[-1].lower()
+
+
+def _cp_strip_heredocs(s: str):
+    """(text with heredoc bodies removed, [bodies read by a shell])."""
+    if "<<" not in s:
+        return s, []
+    lines = s.split("\n")
+    out, shell_bodies = [], []
+    i = 0
+    while i < len(lines) and len(out) < 20000:
+        line = lines[i]
+        out.append(line)
+        i += 1
+        code = _cp_code_mask(line) if "<<" in line else None
+        for m in list(_CP_HEREDOC_RE.finditer(line))[:8]:
+            if line[max(0, m.start() - 1):m.start()] == "<":      # `<<<` here-string
+                continue
+            if code is None or not code[m.start()]:
+                # inside quotes, a comment or arithmetic: not a heredoc
+                # (QA rounds 5-6: `echo "<<EOF"`, `# <<EOF`, `$((1<<X))`)
+                continue
+            delim, dash = m.group(3), m.group(1) == "-"
+            body = []
+            while i < len(lines):
+                ln = lines[i]
+                i += 1
+                if (ln.lstrip("\t") if dash else ln) == delim:
+                    break
+                body.append(ln)
+            head = line[:m.start()]
+            text = "\n".join(body)
+            # the command word owning this heredoc (runner prefixes skipped)
+            owner = _cp_owner_word(re.split(r"[;&|(`]|\$\(", head)[-1] if head.strip() else "")
+            rest = line[m.end():]
+            if (owner in _CP_BODY_RUNNERS
+                    or _CP_PIPE_TO_RUNNER_RE.search(rest)):
+                # a shell or interpreter reads the body, or the owner's output
+                # is piped into one (`cat <<'EOF' | bash`) (QA round 5)
+                shell_bodies.append(text)
+            elif not m.group(2):
+                # unquoted delimiter: the shell expands `$(...)`/backticks in
+                # the body before the owner ever sees it (QA round 5)
+                shell_bodies.extend(_cp_substitution_bodies(text))
+    return "\n".join(out), shell_bodies
+
+
+# Commands that READ a heredoc body as code: shells and interpreters (a
+# python/node body is scanned as shell text -- crude, but a `claude --bare`
+# string literal inside `os.system(...)` still surfaces).
+_CP_BODY_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "busybox",
+                    "source", ".", "eval", "xargs", "perl", "node", "nodejs", "python", "python2",
+                    "python3", "ruby", "php", "deno", "bun", "lua", "parallel", "su"}
+_CP_PIPE_TO_RUNNER_RE = re.compile(
+    r"\|\s*(?:(?:sudo|doas|env|command|exec|nohup|time|nice|timeout)(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
+    r"(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|fi|c|tc|a)?sh\b|\|\s*(?:[^\s;&|()<>'\"]*/)?(?:perl|node|python\d*|ruby|php|xargs)\b",
+    re.IGNORECASE)
+_CP_PREFIX_WORDS = {"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "setsid", "time",
+                    "nice", "ionice", "timeout", "stdbuf", "chrt", "taskset", "unbuffer", "su"}
+
+
+def _cp_owner_word(seg: str) -> str:
+    """The command word of ``seg`` after runner prefixes (`sudo -u x`,
+    `env A=1`, `nice -n 5`, `timeout 10`) and assignments."""
+    toks = seg.strip().lstrip("({!").split()
+    i = 0
+    while i < len(toks) and i < 32:
+        t = toks[i].strip("\"'")
+        w = t.rsplit("/", 1)[-1].lower()
+        if re.match(r"^[A-Za-z_]\w*=", t) or t.startswith("-") or re.match(r"^\d[\w.]*$", t):
+            i += 1
+            continue
+        if w in _CP_PREFIX_WORDS:
+            i += 1
+            # an option value right after `-u`/`-n`/`-s`/`-c`
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 1
+                if i < len(toks) and not toks[i].startswith("-") and len(toks[i - 1]) == 2 \
+                        and toks[i - 1][1] in "ugnsCcpk":
+                    i += 1
+            continue
+        return w
+    return ""
+
+
+def _cp_substitution_bodies(text: str) -> list:
+    """Every top-level `$(...)`/backtick body in ``text`` (heredoc data)."""
+    out, i, n = [], 0, len(text)
+    while i < n and len(out) < 64:
+        if text.startswith("$(", i) and not text.startswith("$((", i):
+            j, body = _cp_match_close(text, i)
+            out.append(body)
+            i = j
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j
+            out.append(text[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def _cp_code_mask(line: str) -> list:
+    """Per character of ``line``: True where the shell would read it as code
+    (outside quotes, comments, ``$((...))``/``((...))`` arithmetic and
+    ``let``/``[[`` arguments). Linear."""
+    n = len(line)
+    mask = [False] * n
+    q, i, arith = None, 0, 0
+    if re.match(r"\s*(?:let|\[\[)\s", line):
+        return mask
+    while i < n:
+        c = line[i]
+        if q == "'":
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if q == '"':
+            if c == '"':
+                q = None
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            i += 1
+            continue
+        if line.startswith("${", i) and arith == 0:
+            j = line.find("}", i + 2)
+            i = n if j < 0 else j + 1          # a `<<` inside `${...}` is not a heredoc
+            continue
+        if line.startswith("$((", i) or (line.startswith("((", i) and arith == 0
+                                         and not line[:i].rstrip().endswith("$")):
+            arith += 1
+            i += 3 if c == "$" else 2
+            continue
+        if arith:
+            if line.startswith("))", i):
+                arith -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if c == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            break                       # comment to end of line
+        mask[i] = True
+        i += 1
+    return mask
+
+
+def _cp_param_close(s: str, i: int) -> int:
+    """Index after the `}` closing the `${` at i: quotes, backslashes and
+    nested `${` respected, as bash does outside double quotes (QA rounds
+    10-11: `${x:-'}'}` and `${x:-"}"}` do not close at the quoted `}`)."""
+    j, depth, q, n = i + 2, 1, None, len(s)
+    while j < n:
+        c = s[j]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            j += 1
+        elif q == '"':
+            if c == '"':
+                q = None
+        elif c in "'\"":
+            q = c
+        elif s.startswith("${", j):
+            depth += 1
+            j += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
+
+
+def _cp_match_close(s: str, i: int):
+    """For `$(`/`<(`/`>(` at i, the index after its matching `)` (quotes and
+    nesting respected; end of text if unclosed) and the body."""
+    j = i + 2
+    depth, q, n = 1, None, len(s)
+    while j < n:
+        c = s[j]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            j += 1
+        elif q == '"':
+            if c == '"':
+                q = None
+            elif c == "$" and s.startswith("$(", j):
+                depth += 1
+                j += 1
+        elif c in "'\"":
+            q = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1, s[i + 2:j]
+        j += 1
+    return n, s[i + 2:]
+
+
+class _CpOverflow(Exception):
+    """A parser cap was hit: the caller fails CLOSED (QA round 5)."""
+
+
+def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None:
+    """Append (segment_text, counts, pipeline_id, stage) records for ``s``.
+    ``counts`` is False for a text-only command whose output is NOT executed.
+    Raises ``_CpOverflow`` when a cap (depth, segments, substitutions) is hit."""
+    if depth > _CP_MAX_DEPTH or len(out) > _CP_MAX_SEGS:
+        raise _CpOverflow()
+    s, shell_bodies = _cp_strip_heredocs(s)
+    if len(shell_bodies) > 16:
+        raise _CpOverflow()
+    for b in shell_bodies:
+        _cp_parse(b, out, depth + 1, True)
+    segs = []            # (text, pipeline_id, stage)
+    subs = []            # (body, owning segment index, starts_command)
+    buf, q, i, n = [], None, 0, len(s)
+    pipe_id, stage = 0, 0
+    word = False         # has the current simple command any non-blank text?
+
+    def flush(new_pipe: bool):
+        nonlocal buf, pipe_id, stage, word
+        t = "".join(buf)
+        if t.strip():
+            segs.append((t, pipe_id, stage))
+        buf = []
+        word = False
+        if new_pipe:
+            pipe_id += 1
+            stage = 0
+        else:
+            stage += 1
+
+    while i < n:
+        c = s[i]
+        if not word and not c.isspace() and (q is not None or c not in ";&|\n()"):
+            word = True if (q is not None or c in "\"'\\$`<>") else word
+        if q == "'":
+            buf.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            buf.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == '"':
+            q = None if q == '"' else '"'
+            buf.append(c)
+            i += 1
+            continue
+        if c == "'" and q is None:
+            q = "'"
+            buf.append(c)
+            i += 1
+            continue
+        if (c == "$" and s.startswith("$(", i) and not s.startswith("$((", i)) or \
+                (q is None and c in "<>" and s.startswith("(", i + 1)):
+            j, body = _cp_match_close(s, i)
+            starts = not word and c == "$"
+            subs.append((body, len(segs), starts, c != "$"))
+            buf.append(s[i:j])
+            i = j
+            continue
+        if c == "`":
+            j = s.find("`", i + 1)
+            j = n if j < 0 else j
+            subs.append((s[i + 1:j], len(segs), not word, False))
+            buf.append(s[i:j + 1])
+            i = j + 1
+            continue
+        if q != "'" and (s.startswith("${", i) or (q is None and (s.startswith("$((", i)
+                                                                  or s.startswith("((", i)))):
+            # `${...}` and arithmetic are one word to bash: a `#` inside is
+            # never a comment (QA round 9: `${x:- #}`, `${x## #}`, `(( 1 #2 ))`)
+            if s.startswith("${", i):
+                j = _cp_param_close(s, i)
+            else:
+                j = s.find("))", i + 2)
+                j = n if j < 0 else j + 2
+            span = s[i:j]
+            if _CLAUDE_ANY_RE.search(span) and _CP_COMMENT_RISK_RE.search(span):
+                # fail closed: a skipped span naming claude with a risky flag
+                # is read as a launch anyway (QA round 10)
+                out.append((span, True, (depth, -2, -2), 0))
+            buf.append(span)
+            word = True
+            i = j
+            continue
+        if q is None and c == "#" and (i == 0 or s[i - 1] in " \t\n;&|()<>"):
+            # a comment runs to end of line: a `$(`/`<<` after it is text
+            # (QA round 8: `git commit #"$(cat <<'EOF'` opened nothing).
+            # Only at a token start, as bash does (not after `{` or `,`).
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+            ctext = s[i + 1:j]
+            if _CLAUDE_ANY_RE.search(ctext) and _CP_COMMENT_RISK_RE.search(ctext):
+                # fail closed: a comment naming claude with a hooks-off flag
+                # or a plugin verb is read as a launch anyway (QA round 9)
+                out.append((ctext, True, (depth, -1, -1), 0))
+            i = j
+            continue
+        if q is None:
+            if c == "|" and not s.startswith("||", i):
+                flush(False)
+                i += 2 if s.startswith("|&", i) else 1
+                continue
+            if c in ";&\n" or s.startswith("||", i):
+                flush(True)
+                i += 2 if s.startswith(("||", "&&", ";;"), i) else 1
+                continue
+            if c in "()":
+                flush(True)
+                i += 1
+                continue
+            if (i == 0 or s[i - 1] in " \t") and not word:
+                m = re.match(r"(then|do|else|elif|if|while|until|\{|\}|!)(?=\s|$)", s[i:i + 8])
+                if m:
+                    flush(True)
+                    i += len(m.group(1))
+                    continue
+        buf.append(c)
+        if not c.isspace():
+            word = True
+        i += 1
+    flush(True)
+
+    # Which pipelines end in a shell/interpreter (feed text to execution)?
+    sink_pipes = set()
+    stages = {}
+    for t, p, st in segs:
+        stages.setdefault(p, []).append((st, t))
+    for p, lst in stages.items():
+        for st, t in lst:
+            if st > 0 and _cp_first_word(t) in _CP_INTERP:
+                sink_pipes.add(p)
+    # A script written by a text-only command and run in the same line
+    # (`echo ... > r.sh; bash r.sh`, `./r.sh`, `sh < r.sh`): the SAME file
+    # (QA rounds 3-4; any `>` plus any `sh x` was too coarse).
+    ran = set()
+    for t, p, st in segs:
+        for m in _CP_RUN_FILE_RE.finditer(t):
+            f = next(g for g in m.groups() if g)
+            ran.add(f.strip("\"'").rsplit("/", 1)[-1])
+    base = len(out)
+    for idx, (t, p, st) in enumerate(segs):
+        text_only = bool(_CLAUDE_TEXT_ONLY_CMD_RE.match(t)) and not executed and p not in sink_pipes
+        if text_only and ran:
+            wrote = {(w1 or w2).strip("\"'").rsplit("/", 1)[-1]
+                     for w1, w2 in _CP_WRITE_FILE_RE.findall(t)}
+            if wrote & ran:
+                text_only = False
+        out.append((t, not text_only, (depth, base, p), st))
+    if len(subs) > 64:
+        raise _CpOverflow()
+    for body, owner, starts, procsub in subs:
+        owner_t = segs[owner][0] if owner < len(segs) else ""
+        ow = _cp_first_word(owner_t)
+        run = (executed or starts or ow in _CP_SHELLS or ow in ("eval", "source", ".", "exec", "xargs")
+               or (procsub and ow in _CP_SHELLS | {"source", "."}))
+        _cp_parse(body, out, depth + 1, run)
+
+
+def claude_cli_analysis(renderings: list):
+    """(tails, flag_sources) over every rendering of a command.
+
+    ``tails``: for each counting command naming ``claude``, the text after its
+    first ``claude`` word (substitution text inline). ``flag_sources``: other
+    commands that can hand that launch its flags -- assignments (``f=--bare;
+    claude $f``), ``set --`` (with ``$@``), text-only stages piped into
+    ``xargs ... claude``, and, in a rendering that defines a function or
+    alias wrapping ``claude``, every command."""
+    tails, sources = [], []
+    if len(renderings) > 16:
+        renderings = renderings[:15] + ["\n".join(renderings[15:])]
+    for r in renderings:
+        if not r:
+            continue
+        r = claude_prep(r)
+        if "claude" not in r.lower():
+            continue
+        recs = []
+        try:
+            _cp_parse(r, recs)
+        except (_CpOverflow, RecursionError):
+            # Fail closed: everything after the first `claude` word is a tail
+            # and the whole rendering a flag source.
+            m = _CLAUDE_ANY_RE.search(r)
+            if m:
+                tails.append(r[m.end():])
+                sources.append(r)
+            continue
+        rtails, launch_pipes = [], set()
+        for t, counts, pid, st in recs:
+            if not counts:
+                continue
+            m = _CLAUDE_ANY_RE.search(t)
+            if m:
+                rtails.append(t[m.end():])
+                if re.search(r"\bxargs\b", t[:m.start()]):
+                    launch_pipes.add(pid)
+        if not rtails:
+            continue
+        tails.extend(rtails)
+        joined = "\n".join(rtails)
+        wraps = bool(_CP_FUNCDEF_RE.search(r))
+        for t, counts, pid, st in recs:
+            if wraps or _CP_ASSIGN_RE.match(t) or (
+                    _CP_SETARGS_RE.match(t) and _CP_POSARGS_RE.search(joined)) or (
+                    pid in launch_pipes and st == 0):
+                sources.append(t)
+    return tails, sources
+
+
+# ---- line-level backstop (QA round 5) -----------------------------------------
+# The parser above must never be the SOLE reason a launch is allowed: every
+# blind spot in it (a fake `<<EOF` marker, a heredoc piped into a shell,
+# `| (sh)`, `read`/`for` flag sources) became an ALLOW. The rules therefore
+# deny when EITHER the parser OR this coarse line-level check hits. This check
+# splits on operators regardless of quotes, exempts only text-only commands
+# whose output is not run, and reads flags across commands whenever the text
+# after `claude` expands something (`$`). Its known false positives are
+# narrowed by removing exactly one verified-inert shape first
+# (`backstop_sanitize`).
+_BS_SPLIT_RE = re.compile(
+    r"[|;&\n`]|\$\(|<\(|>\(|[()]|(?:^|(?<=\s))[{}](?=\s|$)"
+    r"|(?:^|(?<=\s))(?:then|do|else|elif|if|while|until)(?=\s)")
+_BS_PIPE_SINK_RE = re.compile(
+    r"\|&?\s*[({]?\s*(?:(?:command|builtin|exec|sudo|doas|env|nohup|time|nice|timeout|stdbuf)"
+    r"(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
+    r"(?:(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|fi|c|tc|a|mk|ya|rba|po)?sh\b|\$\{?\w"
+    r"|(?:[^\s;&|()<>'\"]*/)?(?:perl|node|nodejs|python\d*(?:\.\d+)?|ruby|php|deno|bun|lua|awk|gawk|mawk|nawk"
+    r"|busybox|xargs|parallel|source|eval|tclsh|wish|expect|vim?|nvim|ex"
+    r"|sed\b[^|;&\n]*\be\b))"
+    r"|\|\s*while\s+read\b|\beval\b|\bsource\b|(?:^|[;&|\n][ \t]*)\.[ \t]+\S|\bexec\b|/dev/stdin",
+    re.IGNORECASE)
+_BS_RUN_RE = re.compile(
+    r"(?:^|[;&|\n(][ \t]*)(?:[^\s;&|()<>'\"]*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a|mk|ya)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|(?:^|[;&|\n(][ \t]*)(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"|(?:^|[;&|\n(][ \t]*)(?:source|\.)\s+(\S+)"
+    r"|(?:^|[;&|\n(][ \t]*)(\.{1,2}/\S+|/\S+)(?=\s|$)",
+    re.IGNORECASE)
+_BS_COPY_RE = re.compile(r"\b(?:cp|mv|ln|install|rsync)\s+(?:-\S+\s+)*([^\s;&|]+)\s+([^\s;&|]+)")
+_BS_WRITE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
+_BS_INERT_HEREDOC_RE = re.compile(
+    # Claude Code's own commit/PR shape: a text-only git/gh command (after
+    # optional `git add|status|diff ... &&`) whose message is `"$(cat <<'EOF'`
+    # ... `EOF` / `)"`, nothing before it on the line that could run
+    # anything, a QUOTED delimiter (no expansion in the body); and
+    # `backstop_sanitize` strips it only when nothing ELSE in the whole
+    # command can run its output (no pipe, sink, substitution, script run).
+    # Case-sensitive, `<<'D'` only (never `<<-`, whose tab-indented
+    # terminator bash accepts but this body match would not -- QA round 6),
+    # and the terminator line must be EXACTLY the delimiter, as bash requires.
+    r"\A(?P<head>[ \t]*" + r"(?:cd[ \t]+[\w./~+-]+[ \t]*&&[ \t]*)?"
+    r"(?:git[ \t]+(?:add|status|diff|rm|mv)\b[^\n;&|`$<>()'\"\\#{}!]*(?:&&|;)[ \t]*){0,4}"
+    r"(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag|notes[ \t]+add)"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment))\b[^\n;&|`$<>()'\"\\#{}!]*?"
+    r"\"\$\(cat[ \t]+<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
+    r"(?P<body>(?:(?!(?P=d)\n)[^\n]*\n){0,2000}?)"
+    r"(?P=d)\n(?P<close>[ \t]*\)\")")
+
+
+# `git commit -F - <<'EOF'` / `gh pr create --body-file - <<'EOF'`: the body
+# is the message on stdin, the delimiter quoted, nothing else on the line.
+_BS_INERT_STDIN_HEREDOC_RE = re.compile(
+    r"\A(?P<head>[ \t]*(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag)\b[^\n;&|`$<>()'\"\\#{}!]*?[ \t]-F[ \t]*-"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment)\b[^\n;&|`$<>()'\"\\#{}!]*?[ \t]--body-file[ \t]*-)"
+    r"[ \t]*<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
+    r"(?P<body>(?:(?!(?P=d)(?:\n|$))[^\n]*\n){0,2000}?)"
+    r"(?P=d)(?=\n|$)")
+
+
+class _BsQuoteCursor:
+    """Walks ``cmd`` left to right ONCE, carrying the shell quote state
+    (across newlines, as bash does), so each ``claude`` word's quote state
+    is known in linear total time. ``uncertain`` turns on once that state
+    may differ from bash's: a quote still open at a newline (QA round 11:
+    a multi-line string before the launch), or -- for the current line -- a
+    backtick, ``$(`` or ``${`` seen, whose own quoting context this walk does
+    not model."""
+
+    def __init__(self, cmd: str):
+        self.cmd, self.pos, self.q = cmd, 0, None
+        self.carried = False         # a quote was open across some newline
+        self.line_subst = False      # substitution/expansion on this line
+
+    @property
+    def uncertain(self) -> bool:
+        return self.carried or self.line_subst
+
+    def advance(self, to: int) -> None:
+        cmd, q, j = self.cmd, self.q, self.pos
+        while j < to:
+            c = cmd[j]
+            if c == "\n":
+                if q is not None:
+                    self.carried = True
+                self.line_subst = False
+            elif q != "'" and (c == "`" or (c == "$" and cmd.startswith(("$(", "${"), j))):
+                self.line_subst = True
+            if q == "'":
+                if c == "'":
+                    q = None
+            elif c == "\\":
+                j += 1
+            elif q == '"':
+                if c == '"':
+                    q = None
+            elif c in "'\"":
+                q = c
+            j += 1
+        self.pos, self.q = max(j, self.pos), q
+
+
+def _bs_quoted_tails(cur: "_BsQuoteCursor", k: int) -> list:
+    """Tails from ``k`` (just after a ``claude`` word): the text scanned
+    with quote/backslash awareness from the quote state the cursor carries
+    there, up to the first unquoted ``; & | )`` or newline (4000 chars
+    max); and, when the cursor's state is uncertain, ALSO the raw text to
+    end of line with no quote logic, so a quote-state error can only add a
+    deny, never hide a later flag (QA round 11)."""
+    cmd = cur.cmd
+    cur.advance(k)
+    q, i, n, out = cur.q, k, min(len(cmd), k + 4000), []
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        elif q == '"':
+            if c == '"':
+                q = None
+        elif c in "'\"":
+            q = c
+        elif c in ";&|)\n":
+            break
+        out.append(c)
+        i += 1
+    tails = ["".join(out)]
+    if cur.uncertain:
+        e = cmd.find("\n", k)
+        tails.append(cmd[k:(n if e < 0 else min(e, n))])
+    return tails
+
+
+def backstop_sanitize(raw: str) -> str:
+    """``raw`` with the bodies of verified-inert commit/PR heredocs removed
+    (see ``_BS_INERT_HEREDOC_RE``/``_BS_INERT_STDIN_HEREDOC_RE``); everything
+    else is kept."""
+    if "<<" not in raw or raw.count("<<") > 32 or len(raw) > 200_000:
+        return raw          # nothing to do / pathological: fail safe (no removal)
+    # Exactly one strip, and only of a shape that STARTS the command (`\A`)
+    # with no quote or backslash before its opening `"` -- so bash's quote
+    # state there is known to be "none" and the `<<` really starts a heredoc
+    # (QA round 7: `git commit -m 'x"$(cat <<'EOF'` put the opener inside a
+    # single-quoted string, and the "body" was executed code).
+    out = _BS_INERT_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d") + "\n"
+                                   + m.group("close"), raw, count=1)
+    if out == raw:
+        out = _BS_INERT_STDIN_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d"), raw,
+                                             count=1)
+    if out == raw:
+        return raw
+    # Only when NOTHING else in the command can run the git/gh command's
+    # output (QA round 6: `git commit -m "$(cat <<'EOF' ...)" | sh` printed
+    # the message into a shell; `exec > >(sh)` earlier would too). The
+    # residue is checked with each kept `$(cat <<'D'` opener blanked.
+    residue = re.sub(r"\$\(cat[ \t]+<<[ \t]*['\"][A-Za-z_]\w*['\"]", "", out)
+    # a final display filter on the git/gh output (`2>&1 | tail -5`) cannot
+    # run it; only at the very end, one stage, plain arguments
+    residue = re.sub(r"[ \t]*(?:2>&1[ \t]*)?\|[ \t]*(?:tail|head|wc|cat|grep)(?:[ \t]+[\w.=+-]{1,40}){0,4}[ \t]*\Z",
+                     "", residue)
+    if (_BS_PIPE_SINK_RE.search(residue) or _BS_RUN_RE.search(residue) or "$(" in residue
+            or "`" in residue or "<(" in residue or ">(" in residue or re.search(r"\|", residue)):
+        return raw
+    return out
+
+
+def claude_cli_backstop(cmd: str):
+    """(tails, cross) for the line-level check. ``tails``: text after the
+    first ``claude`` word of every counting segment. ``cross``: every counting
+    segment, when a counting ``claude`` segment's own tail expands something
+    (``$``) or the line defines a function/alias -- the flag may come from another
+    command. Linear in ``cmd``."""
+    cmd = claude_prep(cmd)
+    if "claude" not in cmd.lower():
+        return [], []
+    sink = bool(_BS_PIPE_SINK_RE.search(cmd))
+    if not sink:
+        # a substitution whose body names claude, or that is run itself
+        for body in _cp_substitution_bodies(cmd):
+            if _CLAUDE_ANY_RE.search(body):
+                sink = True
+                break
+    if not sink and ("<(" in cmd and _CLAUDE_ANY_RE.search(cmd.split("<(", 1)[1])):
+        sink = True
+    if not sink:
+        ran = {next(g for g in m.groups() if g).strip("\"'").rsplit("/", 1)[-1]
+               for m in _BS_RUN_RE.finditer(cmd)}
+        if ran:
+            wrote = {(a or b).strip("\"'").rsplit("/", 1)[-1] for a, b in _BS_WRITE_RE.findall(cmd)}
+            # a written script copied/moved/linked before it runs (QA round 6)
+            for _ in range(4):
+                more = {d.strip("\"'").rsplit("/", 1)[-1]
+                        for src, d in _BS_COPY_RE.findall(cmd)
+                        if src.strip("\"'").rsplit("/", 1)[-1] in wrote}
+                if more <= wrote:
+                    break
+                wrote |= more
+            sink = bool(wrote & ran)
+    segs = [seg for seg in _BS_SPLIT_RE.split(cmd)[:4096]
+            if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]
+    tails, expands = [], False
+    cur, cursor = _BsQuoteCursor(cmd), 0
+    budget = 100_000          # total chars of quote-aware tails (QA round 14)
+    for seg in segs:
+        m = _CLAUDE_ANY_RE.search(seg)
+        if m:
+            t = seg[m.end():]
+            tails.append(t)
+            # The same launch read QUOTE-AWARE from the `claude` word to its
+            # first unquoted operator in the full line, so an operator inside
+            # a quoted prompt (`claude -p "a; b" --bare`) cannot hide what
+            # follows it -- whatever the text BEFORE `claude` does to any
+            # parser (QA round 10).
+            k = cmd.find(seg, cursor)
+            if k >= 0:
+                cursor = k + len(seg)
+                if budget <= 0:
+                    continue
+                new = [t2 for t2 in _bs_quoted_tails(cur, k + m.end()) if t2]
+                budget -= sum(len(t2) for t2 in new)
+                tails.extend(new)
+                if budget <= 0:
+                    # fail closed: past the budget, everything after this
+                    # launch is one raw tail -- any later flag still counts
+                    tails.append(cmd[k + m.end():])
+            # the launch itself expands something (`claude $f`, "${a[@]}"):
+            # its flags may come from another command
+            if "$" in t:
+                expands = True
+    if not tails:
+        return [], []
+    # every segment, text-only ones included (`printf -v f %s --bare`)
+    cross = ([seg for seg in _BS_SPLIT_RE.split(cmd)[:4096] if seg and seg.strip()]
+             if (expands or _CP_FUNCDEF_RE.search(cmd)) else [])
+    return tails, cross

@@ -486,6 +486,19 @@ class Policy:
     # `batch`, macOS login items, Winlogon/Active Setup registry autostarts.
     # See rules.rule_login_autostart_protect.
     login_autostart: dict = field(default_factory=dict)
+    # Claude Code hooks kill-switch protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on path / whole command]}. Empty -> defaults (mode=deny).
+    # Covers `disableAllHooks` in .claude/settings.local.json (turns every
+    # hook off, Aegis included), `claude --settings` carrying it, and
+    # `claude --setting-sources`. See rules.rule_hooks_disable_protect.
+    hooks_disable: dict = field(default_factory=dict)
+    # Claude Code plugin surface: {mode: deny|ask|monitor|off, allow: [regex]}.
+    # Empty -> defaults (mode=ask). Covers enabledPlugins /
+    # extraKnownMarketplaces in .claude/settings.local.json, writes into
+    # ~/.claude/plugins/**, .claude-plugin/ manifests, and `claude plugin
+    # install|enable|marketplace add` / `--plugin-dir`.
+    # See rules.rule_claude_plugin_protect.
+    claude_plugin: dict = field(default_factory=dict)
     # Terraform provisioner / external-data-source exec-hijack protection:
     # {mode: deny|ask|monitor|off, allow: [regex on path/command]}. Empty ->
     # defaults (mode=ask) apply. Covers a `provisioner "local-exec"`/

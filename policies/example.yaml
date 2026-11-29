@@ -101,6 +101,21 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/etc/cron\.d/logrotate$']
 
+# Claude Code hooks kill-switch + plugin surface (optional tuning). Both built
+# in and ON by default. hooks_disable (mode: deny) blocks `disableAllHooks`
+# in .claude/settings.local.json -- it would switch Aegis itself off -- plus
+# `claude --settings` carrying it and `claude --setting-sources` dropping a
+# source. claude_plugin (mode: ask) gates enabledPlugins /
+# extraKnownMarketplaces, writes under ~/.claude/plugins/ or .claude-plugin/,
+# and `claude plugin install|enable|marketplace add` / `--plugin-dir`.
+# Human escapes: AEGIS_ALLOW_HOOKS_DISABLE=1 / AEGIS_ALLOW_CLAUDE_PLUGIN=1 or
+# a trailing '# aegis-allow'; a spawned agent cannot.
+#   hooks_disable:
+#     mode: deny           # deny (default) | ask | monitor | off
+#   claude_plugin:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^claude plugin install our-plugin@our-marketplace$']   # anchor shell regexes
+
 default_action: allow
 on_error: allow
 
