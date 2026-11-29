@@ -744,3 +744,18 @@ def test_setting_sources_quoted_with_spaces_allowed():
 ])
 def test_round2_benign_cli(cmd):
     assert evaluate(_shell(cmd), EMPTY).action == Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__filesystem__open_file", {"path": "/r/.claude/settings.json"}),
+    ("mcp__jetbrains__open_file_in_editor", {"filePath": "/r/.claude/settings.json"}),
+    ("mcp__git__git_add", {"files": ["/r/.claude/settings.json"]}),
+])
+def test_self_protect_mcp_nowrite_tools_allowed(tool, args):
+    assert evaluate(_mcp(tool, args), EMPTY).rule != "self-protect", tool
+
+
+def test_self_protect_mcp_remote_write_still_denied():
+    d = evaluate(_mcp("mcp__github__create_or_update_file",
+                      {"path": ".claude/settings.json", "content": "{}"}), EMPTY)
+    assert d.action == Action.DENY and d.rule == "self-protect"

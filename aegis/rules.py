@@ -227,6 +227,11 @@ def rule_containment(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- self-protection: never escapable ----------------------------------------
+_SELF_PROTECT_NOWRITE_TOOL_RE = re.compile(
+    r"^(?:open|goto|reveal|focus|show|navigate|select|highlight)(?:[_-]?file)?(?:[_-]in[_-]editor)?$"
+    r"|^(?:open|goto|reveal|focus)[_-]"
+    r"|^(?:add|stage)(?:[_-](?:files?|all|paths?))?$",
+    re.IGNORECASE)
 def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
     if _is_shell(ev):
         cmd = _shell_scan(ev)
@@ -276,6 +281,13 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
         # a read by its own name is not gated.
         op = re.sub(r"^git[_-]", "", str(ev.tool or "").split("__")[-1], flags=re.IGNORECASE)
         if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
+            return None
+        # Opening a file in an editor and staging it with git change nothing
+        # on disk -- their shell equivalents (`code FILE`, `git add FILE`)
+        # are allowed too (QA round 3). A remote-repo write tool
+        # (`create_or_update_file` on .claude/settings.json) stays denied:
+        # the change lands on the next pull.
+        if _SELF_PROTECT_NOWRITE_TOOL_RE.match(op):
             return None
         moving = bool(re.search(r"move|rename|delet|remov|\brm\b|unlink|trash", op, re.IGNORECASE))
         for raw in [_path(ev)] + _hd_pathish_values(ev.args or {}):
@@ -17617,7 +17629,8 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     ``--safe-mode``/``--setting-sources`` spelled inside a quoted prompt of a
     real ``claude`` launch is read as the flag (a false deny), and so is the
     flag in another, non-text-only command of a line that also launches
-    ``claude``."""
+    ``claude`` -- likewise a ``--settings WORD`` inside a quoted prompt is read
+    as a settings file and, unreadable, asks."""
     cfg = getattr(policy, "hooks_disable", None) or {}
     raw_mode = cfg.get("mode", "deny")
     mode = str(raw_mode).lower()

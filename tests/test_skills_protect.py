@@ -398,7 +398,7 @@ def test_aegis_skill_edit_caught_by_self_protect_first():
     assert d.blocked and d.rule == "self-protect"
 
 
-def test_aegis_skill_mcp_write_falls_through_to_this_guard():
+def test_aegis_skill_mcp_write_caught_by_self_protect_first():
     """Self-protect now has an MCP branch (hooks-disable-protect QA round 2),
     so an MCP-tool write to an aegis-* skill is caught there first, the same
     non-escapable deny an Edit/Write gets."""
