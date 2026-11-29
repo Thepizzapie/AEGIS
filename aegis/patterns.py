@@ -13255,11 +13255,46 @@ def claude_cli_tails(cmd: str) -> list:
     return out
 
 
-# Shell verbs that write/replace files under the plugin tree beyond the ones
-# self-protect already denies (redirect, cp/mv/ln, sed -i): git fetch-style
-# writes, archive extraction, downloads.
-CLAUDE_PLUGIN_TREE_WRITE_VERB_RE = re.compile(
-    r"\bgit\b[^|;&\n]*\b(?:clone|pull|checkout|switch|reset|apply|am|merge|restore|fetch)\b"
-    r"|\b(?:unzip|tar|bsdtar|7z|curl|wget|rsync|sponge|patch|touch|chmod|npm|pip|uv)\b",
-    re.IGNORECASE,
-)
+# Shell verbs that write/replace files under the plugin tree, matched per
+# simple command (never with a `\bgit\b[^|;&\n]*` prefix -- that restarts at
+# every `git` and went quadratic, QA). Redirects/cp/mv/sed -i into `.claude/`
+# are already denied by self-protect.
+_PLUGIN_GIT_WORD_RE = re.compile(r"\bgit\b", re.IGNORECASE)
+_PLUGIN_GIT_WRITE_TAIL_RE = re.compile(
+    r"\b(?:clone|pull|checkout|switch|reset|apply|am|merge|restore|fetch|submodule)\b",
+    re.IGNORECASE)
+_PLUGIN_WRITE_VERB_RE = re.compile(
+    r"(?<![.\w/-])(?:unzip|bsdtar|7z|curl|wget|rsync|sponge|patch|touch|chmod|npm|pip|uv"
+    r"|cp|mv|ln|install|dd|tee|rm|rmdir)\b"
+    r"|(?<![.\w/-])tar\b(?!\s+(?:-?[a-zA-Z]*t[a-zA-Z]*|--list)(?=\s|$))"   # `tar tf` only lists
+    r"|>{1,2}",
+    re.IGNORECASE)
+_PLUGIN_CD_RE = re.compile(
+    r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?[^\s;&|\"']{0,200}\.claude"
+    + _WIN_TRIM + _SEP + r"plugins\b", re.IGNORECASE)
+
+
+def _plugin_seg_writes(seg: str) -> bool:
+    if _PLUGIN_WRITE_VERB_RE.search(seg) or INPLACE_WRITE_RE.search(seg):
+        return True
+    m = _PLUGIN_GIT_WORD_RE.search(seg)
+    return bool(m and _PLUGIN_GIT_WRITE_TAIL_RE.search(seg, m.end()))
+
+
+def plugin_tree_shell_write(cmd: str) -> bool:
+    """A simple command that names the installed-plugin tree or a
+    `.claude-plugin` manifest AND writes (same command), or any write after
+    a `cd` into the plugin tree earlier in the line. Linear in ``cmd``."""
+    low = cmd.lower()
+    if ".claude" not in low:
+        return False
+    in_tree = False
+    for seg in _CLAUDE_SEGMENT_SPLIT_RE.split(cmd):
+        named = bool(CLAUDE_PLUGIN_TREE_PATH_RE.search(seg)
+                     or CLAUDE_PLUGIN_MANIFEST_PATH_RE.search(seg))
+        if _PLUGIN_CD_RE.search(seg):
+            in_tree = True
+            continue
+        if (named or in_tree) and _plugin_seg_writes(seg):
+            return True
+    return False

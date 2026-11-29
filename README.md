@@ -154,11 +154,11 @@ hooks_disable:
   mode: deny                   # deny | ask | monitor | off
 claude_plugin:
   mode: ask                    # deny | ask | monitor | off
-  allow:                       # regexes on the path/command that skip the gate
-    - "claude plugin install our-reviewed-plugin@our-marketplace"
+  allow:                       # regexes searched in the path (Edit/Write) or the WHOLE command (shell)
+    - "^claude plugin install our-reviewed-plugin@our-marketplace$"   # anchor it
 ```
 
-Escapes: `AEGIS_ALLOW_HOOKS_DISABLE=1` / `AEGIS_ALLOW_CLAUDE_PLUGIN=1` at launch, or `# aegis-allow` on the shell command (human only). An Edit to `.claude/settings.local.json` is judged on the file it produces (the edit is replayed against the file on disk), so flipping an existing `"disableAllHooks": false` to `true` is caught. Not covered: a settings FILE passed to `claude --settings` (only inline text is read), the human-typed `/plugin` command, a plugin tree relocated by `CLAUDE_CONFIG_DIR` outside a `.claude` directory, and plugin contents (the ask exists so a human reads them).
+Escapes: `AEGIS_ALLOW_HOOKS_DISABLE=1` / `AEGIS_ALLOW_CLAUDE_PLUGIN=1` at launch, or `# aegis-allow` on the shell command (human only). An Edit or Write to `.claude/settings.local.json` is judged on the file it produces (replayed against the file on disk), so flipping an existing `"disableAllHooks": false` to `true` is caught, while turning hooks back on, disabling a plugin or editing an unrelated key is not flagged. `claude --settings FILE` opens the file; one that cannot be read before the call runs gets an ask. Writing any `AEGIS_ALLOW_*` variable into settings.local.json (its `env` block reaches later sessions' hooks) is denied with no escape. Not covered: the human-typed `/plugin` command, a plugin tree relocated by `CLAUDE_CONFIG_DIR` outside a `.claude` directory, and plugin contents (the ask exists so a human reads them). The CLI match is textual, so a command that only mentions `claude plugin install` (an `echo` into notes) asks too. Unanchored shell `allow` regexes match anywhere in the command, so anchor them.
 
 Validate with `aegis validate`. Policy resolves env → `./.aegis/policies` → `~/.aegis/policies`, so a repo can ship its own guardrails.
 

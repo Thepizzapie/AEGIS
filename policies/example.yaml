@@ -114,7 +114,7 @@
 #     mode: deny           # deny (default) | ask | monitor | off
 #   claude_plugin:
 #     mode: ask            # deny | ask (default) | monitor | off
-#     allow: ['our-plugin@our-marketplace']
+#     allow: ['^claude plugin install our-plugin@our-marketplace$']   # anchor shell regexes
 
 default_action: allow
 on_error: allow

@@ -17003,7 +17003,6 @@ def rule_login_autostart_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- Claude Code hooks-disable + plugin-surface protection -------------------
-_HD_TRUTHY = (True, 1, "true", "1")
 _HD_MAX_FILE = 1_000_000
 
 
@@ -17133,6 +17132,88 @@ def _hd_after_edit(ev: Event, p: str):
     return before, after
 
 
+_HD_OLD_KEY_RE = re.compile(r"^(?:old|before|original|previous|prev|from|search|find|pattern)"
+                             r"(?:[_-]?(?:string|text|str|content|value))?$", re.IGNORECASE)
+
+
+def _hd_new_side(v, _depth: int = 0):
+    """``v`` with every "old side" value of an edit (``old_string``,
+    ``oldText``, ``before``, ...) dropped, so the value being REPLACED never
+    counts as the value being written (QA: an Edit turning
+    ``"disableAllHooks": true`` back to ``false`` was denied)."""
+    if _depth > 12:
+        return None
+    if isinstance(v, dict):
+        return {k: _hd_new_side(x, _depth + 1) for k, x in v.items()
+                if not (isinstance(k, str) and _HD_OLD_KEY_RE.match(k.strip()))}
+    if isinstance(v, (list, tuple)):
+        return [_hd_new_side(x, _depth + 1) for x in v]
+    return v
+
+
+def _hd_fragment_hit(a: dict, text_hit, struct_hit) -> bool:
+    new = _hd_new_side(a) or {}
+    return (any(text_hit(s) for s in _flatten_strings(new) if isinstance(s, str))
+            or struct_hit(new))
+
+
+def _hd_before_after(ev: Event, p: str):
+    """(before, after) file text for an Edit/MultiEdit-shaped call (the edit
+    replayed against the file on disk) or a whole-file Write (the file on
+    disk vs ``content``); None when there is no readable file to compare to."""
+    a = ev.args or {}
+    pairs = _hd_edit_pairs(a)
+    if pairs:
+        return _hd_after_edit(ev, p)
+    content = a.get("content")
+    if isinstance(content, str):
+        before = _hd_read_target(ev, p)
+        if before is not None:
+            return before, content
+    return None
+
+
+def _plugin_state(text: str):
+    """Comparable plugin state of a settings file: the set of plugins enabled
+    (truthy) and the marketplace map, or None when it does not parse."""
+    obj = _hd_json(text)
+    if not isinstance(obj, dict):
+        return None
+    ep = obj.get("enabledPlugins")
+    enabled = set()
+    if isinstance(ep, dict):
+        enabled = {str(k) for k, v in ep.items() if v not in (False, None, 0, "false")}
+    elif isinstance(ep, list):
+        enabled = {json.dumps(x, sort_keys=True) for x in ep}
+    elif ep is not None:
+        enabled = {json.dumps(ep, sort_keys=True)}
+    mk = obj.get("extraKnownMarketplaces")
+    mkts = {}
+    if isinstance(mk, dict):
+        mkts = {str(k): json.dumps(v, sort_keys=True) for k, v in mk.items()}
+    elif mk is not None:
+        mkts = {"": json.dumps(mk, sort_keys=True)}
+    return enabled, mkts
+
+
+def _plugin_state_grew(before: str, after: str) -> Optional[bool]:
+    """True when ``after`` enables a plugin or adds/changes a marketplace that
+    ``before`` did not; None when either side does not parse as JSON."""
+    b, a_ = _plugin_state(before), _plugin_state(after)
+    if b is None or a_ is None:
+        return None
+    if a_[0] - b[0]:
+        return True
+    return any(b[1].get(k) != v for k, v in a_[1].items())
+
+
+_HD_ENV_TOGGLE_RE = re.compile(r"[\"']?\bAEGIS_ALLOW_[A-Z0-9_]+\b", re.IGNORECASE)
+
+
+def _hd_env_toggle_hit(text: str) -> bool:
+    return bool(text and _HD_ENV_TOGGLE_RE.search(_claude_env_normalize(text)))
+
+
 def _hd_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
         try:
@@ -17144,9 +17225,9 @@ def _hd_allowed_by_policy(cfg: dict, text: str) -> bool:
 
 
 def _hd_settings_target(p: str) -> bool:
-    """Every Claude Code settings file this guard reads ``disableAllHooks`` /
-    plugin keys from: ``.claude/settings.local.json`` (``settings.json`` is
-    already non-escapably self-protected)."""
+    """``.claude/settings.local.json`` -- the one Claude Code settings file
+    these guards read (``settings.json`` is already non-escapably
+    self-protected)."""
     return bool(p and patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(p))
 
 
@@ -17159,7 +17240,8 @@ def _hd_shell_settings_hit(cmd: str) -> bool:
 def _hd_sources_drop(cmd: str) -> bool:
     """True unless every ``--setting-sources`` value in ``cmd`` keeps all
     three of user/project/local (an unreadable value counts as dropping)."""
-    vals = re.findall(r"--setting-sources(?:=|\s+)[\"']?([A-Za-z,\s]{0,80})", cmd)
+    vals = [q1 or q2 or bare for q1, q2, bare in re.findall(
+        r"--setting-sources(?:=|\s+)(?:\"([^\"]{0,200})\"|'([^']{0,200})'|([^\s\"']{0,200}))", cmd)]
     if not vals:
         return True
     for v in vals:
@@ -17167,6 +17249,40 @@ def _hd_sources_drop(cmd: str) -> bool:
         if not {"user", "project", "local"} <= got:
             return True
     return False
+
+
+def _hd_all_keys(v, _depth: int = 0):
+    if _depth > 12:
+        return
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield k
+            yield from _hd_all_keys(x, _depth + 1)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            yield from _hd_all_keys(x, _depth + 1)
+
+
+_HD_SETTINGS_VALUE_RE = re.compile(
+    r"\s--settings(?:=|\s+)(?:\"([^\"]{0,4096})\"|'([^']{0,4096})'|([^\s\"']{1,4096}))")
+
+
+def _hd_settings_files_unclean(ev: Event, tails: list) -> Optional[str]:
+    """For each ``claude --settings VALUE`` whose value is a file path (not
+    inline JSON): ``"hit"`` if a readable one sets ``disableAllHooks``,
+    ``"unread"`` if one cannot be read, else None."""
+    state = None
+    for t in tails:
+        for q1, q2, bare in _HD_SETTINGS_VALUE_RE.findall(t)[:8]:
+            v = (q1 or q2 or bare).strip()
+            if not v or v.startswith("{"):
+                continue
+            txt = _hd_read_target(ev, v)
+            if txt is None:
+                state = state or "unread"
+            elif _hd_text_hit(txt):
+                return "hit"
+    return state
 
 
 def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -17208,9 +17324,17 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
     Config (``policy.hooks_disable``): ``mode`` (deny|ask|monitor|off,
     default deny), ``allow`` (regexes searched in the path / whole command).
 
-    Honest scope: ``claude --settings FILE`` is gated only when the flag's
-    inline text carries ``disableAllHooks`` — a settings FILE prepared earlier
-    is not opened (``--setting-sources`` is gated whenever it omits a source); the
+    ``claude --settings FILE`` opens the file (bounded, 1 MB) and denies if it
+    sets the switch; a file that cannot be read before the call runs (made
+    in the same command, missing, too big) gets an ASK. An Edit or Write is
+    judged on the file it PRODUCES against the file on disk, so turning hooks
+    back ON, deleting the key or an unrelated edit of a file that already
+    carries it is never flagged. Also denied, non-escapably: an
+    ``AEGIS_ALLOW_*`` variable written into settings.local.json (its ``env``
+    block is exported into later sessions' hooks, which would let an agent
+    pre-approve any Aegis guard for itself).
+
+    Honest scope: the
     switch assembled at run time (templating, ``chr()``), or written to
     settings.local.json through a path this file's shared
     ``CLAUDE_LOCAL_SETTINGS_PATH_RE`` does not recognise (variables, globs),
@@ -17236,16 +17360,32 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
         if not _hd_settings_target(p):
             return None
         a = ev.args or {}
-        literal = a.get("content") if isinstance(a.get("content"), str) else a.get("new_string")
-        hit = _hd_text_hit(literal) if isinstance(literal, str) else False
-        if not hit:
-            hit = any(_hd_text_hit(s) for s in _flatten_strings(a) if isinstance(s, str))
-        if not hit:
-            hit = _hd_struct_hit(a)
-        if not hit:
-            ba = _hd_after_edit(ev, p)
-            if ba is not None:
-                hit = _hd_text_hit(ba[1]) and not _hd_text_hit(ba[0])
+        new = _hd_new_side(a) or {}
+        # An agent arming an Aegis escape toggle for the NEXT session through
+        # settings `env` (Claude Code exports it into every hook process):
+        # not escapable, even by AEGIS_ALLOW_HOOKS_DISABLE.
+        if (any(_hd_env_toggle_hit(s) for s in _flatten_strings(new) if isinstance(s, str))
+                or any(isinstance(k, str) and _HD_ENV_TOGGLE_RE.search(k)
+                       for k in _hd_all_keys(new))):
+            ba = _hd_before_after(ev, p)
+            if ba is None or _hd_env_toggle_hit(ba[1]) and not _hd_env_toggle_hit(ba[0]) \
+                    or ev.action == ActionClass.MCP:
+                return _finish(Decision(Action.DENY, "hooks-disable-protect",
+                                 f"'{p}' is being written with an AEGIS_ALLOW_* "
+                                 "variable — Claude Code exports settings `env` into "
+                                 "every later session's hooks, which would pre-approve "
+                                 "an Aegis guard for the agent. Only a human sets these, "
+                                 "at launch."))
+        ba = _hd_before_after(ev, p)
+        if ba is not None:
+            # A readable file to compare against: judge the file this call
+            # PRODUCES (catches a split `false` -> `true` edit; does not flag
+            # re-enabling hooks or an unrelated edit of an already-set file).
+            hit = _hd_text_hit(ba[1]) and not _hd_text_hit(ba[0])
+            if not hit and ev.action == ActionClass.MCP:
+                hit = _hd_fragment_hit(a, _hd_text_hit, _hd_struct_hit) and not _hd_text_hit(ba[0])
+        else:
+            hit = _hd_fragment_hit(a, _hd_text_hit, _hd_struct_hit)
         if not hit:
             return None
         if os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE") or _hd_allowed_by_policy(cfg, p):
@@ -17263,17 +17403,45 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
         cmd = _shell_scan(ev)
         norm = _claude_env_normalize(cmd)
         msg = None
-        tails = patterns.claude_cli_tails(cmd)
+        # Newline-joined renderings: per-simple-command checks must not see
+        # two renderings run together into one fake command.
+        cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
+        tails = patterns.claude_cli_tails(cmd_nl)
         if (any(patterns.CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE.search(t) for t in tails)
                 and _hd_sources_drop(cmd)):
             msg = ("`claude --setting-sources` launches a session that may skip "
                    "the project/local settings Aegis's hooks are installed in — "
                    "a nested session with no enforcement.")
-        elif (any(patterns.CLAUDE_SETTINGS_FLAG_TAIL_RE.search(t) for t in tails)
-              and (patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(norm)
-                   or re.search(r"disableAllHooks", norm, re.IGNORECASE))):
-            msg = ("`claude --settings` is being handed `disableAllHooks` — the "
-                   "spawned session runs with every hook, Aegis included, off.")
+        elif any(patterns.CLAUDE_SETTINGS_FLAG_TAIL_RE.search(t) for t in tails):
+            if (patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(norm)
+                    or patterns.CLAUDE_DISABLE_HOOKS_SHELL_RE.search(norm)):
+                msg = ("`claude --settings` is being handed `disableAllHooks` — the "
+                       "spawned session runs with every hook, Aegis included, off.")
+            else:
+                unread = _hd_settings_files_unclean(ev, tails)
+                if unread == "hit":
+                    msg = ("`claude --settings` names a settings file that sets "
+                           "`disableAllHooks` — the spawned session runs with every "
+                           "hook, Aegis included, off.")
+                elif unread == "unread":
+                    # A file this call cannot read yet (created in the same
+                    # command, outside reach): a human looks -- ASK, never
+                    # a silent allow.
+                    if not (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE")
+                            or _hd_allowed_by_policy(cfg, _cmd(ev))):
+                        return _finish(Decision(Action.ASK, "hooks-disable-protect",
+                                         "`claude --settings` names a settings file Aegis "
+                                         "cannot read before the call runs — it could set "
+                                         "`disableAllHooks` for the spawned session. A human "
+                                         "may append '# aegis-allow'; a spawned agent cannot."))
+                    return None
+        elif _hd_shell_settings_hit(cmd) and _HD_ENV_TOGGLE_RE.search(norm):
+            return _finish(Decision(Action.DENY, "hooks-disable-protect",
+                             "An AEGIS_ALLOW_* variable is being written into "
+                             ".claude/settings.local.json from a shell — Claude Code "
+                             "exports settings `env` into later sessions' hooks, "
+                             "pre-approving an Aegis guard for the agent. Only a human "
+                             "sets these, at launch."))
         elif (_hd_shell_settings_hit(cmd)
               and (patterns.CLAUDE_DISABLE_HOOKS_SHELL_RE.search(norm)
                    or patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(norm))):
@@ -17330,8 +17498,13 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     MCP tools whose own name marks them as reads (``read_file``,
     ``get_file_contents``, ``list_directory``...) are not gated for the
-    plugin-tree path check. Placed in the tail block of ``_CORE_RULES`` so
-    its ASK never pre-empts a later guard's DENY on the same command.
+    plugin-tree path check. A settings.local.json write is judged on the
+    plugin state it PRODUCES when the file on disk can be read: only a newly
+    enabled plugin or a new/changed marketplace asks, so disabling a plugin
+    or editing an unrelated key does not. Shell writes are matched per simple
+    command: the plugin path and a write verb in the same command (or a
+    ``cd`` into the tree earlier in the line). Placed LAST in
+    ``_CORE_RULES`` so its ASK never pre-empts another guard's DENY.
 
     Honest scope: the ``/plugin`` slash command typed by the human is not a
     tool call and is out of scope; a plugin tree relocated by
@@ -17339,7 +17512,9 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
     recognised; shell text that builds the path from variables, or ``cd``s
     into ``~/.claude/plugins`` and writes a relative path with a verb this
     guard does not list, is not caught; plugin content is not inspected — the
-    ask exists so a human reads it."""
+    ask exists so a human reads it. The CLI match is textual, so a command
+    that merely mentions ``claude plugin install`` (an ``echo`` into notes,
+    a commit message) asks too — the safe direction."""
     cfg = getattr(policy, "claude_plugin", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -17363,16 +17538,17 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
         a = ev.args or {}
         reason = None
         if _hd_settings_target(p):
-            literal = a.get("content") if isinstance(a.get("content"), str) else a.get("new_string")
-            hit = _plugin_text_hit(literal) if isinstance(literal, str) else False
-            if not hit:
-                hit = any(_plugin_text_hit(s) for s in _flatten_strings(a) if isinstance(s, str))
-            if not hit:
-                hit = _plugin_struct_hit(a) or (ev.action == ActionClass.MCP and _plugin_bareword_hit(a))
-            if not hit:
-                ba = _hd_after_edit(ev, p)
-                if ba is not None:
-                    hit = _plugin_text_hit(ba[1]) and not _plugin_text_hit(ba[0])
+            ba = _hd_before_after(ev, p)
+            frag = (_hd_fragment_hit(a, _plugin_text_hit, _plugin_struct_hit)
+                    or (ev.action == ActionClass.MCP and _plugin_bareword_hit(_hd_new_side(a) or {})))
+            if ba is None:
+                hit = frag
+            else:
+                grew = _plugin_state_grew(ba[0], ba[1])
+                if grew is None:     # either side not JSON: fall back to text
+                    hit = _plugin_text_hit(ba[1]) and (frag or not _plugin_text_hit(ba[0]))
+                else:
+                    hit = grew or (ev.action == ActionClass.MCP and frag)
             if hit:
                 reason = (f"'{p}' is being written with `enabledPlugins`/"
                           "`extraKnownMarketplaces` — Claude Code will fetch and turn "
@@ -17402,7 +17578,8 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
     if _is_shell(ev):
         cmd = _shell_scan(ev)
         msg = None
-        if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in patterns.claude_cli_tails(cmd)):
+        cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
+        if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in patterns.claude_cli_tails(cmd_nl)):
             msg = ("The `claude` CLI is installing/enabling a plugin or adding a "
                    "marketplace (or loading one with --plugin-dir) — its hooks and "
                    "MCP servers run as you on the next session.")
@@ -17411,15 +17588,11 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
             msg = ("`enabledPlugins`/`extraKnownMarketplaces` is being set in "
                    ".claude/settings.local.json from a shell — Claude Code will fetch "
                    "and turn on that plugin next session.")
-        elif (patterns.CLAUDE_PLUGIN_TREE_PATH_RE.search(cmd)
-              and (patterns.CLAUDE_PLUGIN_TREE_WRITE_VERB_RE.search(cmd)
-                   or patterns.WRITE_REDIRECT_RE.search(cmd)
-                   or patterns.COPY_WRITE_VERB_RE.search(cmd)
-                   or patterns.INPLACE_WRITE_RE.search(cmd)
-                   or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd))):
+        elif patterns.plugin_tree_shell_write(cmd_nl):
             msg = ("A shell command is writing into Claude Code's installed-plugin "
-                   "tree (~/.claude/plugins) — an installed plugin's hooks and "
-                   "scripts run as you on the next session.")
+                   "tree (~/.claude/plugins) or a .claude-plugin manifest — an "
+                   "installed plugin's hooks and scripts run as you on the next "
+                   "session.")
         if msg is None:
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_PLUGIN")
@@ -17503,9 +17676,10 @@ _CORE_RULES = (
     rule_lint_config_exec_protect,
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
-    # Any-write ASK; tail block for the same reason.
-    rule_claude_plugin_protect,
     rule_agent_rules_protect,
+    # Any-write ASK; after agent_rules_protect so it never masks that rule's
+    # hidden-character DENY on a rules file inside the plugin tree (QA).
+    rule_claude_plugin_protect,
 )
 
 # Core PreToolUse/shell guards first, then the lifecycle-hook rules that cover the
