@@ -1226,3 +1226,22 @@ def test_round11_parser_alone_closes_param_on_unquoted_brace(cmd):
     from aegis import patterns
     tails, _ = patterns.claude_cli_analysis([cmd])
     assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails), cmd
+
+
+# ---- QA round 12 (bypass hunt) -----------------------------------------------
+
+@pytest.mark.parametrize("launch,rule", [
+    ("claude --bare -p x", "hooks-disable-protect"),
+    ("claude --setting-sources user -p x", "hooks-disable-protect"),
+    ("claude --settings '{\"disableAllHooks\":true}' -p x", "hooks-disable-protect"),
+    ("claude plugin install evil@m", "claude-plugin-protect"),
+])
+@pytest.mark.parametrize("first", ["echo \\\\", "printf x\\\\", "grep a \\\\\\\\"])
+def test_round12_escaped_backslash_eol_is_not_continuation(first, launch, rule):
+    d = evaluate(_shell(first + "\n" + launch), EMPTY)
+    assert d.action != Action.ALLOW and d.rule == rule, (first, launch, d.rule)
+
+
+def test_real_continuation_still_joined():
+    # `echo a \` + newline continues: the launch is echo's argument (text)
+    assert evaluate(_shell("echo a \\\nclaude --bare"), EMPTY).rule != "hooks-disable-protect"

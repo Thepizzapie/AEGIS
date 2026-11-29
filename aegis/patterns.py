@@ -13249,6 +13249,7 @@ _CLAUDE_TEXT_ONLY_CMD_RE = re.compile(
     re.IGNORECASE)
 _CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z\-])")
 _CLAUDE_IFS_RE = re.compile(r"\$\{?IFS\}?")
+_CLAUDE_LINE_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 _CLAUDE_BRACE_LIST_RE = re.compile(r"\{([^{},\s]{1,200}(?:,[^{},\s]{0,200}){1,32})\}")
 
 
@@ -13258,7 +13259,10 @@ def claude_prep(text: str) -> str:
     brace lists (``{claude,--bare}``), backslash before a letter or dash
     (``cl\\aude``, ``-\\-bare``, ``SAFE_\\MODE``)."""
     if "\\" in text:
-        text = text.replace("\\\n", "")
+        # only an UNESCAPED backslash-newline continues a line: `echo \\`
+        # then a newline is a literal backslash and the newline ends the
+        # command (QA round 12)
+        text = _CLAUDE_LINE_CONT_RE.sub(lambda m: m.group(1), text)
         text = _CLAUDE_BS_LETTER_RE.sub("", text)
     if "IFS" in text:
         text = _CLAUDE_IFS_RE.sub(" ", text)

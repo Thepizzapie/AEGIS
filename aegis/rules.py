@@ -17529,11 +17529,18 @@ def _hd_glob_or_flag(t: str) -> bool:
 def _hd_backstop(ev: Event):
     """``patterns.claude_cli_backstop`` over the de-obfuscated surface of the
     command with only verified-inert commit/PR heredoc bodies removed."""
+    san = patterns.backstop_sanitize(_cmd(ev))
     try:
-        surf = normalize.scan_surface(patterns.backstop_sanitize(_cmd(ev)), sep="\n")
+        surf = normalize.scan_surface(san, sep="\n")
     except Exception:
         surf = _shell_scan(ev)
-    return patterns.claude_cli_backstop(surf)
+    tails, cross = patterns.claude_cli_backstop(surf)
+    # also the un-normalized command: the shared normalizer joins every
+    # backslash-newline, even an escaped `\\` one, which can fold a real
+    # launch into the previous command's arguments (QA round 12); a view
+    # added here can only add denies
+    t2, c2 = patterns.claude_cli_backstop(san)
+    return tails + t2, cross + c2
 
 
 def _hd_all_keys(v, _depth: int = 0):
