@@ -13173,3 +13173,93 @@ def la_default_forms(t: str) -> list:
             break
         out.append(nxt)
     return out
+
+
+# ---- Claude Code hooks-disable + plugin-surface protection --------------------
+# (`rules.rule_hooks_disable_protect`, `rules.rule_claude_plugin_protect`)
+#
+# `disableAllHooks` switches EVERY Claude Code hook off -- Aegis's own
+# PreToolUse/PostToolUse/lifecycle hooks included. `.claude/settings.json` is
+# already non-escapably self-protected, but `.claude/settings.local.json`
+# (gitignored, merged ON TOP of it) was gated only for its other dangerous
+# keys, so `{"disableAllHooks": true}` written there turned Aegis off for
+# every later session in the project with no diff and no review.
+#
+# `enabledPlugins` / `extraKnownMarketplaces` make Claude Code fetch and turn
+# on plugins, and a plugin ships its own hooks, MCP servers, agents and
+# commands -- arbitrary code with the human's privileges, through a file
+# nothing else here reads. The installed plugin tree itself
+# (`~/.claude/plugins/**`) is the same thing one step later: editing an
+# installed plugin's `hooks/hooks.json` or a script it calls runs on the next
+# session.
+CLAUDE_DISABLE_HOOKS_KEY_RE = re.compile(
+    r"[\"']disableAllHooks[\"']\s*:\s*(?:true\b|[\"']\s*true\s*[\"']|1\b)",
+    re.IGNORECASE,
+)
+# Shell form (jq / python / node / sed assignments): the key name followed by
+# an assignment to a truthy value within the same simple command.
+CLAUDE_DISABLE_HOOKS_SHELL_RE = re.compile(
+    r"disableAllHooks[\"'\]]?\s*(?:[:=]|\|=)\s*[\"']?\s*(?:true\b|1\b|True\b)",
+    re.IGNORECASE,
+)
+CLAUDE_PLUGIN_SETTINGS_KEY_RE = re.compile(
+    r"[\"'](?:enabledPlugins|extraKnownMarketplaces)[\"']\s*:",
+    re.IGNORECASE,
+)
+CLAUDE_PLUGIN_SETTINGS_WORD_RE = re.compile(
+    r"\b(?:enabledPlugins|extraKnownMarketplaces)\b",
+    re.IGNORECASE,
+)
+# Claude Code's installed-plugin tree (marketplace clones, the version cache,
+# installed_plugins.json / known_marketplaces.json).
+CLAUDE_PLUGIN_TREE_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=~])\.claude" + _WIN_TRIM + _SEP + r"plugins" + _CI_END,
+    re.IGNORECASE,
+)
+# A repo's own plugin / marketplace manifest: whoever adds this repo as a
+# marketplace installs what it names.
+CLAUDE_PLUGIN_MANIFEST_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.claude-plugin" + _WIN_TRIM + _SEP
+    + r"(?:plugin|marketplace)\.json" + _CI_END,
+    re.IGNORECASE,
+)
+# The `claude` CLI forms below are matched on the TAIL of each simple command
+# after its first `claude` word (see `claude_cli_tails`), never with a
+# `\bclaude\b[^|;&\n]*` prefix: that prefix restarts at every `claude` in a
+# long command and went quadratic (QA: 3,000 repeated words took seconds).
+_CLAUDE_WORD_RE = re.compile(r"\bclaude\b", re.IGNORECASE)
+_CLAUDE_SEGMENT_SPLIT_RE = re.compile(r"[|;&\n]")
+# `claude plugin install|enable|update|marketplace add ...` (and `plugins`),
+# `claude --plugin-dir DIR`.
+CLAUDE_PLUGIN_CLI_TAIL_RE = re.compile(
+    r"\bplugins?\s+(?:install|i|enable|update|upgrade|marketplace\s+(?:add|update))\b"
+    r"|\s--plugin-dir\b",
+    re.IGNORECASE,
+)
+# `claude --settings '<json or file>'` / `--setting-sources user` launch a
+# session whose hook set is not the one Aegis was installed into.
+CLAUDE_SETTINGS_FLAG_TAIL_RE = re.compile(r"\s--settings(?:=|\s)", re.IGNORECASE)
+CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE = re.compile(r"\s--setting-sources(?:=|\s)", re.IGNORECASE)
+
+
+def claude_cli_tails(cmd: str) -> list:
+    """For every simple command (split on ``|;&`` and newlines) containing the
+    word ``claude``, the text after its FIRST ``claude``. Linear in ``cmd``."""
+    out = []
+    if "claude" not in cmd.lower():
+        return out
+    for seg in _CLAUDE_SEGMENT_SPLIT_RE.split(cmd):
+        m = _CLAUDE_WORD_RE.search(seg)
+        if m:
+            out.append(seg[m.end():])
+    return out
+
+
+# Shell verbs that write/replace files under the plugin tree beyond the ones
+# self-protect already denies (redirect, cp/mv/ln, sed -i): git fetch-style
+# writes, archive extraction, downloads.
+CLAUDE_PLUGIN_TREE_WRITE_VERB_RE = re.compile(
+    r"\bgit\b[^|;&\n]*\b(?:clone|pull|checkout|switch|reset|apply|am|merge|restore|fetch)\b"
+    r"|\b(?:unzip|tar|bsdtar|7z|curl|wget|rsync|sponge|patch|touch|chmod|npm|pip|uv)\b",
+    re.IGNORECASE,
+)

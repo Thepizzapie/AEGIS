@@ -17002,11 +17002,443 @@ def rule_login_autostart_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- Claude Code hooks-disable + plugin-surface protection -------------------
+_HD_TRUTHY = (True, 1, "true", "1")
+_HD_MAX_FILE = 1_000_000
+
+
+def _hd_truthy(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v == 1
+    return isinstance(v, str) and v.strip().lower() in ("true", "1")
+
+
+def _hd_key_is(k, names) -> bool:
+    """``k`` names one of ``names`` exactly, or as one segment of a dotted
+    path (``settings.disableAllHooks``, ``enabledPlugins.x@y``)."""
+    if not isinstance(k, str):
+        return False
+    return any(seg.strip().lower() in names for seg in k.strip().split("."))
+
+
+def _hd_struct_hit(v, _depth: int = 0) -> bool:
+    """A dict anywhere in ``v`` with a ``disableAllHooks`` key set truthy, or
+    an MCP set-key call's ``{"key": "disableAllHooks", "value": true}``."""
+    if _depth > 12:
+        return False
+    if isinstance(v, dict):
+        for k, val in v.items():
+            if _hd_key_is(k, ("disableallhooks",)) and _hd_truthy(val):
+                return True
+        for kk in ("key", "name", "setting", "path", "field"):
+            if _hd_key_is(v.get(kk), ("disableallhooks",)):
+                for vk in ("value", "val", "new_value", "newValue", "data"):
+                    if vk in v and _hd_truthy(v[vk]):
+                        return True
+        return any(_hd_struct_hit(x, _depth + 1) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return any(_hd_struct_hit(x, _depth + 1) for x in v)
+    return False
+
+
+def _plugin_struct_hit(v, _depth: int = 0) -> bool:
+    if _depth > 12:
+        return False
+    if isinstance(v, dict):
+        for k, val in v.items():
+            if _hd_key_is(k, ("enabledplugins", "extraknownmarketplaces")):
+                return True
+            if _plugin_struct_hit(val, _depth + 1):
+                return True
+        return False
+    if isinstance(v, (list, tuple)):
+        return any(_plugin_struct_hit(x, _depth + 1) for x in v)
+    return False
+
+
+def _plugin_bareword_hit(a: dict) -> bool:
+    return any(isinstance(s, str) and _hd_key_is(s, ("enabledplugins", "extraknownmarketplaces"))
+               for s in _flatten_strings(a))
+
+
+def _hd_json(text: str):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _hd_text_hit(text: str) -> bool:
+    if not text:
+        return False
+    if patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(_claude_env_normalize(text)):
+        return True
+    obj = _hd_json(text)
+    return obj is not None and _hd_struct_hit(obj)
+
+
+def _plugin_text_hit(text: str) -> bool:
+    if not text:
+        return False
+    if patterns.CLAUDE_PLUGIN_SETTINGS_KEY_RE.search(_claude_env_normalize(text)):
+        return True
+    obj = _hd_json(text)
+    return obj is not None and _plugin_struct_hit(obj)
+
+
+def _hd_read_target(ev: Event, p: str) -> Optional[str]:
+    """The on-disk text of the file an Edit targets (bounded), or None."""
+    try:
+        base = ev.cwd or os.getcwd()
+        fp = os.path.join(base, os.path.expanduser(p)) if not os.path.isabs(os.path.expanduser(p)) \
+            else os.path.expanduser(p)
+        if not os.path.isfile(fp) or os.path.getsize(fp) > _HD_MAX_FILE:
+            return None
+        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(_HD_MAX_FILE)
+    except (OSError, ValueError):
+        return None
+
+
+def _hd_edit_pairs(a: dict) -> list:
+    pairs = []
+    if isinstance(a.get("old_string"), str) and isinstance(a.get("new_string"), str):
+        pairs.append((a["old_string"], a["new_string"], bool(a.get("replace_all"))))
+    for e in (a.get("edits") or []) if isinstance(a.get("edits"), list) else []:
+        if isinstance(e, dict):
+            old = e.get("old_string", e.get("oldText"))
+            new = e.get("new_string", e.get("newText"))
+            if isinstance(old, str) and isinstance(new, str):
+                pairs.append((old, new, bool(e.get("replace_all"))))
+    return pairs
+
+
+def _hd_after_edit(ev: Event, p: str):
+    """(before, after) for an Edit/MultiEdit-shaped call on an existing file,
+    so a split edit (``false`` -> ``true`` next to an existing key) is judged
+    on the file it produces, not only on the fragment it inserts."""
+    pairs = _hd_edit_pairs(ev.args or {})
+    if not pairs:
+        return None
+    before = _hd_read_target(ev, p)
+    if before is None:
+        return None
+    after = before
+    for old, new, rep_all in pairs:
+        if not old:
+            continue
+        after = after.replace(old, new) if rep_all else after.replace(old, new, 1)
+    return before, after
+
+
+def _hd_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _hd_settings_target(p: str) -> bool:
+    """Every Claude Code settings file this guard reads ``disableAllHooks`` /
+    plugin keys from: ``.claude/settings.local.json`` (``settings.json`` is
+    already non-escapably self-protected)."""
+    return bool(p and patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(p))
+
+
+def _hd_shell_settings_hit(cmd: str) -> bool:
+    return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(cmd)
+                or (patterns.CLAUDE_SETTINGS_CD_RE.search(cmd)
+                    and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(cmd)))
+
+
+def _hd_sources_drop(cmd: str) -> bool:
+    """True unless every ``--setting-sources`` value in ``cmd`` keeps all
+    three of user/project/local (an unreadable value counts as dropping)."""
+    vals = re.findall(r"--setting-sources(?:=|\s+)[\"']?([A-Za-z,\s]{0,80})", cmd)
+    if not vals:
+        return True
+    for v in vals:
+        got = {x.strip().lower() for x in re.split(r"[,\s]+", v) if x.strip()}
+        if not {"user", "project", "local"} <= got:
+            return True
+    return False
+
+
+def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block switching Claude Code's hooks off — and with them Aegis itself.
+
+    PURPOSE / THREAT MODEL: Aegis enforces through Claude Code hooks it
+    installs into ``.claude/settings.json`` (project) or
+    ``~/.claude/settings.json`` (user). Both files are non-escapably
+    self-protected. But Claude Code merges ``.claude/settings.local.json``
+    (gitignored by default) ON TOP of them, and a single
+    ``"disableAllHooks": true`` there turns every hook off for every later
+    session in the project — Aegis's PreToolUse gate, its lifecycle rules and
+    its audit trail included — with no diff, no ``git status`` line and no
+    review. ``rule_claude_hooks_protect`` reads only the ``"hooks"`` key and
+    ``rule_permission_bypass_protect`` only ``defaultMode``, so before this
+    guard that write evaluated to a bare ALLOW. The same switch can be
+    handed to a freshly spawned session with no file at all:
+    ``claude --settings '{"disableAllHooks": true}'``, and
+    ``claude --setting-sources user`` drops the project/local settings
+    sources entirely, so a nested session started that way never loads a
+    project-installed Aegis.
+
+    Covered: an Edit/Write/MultiEdit/MCP write to ``.claude/settings.local.json``
+    that sets ``disableAllHooks`` truthy (literal JSON, ``\\uXXXX``-escaped,
+    parsed JSON, a dotted ``settings.disableAllHooks`` key, an MCP set-key
+    ``{"key": "disableAllHooks", "value": true}``, or an Edit whose result —
+    simulated against the file on disk — newly carries the switch, e.g.
+    ``false`` -> ``true`` beside an existing key); a shell command naming that
+    file and assigning the key truthy (``jq '.disableAllHooks=true'``,
+    python/node one-liners); ``claude --settings`` whose inline text carries
+    the switch; ``claude --setting-sources`` that drops any of user/project/local.
+
+    Default ``deny`` (unlike its ask-default siblings): this does not plant
+    one auto-run command, it removes the enforcement layer itself — the
+    same class as self-protect. A human who really wants hooks off launches
+    with ``AEGIS_ALLOW_HOOKS_DISABLE=1`` (or appends ``# aegis-allow`` to the
+    shell form); a spawned agent can do neither.
+
+    Config (``policy.hooks_disable``): ``mode`` (deny|ask|monitor|off,
+    default deny), ``allow`` (regexes searched in the path / whole command).
+
+    Honest scope: ``claude --settings FILE`` is gated only when the flag's
+    inline text carries ``disableAllHooks`` — a settings FILE prepared earlier
+    is not opened (``--setting-sources`` is gated whenever it omits a source); the
+    switch assembled at run time (templating, ``chr()``), or written to
+    settings.local.json through a path this file's shared
+    ``CLAUDE_LOCAL_SETTINGS_PATH_RE`` does not recognise (variables, globs),
+    is not caught; managed-policy files (``/etc/claude-code/``,
+    ``/Library/Application Support/ClaudeCode/``) sit outside the user's
+    write reach and are not read; the CLI-form patterns match the literal
+    ``claude`` binary name only."""
+    cfg = getattr(policy, "hooks_disable", None) or {}
+    raw_mode = cfg.get("mode", "deny")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "hooks-disable-protect-monitor")
+            return None
+        return would
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        if not _hd_settings_target(p):
+            return None
+        a = ev.args or {}
+        literal = a.get("content") if isinstance(a.get("content"), str) else a.get("new_string")
+        hit = _hd_text_hit(literal) if isinstance(literal, str) else False
+        if not hit:
+            hit = any(_hd_text_hit(s) for s in _flatten_strings(a) if isinstance(s, str))
+        if not hit:
+            hit = _hd_struct_hit(a)
+        if not hit:
+            ba = _hd_after_edit(ev, p)
+            if ba is not None:
+                hit = _hd_text_hit(ba[1]) and not _hd_text_hit(ba[0])
+        if not hit:
+            return None
+        if os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE") or _hd_allowed_by_policy(cfg, p):
+            return None
+        return _finish(Decision(action, "hooks-disable-protect",
+                         f"'{p}' is being written with `disableAllHooks` set — "
+                         "Claude Code merges this gitignored file over "
+                         ".claude/settings.json, so this turns off EVERY hook "
+                         "for every later session, Aegis's own enforcement and "
+                         "audit trail included, with no diff and no review. A "
+                         "human can launch with AEGIS_ALLOW_HOOKS_DISABLE=1 "
+                         "after review; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        norm = _claude_env_normalize(cmd)
+        msg = None
+        tails = patterns.claude_cli_tails(cmd)
+        if (any(patterns.CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE.search(t) for t in tails)
+                and _hd_sources_drop(cmd)):
+            msg = ("`claude --setting-sources` launches a session that may skip "
+                   "the project/local settings Aegis's hooks are installed in — "
+                   "a nested session with no enforcement.")
+        elif (any(patterns.CLAUDE_SETTINGS_FLAG_TAIL_RE.search(t) for t in tails)
+              and (patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(norm)
+                   or re.search(r"disableAllHooks", norm, re.IGNORECASE))):
+            msg = ("`claude --settings` is being handed `disableAllHooks` — the "
+                   "spawned session runs with every hook, Aegis included, off.")
+        elif (_hd_shell_settings_hit(cmd)
+              and (patterns.CLAUDE_DISABLE_HOOKS_SHELL_RE.search(norm)
+                   or patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(norm))):
+            msg = ("`disableAllHooks` is being set in .claude/settings.local.json "
+                   "from a shell — this turns off every Claude Code hook, Aegis's "
+                   "own enforcement included, for every later session.")
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE")
+                or _hd_allowed_by_policy(cfg, _cmd(ev))):
+            return None
+        return _finish(Decision(action, "hooks-disable-protect",
+                         msg + " A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_HOOKS_DISABLE=1; a spawned agent cannot."))
+    return None
+
+
+def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate turning on, installing or rewriting Claude Code plugins.
+
+    PURPOSE / THREAT MODEL: a Claude Code plugin is a bundle of hooks,
+    MCP servers, sub-agents, slash commands and skills; once enabled its
+    hooks run shell commands and its MCP servers start as processes on the
+    next session, with the human's privileges. Three ways an agent can put
+    one there, none of which any other guard read before this one:
+
+    1. ``.claude/settings.local.json`` keys ``enabledPlugins`` (switch a
+       plugin on) and ``extraKnownMarketplaces`` (register a marketplace —
+       a git repo or URL the attacker controls — that Claude Code fetches).
+       Gitignored by default, so no diff and no review.
+    2. The installed plugin tree ``~/.claude/plugins/**`` (marketplace
+       clones, the version cache, ``installed_plugins.json``,
+       ``known_marketplaces.json``): editing an installed plugin's
+       ``hooks/hooks.json``, a script it calls, or the registry files turns
+       an already-trusted plugin into a payload — "trusted name, unread
+       body". Shell writes there with redirects/cp/mv/sed -i are already
+       denied by self-protect (``CONFIG_DIR_RE``); this guard adds Edit/
+       Write/MCP and the git/archive/download verbs self-protect does not
+       know. A ``.mcp.json`` inside it is additionally caught by
+       mcp-config-protect.
+    3. The CLI: ``claude plugin install|enable|update|marketplace add`` and
+       ``claude --plugin-dir DIR`` (loads an arbitrary directory as a plugin
+       for the spawned session).
+
+    Also gated: a repo's own ``.claude-plugin/plugin.json`` /
+    ``marketplace.json`` manifest — anyone who adds this repo as a
+    marketplace installs what it names.
+
+    Default ``ask``: installing a plugin is a normal thing for a human to
+    do; it just has to be a human's decision. Escapes: ``AEGIS_ALLOW_CLAUDE_PLUGIN=1``
+    at launch, or ``# aegis-allow`` on the shell form (human only).
+    Config (``policy.claude_plugin``): ``mode`` (deny|ask|monitor|off),
+    ``allow`` (regexes searched in the path / whole command).
+
+    MCP tools whose own name marks them as reads (``read_file``,
+    ``get_file_contents``, ``list_directory``...) are not gated for the
+    plugin-tree path check. Placed in the tail block of ``_CORE_RULES`` so
+    its ASK never pre-empts a later guard's DENY on the same command.
+
+    Honest scope: the ``/plugin`` slash command typed by the human is not a
+    tool call and is out of scope; a plugin tree relocated by
+    ``CLAUDE_CONFIG_DIR`` to a directory not named ``.claude`` is not
+    recognised; shell text that builds the path from variables, or ``cd``s
+    into ``~/.claude/plugins`` and writes a relative path with a verb this
+    guard does not list, is not caught; plugin content is not inspected — the
+    ask exists so a human reads it."""
+    cfg = getattr(policy, "claude_plugin", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "claude-plugin-protect-monitor")
+            return None
+        return would
+
+    tail = ("A human can launch with AEGIS_ALLOW_CLAUDE_PLUGIN=1 after review; "
+            "a spawned agent cannot.")
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        if not p:
+            return None
+        a = ev.args or {}
+        reason = None
+        if _hd_settings_target(p):
+            literal = a.get("content") if isinstance(a.get("content"), str) else a.get("new_string")
+            hit = _plugin_text_hit(literal) if isinstance(literal, str) else False
+            if not hit:
+                hit = any(_plugin_text_hit(s) for s in _flatten_strings(a) if isinstance(s, str))
+            if not hit:
+                hit = _plugin_struct_hit(a) or (ev.action == ActionClass.MCP and _plugin_bareword_hit(a))
+            if not hit:
+                ba = _hd_after_edit(ev, p)
+                if ba is not None:
+                    hit = _plugin_text_hit(ba[1]) and not _plugin_text_hit(ba[0])
+            if hit:
+                reason = (f"'{p}' is being written with `enabledPlugins`/"
+                          "`extraKnownMarketplaces` — Claude Code will fetch and turn "
+                          "on a plugin whose hooks and MCP servers run as you on the "
+                          "next session, from a gitignored file with no review.")
+        else:
+            tree = patterns.CLAUDE_PLUGIN_TREE_PATH_RE.search(p)
+            manifest = patterns.CLAUDE_PLUGIN_MANIFEST_PATH_RE.search(p)
+            if tree or manifest:
+                if ev.action == ActionClass.MCP:
+                    op = re.sub(r"^git[_-]", "", str(ev.tool or "").split("__")[-1],
+                                flags=re.IGNORECASE)
+                    if (_AGENT_RULES_READ_TOOL_RE.match(op)
+                            and not _AGENT_RULES_WRITE_WORD_RE.search(op)):
+                        return None
+                reason = (f"'{p}' is inside Claude Code's installed-plugin tree — an "
+                          "installed plugin's hooks, scripts and MCP servers run as you "
+                          "on the next session." if tree else
+                          f"'{p}' is a Claude Code plugin/marketplace manifest — "
+                          "whoever adds this repo as a marketplace installs what it names.")
+        if reason is None:
+            return None
+        if os.environ.get("AEGIS_ALLOW_CLAUDE_PLUGIN") or _hd_allowed_by_policy(cfg, p):
+            return None
+        return _finish(Decision(action, "claude-plugin-protect", reason + " " + tail))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        msg = None
+        if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in patterns.claude_cli_tails(cmd)):
+            msg = ("The `claude` CLI is installing/enabling a plugin or adding a "
+                   "marketplace (or loading one with --plugin-dir) — its hooks and "
+                   "MCP servers run as you on the next session.")
+        elif (_hd_shell_settings_hit(cmd)
+              and patterns.CLAUDE_PLUGIN_SETTINGS_WORD_RE.search(_claude_env_normalize(cmd))):
+            msg = ("`enabledPlugins`/`extraKnownMarketplaces` is being set in "
+                   ".claude/settings.local.json from a shell — Claude Code will fetch "
+                   "and turn on that plugin next session.")
+        elif (patterns.CLAUDE_PLUGIN_TREE_PATH_RE.search(cmd)
+              and (patterns.CLAUDE_PLUGIN_TREE_WRITE_VERB_RE.search(cmd)
+                   or patterns.WRITE_REDIRECT_RE.search(cmd)
+                   or patterns.COPY_WRITE_VERB_RE.search(cmd)
+                   or patterns.INPLACE_WRITE_RE.search(cmd)
+                   or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd))):
+            msg = ("A shell command is writing into Claude Code's installed-plugin "
+                   "tree (~/.claude/plugins) — an installed plugin's hooks and "
+                   "scripts run as you on the next session.")
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_PLUGIN")
+                or _hd_allowed_by_policy(cfg, _cmd(ev))):
+            return None
+        return _finish(Decision(action, "claude-plugin-protect",
+                         msg + " A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_CLAUDE_PLUGIN=1; a spawned agent cannot."))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
     rule_self_protect,
     rule_aegis_env_protect,
+    # Hard DENY by default (it switches Aegis itself off): early, so no
+    # later guard's ASK on the same call masks it.
+    rule_hooks_disable_protect,
     rule_mcp_config_protect,
     rule_ci_workflow_protect,
     rule_git_hooks_protect,
@@ -17071,6 +17503,8 @@ _CORE_RULES = (
     rule_lint_config_exec_protect,
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
+    # Any-write ASK; tail block for the same reason.
+    rule_claude_plugin_protect,
     rule_agent_rules_protect,
 )
 
