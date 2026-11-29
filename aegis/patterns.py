@@ -13389,8 +13389,8 @@ _CP_FUNCDEF_RE = re.compile(r"(?:^|[\s;&|])(?:function\s+[\w.:-]+|[\w.:-]+\s*\(\
 _CP_POSARGS_RE = re.compile(r"\$(?:@|\*|\d|\{[@*\d])")
 _CP_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 _CP_RUN_FILE_RE = re.compile(
-    r"^\s*(?:[^\s;&|()<>'\"]{0,200}/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
-    r"|^\s*(?:[^\s;&|()<>'\"]{0,200}/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"^\s*(?:[^\s;&|()<>'\"]*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|^\s*(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
     r"|^\s*(?:source|\.)\s+(\S+)"
     r"|^\s*(\.{1,2}/\S+|/\S+\.(?:sh|bash|zsh))(?=\s|$)",
     re.IGNORECASE)
@@ -13465,7 +13465,7 @@ _CP_BODY_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "
                     "python3", "ruby", "php", "deno", "bun", "lua", "parallel", "su"}
 _CP_PIPE_TO_RUNNER_RE = re.compile(
     r"\|\s*(?:(?:sudo|doas|env|command|exec|nohup|time|nice|timeout)(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
-    r"(?:[^\s;&|()<>'\"]{0,200}/)?(?:ba|z|da|k|fi|c|tc|a)?sh\b|\|\s*(?:[^\s;&|()<>'\"]{0,200}/)?(?:perl|node|python\d*|ruby|php|xargs)\b",
+    r"(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|fi|c|tc|a)?sh\b|\|\s*(?:[^\s;&|()<>'\"]*/)?(?:perl|node|python\d*|ruby|php|xargs)\b",
     re.IGNORECASE)
 _CP_PREFIX_WORDS = {"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "setsid", "time",
                     "nice", "ionice", "timeout", "stdbuf", "chrt", "taskset", "unbuffer", "su"}
@@ -13854,15 +13854,15 @@ _BS_SPLIT_RE = re.compile(
 _BS_PIPE_SINK_RE = re.compile(
     r"\|&?\s*[({]?\s*(?:(?:command|builtin|exec|sudo|doas|env|nohup|time|nice|timeout|stdbuf)"
     r"(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
-    r"(?:(?:[^\s;&|()<>'\"]{0,200}/)?(?:ba|z|da|k|fi|c|tc|a|mk|ya|rba|po)?sh\b|\$\{?\w"
-    r"|(?:[^\s;&|()<>'\"]{0,200}/)?(?:perl|node|nodejs|python\d*(?:\.\d+)?|ruby|php|deno|bun|lua|awk|gawk|mawk|nawk"
+    r"(?:(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|fi|c|tc|a|mk|ya|rba|po)?sh\b|\$\{?\w"
+    r"|(?:[^\s;&|()<>'\"]*/)?(?:perl|node|nodejs|python\d*(?:\.\d+)?|ruby|php|deno|bun|lua|awk|gawk|mawk|nawk"
     r"|busybox|xargs|parallel|source|eval|tclsh|wish|expect|vim?|nvim|ex"
     r"|sed\b[^|;&\n]*\be\b))"
     r"|\|\s*while\s+read\b|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s+\S|\bexec\b|/dev/stdin",
     re.IGNORECASE)
 _BS_RUN_RE = re.compile(
-    r"(?:^|[;&|\n(]\s*)(?:[^\s;&|()<>'\"]{0,200}/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a|mk|ya)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
-    r"|(?:^|[;&|\n(]\s*)(?:[^\s;&|()<>'\"]{0,200}/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"(?:^|[;&|\n(]\s*)(?:[^\s;&|()<>'\"]*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a|mk|ya)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|(?:^|[;&|\n(]\s*)(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
     r"|(?:^|[;&|\n(]\s*)(?:source|\.)\s+(\S+)"
     r"|(?:^|[;&|\n(]\s*)(\.{1,2}/\S+|/\S+)(?=\s|$)",
     re.IGNORECASE)

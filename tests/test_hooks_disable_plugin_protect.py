@@ -1266,3 +1266,23 @@ def test_round13_cli_views_linear(n, make):
               rules.rule_claude_plugin_protect, rules.rule_claude_plugin_protect_ask):
         r(ev, EMPTY)
     assert time.time() - t < 0.6, (n, a[:10])
+
+
+def test_round13_long_path_shell_sink_denied():
+    cmd = "echo claude --bare -p x | /" + "a" * 300 + "/sh"
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY
+
+
+@pytest.mark.parametrize("make", [
+    lambda: "|" + ("a" * 50 + "/") * 1500,
+    lambda: ("|a" * 20000) + "/sh",
+    lambda: "claude " + ";" + "a" * 79000 + "/",
+])
+def test_round13_unbounded_prefix_still_linear(make):
+    import time
+    from aegis import patterns
+    a = make()
+    t = time.time()
+    patterns.claude_cli_backstop(a)
+    patterns.claude_cli_analysis([a])
+    assert time.time() - t < 0.6
