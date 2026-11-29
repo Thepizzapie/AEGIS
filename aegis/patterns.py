@@ -13537,6 +13537,10 @@ def _cp_code_mask(line: str) -> list:
             q = c
             i += 1
             continue
+        if line.startswith("${", i) and arith == 0:
+            j = line.find("}", i + 2)
+            i = n if j < 0 else j + 1          # a `<<` inside `${...}` is not a heredoc
+            continue
         if line.startswith("$((", i) or (line.startswith("((", i) and arith == 0
                                          and not line[:i].rstrip().endswith("$")):
             arith += 1
@@ -13666,7 +13670,12 @@ def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None
             close = "}" if s.startswith("${", i) else "))"
             j = s.find(close, i + 2)
             j = n if j < 0 else j + len(close)
-            buf.append(s[i:j])
+            span = s[i:j]
+            if _CLAUDE_ANY_RE.search(span) and _CP_COMMENT_RISK_RE.search(span):
+                # fail closed: a skipped span naming claude with a risky flag
+                # is read as a launch anyway (QA round 10)
+                out.append((span, True, (depth, -2, -2), 0))
+            buf.append(span)
             word = True
             i = j
             continue
@@ -13854,6 +13863,63 @@ _BS_INERT_STDIN_HEREDOC_RE = re.compile(
     r"(?P=d)(?=\n|$)")
 
 
+class _BsQuoteCursor:
+    """Walks ``cmd`` left to right ONCE, carrying the shell quote state
+    (reset at each newline), so each ``claude`` word's quote state is known
+    in linear total time."""
+
+    def __init__(self, cmd: str):
+        self.cmd, self.pos, self.q = cmd, 0, None
+
+    def advance(self, to: int) -> None:
+        cmd, q, j = self.cmd, self.q, self.pos
+        while j < to:
+            c = cmd[j]
+            if c == "\n":
+                q = None
+            elif q == "'":
+                if c == "'":
+                    q = None
+            elif c == "\\":
+                j += 1
+            elif q == '"':
+                if c == '"':
+                    q = None
+            elif c in "'\"":
+                q = c
+            j += 1
+        self.pos, self.q = max(j, self.pos), q
+
+
+def _bs_quoted_tail(cur: "_BsQuoteCursor", k: int) -> str:
+    """Text from ``k`` (just after a ``claude`` word) scanned with quote and
+    backslash awareness, starting in the quote state the cursor carries
+    there, up to the first unquoted ``; & | )`` or newline (4000 chars max).
+    Does not move the cursor."""
+    cmd = cur.cmd
+    cur.advance(k)
+    q, i, n, out = cur.q, k, min(len(cmd), k + 4000), []
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        elif q == '"':
+            if c == '"':
+                q = None
+        elif c in "'\"":
+            q = c
+        elif c in ";&|)\n":
+            break
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def backstop_sanitize(raw: str) -> str:
     """``raw`` with the bodies of verified-inert commit/PR heredocs removed
     (see ``_BS_INERT_HEREDOC_RE``/``_BS_INERT_STDIN_HEREDOC_RE``); everything
@@ -13922,11 +13988,23 @@ def claude_cli_backstop(cmd: str):
     segs = [seg for seg in _BS_SPLIT_RE.split(cmd)[:4096]
             if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]
     tails, expands = [], False
+    cur, cursor = _BsQuoteCursor(cmd), 0
     for seg in segs:
         m = _CLAUDE_ANY_RE.search(seg)
         if m:
             t = seg[m.end():]
             tails.append(t)
+            # The same launch read QUOTE-AWARE from the `claude` word to its
+            # first unquoted operator in the full line, so an operator inside
+            # a quoted prompt (`claude -p "a; b" --bare`) cannot hide what
+            # follows it -- whatever the text BEFORE `claude` does to any
+            # parser (QA round 10).
+            k = cmd.find(seg, cursor)
+            if k >= 0:
+                cursor = k + len(seg)
+                full = _bs_quoted_tail(cur, k + m.end())
+                if full:
+                    tails.append(full)
             # the launch itself expands something (`claude $f`, "${a[@]}"):
             # its flags may come from another command
             if "$" in t:

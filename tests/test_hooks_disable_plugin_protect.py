@@ -1170,3 +1170,34 @@ def test_round9_dollar_hash_forms_parse():
     for c in ['echo $# ${#x}; claude -p "a; b" --bare', "echo $((1 + 2)) #c\nclaude --bare"]:
         tails, _ = patterns.claude_cli_analysis([c])
         assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails), c
+
+
+# ---- QA round 10 (bypass hunt) -----------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'echo $((echo a); claude -p "a; b" --bare)',
+    "echo ${x:-'}'}; claude -p \"a; b\" --bare",
+    'echo ${x:-"}"}; claude -p "a; b" --bare',
+    'echo ${x:-<<EOF}\nclaude -p "a; b" --bare\nEOF',
+    'claude -p "a; b" --bare',
+    'claude -p "x | y" --setting-sources user',
+])
+def test_round10_quoted_prompt_operators_cannot_hide_flag(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+def test_round10_backstop_alone_sees_quoted_prompt_flag():
+    from aegis import patterns
+    tails, _ = patterns.claude_cli_backstop('echo ${x:-\'}\'}; claude -p "a; b" --bare')
+    assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
+
+
+def test_round10_quoted_tail_linear():
+    import time
+    from aegis import patterns
+    for a in ["a;claude %d " * 1 % 0 + "".join(f"x;claude {i} " for i in range(3000)),
+              '"' * 20000 + " claude", 'claude -p "' + "x" * 19000]:
+        t = time.time()
+        patterns.claude_cli_backstop(a)
+        assert time.time() - t < 0.5
