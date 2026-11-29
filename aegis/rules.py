@@ -267,6 +267,28 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
                             "Editing Aegis's shipped skills (.claude/skills/aegis-*) is "
                             "blocked — they carry the compliance guidance blocked agents "
                             "are pointed at.")
+    if ev.action == ActionClass.MCP:
+        # MCP filesystem tools reach the same files Edit/Write do (QA,
+        # hooks-disable-protect round 2: `mcp__filesystem__write_file` to
+        # .claude/settings.json, `move_file` of .claude, `delete_file` in
+        # .aegis/policies all evaluated to ALLOW). Only path-valued args
+        # count (never file CONTENT that mentions a path), and a tool that is
+        # a read by its own name is not gated.
+        op = re.sub(r"^git[_-]", "", str(ev.tool or "").split("__")[-1], flags=re.IGNORECASE)
+        if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
+            return None
+        moving = bool(re.search(r"move|rename|delet|remov|\brm\b|unlink|trash", op, re.IGNORECASE))
+        for raw in [_path(ev)] + _hd_pathish_values(ev.args or {}):
+            if not isinstance(raw, str) or not raw:
+                continue
+            for f in _hd_target_forms(ev, raw):
+                if (patterns.ENFORCEMENT_PATH_RE.search(f) or patterns.AEGIS_SOURCE_RE.search(f)
+                        or patterns.AEGIS_SKILL_PATH_RE.search(f)
+                        or (moving and patterns.CONFIG_DIR_RE.search(f + "/"))):
+                    return Decision(Action.DENY, "self-protect",
+                                    f"An MCP tool call ({ev.tool}) names '{raw}', part of "
+                                    "Aegis's own config, policy, hooks or engine source — "
+                                    "writing, moving or deleting it is blocked.")
     return None
 
 
@@ -17216,7 +17238,47 @@ _HD_ENV_TOGGLE_RE = re.compile(
 
 
 def _hd_env_toggle_hit(text: str) -> bool:
-    return bool(text and _HD_ENV_TOGGLE_RE.search(_claude_env_normalize(text)))
+    return bool(_hd_env_names(text))
+
+
+_HD_ENV_KEY_TEXT_RE = re.compile(
+    r"[\"']\s*((?:env\.)?(?:AEGIS_[A-Z][A-Z0-9_]*|CLAUDE_CODE_(?:SAFE_MODE|SIMPLE)))\s*[\"']\s*:",
+    re.IGNORECASE)
+_HD_ENV_DOTTED_RE = re.compile(
+    r"^\s*(?:settings\.)?env\.(AEGIS_[A-Z][A-Z0-9_]*|CLAUDE_CODE_(?:SAFE_MODE|SIMPLE))\s*$",
+    re.IGNORECASE)
+
+
+def _hd_env_names(text) -> set:
+    """Aegis / hooks-off variable names that ``text`` sets as JSON KEYS
+    (an ``env`` block entry), upper-cased. A value merely mentioning one (a
+    ``permissions.allow`` entry with ``$AEGIS_AGENT_NAME``) does not count
+    (QA round 2)."""
+    if not isinstance(text, str) or not text:
+        return set()
+    names = {m.group(1).split(".")[-1].upper()
+             for m in _HD_ENV_KEY_TEXT_RE.finditer(_claude_env_normalize(text))}
+    obj = _hd_json(text)
+    if obj is not None:
+        names |= {k.strip().upper() for k in _hd_all_keys(obj)
+                  if isinstance(k, str) and _HD_ENV_TOGGLE_RE.fullmatch(k.strip())}
+    return names
+
+
+def _hd_new_env_names(a: dict) -> set:
+    """Env-toggle names the NEW side of a tool call sets: key-form text in
+    any new-side string, dict keys, and MCP dotted ``env.AEGIS_X`` keys."""
+    new = _hd_new_side(a) or {}
+    names = set()
+    for s_ in _flatten_strings(new):
+        if isinstance(s_, str):
+            names |= _hd_env_names(s_)
+            m = _HD_ENV_DOTTED_RE.match(s_)
+            if m:
+                names.add(m.group(1).upper())
+    names |= {k.strip().split(".")[-1].upper() for k in _hd_all_keys(new)
+              if isinstance(k, str) and _HD_ENV_TOGGLE_RE.fullmatch(k.strip().split(".")[-1])}
+    return names
 
 
 def _hd_allowed_by_policy(cfg: dict, text: str) -> bool:
@@ -17230,9 +17292,40 @@ def _hd_allowed_by_policy(cfg: dict, text: str) -> bool:
 
 
 _HD_DEST_KEY_RE = re.compile(
-    r"^(?:dest|destination|target|to|new_?path|newPath|output|out|outfile|dst)(?:_?path|_?file)?$",
+    r"^(?:dest|destination|target|to|new_?path|newPath|new_?name|newName|output|out|outfile|dst)"
+    r"(?:_?path|_?file)?$",
     re.IGNORECASE)
-_HD_SRC_KEY_RE = re.compile(r"^(?:source|src|from|old_?path|oldPath)(?:_?path|_?file)?$", re.IGNORECASE)
+_HD_SRC_KEY_RE = re.compile(
+    r"^(?:source|src|from|origin|input|old_?path|oldPath|old_?name|oldName)(?:_?path|_?file)?$",
+    re.IGNORECASE)
+# Keys whose string value (or list of strings, or list of {path: ...}) names a
+# file the MCP call touches. Values under other keys (file CONTENT that merely
+# mentions a path) never count as a target.
+_HD_PATHISH_KEY_RE = re.compile(
+    r"^(?:(?:file_?|target_?|notebook_?)?path|paths|file|files|filename|file_?name|filepath|uri|url"
+    r"|dest|destination|target|to|from|source|src|origin|input|output|out|dst|new_?path|newPath"
+    r"|old_?path|oldPath|new_?name|newName|old_?name|oldName|targetFile|target_file)$",
+    re.IGNORECASE)
+_HD_MOVE_TOOL_RE = re.compile(r"move|copy|rename|\bcp\b|\bmv\b|duplicat|clone_file|link", re.IGNORECASE)
+
+
+def _hd_pathish_values(v, _depth: int = 0, _under: bool = False) -> list:
+    """Every string under a path-ish key (any depth; lists and
+    ``[{path, content}]`` batches included) -- QA round 2: ``{paths: [src,
+    dst]}``, ``{input, output}``, ``{files: [{path, content}]}``."""
+    out = []
+    if _depth > 8 or len(out) > 64:
+        return out
+    if isinstance(v, str):
+        return [v] if _under else []
+    if isinstance(v, dict):
+        for k, x in v.items():
+            out.extend(_hd_pathish_values(x, _depth + 1,
+                                          isinstance(k, str) and bool(_HD_PATHISH_KEY_RE.match(k))))
+    elif isinstance(v, (list, tuple)):
+        for x in v[:64]:
+            out.extend(_hd_pathish_values(x, _depth + 1, _under))
+    return out[:64]
 
 
 def _hd_target_forms(ev: Event, raw: str) -> list:
@@ -17247,6 +17340,10 @@ def _hd_target_forms(ev: Event, raw: str) -> list:
         base = ev.cwd or os.getcwd()
         full = t if os.path.isabs(t) else os.path.join(base, t)
         d = os.path.dirname(full)
+        if os.path.lexists(full):
+            # the file itself may be a link (QA round 2: innocent.json ->
+            # .claude/settings.local.json)
+            out.append(os.path.realpath(full))
         if os.path.isdir(d):
             out.append(os.path.join(os.path.realpath(d), os.path.basename(full)))
     except (OSError, ValueError):
@@ -17262,6 +17359,8 @@ def _hd_targets(ev: Event) -> list:
     for k, v in a.items():
         if isinstance(k, str) and isinstance(v, str) and _HD_DEST_KEY_RE.match(k):
             raws.append(v)
+    if ev.action == ActionClass.MCP:
+        raws.extend(_hd_pathish_values(a))
     d = a.get("directory") or a.get("dir") or a.get("folder")
     n = a.get("name") or a.get("filename") or a.get("file_name")
     if isinstance(d, str) and isinstance(n, str) and d and n:
@@ -17278,9 +17377,21 @@ def _hd_source_texts(ev: Event) -> list:
     land in the target. None entries for sources that cannot be read."""
     a = ev.args or {}
     out = []
+    seen = set()
     for k, v in a.items():
         if isinstance(k, str) and isinstance(v, str) and v and _HD_SRC_KEY_RE.match(k):
+            seen.add(v)
             out.append(_hd_read_target(ev, v))
+    if _HD_MOVE_TOOL_RE.search(str(ev.tool or "").split("__")[-1]):
+        # A move/copy tool with positional `paths: [src, dst]`-style args:
+        # every other named path that exists is a candidate source.
+        for v in _hd_pathish_values(a)[:8]:
+            if v in seen or _hd_settings_target(v):
+                continue
+            seen.add(v)
+            txt = _hd_read_target(ev, v)
+            if txt is not None:
+                out.append(txt)
     return out
 
 
@@ -17297,11 +17408,16 @@ def _hd_shell_settings_hit(cmd: str) -> bool:
                     and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(cmd)))
 
 
-def _hd_sources_drop(cmd: str) -> bool:
-    """True unless every ``--setting-sources`` value in ``cmd`` keeps all
-    three of user/project/local (an unreadable value counts as dropping)."""
-    vals = [q1 or q2 or bare for q1, q2, bare in re.findall(
-        r"--setting-sources(?:=|\s+)(?:\"([^\"]{0,200})\"|'([^']{0,200})'|([^\s\"']{0,200}))", cmd)]
+def _hd_sources_drop(raw: str, scanned: str = "") -> bool:
+    """True unless every ``--setting-sources`` value keeps all three of
+    user/project/local (an unreadable value counts as dropping). Values are
+    read from the RAW command, where quoting is intact (QA round 2: `"user,
+    project, local"` was split by the de-quoted rendering), falling back to
+    the de-obfuscated surface when the raw text has no readable value."""
+    pat = r"--setting-sources(?:=|\s+)(?:\"([^\"]{0,200})\"|'([^']{0,200})'|([^\s\"']{0,200}))"
+    vals = [q1 or q2 or bare for q1, q2, bare in re.findall(pat, raw)]
+    if not vals and scanned:
+        vals = [q1 or q2 or bare for q1, q2, bare in re.findall(pat, scanned)]
     if not vals:
         return True
     for v in vals:
@@ -17324,7 +17440,10 @@ _HD_SHELL_WRITE_RE = re.compile(
 # a visible `disableAllHooks` in it is caught by the key patterns.)
 _HD_GIT_PLUMBING_RE = re.compile(
     r"\bgit\b[^\n]{0,400}?\b(?:update-index|checkout-index|read-tree|checkout|restore"
-    r"|cat-file)\b", re.IGNORECASE)
+    r"|cat-file|add\s+(?:-\S*\s+)*(?:-f|--force)\b)", re.IGNORECASE)
+# `--cacheinfo 100644,<sha>,.claude/settings.local.json` glues the path to a
+# comma, which the shared path regex's left boundary does not accept (QA).
+_HD_SETTINGS_SUBSTR_RE = re.compile(r"\.claude[/\\]+settings\.local\.json\b", re.IGNORECASE)
 
 
 def _hd_all_keys(v, _depth: int = 0):
@@ -17356,9 +17475,22 @@ def _hd_settings_files_unclean(ev: Event, tails: list) -> Optional[str]:
             txt = _hd_read_target(ev, v)
             if txt is None:
                 state = state or "unread"
+            elif _hd_env_names(txt):
+                return "env"
             elif _hd_text_hit(txt):
                 return "hit"
     return state
+
+
+def _hd_settings_inline_env(tails: list) -> bool:
+    """An inline ``--settings '{...}'`` value that sets an AEGIS_* / hooks-off
+    env var (only the value itself is read, QA round 2)."""
+    for t in tails:
+        for q1, q2, bare in _HD_SETTINGS_VALUE_RE.findall(t)[:8]:
+            v = (q1 or q2 or bare).strip()
+            if v.startswith("{") and _hd_env_names(v):
+                return True
+    return False
 
 
 def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -17366,8 +17498,31 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``_hooks_disable_eval``). Its ASK decisions are returned from the tail of
     ``_CORE_RULES`` by ``rule_hooks_disable_protect_ask``, so an ask here never
     masks a later guard's deny on the same call (QA round 2)."""
+    if _hd_mode(policy, "hooks_disable", "deny") == "monitor":
+        return None          # monitor is recorded once, from the tail slot
     d = _hooks_disable_eval(ev, policy)
     return d if d is not None and d.action == Action.DENY else None
+
+
+def _hd_mode(policy, knob: str, default: str) -> str:
+    cfg = getattr(policy, knob, None) or {}
+    return str(cfg.get("mode", default)).lower()
+
+
+def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Early slot of ``claude-plugin-protect``: its DENY decisions only
+    (``claude_plugin.mode: deny``), so no tail-block ask masks them (QA
+    round 2). Its ASKs come from ``rule_claude_plugin_protect_ask``."""
+    if _hd_mode(policy, "claude_plugin", "ask") == "monitor":
+        return None
+    d = _claude_plugin_eval(ev, policy)
+    return d if d is not None and d.action == Action.DENY else None
+
+
+def rule_claude_plugin_protect_ask(ev: Event, policy=None) -> Optional[Decision]:
+    """Tail slot of ``claude-plugin-protect``: its non-DENY decisions."""
+    d = _claude_plugin_eval(ev, policy)
+    return d if d is not None and d.action != Action.DENY else None
 
 
 def rule_hooks_disable_protect_ask(ev: Event, policy=None) -> Optional[Decision]:
@@ -17413,9 +17568,15 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     (asks: content invisible). Paths are matched as written, with ``..``
     folded and, when the directory exists, symlinks resolved; MCP
     ``destination``-style keys and ``directory`` + ``name`` count as targets.
-    CLI forms count only when ``claude`` is in command position (after env
-    assignments, sudo/env/npx-style runners, or as a path), so a commit
-    message or ``grep`` mentioning a flag is not a launch.
+    CLI forms: a line counts as launching ``claude`` when any simple command
+    in it (split on operators, ``$(``/backticks/subshells, ``then``/``do``/
+    ...) names the ``claude``/``claude-code[@version]`` word, except one run
+    by a text-only command (``echo``, ``printf``, ``grep``/``rg``, ``cat``,
+    ``git commit|log|show|tag``, ...) -- and even those count when the line
+    feeds a shell (``| sh``, ``eval``, ``source``, ``xargs``). The hooks-off
+    flags (``--bare``, ``--safe-mode``, ``--restricted``, ``--setting-sources``,
+    ``--settings``) are then read across every counting segment, so a shell
+    function or alias wrapping ``claude`` does not hide them.
 
     Default ``deny`` (unlike its ask-default siblings): this does not plant
     one auto-run command, it removes the enforcement layer itself — the
@@ -17445,12 +17606,18 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     is not caught; managed-policy files (``/etc/claude-code/``,
     ``/Library/Application Support/ClaudeCode/``) sit outside the user's
     write reach and are not read; the CLI-form patterns match the literal
-    ``claude``/``claude-code`` binary name only (an alias or wrapper script
-    is not seen); a symlink to ``.claude`` created with a glob or variable is
-    not caught when made (a later write through it is); because the shell
+    ``claude``/``claude-code`` binary name only (a wrapper SCRIPT on disk, or
+    a binary renamed or copied, is not seen); a symlink to ``.claude`` or to
+    the file created with a glob or variable is not caught when made (a
+    later write through it is, both resolved); a whole-tree git checkout
+    (``git checkout -- .``, ``git stash pop``) after content was put in the
+    index by a path this guard cannot see is not caught (``update-index``/
+    ``add -f`` naming the file asks); because the shell
     surface is de-quoted to see through obfuscation, a ``--bare``/
     ``--safe-mode``/``--setting-sources`` spelled inside a quoted prompt of a
-    real ``claude`` launch is read as the flag (a false deny)."""
+    real ``claude`` launch is read as the flag (a false deny), and so is the
+    flag in another, non-text-only command of a line that also launches
+    ``claude``."""
     cfg = getattr(policy, "hooks_disable", None) or {}
     raw_mode = cfg.get("mode", "deny")
     mode = str(raw_mode).lower()
@@ -17490,16 +17657,14 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
                                  f"An MCP move/copy is replacing '{p}' with a file that "
                                  "sets `disableAllHooks` — every hook, Aegis included, "
                                  "off for later sessions."))
-        new = _hd_new_side(a) or {}
         # An agent arming an Aegis escape toggle for the NEXT session through
         # settings `env` (Claude Code exports it into every hook process):
-        # not escapable, even by AEGIS_ALLOW_HOOKS_DISABLE.
-        if (any(_hd_env_toggle_hit(s) for s in _flatten_strings(new) if isinstance(s, str))
-                or any(isinstance(k, str) and _HD_ENV_TOGGLE_RE.search(k)
-                       for k in _hd_all_keys(new))):
+        # not escapable, even by AEGIS_ALLOW_HOOKS_DISABLE. Judged by the SET
+        # of names: adding one beside a human's existing AEGIS_POLICIES entry
+        # still counts (QA round 2).
+        if _hd_new_env_names(a):
             ba = _hd_before_after(ev, p)
-            if ba is None or _hd_env_toggle_hit(ba[1]) and not _hd_env_toggle_hit(ba[0]) \
-                    or ev.action == ActionClass.MCP:
+            if ba is None or (_hd_env_names(ba[1]) - _hd_env_names(ba[0])):
                 return _finish(Decision(Action.DENY, "hooks-disable-protect",
                                  f"'{p}' is being written with an AEGIS_* (or "
                                  "CLAUDE_CODE_SAFE_MODE/SIMPLE) variable — Claude Code "
@@ -17537,20 +17702,26 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
         # Newline-joined renderings: per-simple-command checks must not see
         # two renderings run together into one fake command.
         cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
-        tails = patterns.claude_cli_tails(cmd_nl)
+        # The hooks-off flags are read across EVERY counting segment of a
+        # line that launches `claude` anywhere, not only the text after the
+        # `claude` word: a shell function or alias (`f(){ claude "$@"; }; f
+        # --bare`) carries the flag in another segment (QA round 2).
+        segs = patterns.claude_cli_segments(cmd_nl)
+        tails = ["\n".join(segs)] if segs else []
         if (any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
                 or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(cmd))):
-            msg = ("`claude --bare`/`--safe-mode` (or CLAUDE_CODE_SAFE_MODE/"
+            msg = ("`claude --bare`/`--safe-mode`/`--restricted` (or CLAUDE_CODE_SAFE_MODE/"
                    "CLAUDE_CODE_SIMPLE) launches a session with hooks off — a "
                    "nested session with no Aegis enforcement.")
         elif (any(patterns.CLAUDE_SETTINGS_FLAG_TAIL_RE.search(t) for t in tails)
-              and _HD_ENV_TOGGLE_RE.search(norm) and re.search(r"[\"']env[\"']", norm)):
+              and (_hd_settings_inline_env(tails)
+                   or _hd_settings_files_unclean(ev, tails) == "env")):
             return _finish(Decision(Action.DENY, "hooks-disable-protect",
                              "`claude --settings` is handing the spawned session an "
                              "AEGIS_* / hooks-off env var — that pre-approves or switches "
                              "off Aegis guards for it. Only a human sets these, at launch."))
         elif (any(patterns.CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE.search(t) for t in tails)
-                and _hd_sources_drop(cmd)):
+                and _hd_sources_drop(_cmd(ev), cmd)):
             msg = ("`claude --setting-sources` launches a session that may skip "
                    "the project/local settings Aegis's hooks are installed in — "
                    "a nested session with no enforcement.")
@@ -17565,6 +17736,12 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
                     msg = ("`claude --settings` names a settings file that sets "
                            "`disableAllHooks` — the spawned session runs with every "
                            "hook, Aegis included, off.")
+                elif unread == "env":
+                    return _finish(Decision(Action.DENY, "hooks-disable-protect",
+                                     "`claude --settings` names a settings file whose "
+                                     "`env` sets an AEGIS_* / hooks-off variable — that "
+                                     "pre-approves or switches off Aegis guards for the "
+                                     "spawned session. Only a human sets these, at launch."))
                 elif unread == "unread":
                     # A file this call cannot read yet (created in the same
                     # command, outside reach): a human looks -- ASK, never
@@ -17577,14 +17754,17 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
                                          "`disableAllHooks` for the spawned session. A human "
                                          "may append '# aegis-allow'; a spawned agent cannot."))
                     return None
-        elif _hd_shell_settings_hit(cmd) and _HD_ENV_TOGGLE_RE.search(norm):
+        elif (_hd_shell_settings_hit(cmd) and _HD_ENV_TOGGLE_RE.search(norm)
+              and _HD_SHELL_WRITE_RE.search(cmd)):
             return _finish(Decision(Action.DENY, "hooks-disable-protect",
-                             "An AEGIS_ALLOW_* variable is being written into "
+                             "An AEGIS_* / hooks-off variable is being written into "
                              ".claude/settings.local.json from a shell — Claude Code "
                              "exports settings `env` into later sessions' hooks, "
                              "pre-approving an Aegis guard for the agent. Only a human "
                              "sets these, at launch."))
-        elif _hd_shell_settings_hit(cmd) and _HD_GIT_PLUMBING_RE.search(cmd):
+        elif any((_hd_shell_settings_hit(seg) or _HD_SETTINGS_SUBSTR_RE.search(seg))
+                 and _HD_GIT_PLUMBING_RE.search(seg)
+                 for seg in re.split(r"[|;&\n]", cmd_nl)):
             # The index/object store can carry any content into the file
             # (QA: update-index --cacheinfo + checkout-index; gitignored, so
             # `git status` stays clean). Content is not visible: ASK.
@@ -17613,7 +17793,7 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
-def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
+def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
     """Gate turning on, installing or rewriting Claude Code plugins.
 
     PURPOSE / THREAT MODEL: a Claude Code plugin is a bundle of hooks,
@@ -17668,8 +17848,10 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
     guard does not list, is not caught; plugin content is not inspected — the
     ask exists so a human reads it. The CLI forms (``plugin install|enable|
     update|marketplace add``, ``plugin eval --trust-plugin``, ``--plugin-dir``,
-    ``--plugin-url``) count only with ``claude`` in command position and the
-    subcommand as its first non-option word. MCP moves/copies are judged by
+    ``--plugin-url``) use the same segment rules as hooks-disable-protect
+    (any ``claude`` word outside a text-only command), with the subcommand as
+    the first non-option word after ``claude`` (an option may take one
+    value). ``claude plugin configure`` is not gated. MCP moves/copies are judged by
     their ``destination`` and, for settings.local.json, the source file's
     text."""
     cfg = getattr(policy, "claude_plugin", None) or {}
@@ -17778,6 +17960,7 @@ _CORE_RULES = (
     # Hard DENY by default (it switches Aegis itself off): early, so no
     # later guard's ASK on the same call masks it.
     rule_hooks_disable_protect,
+    rule_claude_plugin_protect,
     rule_mcp_config_protect,
     rule_ci_workflow_protect,
     rule_git_hooks_protect,
@@ -17848,7 +18031,7 @@ _CORE_RULES = (
     rule_hooks_disable_protect_ask,
     # Any-write ASK; after agent_rules_protect so it never masks that rule's
     # hidden-character DENY on a rules file inside the plugin tree (QA).
-    rule_claude_plugin_protect,
+    rule_claude_plugin_protect_ask,
 )
 
 # Core PreToolUse/shell guards first, then the lifecycle-hook rules that cover the

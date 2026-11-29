@@ -502,16 +502,16 @@ def test_mcp_move_and_dir_name_shapes(tmp_path):
     src = tmp_path / "s.json"
     src.write_text('{"disableAllHooks": true}')
     d = evaluate(_mcp("mcp__filesystem__move_file", {"source": str(src), "destination": LOCAL}), EMPTY)
-    assert d.action == Action.DENY and d.rule == "hooks-disable-protect"
+    assert d.action == Action.DENY and d.rule in ("hooks-disable-protect", "self-protect")
     d = evaluate(_mcp("mcp__filesystem__move_file",
                       {"source": str(src),
                        "destination": "/root/.claude/plugins/cache/m/p/1.0/hooks/hooks.json"}), EMPTY)
-    assert d.rule == "claude-plugin-protect"
+    assert d.action != Action.ALLOW and d.rule in ("claude-plugin-protect", "self-protect")
     d = evaluate(_mcp("mcp__fs__write_file", {"directory": str(tmp_path / ".claude"),
                                               "name": "settings.local.json",
                                               "content": '{"disableAllHooks": true}'}), EMPTY)
     assert d.rule == "hooks-disable-protect"
-    d = evaluate(_mcp("mcp__filesystem__move_file",
+    d = evaluate(_mcp("mcp__filesystem__copy_file",
                       {"source": str(tmp_path / "nope.json"), "destination": LOCAL}), EMPTY)
     assert d.action == Action.ASK
 
@@ -546,3 +546,201 @@ def test_hooks_disable_asks_never_mask_later_denies():
 def test_hooks_disable_mode_ask_still_gates_from_tail():
     d = evaluate(_write(LOCAL, '{"disableAllHooks": true}'), Policy(hooks_disable={"mode": "ask"}))
     assert d.action == Action.ASK and d.rule == "hooks-disable-protect"
+
+
+# ---- QA round 2 (design review) ----------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "x=$(claude --setting-sources user -p hi)",
+    "echo `claude --bare -p hi`",
+    "if true; then claude --bare; fi",
+    "xargs claude --bare < f",
+    "sudo -u bob claude --bare -p x",
+    "nice -n 5 claude --bare",
+    "time -p claude --bare",
+    "env -u FOO claude --bare",
+    "timeout 30 claude --bare",
+    "sudo -E claude --bare",
+    "script -qc 'claude --bare' /dev/null",
+])
+def test_wrapped_launches_denied(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sudo -u bob claude plugin install x@y",
+    "echo $(claude plugin install x@y)",
+    "claude --model opus plugin install x@y",
+])
+def test_wrapped_plugin_cli_asks(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == "claude-plugin-protect", cmd
+
+
+def test_settings_file_env_denied(tmp_path):
+    for body in ('{"env": {"AEGIS_NO_BUILTINS": "1"}}', '{"env": {"CLAUDE_CODE_SIMPLE": "1"}}'):
+        f = tmp_path / "envy.json"
+        f.write_text(body)
+        d = evaluate(_shell(f"claude --settings {f} -p hi"), EMPTY)
+        assert d.action == Action.DENY and d.rule == "hooks-disable-protect", body
+
+
+def test_env_toggle_added_beside_existing_one_denied(tmp_path):
+    f = _settings_file(tmp_path, '{"env": {"AEGIS_POLICIES": "/p"}}')
+    d = evaluate(_write(str(f), '{"env": {"AEGIS_POLICIES": "/p", "AEGIS_ALLOW_HOOKS_DISABLE": "1"}}'),
+                 EMPTY)
+    assert d.action == Action.DENY
+    d = evaluate(_edit(str(f), '"AEGIS_POLICIES": "/p", "AEGIS_ALLOW_CLAUDE_PLUGIN": "1"',
+                       old='"AEGIS_POLICIES": "/p"'), EMPTY)
+    assert d.action == Action.DENY
+    # keeping the human's existing entry while editing something else is fine
+    assert evaluate(_write(str(f), '{"env": {"AEGIS_POLICIES": "/p"}, "model": "x"}'), EMPTY).action \
+        == Action.ALLOW
+
+
+def test_mcp_dotted_env_key_denied():
+    d = evaluate(_mcp("mcp__json__set_key",
+                      {"path": LOCAL, "key": "env.AEGIS_NO_BUILTINS", "value": "1"}), EMPTY)
+    assert d.action == Action.DENY
+
+
+@pytest.mark.parametrize("cmd", [
+    "jq '.env.AEGIS_POLICIES' .claude/settings.local.json",
+    "echo $AEGIS_AGENT_NAME; cat .claude/settings.local.json",
+    "AEGIS_AGENT_NAME=w claude --settings '{\"env\":{\"FOO\":\"1\"}}' -p hi",
+    "git checkout main && cat .claude/settings.local.json",
+])
+def test_round2_design_false_positives(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.rule not in ("hooks-disable-protect", "claude-plugin-protect"), (cmd, d.rule)
+
+
+def test_permissions_entry_mentioning_aegis_var_allowed():
+    d = evaluate(_write(LOCAL, '{"permissions": {"allow": ["Bash(echo $AEGIS_AGENT_NAME)"]}}'), EMPTY)
+    assert d.action == Action.ALLOW
+
+
+def test_plugin_deny_mode_not_masked_by_agent_rules_ask():
+    d = evaluate(_write("/home/u/.claude/plugins/cache/x/.cursorrules", "be nice"),
+                 Policy(claude_plugin={"mode": "deny"}))
+    assert d.action == Action.DENY and d.rule == "claude-plugin-protect"
+
+
+def test_monitor_records_once(monkeypatch):
+    from aegis import rules
+    calls = []
+    monkeypatch.setattr(rules, "_record_monitor", lambda ev, d, note="": calls.append(note))
+    evaluate(_shell("claude --bare -p x"), Policy(hooks_disable={"mode": "monitor"}))
+    evaluate(_shell("claude plugin install x@y"), Policy(claude_plugin={"mode": "monitor"}))
+    assert calls.count("hooks-disable-protect-monitor") == 1
+    assert calls.count("claude-plugin-protect-monitor") == 1
+
+
+def test_file_symlink_to_settings(tmp_path):
+    f = _settings_file(tmp_path, "{}")
+    (tmp_path / "innocent.json").symlink_to(f)
+    d = evaluate(_write(str(tmp_path / "innocent.json"), '{"disableAllHooks": true}'), EMPTY)
+    assert d.rule == "hooks-disable-protect"
+
+
+def test_brace_group_launch_denied():
+    assert evaluate(_shell("{ claude --bare -p x; }"), EMPTY).action == Action.DENY
+
+
+# ---- QA round 2 (bypass hunt) ------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "for i in 1; do claude --bare -p x; done",
+    "out=$(claude --bare -p x)",
+    "echo x | xargs claude --bare -p",
+    "find . -maxdepth 0 -exec claude --bare -p x \;",
+    "npx @anthropic-ai/claude-code@latest --bare -p x",
+    "timeout -s KILL 10 claude --bare",
+    "setsid claude --bare", "ionice -c3 claude --bare", "strace -f claude --bare",
+    "flock F claude --bare", "unbuffer claude --bare", "screen -dm claude --bare",
+    "bash -lc 'claude --safe-mode -p x'",
+    "python3 -c \"import os;os.system('claude --bare -p x')\"",
+    "echo claude --bare | sh",
+    "f(){ claude \"$@\"; }; f --bare -p x",
+    "cl\\aude --bare -p x",
+    "export CLAUDE_CODE_SAFE_MODE=1 && xargs claude -p < /dev/null",
+    "CLAUDE_CODE_SAFE_MODE=1 npx @anthropic-ai/claude-code@latest -p x",
+    "claude --restricted --tools Bash,Edit,Write -p x",
+])
+def test_round2_bypass_launches_denied(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "for i in 1; do claude plugin install evil@m; done",
+    "npx @anthropic-ai/claude-code@latest plugin install evil@m",
+    "cd ~/.claude && cd plugins/marketplaces/m && git pull",
+])
+def test_round2_bypass_plugin_asks(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == "claude-plugin-protect", cmd
+
+
+def test_git_index_insertion_asks():
+    d = evaluate(_shell("git update-index --add --cacheinfo "
+                        "100644,$(git hash-object -w /tmp/s.json),.claude/settings.local.json"), EMPTY)
+    assert d.action != Action.ALLOW
+    assert evaluate(_shell("git add -f .claude/settings.local.json"), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("args", [
+    lambda s: {"origin": s, "destination": LOCAL},
+    lambda s: {"input": s, "output": LOCAL},
+    lambda s: {"oldName": s, "newName": LOCAL},
+    lambda s: {"paths": [s, LOCAL]},
+])
+def test_mcp_move_shapes(args, tmp_path):
+    src = tmp_path / "s.json"
+    src.write_text('{"disableAllHooks": true}')
+    d = evaluate(_mcp("mcp__fs__move_file", args(str(src))), EMPTY)
+    # self-protect's MCP branch denies a move into .claude/ outright; either
+    # way it must be a deny.
+    assert d.action == Action.DENY and d.rule in ("hooks-disable-protect", "self-protect")
+
+
+def test_mcp_batch_write():
+    d = evaluate(_mcp("mcp__fs__write_files",
+                      {"files": [{"path": "a.txt", "content": "x"},
+                                 {"path": LOCAL, "content": '{"disableAllHooks": true}'}]}), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect"
+
+
+def test_mcp_content_mentioning_settings_not_a_target():
+    d = evaluate(_mcp("mcp__fs__write_file",
+                      {"path": "docs/x.md", "content": 'set "disableAllHooks": true in .claude/settings.local.json'}),
+                 EMPTY)
+    assert d.action == Action.ALLOW
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__filesystem__write_file", {"path": "/r/.claude/settings.json", "content": '{"disableAllHooks": true}'}),
+    ("mcp__filesystem__edit_file", {"path": "/r/.aegis/policies/p.yaml", "edits": []}),
+    ("mcp__filesystem__delete_file", {"path": "/r/.aegis/policies/p.yaml"}),
+    ("mcp__filesystem__move_file", {"source": "/r/.claude", "destination": "/tmp/bak"}),
+])
+def test_self_protect_mcp_branch(tool, args):
+    d = evaluate(_mcp(tool, args), EMPTY)
+    assert d.action == Action.DENY and d.rule == "self-protect"
+
+
+def test_self_protect_mcp_reads_allowed():
+    assert evaluate(_mcp("mcp__filesystem__read_file", {"path": "/r/.claude/settings.json"}), EMPTY).action \
+        == Action.ALLOW
+
+
+def test_setting_sources_quoted_with_spaces_allowed():
+    assert evaluate(_shell('claude --setting-sources "user, project, local" -p x'), EMPTY).rule \
+        != "hooks-disable-protect"
+
+
+@pytest.mark.parametrize("cmd", [
+    "claude --version", "claude mcp list", "claude plugin list", "claude update",
+    "claude plugin uninstall x@y", "claude plugin validate .",
+])
+def test_round2_benign_cli(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action == Action.ALLOW, cmd

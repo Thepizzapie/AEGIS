@@ -399,11 +399,11 @@ def test_aegis_skill_edit_caught_by_self_protect_first():
 
 
 def test_aegis_skill_mcp_write_falls_through_to_this_guard():
-    """Self-protect's own EDIT/WRITE branch never checks ActionClass.MCP, so
-    an MCP-tool write to an aegis-* skill falls through to this guard instead
-    — a small, disclosed net coverage GAIN, not a conflict."""
+    """Self-protect now has an MCP branch (hooks-disable-protect QA round 2),
+    so an MCP-tool write to an aegis-* skill is caught there first, the same
+    non-escapable deny an Edit/Write gets."""
     d = evaluate(_mcp_write(".claude/skills/aegis-status/SKILL.md"), EMPTY)
-    assert _gated(d) and d.rule == "skills-protect"
+    assert d.blocked and d.rule == "self-protect"
 
 
 def test_aegis_skill_mcp_write_to_non_skill_md_file_also_gated():
@@ -415,7 +415,8 @@ def test_aegis_skill_mcp_write_to_non_skill_md_file_also_gated():
     SKILL_DIR_RE too closes it — this guard's surface is a genuine superset
     of AEGIS_SKILL_PATH_RE, not just for the SKILL.md filename."""
     d = evaluate(_mcp_write(".claude/skills/aegis-status/scripts/helper.py"), EMPTY)
-    assert _gated(d) and d.rule == "skills-protect"
+    # self-protect's MCP branch (AEGIS_SKILL_PATH_RE) now denies it first.
+    assert d.blocked and d.rule == "self-protect"
 
 
 # ---- modes: ask (default) / deny / monitor / off ---------------------------------
