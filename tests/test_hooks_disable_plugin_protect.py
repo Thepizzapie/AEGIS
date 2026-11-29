@@ -1201,3 +1201,28 @@ def test_round10_quoted_tail_linear():
         t = time.time()
         patterns.claude_cli_backstop(a)
         assert time.time() - t < 0.5
+
+
+# ---- QA round 11 (bypass hunt) -----------------------------------------------
+
+@pytest.mark.parametrize("cmd,rule", [
+    ('echo "x\n"; echo ${x:-\'}\'}; claude -p "a; b" --bare', "hooks-disable-protect"),
+    ('echo "x\n"; echo ${x:-"}"}; claude -p "a; b" --bare', "hooks-disable-protect"),
+    ('echo `echo "`; echo ${x:-\'}\'}; claude -p "a; b" --bare', "hooks-disable-protect"),
+    ('echo $(echo "\n"); echo ${x:-\'}\'}; claude -p "a; b" --bare', "hooks-disable-protect"),
+    ('echo "x\n"; echo ${x:-\'}\'}; claude -p "a; b" --setting-sources user', "hooks-disable-protect"),
+    ('echo "x\n"; echo ${x:-\'}\'}; claude -p "a; b" plugin install x', "claude-plugin-protect"),
+])
+def test_round11_quote_state_desync(cmd, rule):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action != Action.ALLOW and d.rule == rule, (cmd, d.rule)
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo ${x:-'}'}; claude -p \"a; b\" --bare",
+    'echo ${x:-"}"}; claude -p "a; b" --bare',
+])
+def test_round11_parser_alone_closes_param_on_unquoted_brace(cmd):
+    from aegis import patterns
+    tails, _ = patterns.claude_cli_analysis([cmd])
+    assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails), cmd

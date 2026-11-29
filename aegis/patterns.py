@@ -13560,6 +13560,34 @@ def _cp_code_mask(line: str) -> list:
     return mask
 
 
+def _cp_param_close(s: str, i: int) -> int:
+    """Index after the `}` closing the `${` at i: quotes, backslashes and
+    nested `${` respected, as bash does outside double quotes (QA rounds
+    10-11: `${x:-'}'}` and `${x:-"}"}` do not close at the quoted `}`)."""
+    j, depth, q, n = i + 2, 1, None, len(s)
+    while j < n:
+        c = s[j]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            j += 1
+        elif q == '"':
+            if c == '"':
+                q = None
+        elif c in "'\"":
+            q = c
+        elif s.startswith("${", j):
+            depth += 1
+            j += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
+
+
 def _cp_match_close(s: str, i: int):
     """For `$(`/`<(`/`>(` at i, the index after its matching `)` (quotes and
     nesting respected; end of text if unclosed) and the body."""
@@ -13667,9 +13695,11 @@ def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None
                                                                   or s.startswith("((", i)))):
             # `${...}` and arithmetic are one word to bash: a `#` inside is
             # never a comment (QA round 9: `${x:- #}`, `${x## #}`, `(( 1 #2 ))`)
-            close = "}" if s.startswith("${", i) else "))"
-            j = s.find(close, i + 2)
-            j = n if j < 0 else j + len(close)
+            if s.startswith("${", i):
+                j = _cp_param_close(s, i)
+            else:
+                j = s.find("))", i + 2)
+                j = n if j < 0 else j + 2
             span = s[i:j]
             if _CLAUDE_ANY_RE.search(span) and _CP_COMMENT_RISK_RE.search(span):
                 # fail closed: a skipped span naming claude with a risky flag
@@ -13865,19 +13895,33 @@ _BS_INERT_STDIN_HEREDOC_RE = re.compile(
 
 class _BsQuoteCursor:
     """Walks ``cmd`` left to right ONCE, carrying the shell quote state
-    (reset at each newline), so each ``claude`` word's quote state is known
-    in linear total time."""
+    (across newlines, as bash does), so each ``claude`` word's quote state
+    is known in linear total time. ``uncertain`` turns on once that state
+    may differ from bash's: a quote still open at a newline (QA round 11:
+    a multi-line string before the launch), or -- for the current line -- a
+    backtick, ``$(`` or ``${`` seen, whose own quoting context this walk does
+    not model."""
 
     def __init__(self, cmd: str):
         self.cmd, self.pos, self.q = cmd, 0, None
+        self.carried = False         # a quote was open across some newline
+        self.line_subst = False      # substitution/expansion on this line
+
+    @property
+    def uncertain(self) -> bool:
+        return self.carried or self.line_subst
 
     def advance(self, to: int) -> None:
         cmd, q, j = self.cmd, self.q, self.pos
         while j < to:
             c = cmd[j]
             if c == "\n":
-                q = None
-            elif q == "'":
+                if q is not None:
+                    self.carried = True
+                self.line_subst = False
+            elif q != "'" and (c == "`" or (c == "$" and cmd.startswith(("$(", "${"), j))):
+                self.line_subst = True
+            if q == "'":
                 if c == "'":
                     q = None
             elif c == "\\":
@@ -13891,11 +13935,13 @@ class _BsQuoteCursor:
         self.pos, self.q = max(j, self.pos), q
 
 
-def _bs_quoted_tail(cur: "_BsQuoteCursor", k: int) -> str:
-    """Text from ``k`` (just after a ``claude`` word) scanned with quote and
-    backslash awareness, starting in the quote state the cursor carries
-    there, up to the first unquoted ``; & | )`` or newline (4000 chars max).
-    Does not move the cursor."""
+def _bs_quoted_tails(cur: "_BsQuoteCursor", k: int) -> list:
+    """Tails from ``k`` (just after a ``claude`` word): the text scanned
+    with quote/backslash awareness from the quote state the cursor carries
+    there, up to the first unquoted ``; & | )`` or newline (4000 chars
+    max); and, when the cursor's state is uncertain, ALSO the raw text to
+    end of line with no quote logic, so a quote-state error can only add a
+    deny, never hide a later flag (QA round 11)."""
     cmd = cur.cmd
     cur.advance(k)
     q, i, n, out = cur.q, k, min(len(cmd), k + 4000), []
@@ -13917,7 +13963,11 @@ def _bs_quoted_tail(cur: "_BsQuoteCursor", k: int) -> str:
             break
         out.append(c)
         i += 1
-    return "".join(out)
+    tails = ["".join(out)]
+    if cur.uncertain:
+        e = cmd.find("\n", k)
+        tails.append(cmd[k:(n if e < 0 else min(e, n))])
+    return tails
 
 
 def backstop_sanitize(raw: str) -> str:
@@ -14002,9 +14052,7 @@ def claude_cli_backstop(cmd: str):
             k = cmd.find(seg, cursor)
             if k >= 0:
                 cursor = k + len(seg)
-                full = _bs_quoted_tail(cur, k + m.end())
-                if full:
-                    tails.append(full)
+                tails.extend(t2 for t2 in _bs_quoted_tails(cur, k + m.end()) if t2)
             # the launch itself expands something (`claude $f`, "${a[@]}"):
             # its flags may come from another command
             if "$" in t:
