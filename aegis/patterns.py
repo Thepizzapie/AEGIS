@@ -13415,8 +13415,13 @@ def _cp_strip_heredocs(s: str):
         line = lines[i]
         out.append(line)
         i += 1
+        code = _cp_code_mask(line) if "<<" in line else None
         for m in list(_CP_HEREDOC_RE.finditer(line))[:8]:
             if line[max(0, m.start() - 1):m.start()] == "<":      # `<<<` here-string
+                continue
+            if code is None or not code[m.start()]:
+                # inside quotes, a comment or arithmetic: not a heredoc
+                # (QA rounds 5-6: `echo "<<EOF"`, `# <<EOF`, `$((1<<X))`)
                 continue
             delim, dash = m.group(3), m.group(1) == "-"
             body = []
@@ -13497,6 +13502,53 @@ def _cp_substitution_bodies(text: str) -> list:
         else:
             i += 1
     return out
+
+
+def _cp_code_mask(line: str) -> list:
+    """Per character of ``line``: True where the shell would read it as code
+    (outside quotes, comments, ``$((...))``/``((...))`` arithmetic and
+    ``let``/``[[`` arguments). Linear."""
+    n = len(line)
+    mask = [False] * n
+    q, i, arith = None, 0, 0
+    if re.match(r"\s*(?:let|\[\[)\s", line):
+        return mask
+    while i < n:
+        c = line[i]
+        if q == "'":
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if q == '"':
+            if c == '"':
+                q = None
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            i += 1
+            continue
+        if line.startswith("$((", i) or (line.startswith("((", i) and arith == 0
+                                         and not line[:i].rstrip().endswith("$")):
+            arith += 1
+            i += 3 if c == "$" else 2
+            continue
+        if arith:
+            if line.startswith("))", i):
+                arith -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if c == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            break                       # comment to end of line
+        mask[i] = True
+        i += 1
+    return mask
 
 
 def _cp_match_close(s: str, i: int):
@@ -13732,7 +13784,8 @@ _BS_PIPE_SINK_RE = re.compile(
     r"(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
     r"(?:(?:\S*/)?(?:ba|z|da|k|fi|c|tc|a|mk|ya|rba|po)?sh\b|\$\{?\w"
     r"|(?:\S*/)?(?:perl|node|nodejs|python\d*(?:\.\d+)?|ruby|php|deno|bun|lua|awk|gawk|mawk|nawk"
-    r"|busybox|xargs|parallel|source|eval|sed\b[^|;&\n]*\be\b))"
+    r"|busybox|xargs|parallel|source|eval|tclsh|wish|expect|vim?|nvim|ex"
+    r"|sed\b[^|;&\n]*\be\b))"
     r"|\|\s*while\s+read\b|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s+\S|\bexec\b|/dev/stdin",
     re.IGNORECASE)
 _BS_RUN_RE = re.compile(
@@ -13741,28 +13794,34 @@ _BS_RUN_RE = re.compile(
     r"|(?:^|[;&|\n(]\s*)(?:source|\.)\s+(\S+)"
     r"|(?:^|[;&|\n(]\s*)(\.{1,2}/\S+|/\S+)(?=\s|$)",
     re.IGNORECASE)
+_BS_COPY_RE = re.compile(r"\b(?:cp|mv|ln|install|rsync)\s+(?:-\S+\s+)*([^\s;&|]+)\s+([^\s;&|]+)")
 _BS_WRITE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
 _BS_INERT_HEREDOC_RE = re.compile(
-    # Claude Code's own commit/PR shape: a text-only git/gh command whose
-    # message is `"$(cat <<'EOF'` ... `EOF` / `)"`, nothing before it that
-    # could run anything, a QUOTED delimiter (no expansion in the body).
-    r"(?m)^(?P<head>[ \t]*(?:git\s+(?:-C\s+\S+\s+)?(?:commit|tag|notes\s+add)"
-    r"|gh\s+(?:pr|issue|release)\s+(?:create|edit|comment))\b[^\n;&|`$<>()]*?"
-    r"\"\$\(cat\s+<<-?\s*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
-    r"(?P<body>(?:(?!(?P=d)[ \t]*\n)[^\n]*\n){0,2000}?)"
-    r"(?P=d)[ \t]*\n(?P<close>[ \t]*\)\")",
-    re.IGNORECASE)
+    # Claude Code's own commit/PR shape: a text-only git/gh command (after
+    # optional `git add|status|diff ... &&`) whose message is `"$(cat <<'EOF'`
+    # ... `EOF` / `)"`, nothing before it on the line that could run
+    # anything, a QUOTED delimiter (no expansion in the body); and
+    # `backstop_sanitize` strips it only when nothing ELSE in the whole
+    # command can run its output (no pipe, sink, substitution, script run).
+    # Case-sensitive, `<<'D'` only (never `<<-`, whose tab-indented
+    # terminator bash accepts but this body match would not -- QA round 6),
+    # and the terminator line must be EXACTLY the delimiter, as bash requires.
+    r"(?m)^(?P<head>[ \t]*" + r"(?:git[ \t]+(?:add|status|diff|rm|mv)\b[^\n;&|`$<>()]*(?:&&|;)[ \t]*){0,4}"
+    r"(?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?(?:commit|tag|notes[ \t]+add)"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment))\b[^\n;&|`$<>()]*?"
+    r"\"\$\(cat[ \t]+<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
+    r"(?P<body>(?:(?!(?P=d)\n)[^\n]*\n){0,2000}?)"
+    r"(?P=d)\n(?P<close>[ \t]*\)\")")
 
 
 # `git commit -F - <<'EOF'` / `gh pr create --body-file - <<'EOF'`: the body
 # is the message on stdin, the delimiter quoted, nothing else on the line.
 _BS_INERT_STDIN_HEREDOC_RE = re.compile(
-    r"(?m)^(?P<head>[ \t]*(?:git\s+(?:-C\s+\S+\s+)?(?:commit|tag)\b[^\n;&|`$<>()]*?\s-F\s*-"
-    r"|gh\s+(?:pr|issue|release)\s+(?:create|edit|comment)\b[^\n;&|`$<>()]*?\s--body-file\s*-)"
-    r"[ \t]*<<-?\s*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
-    r"(?P<body>(?:(?!(?P=d)[ \t]*(?:\n|$))[^\n]*\n){0,2000}?)"
-    r"(?P=d)[ \t]*(?=\n|$)",
-    re.IGNORECASE)
+    r"(?m)^(?P<head>[ \t]*(?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?(?:commit|tag)\b[^\n;&|`$<>()]*?[ \t]-F[ \t]*-"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment)\b[^\n;&|`$<>()]*?[ \t]--body-file[ \t]*-)"
+    r"[ \t]*<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
+    r"(?P<body>(?:(?!(?P=d)(?:\n|$))[^\n]*\n){0,2000}?)"
+    r"(?P=d)(?=\n|$)")
 
 
 def backstop_sanitize(raw: str) -> str:
@@ -13771,9 +13830,20 @@ def backstop_sanitize(raw: str) -> str:
     else is kept."""
     if "<<" not in raw or raw.count("<<") > 32 or len(raw) > 200_000:
         return raw          # nothing to do / pathological: fail safe (no removal)
-    raw = _BS_INERT_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d") + "\n"
+    out = _BS_INERT_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d") + "\n"
                                    + m.group("close"), raw)
-    return _BS_INERT_STDIN_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d"), raw)
+    out = _BS_INERT_STDIN_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d"), out)
+    if out == raw:
+        return raw
+    # Only when NOTHING else in the command can run the git/gh command's
+    # output (QA round 6: `git commit -m "$(cat <<'EOF' ...)" | sh` printed
+    # the message into a shell; `exec > >(sh)` earlier would too). The
+    # residue is checked with each kept `$(cat <<'D'` opener blanked.
+    residue = re.sub(r"\$\(cat[ \t]+<<[ \t]*['\"][A-Za-z_]\w*['\"]", "", out)
+    if (_BS_PIPE_SINK_RE.search(residue) or _BS_RUN_RE.search(residue) or "$(" in residue
+            or "`" in residue or "<(" in residue or ">(" in residue or re.search(r"\|", residue)):
+        return raw
+    return out
 
 
 def claude_cli_backstop(cmd: str):
@@ -13799,6 +13869,14 @@ def claude_cli_backstop(cmd: str):
                for m in _BS_RUN_RE.finditer(cmd)}
         if ran:
             wrote = {(a or b).strip("\"'").rsplit("/", 1)[-1] for a, b in _BS_WRITE_RE.findall(cmd)}
+            # a written script copied/moved/linked before it runs (QA round 6)
+            for _ in range(4):
+                more = {d.strip("\"'").rsplit("/", 1)[-1]
+                        for src, d in _BS_COPY_RE.findall(cmd)
+                        if src.strip("\"'").rsplit("/", 1)[-1] in wrote}
+                if more <= wrote:
+                    break
+                wrote |= more
             sink = bool(wrote & ran)
     segs = [seg for seg in _BS_SPLIT_RE.split(cmd)[:4096]
             if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]

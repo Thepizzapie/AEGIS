@@ -233,8 +233,12 @@ _SELF_PROTECT_REMOTE_NOTE_RE = re.compile(r"comment|review|reply|diagnos", re.IG
 _SELF_PROTECT_NONCONTENT_KEY_RE = re.compile(
     r"^(?:(?:file_?|target_?|notebook_?|repo_?)?path|paths|files?|filename|file_?name|filepath|uri|url"
     r"|line|lines|line_?number|column|col|start_?line|end_?line|range|selection|preview|preserve_?focus"
-    r"|view_?column|workspace|cwd|repo|repository|owner|branch|ref|all|update|force|verbose|dry_?run)$",
+    r"|view_?column|workspace|cwd|repo|repository|owner|branch|ref|all|update|force|verbose|dry_?run"
+    r"|project_?path|projectPath)$",
     re.IGNORECASE)
+# allowlisted keys that are switches: only a bool/int value is not content
+_SELF_PROTECT_FLAG_KEY_RE = re.compile(r"^(?:all|update|force|verbose|dry_?run|preview|preserve_?focus)$",
+                                       re.IGNORECASE)
 _SELF_PROTECT_NOWRITE_TOOL_RE = re.compile(
     r"(?:open|goto|reveal|focus|show|navigate|select|highlight)(?:[_-]?files?)?(?:[_-]in[_-]editor)?"
     r"|(?:get[_-]?)?diagnostics?"
@@ -305,7 +309,9 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
         # `add_file{path, file_content}`): any key outside the known
         # path/location/selection keys counts as content
         carries = any(not (isinstance(k, str) and _SELF_PROTECT_NONCONTENT_KEY_RE.match(k))
-                      for k in a_)
+                      or (isinstance(k, str) and _SELF_PROTECT_FLAG_KEY_RE.match(k)
+                          and not isinstance(v, (bool, int)))
+                      for k, v in a_.items())
         if (not carries and _SELF_PROTECT_NOWRITE_TOOL_RE.fullmatch(op)
                 and (re.fullmatch(r"(?:add|stage)(?:[_-](?:files?|all|paths?))?", op, re.IGNORECASE)
                      or not _AGENT_RULES_WRITE_WORD_RE.search(re.sub(r"in[_-]editor", "", op,

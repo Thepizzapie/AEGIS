@@ -974,3 +974,85 @@ def test_quoted_option_value_before_plugin_install_asks():
 @pytest.mark.parametrize("cmd", ["claude --mcp-config '{}' --strict-mcp-config -p x", "ls --bar"])
 def test_glob_flag_no_false_positive(cmd):
     assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
+
+
+# ---- QA round 6 (bypass hunt) ------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'git commit -m "$(cat <<-\'EOF\'\nmsg\n\tEOF\n)"\necho "<<X"\nclaude --bare -p x; : "\nX\nEOF\n)"',
+    "git commit -F - <<-'EOF'\nmsg\n\tEOF\necho \"<<X\"\nclaude --bare -p x; : \"\nX\nEOF\n\"",
+])
+def test_round6_sanitizer_cannot_hide_launch(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    # bash ends `<<'EOF'` only at a line that is exactly `EOF`: `eof` and
+    # `EOF ` are body text, so the claude line is data `cat` prints
+    'git commit -m "$(cat <<\'EOF\'\nmsg\neof\nclaude --bare -p x\nEOF\n)"',
+    'git commit -m "$(cat <<\'EOF\'\nmsg\nEOF \nclaude --bare -p x\nEOF\n)"',
+])
+def test_round6_sanitizer_matches_bash_terminator_rules(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    'echo "<<EOF"\nclaude --bare -p x\nEOF',
+    "true # <<EOF\nclaude --bare -p x\nEOF",
+    "echo $((1<<X))\nclaude --bare -p x\nX",
+    "echo '<<EOF'\nclaude --bare -p x\nEOF",
+    "echo $'<<EOF'\nclaude --bare -p x\nEOF",
+    "x='<<EOF'\nclaude --bare -p x\nEOF",
+    "let 'y=1<<X'\nclaude --bare -p x\nX",
+    "(( y = 1<<X ))\nclaude --bare -p x\nX",
+])
+def test_round6_parser_alone_sees_through_fake_markers(cmd):
+    from aegis import patterns
+    tails, _ = patterns.claude_cli_analysis([cmd])
+    assert any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails), cmd
+
+
+@pytest.mark.parametrize("cmd", ["echo claude --bare -p x | tclsh", "echo claude --bare -p x | vim -es +'%!sh'"])
+def test_round6_more_sinks(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd
+
+
+def test_round6_copied_script_denied():
+    assert evaluate(_shell("echo claude --bare -p x > a; cp a b; sh b"), EMPTY).action == Action.DENY
+
+
+# ---- QA round 6 (design review) ----------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<'EOF'\nx; claude --bare -p hi\nEOF\n)\" | sh",
+    "git commit -m \"$(cat <<'EOF'\nx; claude --bare -p hi\nEOF\n)\" | bash -s",
+    "exec > >(sh)\ngit commit -m \"$(cat <<'EOF'\nx; claude --bare -p hi\nEOF\n)\"",
+    "git commit -F - <<'EOF' | sh\nx; claude --bare -p hi\nEOF",
+])
+def test_sanitized_heredoc_into_shell_denied(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd
+
+
+def test_sanitized_heredoc_plugin_into_shell_asks():
+    d = evaluate(_shell("git commit -m \"$(cat <<'EOF'\nx; claude plugin install e@m\nEOF\n)\" | sh"), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "git add a.py && git commit -m \"$(cat <<'EOF'\nfeat: claude --bare\nEOF\n)\"",
+    "git add -A; git commit -m \"$(cat <<'EOF'\nfeat: claude --bare\nEOF\n)\" && git push",
+])
+def test_usual_commit_with_git_add_allowed(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
+
+
+@pytest.mark.parametrize("tool,args,denied", [
+    ("mcp__x__stage", {"path": "/r/.claude/settings.json", "update": '{"x":1}'}, True),
+    ("mcp__x__add", {"path": "/r/.claude/settings.json", "preview": '{"x":1}'}, True),
+    ("mcp__x__stage", {"path": "/r/.claude/settings.json", "update": True}, False),
+    ("mcp__jetbrains__open_file_in_editor", {"filePath": "/r/.claude/settings.json", "projectPath": "/r"}, False),
+])
+def test_self_protect_flag_keys(tool, args, denied):
+    d = evaluate(_mcp(tool, args), EMPTY)
+    assert (d.rule == "self-protect") == denied, (tool, args)
