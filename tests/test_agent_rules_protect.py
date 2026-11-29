@@ -599,7 +599,11 @@ def test_mode_monitor_records_without_blocking(monkeypatch):
 def test_registered_after_the_hard_deny_shell_guards():
     names = [r.__name__ for r in rules._CORE_RULES]
     me = names.index("rule_agent_rules_protect")
-    assert me == len(names) - 1          # last core rule: its ask masks no one's deny
+    # last core rule except ask-only guards placed after it (they return no
+    # deny, so they cannot be masked; placed after so their ask never masks
+    # this rule's hidden-character deny).
+    ask_only_after = {"rule_hooks_disable_protect_ask", "rule_claude_plugin_protect"}
+    assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 
 def test_policy_yaml_round_trip(tmp_path):

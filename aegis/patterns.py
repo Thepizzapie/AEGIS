@@ -13227,29 +13227,56 @@ CLAUDE_PLUGIN_MANIFEST_PATH_RE = re.compile(
 # after its first `claude` word (see `claude_cli_tails`), never with a
 # `\bclaude\b[^|;&\n]*` prefix: that prefix restarts at every `claude` in a
 # long command and went quadratic (QA: 3,000 repeated words took seconds).
-_CLAUDE_WORD_RE = re.compile(r"\bclaude\b", re.IGNORECASE)
+# `claude` in COMMAND position of a simple command: after optional
+# subshell/negation, env assignments, sudo/env/command/exec/nohup/time and
+# npx-style runners, as a bare name or a path (`/usr/bin/claude`,
+# `@anthropic-ai/claude-code`). A `claude` inside an echo/grep/commit-message
+# argument is not a launch (QA: `git commit -m "claude: ... --setting-sources"`
+# was hard-denied). `bash -c '...'`/base64 payloads still reach here, because
+# `normalize.scan_surface(..., sep="\n")` renders the inner command as its own
+# line.
+_CLAUDE_WORD_RE = re.compile(
+    r"^\s*(?:[({!]\s*)*"
+    r"(?:(?:[A-Za-z_]\w*=\S*|sudo(?:\s+-\S+)*|doas|env(?:\s+-\S+)*|command|exec|nohup|time"
+    r"|nice|stdbuf(?:\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+"
+    r"|npx(?:\s+-\S+)*|bunx(?:\s+-\S+)*|pnpx|pnpm\s+(?:exec|dlx)|yarn\s+dlx|npm\s+exec(?:\s+-\S+)*)\s+)*"
+    r"[\"']?(?:[^\s\"'|;&]*[/\\])?claude(?:-code)?(?:\.exe|\.cmd)?[\"']?(?=\s|$)",
+    re.IGNORECASE)
 _CLAUDE_SEGMENT_SPLIT_RE = re.compile(r"[|;&\n]")
 # `claude plugin install|enable|update|marketplace add ...` (and `plugins`),
 # `claude --plugin-dir DIR`.
+# The subcommand must be the first non-option word (QA: `claude -p "why do
+# plugins install slowly?"` asked); `--plugin-url URL` fetches a remote
+# plugin zip; `plugin eval --trust-plugin` runs the plugin's code.
 CLAUDE_PLUGIN_CLI_TAIL_RE = re.compile(
-    r"\bplugins?\s+(?:install|i|enable|update|upgrade|marketplace\s+(?:add|update))\b"
-    r"|\s--plugin-dir\b",
+    r"^(?:\s+--?[\w-]+(?:=\S*)?)*\s+plugins?\s+"
+    r"(?:install|i|enable|update|upgrade|marketplace\s+(?:add|update))\b"
+    r"|^(?:\s+--?[\w-]+(?:=\S*)?)*\s+plugins?\s+eval\b(?=[^\n]*--trust-plugin\b)"
+    r"|\s--plugin-(?:dir|url)\b",
     re.IGNORECASE,
 )
 # `claude --settings '<json or file>'` / `--setting-sources user` launch a
 # session whose hook set is not the one Aegis was installed into.
 CLAUDE_SETTINGS_FLAG_TAIL_RE = re.compile(r"\s--settings(?:=|\s)", re.IGNORECASE)
 CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE = re.compile(r"\s--setting-sources(?:=|\s)", re.IGNORECASE)
+# `--bare` ("skips hooks") and `--safe-mode` (hooks, plugins, MCP servers off)
+# start a session with no Aegis at all; so do the env forms.
+CLAUDE_NO_HOOKS_FLAG_TAIL_RE = re.compile(r"\s--(?:bare|safe-mode)\b(?!-)", re.IGNORECASE)
+CLAUDE_NO_HOOKS_ENV_RE = re.compile(
+    r"(?:^|[\s;&|(\"'])(?:export\s+|set\s+|setenv\s+|\$env:)?"
+    r"CLAUDE_CODE_(?:SAFE_MODE|SIMPLE)\s*=\s*[\"']?(?!0\b|false\b|[\"']|\s|$)",
+    re.IGNORECASE)
 
 
 def claude_cli_tails(cmd: str) -> list:
-    """For every simple command (split on ``|;&`` and newlines) containing the
-    word ``claude``, the text after its FIRST ``claude``. Linear in ``cmd``."""
+    """For every simple command (split on ``|;&`` and newlines) that LAUNCHES
+    ``claude`` (command position, see ``_CLAUDE_WORD_RE``), the text after the
+    binary name. Linear in ``cmd``."""
     out = []
     if "claude" not in cmd.lower():
         return out
     for seg in _CLAUDE_SEGMENT_SPLIT_RE.split(cmd):
-        m = _CLAUDE_WORD_RE.search(seg)
+        m = _CLAUDE_WORD_RE.match(seg)
         if m:
             out.append(seg[m.end():])
     return out

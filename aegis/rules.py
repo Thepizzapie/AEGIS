@@ -17207,7 +17207,12 @@ def _plugin_state_grew(before: str, after: str) -> Optional[bool]:
     return any(b[1].get(k) != v for k, v in a_[1].items())
 
 
-_HD_ENV_TOGGLE_RE = re.compile(r"[\"']?\bAEGIS_ALLOW_[A-Z0-9_]+\b", re.IGNORECASE)
+# Every Aegis env knob (the AEGIS_ALLOW_* escapes and the trust-boundary
+# vars AEGIS_NO_BUILTINS/AEGIS_POLICIES/...) plus Claude Code's own
+# hooks-off switches. Written into a settings `env` block, Claude Code
+# exports them into every later session's hook processes (QA: verified live).
+_HD_ENV_TOGGLE_RE = re.compile(
+    r"\bAEGIS_[A-Z][A-Z0-9_]*\b|\bCLAUDE_CODE_(?:SAFE_MODE|SIMPLE)\b", re.IGNORECASE)
 
 
 def _hd_env_toggle_hit(text: str) -> bool:
@@ -17222,6 +17227,61 @@ def _hd_allowed_by_policy(cfg: dict, text: str) -> bool:
         except re.error:
             continue
     return False
+
+
+_HD_DEST_KEY_RE = re.compile(
+    r"^(?:dest|destination|target|to|new_?path|newPath|output|out|outfile|dst)(?:_?path|_?file)?$",
+    re.IGNORECASE)
+_HD_SRC_KEY_RE = re.compile(r"^(?:source|src|from|old_?path|oldPath)(?:_?path|_?file)?$", re.IGNORECASE)
+
+
+def _hd_target_forms(ev: Event, raw: str) -> list:
+    """``raw`` as written, normalised (``..`` and ``.`` folded, backslashes
+    as slashes) and, when it exists, with symlinks resolved -- so
+    ``.claude/x/../settings.local.json`` or a link to ``.claude`` reaches
+    the same match as the plain path (QA)."""
+    out = [raw]
+    try:
+        t = os.path.expanduser(raw.replace("\\", "/"))
+        out.append(os.path.normpath(t))
+        base = ev.cwd or os.getcwd()
+        full = t if os.path.isabs(t) else os.path.join(base, t)
+        d = os.path.dirname(full)
+        if os.path.isdir(d):
+            out.append(os.path.join(os.path.realpath(d), os.path.basename(full)))
+    except (OSError, ValueError):
+        pass
+    return [x for x in dict.fromkeys(out) if x]
+
+
+def _hd_targets(ev: Event) -> list:
+    """Every path an Edit/Write/MCP call may write: ``_path()``, an MCP
+    move/copy ``destination``-style key, and ``directory`` + ``name``."""
+    a = ev.args or {}
+    raws = [_path(ev)]
+    for k, v in a.items():
+        if isinstance(k, str) and isinstance(v, str) and _HD_DEST_KEY_RE.match(k):
+            raws.append(v)
+    d = a.get("directory") or a.get("dir") or a.get("folder")
+    n = a.get("name") or a.get("filename") or a.get("file_name")
+    if isinstance(d, str) and isinstance(n, str) and d and n:
+        raws.append(d.rstrip("/\\") + "/" + n)
+    out = []
+    for r in raws:
+        if isinstance(r, str) and r:
+            out.extend(_hd_target_forms(ev, r))
+    return list(dict.fromkeys(out))
+
+
+def _hd_source_texts(ev: Event) -> list:
+    """Contents of an MCP move/copy call's source file(s): the text that will
+    land in the target. None entries for sources that cannot be read."""
+    a = ev.args or {}
+    out = []
+    for k, v in a.items():
+        if isinstance(k, str) and isinstance(v, str) and v and _HD_SRC_KEY_RE.match(k):
+            out.append(_hd_read_target(ev, v))
+    return out
 
 
 def _hd_settings_target(p: str) -> bool:
@@ -17249,6 +17309,22 @@ def _hd_sources_drop(cmd: str) -> bool:
         if not {"user", "project", "local"} <= got:
             return True
     return False
+
+
+# A shell command that can write a file (QA: `grep enabledPlugins
+# .claude/settings.local.json` asked).
+_HD_SHELL_WRITE_RE = re.compile(
+    r">|\b(?:sponge|tee|cp|mv|dd|install|ln|rsync|curl|wget|patch)\b"
+    r"|\b(?:sed|perl)\b[^\n]{0,200}\s-i|\bopen\s*\(|\bwrite(?:File|_text|FileSync)?\b|\bjson\.dump"
+    r"|\bset-content\b|\bout-file\b", re.IGNORECASE)
+
+
+# Writes from the index/object store, whose content the command does not
+# show. (`git apply`/`am` carry their patch text in the command or a file;
+# a visible `disableAllHooks` in it is caught by the key patterns.)
+_HD_GIT_PLUMBING_RE = re.compile(
+    r"\bgit\b[^\n]{0,400}?\b(?:update-index|checkout-index|read-tree|checkout|restore"
+    r"|cat-file)\b", re.IGNORECASE)
 
 
 def _hd_all_keys(v, _depth: int = 0):
@@ -17286,6 +17362,21 @@ def _hd_settings_files_unclean(ev: Event, tails: list) -> Optional[str]:
 
 
 def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Early slot of ``hooks-disable-protect``: only its DENY decisions (see
+    ``_hooks_disable_eval``). Its ASK decisions are returned from the tail of
+    ``_CORE_RULES`` by ``rule_hooks_disable_protect_ask``, so an ask here never
+    masks a later guard's deny on the same call (QA round 2)."""
+    d = _hooks_disable_eval(ev, policy)
+    return d if d is not None and d.action == Action.DENY else None
+
+
+def rule_hooks_disable_protect_ask(ev: Event, policy=None) -> Optional[Decision]:
+    """Tail slot of ``hooks-disable-protect``: its non-DENY decisions."""
+    d = _hooks_disable_eval(ev, policy)
+    return d if d is not None and d.action != Action.DENY else None
+
+
+def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     """Block switching Claude Code's hooks off — and with them Aegis itself.
 
     PURPOSE / THREAT MODEL: Aegis enforces through Claude Code hooks it
@@ -17313,7 +17404,18 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``false`` -> ``true`` beside an existing key); a shell command naming that
     file and assigning the key truthy (``jq '.disableAllHooks=true'``,
     python/node one-liners); ``claude --settings`` whose inline text carries
-    the switch; ``claude --setting-sources`` that drops any of user/project/local.
+    the switch; ``claude --setting-sources`` that drops any of user/project/local;
+    ``claude --bare`` / ``--safe-mode`` and ``CLAUDE_CODE_SAFE_MODE`` /
+    ``CLAUDE_CODE_SIMPLE`` on a ``claude`` launch (all start a session with
+    hooks off); an MCP move/copy whose source file carries the switch (an
+    unreadable source asks); git plumbing (``checkout-index``,
+    ``update-index`` + checkout, ...) writing the file from the object store
+    (asks: content invisible). Paths are matched as written, with ``..``
+    folded and, when the directory exists, symlinks resolved; MCP
+    ``destination``-style keys and ``directory`` + ``name`` count as targets.
+    CLI forms count only when ``claude`` is in command position (after env
+    assignments, sudo/env/npx-style runners, or as a path), so a commit
+    message or ``grep`` mentioning a flag is not a launch.
 
     Default ``deny`` (unlike its ask-default siblings): this does not plant
     one auto-run command, it removes the enforcement layer itself — the
@@ -17329,10 +17431,12 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
     in the same command, missing, too big) gets an ASK. An Edit or Write is
     judged on the file it PRODUCES against the file on disk, so turning hooks
     back ON, deleting the key or an unrelated edit of a file that already
-    carries it is never flagged. Also denied, non-escapably: an
-    ``AEGIS_ALLOW_*`` variable written into settings.local.json (its ``env``
-    block is exported into later sessions' hooks, which would let an agent
-    pre-approve any Aegis guard for itself).
+    carries it is never flagged. Also denied, non-escapably: any ``AEGIS_*``
+    variable (the ``AEGIS_ALLOW_*`` escapes and the trust-boundary vars like
+    ``AEGIS_NO_BUILTINS``) or ``CLAUDE_CODE_SAFE_MODE``/``SIMPLE`` written into
+    settings.local.json or passed through ``claude --settings`` -- a settings
+    ``env`` block is exported into later sessions' hook processes, which
+    would let an agent pre-approve or switch off Aegis for itself.
 
     Honest scope: the
     switch assembled at run time (templating, ``chr()``), or written to
@@ -17341,7 +17445,12 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
     is not caught; managed-policy files (``/etc/claude-code/``,
     ``/Library/Application Support/ClaudeCode/``) sit outside the user's
     write reach and are not read; the CLI-form patterns match the literal
-    ``claude`` binary name only."""
+    ``claude``/``claude-code`` binary name only (an alias or wrapper script
+    is not seen); a symlink to ``.claude`` created with a glob or variable is
+    not caught when made (a later write through it is); because the shell
+    surface is de-quoted to see through obfuscation, a ``--bare``/
+    ``--safe-mode``/``--setting-sources`` spelled inside a quoted prompt of a
+    real ``claude`` launch is read as the flag (a false deny)."""
     cfg = getattr(policy, "hooks_disable", None) or {}
     raw_mode = cfg.get("mode", "deny")
     mode = str(raw_mode).lower()
@@ -17356,10 +17465,31 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
         return would
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
-        p = _path(ev)
-        if not _hd_settings_target(p):
+        p = next((t for t in _hd_targets(ev) if _hd_settings_target(t)), "")
+        if not p:
             return None
         a = ev.args or {}
+        srcs = _hd_source_texts(ev) if ev.action == ActionClass.MCP else []
+        if srcs:
+            # A move/copy: what lands is the source file's text.
+            if any(t is None for t in srcs):
+                if os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE") or _hd_allowed_by_policy(cfg, p):
+                    return None
+                return _finish(Decision(Action.ASK, "hooks-disable-protect",
+                                 f"An MCP move/copy is replacing '{p}' with a file Aegis "
+                                 "cannot read — it could set `disableAllHooks` or plant "
+                                 "AEGIS_* env vars. Review it first."))
+            if any(_hd_env_toggle_hit(t) for t in srcs):
+                return _finish(Decision(Action.DENY, "hooks-disable-protect",
+                                 f"An MCP move/copy is putting AEGIS_* / hooks-off env "
+                                 f"vars into '{p}'. Only a human sets these, at launch."))
+            if any(_hd_text_hit(t) for t in srcs):
+                if os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE") or _hd_allowed_by_policy(cfg, p):
+                    return None
+                return _finish(Decision(action, "hooks-disable-protect",
+                                 f"An MCP move/copy is replacing '{p}' with a file that "
+                                 "sets `disableAllHooks` — every hook, Aegis included, "
+                                 "off for later sessions."))
         new = _hd_new_side(a) or {}
         # An agent arming an Aegis escape toggle for the NEXT session through
         # settings `env` (Claude Code exports it into every hook process):
@@ -17371,11 +17501,12 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
             if ba is None or _hd_env_toggle_hit(ba[1]) and not _hd_env_toggle_hit(ba[0]) \
                     or ev.action == ActionClass.MCP:
                 return _finish(Decision(Action.DENY, "hooks-disable-protect",
-                                 f"'{p}' is being written with an AEGIS_ALLOW_* "
-                                 "variable — Claude Code exports settings `env` into "
-                                 "every later session's hooks, which would pre-approve "
-                                 "an Aegis guard for the agent. Only a human sets these, "
-                                 "at launch."))
+                                 f"'{p}' is being written with an AEGIS_* (or "
+                                 "CLAUDE_CODE_SAFE_MODE/SIMPLE) variable — Claude Code "
+                                 "exports settings `env` into every later session's "
+                                 "hooks, which would pre-approve or switch off Aegis "
+                                 "guards for the agent. Only a human sets these, at "
+                                 "launch."))
         ba = _hd_before_after(ev, p)
         if ba is not None:
             # A readable file to compare against: judge the file this call
@@ -17407,7 +17538,18 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
         # two renderings run together into one fake command.
         cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
         tails = patterns.claude_cli_tails(cmd_nl)
-        if (any(patterns.CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE.search(t) for t in tails)
+        if (any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
+                or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(cmd))):
+            msg = ("`claude --bare`/`--safe-mode` (or CLAUDE_CODE_SAFE_MODE/"
+                   "CLAUDE_CODE_SIMPLE) launches a session with hooks off — a "
+                   "nested session with no Aegis enforcement.")
+        elif (any(patterns.CLAUDE_SETTINGS_FLAG_TAIL_RE.search(t) for t in tails)
+              and _HD_ENV_TOGGLE_RE.search(norm) and re.search(r"[\"']env[\"']", norm)):
+            return _finish(Decision(Action.DENY, "hooks-disable-protect",
+                             "`claude --settings` is handing the spawned session an "
+                             "AEGIS_* / hooks-off env var — that pre-approves or switches "
+                             "off Aegis guards for it. Only a human sets these, at launch."))
+        elif (any(patterns.CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE.search(t) for t in tails)
                 and _hd_sources_drop(cmd)):
             msg = ("`claude --setting-sources` launches a session that may skip "
                    "the project/local settings Aegis's hooks are installed in — "
@@ -17442,6 +17584,18 @@ def rule_hooks_disable_protect(ev: Event, policy=None) -> Optional[Decision]:
                              "exports settings `env` into later sessions' hooks, "
                              "pre-approving an Aegis guard for the agent. Only a human "
                              "sets these, at launch."))
+        elif _hd_shell_settings_hit(cmd) and _HD_GIT_PLUMBING_RE.search(cmd):
+            # The index/object store can carry any content into the file
+            # (QA: update-index --cacheinfo + checkout-index; gitignored, so
+            # `git status` stays clean). Content is not visible: ASK.
+            if not (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_HOOKS_DISABLE")
+                    or _hd_allowed_by_policy(cfg, _cmd(ev))):
+                return _finish(Decision(Action.ASK, "hooks-disable-protect",
+                                 "git plumbing is writing .claude/settings.local.json "
+                                 "from the object store — content Aegis cannot see "
+                                 "(it could set `disableAllHooks`). A human may append "
+                                 "'# aegis-allow'; a spawned agent cannot."))
+            return None
         elif (_hd_shell_settings_hit(cmd)
               and (patterns.CLAUDE_DISABLE_HOOKS_SHELL_RE.search(norm)
                    or patterns.CLAUDE_DISABLE_HOOKS_KEY_RE.search(norm))):
@@ -17512,9 +17666,12 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
     recognised; shell text that builds the path from variables, or ``cd``s
     into ``~/.claude/plugins`` and writes a relative path with a verb this
     guard does not list, is not caught; plugin content is not inspected — the
-    ask exists so a human reads it. The CLI match is textual, so a command
-    that merely mentions ``claude plugin install`` (an ``echo`` into notes,
-    a commit message) asks too — the safe direction."""
+    ask exists so a human reads it. The CLI forms (``plugin install|enable|
+    update|marketplace add``, ``plugin eval --trust-plugin``, ``--plugin-dir``,
+    ``--plugin-url``) count only with ``claude`` in command position and the
+    subcommand as its first non-option word. MCP moves/copies are judged by
+    their ``destination`` and, for settings.local.json, the source file's
+    text."""
     cfg = getattr(policy, "claude_plugin", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -17532,12 +17689,18 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
             "a spawned agent cannot.")
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
-        p = _path(ev)
-        if not p:
+        targets = _hd_targets(ev)
+        if not targets:
             return None
+        p = next((t for t in targets if _hd_settings_target(t)), "")
         a = ev.args or {}
         reason = None
-        if _hd_settings_target(p):
+        srcs = _hd_source_texts(ev) if (p and ev.action == ActionClass.MCP) else []
+        if srcs:
+            if any(t is None or _plugin_text_hit(t) for t in srcs):
+                reason = (f"An MCP move/copy is replacing '{p}' with a file that sets (or "
+                          "may set) `enabledPlugins`/`extraKnownMarketplaces`.")
+        elif p:
             ba = _hd_before_after(ev, p)
             frag = (_hd_fragment_hit(a, _plugin_text_hit, _plugin_struct_hit)
                     or (ev.action == ActionClass.MCP and _plugin_bareword_hit(_hd_new_side(a) or {})))
@@ -17555,6 +17718,8 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
                           "on a plugin whose hooks and MCP servers run as you on the "
                           "next session, from a gitignored file with no review.")
         else:
+            p = next((t for t in targets if patterns.CLAUDE_PLUGIN_TREE_PATH_RE.search(t)
+                      or patterns.CLAUDE_PLUGIN_MANIFEST_PATH_RE.search(t)), targets[0])
             tree = patterns.CLAUDE_PLUGIN_TREE_PATH_RE.search(p)
             manifest = patterns.CLAUDE_PLUGIN_MANIFEST_PATH_RE.search(p)
             if tree or manifest:
@@ -17584,7 +17749,8 @@ def rule_claude_plugin_protect(ev: Event, policy=None) -> Optional[Decision]:
                    "marketplace (or loading one with --plugin-dir) — its hooks and "
                    "MCP servers run as you on the next session.")
         elif (_hd_shell_settings_hit(cmd)
-              and patterns.CLAUDE_PLUGIN_SETTINGS_WORD_RE.search(_claude_env_normalize(cmd))):
+              and patterns.CLAUDE_PLUGIN_SETTINGS_WORD_RE.search(_claude_env_normalize(cmd))
+              and _HD_SHELL_WRITE_RE.search(cmd)):
             msg = ("`enabledPlugins`/`extraKnownMarketplaces` is being set in "
                    ".claude/settings.local.json from a shell — Claude Code will fetch "
                    "and turn on that plugin next session.")
@@ -17677,6 +17843,9 @@ _CORE_RULES = (
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
     rule_agent_rules_protect,
+    # hooks-disable-protect's ASK decisions (unreadable --settings file, git
+    # plumbing, `mode: ask`); its DENYs run from the early slot above.
+    rule_hooks_disable_protect_ask,
     # Any-write ASK; after agent_rules_protect so it never masks that rule's
     # hidden-character DENY on a rules file inside the plugin tree (QA).
     rule_claude_plugin_protect,
