@@ -13247,7 +13247,24 @@ _CLAUDE_TEXT_ONLY_CMD_RE = re.compile(
     r"git\s+(?:-C\s+\S+\s+)?(?:commit|log|tag|notes|show|grep|blame|diff|status)"
     r"|gh\s+(?:pr|issue|release)\s+(?:create|comment|edit|view|list))(?=\s|$)",
     re.IGNORECASE)
-_CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z])")
+_CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z\-])")
+_CLAUDE_IFS_RE = re.compile(r"\$\{?IFS\}?")
+_CLAUDE_BRACE_LIST_RE = re.compile(r"\{([^{},\s]{1,200}(?:,[^{},\s]{0,200}){1,32})\}")
+
+
+def claude_prep(text: str) -> str:
+    """Shell spellings that hide a word or flag from these guards, undone
+    (QA rounds 3-5): line continuations, ``$IFS``/``${IFS}`` as a separator,
+    brace lists (``{claude,--bare}``), backslash before a letter or dash
+    (``cl\\aude``, ``-\\-bare``, ``SAFE_\\MODE``)."""
+    if "\\" in text:
+        text = text.replace("\\\n", "")
+        text = _CLAUDE_BS_LETTER_RE.sub("", text)
+    if "IFS" in text:
+        text = _CLAUDE_IFS_RE.sub(" ", text)
+    if "{" in text and "," in text:
+        text = _CLAUDE_BRACE_LIST_RE.sub(lambda m: m.group(1).replace(",", " "), text)
+    return text
 
 
 # `claude plugin install|enable|update|marketplace add ...` (and `plugins`),
@@ -13256,7 +13273,8 @@ _CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z])")
 # plugins install slowly?"` asked); `--plugin-url URL` fetches a remote
 # plugin zip; `plugin eval --trust-plugin` runs the plugin's code.
 # Leading options may each take one value (`--model opus plugin install`).
-_CLAUDE_LEAD_OPTS = r"(?:\s+--?[\w-]+(?:=\S*)?(?:\s+[^\s\-][^\s]*)??){0,8}?"
+_CLAUDE_LEAD_OPTS = (r"(?:\s+--?[\w-]+(?:=\S*)?(?:\s+(?:\"[^\"\n]{0,400}\"|'[^'\n]{0,400}'"
+                     r"|[^\s\-][^\s]*))??){0,8}?")
 CLAUDE_PLUGIN_CLI_TAIL_RE = re.compile(
     r"^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+"
     r"(?:install|i|enable|update|upgrade|marketplace\s+(?:add|update))\b"
@@ -13272,7 +13290,12 @@ CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE = re.compile(r"\s--setting-sources(?:=|\s)",
 # and `--restricted` (ignores user/project/local settings files) start a
 # session with no Aegis at all; so do the env forms.
 # `(?<![\w])` rather than whitespace: `f=--bare`, `${X:---bare}` (QA round 3).
-CLAUDE_NO_HOOKS_FLAG_TAIL_RE = re.compile(r"(?<!\w)--(?:bare|safe-mode|restricted)\b(?!-)", re.IGNORECASE)
+CLAUDE_NO_HOOKS_FLAG_TAIL_RE = re.compile(
+    r"(?<!\w)--(?:bare|safe-mode|restricted)\b(?!-)"
+    # a glob the shell expands to the flag when such a file exists
+    # (`--bar?`, `--bar[e]`, `--safe-m*`) (QA round 3)
+    r"|(?<!\w)--(?=[\w\-]{0,12}[?*\[])(?:b[\w?*\[\]]{0,6}|s[\w?*\[\]\-]{0,10}|r[\w?*\[\]]{0,12})(?=\s|$|[\"');|&])",
+    re.IGNORECASE)
 CLAUDE_NO_HOOKS_ENV_RE = re.compile(
     r"(?:^|[\s;&|(\"'])(?:export\s+|set\s+|setenv\s+|\$env:)?"
     r"CLAUDE_CODE_(?:SAFE_MODE|SIMPLE)\s*=\s*[\"']?(?!0\b|false\b|[\"']|\s|$)",
@@ -13404,11 +13427,76 @@ def _cp_strip_heredocs(s: str):
                     break
                 body.append(ln)
             head = line[:m.start()]
-            # the command word owning this heredoc: last simple command start
-            owner = _cp_first_word(re.split(r"[;&|(`]|\$\(", head)[-1] if head.strip() else "")
-            if owner in _CP_SHELLS or owner in ("source", ".", "eval", "xargs"):
-                shell_bodies.append("\n".join(body))
+            text = "\n".join(body)
+            # the command word owning this heredoc (runner prefixes skipped)
+            owner = _cp_owner_word(re.split(r"[;&|(`]|\$\(", head)[-1] if head.strip() else "")
+            rest = line[m.end():]
+            if (owner in _CP_BODY_RUNNERS
+                    or _CP_PIPE_TO_RUNNER_RE.search(rest)):
+                # a shell or interpreter reads the body, or the owner's output
+                # is piped into one (`cat <<'EOF' | bash`) (QA round 5)
+                shell_bodies.append(text)
+            elif not m.group(2):
+                # unquoted delimiter: the shell expands `$(...)`/backticks in
+                # the body before the owner ever sees it (QA round 5)
+                shell_bodies.extend(_cp_substitution_bodies(text))
     return "\n".join(out), shell_bodies
+
+
+# Commands that READ a heredoc body as code: shells and interpreters (a
+# python/node body is scanned as shell text -- crude, but a `claude --bare`
+# string literal inside `os.system(...)` still surfaces).
+_CP_BODY_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "busybox",
+                    "source", ".", "eval", "xargs", "perl", "node", "nodejs", "python", "python2",
+                    "python3", "ruby", "php", "deno", "bun", "lua", "parallel", "su"}
+_CP_PIPE_TO_RUNNER_RE = re.compile(
+    r"\|\s*(?:(?:sudo|doas|env|command|exec|nohup|time|nice|timeout)(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
+    r"(?:\S*/)?(?:ba|z|da|k|fi|c|tc|a)?sh\b|\|\s*(?:\S*/)?(?:perl|node|python\d*|ruby|php|xargs)\b",
+    re.IGNORECASE)
+_CP_PREFIX_WORDS = {"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "setsid", "time",
+                    "nice", "ionice", "timeout", "stdbuf", "chrt", "taskset", "unbuffer", "su"}
+
+
+def _cp_owner_word(seg: str) -> str:
+    """The command word of ``seg`` after runner prefixes (`sudo -u x`,
+    `env A=1`, `nice -n 5`, `timeout 10`) and assignments."""
+    toks = seg.strip().lstrip("({!").split()
+    i = 0
+    while i < len(toks) and i < 32:
+        t = toks[i].strip("\"'")
+        w = t.rsplit("/", 1)[-1].lower()
+        if re.match(r"^[A-Za-z_]\w*=", t) or t.startswith("-") or re.match(r"^\d[\w.]*$", t):
+            i += 1
+            continue
+        if w in _CP_PREFIX_WORDS:
+            i += 1
+            # an option value right after `-u`/`-n`/`-s`/`-c`
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 1
+                if i < len(toks) and not toks[i].startswith("-") and len(toks[i - 1]) == 2 \
+                        and toks[i - 1][1] in "ugnsCcpk":
+                    i += 1
+            continue
+        return w
+    return ""
+
+
+def _cp_substitution_bodies(text: str) -> list:
+    """Every top-level `$(...)`/backtick body in ``text`` (heredoc data)."""
+    out, i, n = [], 0, len(text)
+    while i < n and len(out) < 64:
+        if text.startswith("$(", i) and not text.startswith("$((", i):
+            j, body = _cp_match_close(text, i)
+            out.append(body)
+            i = j
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j
+            out.append(text[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return out
 
 
 def _cp_match_close(s: str, i: int):
@@ -13441,13 +13529,20 @@ def _cp_match_close(s: str, i: int):
     return n, s[i + 2:]
 
 
+class _CpOverflow(Exception):
+    """A parser cap was hit: the caller fails CLOSED (QA round 5)."""
+
+
 def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None:
     """Append (segment_text, counts, pipeline_id, stage) records for ``s``.
-    ``counts`` is False for a text-only command whose output is NOT executed."""
+    ``counts`` is False for a text-only command whose output is NOT executed.
+    Raises ``_CpOverflow`` when a cap (depth, segments, substitutions) is hit."""
     if depth > _CP_MAX_DEPTH or len(out) > _CP_MAX_SEGS:
-        return
+        raise _CpOverflow()
     s, shell_bodies = _cp_strip_heredocs(s)
-    for b in shell_bodies[:4]:
+    if len(shell_bodies) > 16:
+        raise _CpOverflow()
+    for b in shell_bodies:
         _cp_parse(b, out, depth + 1, True)
     segs = []            # (text, pipeline_id, stage)
     subs = []            # (body, owning segment index, starts_command)
@@ -13558,7 +13653,9 @@ def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None
             if wrote & ran:
                 text_only = False
         out.append((t, not text_only, (depth, base, p), st))
-    for body, owner, starts, procsub in subs[:32]:
+    if len(subs) > 64:
+        raise _CpOverflow()
+    for body, owner, starts, procsub in subs:
         owner_t = segs[owner][0] if owner < len(segs) else ""
         ow = _cp_first_word(owner_t)
         run = (executed or starts or ow in _CP_SHELLS or ow in ("eval", "source", ".", "exec", "xargs")
@@ -13576,14 +13673,25 @@ def claude_cli_analysis(renderings: list):
     ``xargs ... claude``, and, in a rendering that defines a function or
     alias wrapping ``claude``, every command."""
     tails, sources = [], []
-    for r in renderings[:16]:
+    if len(renderings) > 16:
+        renderings = renderings[:15] + ["\n".join(renderings[15:])]
+    for r in renderings:
         if not r:
             continue
-        r = _CLAUDE_BS_LETTER_RE.sub("", r)
+        r = claude_prep(r)
         if "claude" not in r.lower():
             continue
         recs = []
-        _cp_parse(r, recs)
+        try:
+            _cp_parse(r, recs)
+        except (_CpOverflow, RecursionError):
+            # Fail closed: everything after the first `claude` word is a tail
+            # and the whole rendering a flag source.
+            m = _CLAUDE_ANY_RE.search(r)
+            if m:
+                tails.append(r[m.end():])
+                sources.append(r)
+            continue
         rtails, launch_pipes = [], set()
         for t, counts, pid, st in recs:
             if not counts:
@@ -13604,3 +13712,109 @@ def claude_cli_analysis(renderings: list):
                     pid in launch_pipes and st == 0):
                 sources.append(t)
     return tails, sources
+
+
+# ---- line-level backstop (QA round 5) -----------------------------------------
+# The parser above must never be the SOLE reason a launch is allowed: every
+# blind spot in it (a fake `<<EOF` marker, a heredoc piped into a shell,
+# `| (sh)`, `read`/`for` flag sources) became an ALLOW. The rules therefore
+# deny when EITHER the parser OR this coarse line-level check hits. This check
+# splits on operators regardless of quotes, exempts only text-only commands
+# whose output is not run, and reads flags across commands whenever the text
+# after `claude` expands something (`$`). Its known false positives are
+# narrowed by removing exactly one verified-inert shape first
+# (`backstop_sanitize`).
+_BS_SPLIT_RE = re.compile(
+    r"[|;&\n`]|\$\(|<\(|>\(|[()]|(?:^|(?<=\s))[{}](?=\s|$)"
+    r"|(?:^|(?<=\s))(?:then|do|else|elif|if|while|until)(?=\s)")
+_BS_PIPE_SINK_RE = re.compile(
+    r"\|&?\s*[({]?\s*(?:(?:command|builtin|exec|sudo|doas|env|nohup|time|nice|timeout|stdbuf)"
+    r"(?:\s+-\S+)*\s+(?:\d\S*\s+)?)*"
+    r"(?:(?:\S*/)?(?:ba|z|da|k|fi|c|tc|a|mk|ya|rba|po)?sh\b|\$\{?\w"
+    r"|(?:\S*/)?(?:perl|node|nodejs|python\d*(?:\.\d+)?|ruby|php|deno|bun|lua|awk|gawk|mawk|nawk"
+    r"|busybox|xargs|parallel|source|eval|sed\b[^|;&\n]*\be\b))"
+    r"|\|\s*while\s+read\b|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s+\S|\bexec\b|/dev/stdin",
+    re.IGNORECASE)
+_BS_RUN_RE = re.compile(
+    r"(?:^|[;&|\n(]\s*)(?:\S*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a|mk|ya)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|(?:^|[;&|\n(]\s*)(?:\S*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"|(?:^|[;&|\n(]\s*)(?:source|\.)\s+(\S+)"
+    r"|(?:^|[;&|\n(]\s*)(\.{1,2}/\S+|/\S+)(?=\s|$)",
+    re.IGNORECASE)
+_BS_WRITE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
+_BS_INERT_HEREDOC_RE = re.compile(
+    # Claude Code's own commit/PR shape: a text-only git/gh command whose
+    # message is `"$(cat <<'EOF'` ... `EOF` / `)"`, nothing before it that
+    # could run anything, a QUOTED delimiter (no expansion in the body).
+    r"(?m)^(?P<head>[ \t]*(?:git\s+(?:-C\s+\S+\s+)?(?:commit|tag|notes\s+add)"
+    r"|gh\s+(?:pr|issue|release)\s+(?:create|edit|comment))\b[^\n;&|`$<>()]*?"
+    r"\"\$\(cat\s+<<-?\s*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
+    r"(?P<body>(?:(?!(?P=d)[ \t]*\n)[^\n]*\n){0,2000}?)"
+    r"(?P=d)[ \t]*\n(?P<close>[ \t]*\)\")",
+    re.IGNORECASE)
+
+
+# `git commit -F - <<'EOF'` / `gh pr create --body-file - <<'EOF'`: the body
+# is the message on stdin, the delimiter quoted, nothing else on the line.
+_BS_INERT_STDIN_HEREDOC_RE = re.compile(
+    r"(?m)^(?P<head>[ \t]*(?:git\s+(?:-C\s+\S+\s+)?(?:commit|tag)\b[^\n;&|`$<>()]*?\s-F\s*-"
+    r"|gh\s+(?:pr|issue|release)\s+(?:create|edit|comment)\b[^\n;&|`$<>()]*?\s--body-file\s*-)"
+    r"[ \t]*<<-?\s*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
+    r"(?P<body>(?:(?!(?P=d)[ \t]*(?:\n|$))[^\n]*\n){0,2000}?)"
+    r"(?P=d)[ \t]*(?=\n|$)",
+    re.IGNORECASE)
+
+
+def backstop_sanitize(raw: str) -> str:
+    """``raw`` with the bodies of verified-inert commit/PR heredocs removed
+    (see ``_BS_INERT_HEREDOC_RE``/``_BS_INERT_STDIN_HEREDOC_RE``); everything
+    else is kept."""
+    if "<<" not in raw or raw.count("<<") > 32 or len(raw) > 200_000:
+        return raw          # nothing to do / pathological: fail safe (no removal)
+    raw = _BS_INERT_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d") + "\n"
+                                   + m.group("close"), raw)
+    return _BS_INERT_STDIN_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d"), raw)
+
+
+def claude_cli_backstop(cmd: str):
+    """(tails, cross) for the line-level check. ``tails``: text after the
+    first ``claude`` word of every counting segment. ``cross``: every counting
+    segment, when a counting ``claude`` segment's own tail expands something
+    (``$``) or the line defines a function/alias -- the flag may come from another
+    command. Linear in ``cmd``."""
+    cmd = claude_prep(cmd)
+    if "claude" not in cmd.lower():
+        return [], []
+    sink = bool(_BS_PIPE_SINK_RE.search(cmd))
+    if not sink:
+        # a substitution whose body names claude, or that is run itself
+        for body in _cp_substitution_bodies(cmd):
+            if _CLAUDE_ANY_RE.search(body):
+                sink = True
+                break
+    if not sink and ("<(" in cmd and _CLAUDE_ANY_RE.search(cmd.split("<(", 1)[1])):
+        sink = True
+    if not sink:
+        ran = {next(g for g in m.groups() if g).strip("\"'").rsplit("/", 1)[-1]
+               for m in _BS_RUN_RE.finditer(cmd)}
+        if ran:
+            wrote = {(a or b).strip("\"'").rsplit("/", 1)[-1] for a, b in _BS_WRITE_RE.findall(cmd)}
+            sink = bool(wrote & ran)
+    segs = [seg for seg in _BS_SPLIT_RE.split(cmd)[:4096]
+            if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]
+    tails, expands = [], False
+    for seg in segs:
+        m = _CLAUDE_ANY_RE.search(seg)
+        if m:
+            t = seg[m.end():]
+            tails.append(t)
+            # the launch itself expands something (`claude $f`, "${a[@]}"):
+            # its flags may come from another command
+            if "$" in t:
+                expands = True
+    if not tails:
+        return [], []
+    # every segment, text-only ones included (`printf -v f %s --bare`)
+    cross = ([seg for seg in _BS_SPLIT_RE.split(cmd)[:4096] if seg and seg.strip()]
+             if (expands or _CP_FUNCDEF_RE.search(cmd)) else [])
+    return tails, cross

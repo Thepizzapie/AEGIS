@@ -230,8 +230,11 @@ def rule_containment(ev: Event, policy=None) -> Optional[Decision]:
 # GitHub-style review/comment tools: their `path` names a location in a
 # remote diff, not a local file (QA round 3).
 _SELF_PROTECT_REMOTE_NOTE_RE = re.compile(r"comment|review|reply|diagnos", re.IGNORECASE)
-_SELF_PROTECT_CONTENT_KEYS = ("content", "contents", "text", "body", "new_string", "newText",
-                              "new_text", "edits", "data", "patch", "diff", "source_code", "code")
+_SELF_PROTECT_NONCONTENT_KEY_RE = re.compile(
+    r"^(?:(?:file_?|target_?|notebook_?|repo_?)?path|paths|files?|filename|file_?name|filepath|uri|url"
+    r"|line|lines|line_?number|column|col|start_?line|end_?line|range|selection|preview|preserve_?focus"
+    r"|view_?column|workspace|cwd|repo|repository|owner|branch|ref|all|update|force|verbose|dry_?run)$",
+    re.IGNORECASE)
 _SELF_PROTECT_NOWRITE_TOOL_RE = re.compile(
     r"(?:open|goto|reveal|focus|show|navigate|select|highlight)(?:[_-]?files?)?(?:[_-]in[_-]editor)?"
     r"|(?:get[_-]?)?diagnostics?"
@@ -298,7 +301,11 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
         # `open_and_write`, `write_review_notes` were waved through). Exact
         # `add`/`stage` (git staging) are the one write-word exception.
         a_ = ev.args if isinstance(ev.args, dict) else {}
-        carries = any(k in a_ for k in _SELF_PROTECT_CONTENT_KEYS)
+        # allowlist, not denylist (QA round 5: `add{path, value}`,
+        # `add_file{path, file_content}`): any key outside the known
+        # path/location/selection keys counts as content
+        carries = any(not (isinstance(k, str) and _SELF_PROTECT_NONCONTENT_KEY_RE.match(k))
+                      for k in a_)
         if (not carries and _SELF_PROTECT_NOWRITE_TOOL_RE.fullmatch(op)
                 and (re.fullmatch(r"(?:add|stage)(?:[_-](?:files?|all|paths?))?", op, re.IGNORECASE)
                      or not _AGENT_RULES_WRITE_WORD_RE.search(re.sub(r"in[_-]editor", "", op,
@@ -307,6 +314,9 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
                 # `path` a location in the PR diff
                 (_SELF_PROTECT_REMOTE_NOTE_RE.search(op)
                     and any(k in a_ for k in ("owner", "repo", "pullNumber", "pull_number"))
+                    # a PR-diff location is repo-relative, never a local path
+                    and not any(isinstance(v, str) and re.match(r"^(?:/|~|[A-Za-z]:[\\/]|file:)", v)
+                                for v in _hd_pathish_values(a_))
                     and not re.search(r"write|edit|save|put|patch|delet|remov|move|renam|upload"
                                       r"|push|file", op, re.IGNORECASE))):
             return None
@@ -17498,6 +17508,28 @@ def _hd_renderings(ev: Event) -> list:
     return list(dict.fromkeys([raw] + [x for x in parts if x]))[:16]
 
 
+def _hd_glob_or_flag(t: str) -> bool:
+    """A hooks-off flag in ``t``, literally or as a glob that matches it."""
+    import fnmatch
+    for m in patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.finditer(t):
+        tok = m.group(0)
+        if not any(c in tok for c in "?*["):
+            return True
+        if any(fnmatch.fnmatchcase(f, tok.lower()) for f in ("--bare", "--safe-mode", "--restricted")):
+            return True
+    return False
+
+
+def _hd_backstop(ev: Event):
+    """``patterns.claude_cli_backstop`` over the de-obfuscated surface of the
+    command with only verified-inert commit/PR heredoc bodies removed."""
+    try:
+        surf = normalize.scan_surface(patterns.backstop_sanitize(_cmd(ev)), sep="\n")
+    except Exception:
+        surf = _shell_scan(ev)
+    return patterns.claude_cli_backstop(surf)
+
+
 def _hd_all_keys(v, _depth: int = 0):
     if _depth > 12:
         return
@@ -17620,7 +17652,13 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     (asks: content invisible). Paths are matched as written, with ``..``
     folded and, when the directory exists, symlinks resolved; MCP
     ``destination``-style keys and ``directory`` + ``name`` count as targets.
-    CLI forms are read by ``patterns.claude_cli_analysis``, a linear
+    CLI forms are read by TWO checks and either one hitting is enough, so a
+    blind spot in one is never an allow: a coarse line-level backstop
+    (``patterns.claude_cli_backstop``: split on operators regardless of
+    quotes, text-only commands exempt unless the line feeds a shell, flags
+    read across commands when the launch itself expands a ``$``), run after
+    removing only Claude Code's own verified-inert commit/PR heredoc shapes
+    (``patterns.backstop_sanitize``); and ``patterns.claude_cli_analysis``, a linear
     quote/heredoc/substitution-aware parser over the raw command and each
     de-obfuscated rendering: operators split commands only outside quotes
     (a prompt containing ``do``/``;``/``(`` does not end the command); a
@@ -17636,8 +17674,11 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     can hand it flags: assignments (``f=--bare; claude $f``), ``set --`` with
     ``$@``, text piped into ``xargs claude``, and every command of a line
     defining a function/alias that wraps ``claude``. So a commit message
-    written through ``$(cat <<'EOF' ... EOF)`` that mentions ``--bare`` is
-    not a launch, and neither is ``git init --bare`` beside ``$HOME``. MCP
+    written through ``$(cat <<'EOF' ... EOF)`` or ``-F - <<'EOF'`` that
+    mentions ``--bare`` is not a launch, and neither is ``git init --bare``
+    beside ``$HOME``. Both checks first undo ``$IFS`` separators, brace
+    lists, line continuations and backslash-escaped letters/dashes, and a
+    glob that expands to a flag (``--bar?``) counts as the flag. MCP
     shell-runner tools (a ``command``-shaped argument) get the same shell
     checks.
 
@@ -17779,12 +17820,14 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
         # `claude` word: a shell function or alias (`f(){ claude "$@"; }; f
         # --bare`) carries the flag in another segment (QA round 2).
         ctails, csources = patterns.claude_cli_analysis(_hd_renderings(ev))
+        btails, bcross = _hd_backstop(ev)
         # Flags are read after the `claude` word and in the commands that can
-        # hand it flags (assignments, `set --`, xargs input, a wrapping
-        # function/alias) -- see `patterns.claude_cli_analysis`.
-        tails = ctails + csources
-        if (any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
-                or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(cmd))):
+        # hand it flags -- by the parser (`patterns.claude_cli_analysis`) AND
+        # the line-level backstop (`patterns.claude_cli_backstop`); either one
+        # hitting is enough, so a parser blind spot is never an allow.
+        tails = ctails + csources + btails + (["\n".join(bcross)] if bcross else [])
+        if (any(_hd_glob_or_flag(t) for t in tails)
+                or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(patterns.claude_prep(cmd)))):
             msg = ("`claude --bare`/`--safe-mode`/`--restricted` (or CLAUDE_CODE_SAFE_MODE/"
                    "CLAUDE_CODE_SIMPLE) launches a session with hooks off — a "
                    "nested session with no Aegis enforcement.")
@@ -18008,6 +18051,7 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
         msg = None
         cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
         ptails, _ = patterns.claude_cli_analysis(_hd_renderings(ev))
+        ptails = ptails + _hd_backstop(ev)[0]
         if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in ptails):
             msg = ("The `claude` CLI is installing/enabling a plugin or adding a "
                    "marketplace (or loading one with --plugin-dir) — its hooks and "

@@ -878,3 +878,99 @@ def test_round4_false_positives(cmd):
 def test_round4_self_protect_mcp_exemptions_tight(tool, args):
     d = evaluate(_mcp(tool, args), EMPTY)
     assert d.action == Action.DENY and d.rule == "self-protect", tool
+
+
+# ---- QA round 5 (both reviews): parser blind spots must never allow ---------
+
+@pytest.mark.parametrize("cmd", [
+    'cat <<EOF\n$(claude --bare -p x)\nEOF',
+    'cat <<EOF\n`claude --bare -p x`\nEOF',
+    "cat <<'EOF' | bash\nclaude --bare -p x\nEOF",
+    "cat <<'EOF' | sh\nclaude --bare -p x\nEOF",
+    "sudo bash <<'EOF'\nclaude --bare -p x\nEOF",
+    "env bash <<'EOF'\nclaude --bare -p x\nEOF",
+    "nohup bash -s <<'EOF'\nclaude --bare -p x\nEOF",
+    "python3 - <<'EOF'\nimport os; os.system('claude --bare')\nEOF",
+    "true " + "$(:) " * 40 + "; echo $(claude --bare -p x)",
+    ":;" * 600 + " echo $(claude --bare -p x)",
+    'echo "<<EOF"\nclaude --bare -p x\nEOF',
+    "true # <<EOF\nclaude --bare -p x\nEOF",
+    "echo $((1<<X))\nclaude --bare -p x\nX",
+    'echo "<<EOF"\nclaude --setting-sources user -p x\nEOF',
+    "cat > /tmp/r.sh <<'EOF'\nclaude --bare -p x\nEOF\nbash /tmp/r.sh",
+    "cat > r.sh <<'EOF'\nclaude --bare -p x\nEOF\nchmod +x r.sh && ./r.sh",
+    "printf 'claude --bare -p x' | tee r.sh; sh r.sh",
+    "echo claude --bare -p x | (sh)",
+    "echo claude --bare -p x | { sh; }",
+    "echo claude --bare -p x | command sh",
+    "echo claude --bare -p x | $SHELL",
+    "echo claude --bare -p x | awk '{system($0)}'",
+    "echo claude --bare -p x | sed e",
+    "echo claude --bare -p x | while read l; do $l; done",
+    "echo claude --bare -p x | mksh",
+    "read -r f <<< --bare; claude $f -p x",
+    "printf -v f %s --bare; claude $f -p x",
+    "for f in --bare; do claude $f -p x; done",
+    'mapfile -t a <<< --bare; claude "${a[@]}" -p x',
+])
+def test_round5_launches_denied(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+def test_round5_plugin_heredoc_and_fake_marker_ask():
+    assert evaluate(_shell("cat <<'EOF' | bash\nclaude plugin install evil@m\nEOF"), EMPTY).rule \
+        == "claude-plugin-protect"
+    assert evaluate(_shell('echo "<<EOF"\nclaude plugin install evil@m\nEOF'), EMPTY).rule \
+        == "claude-plugin-protect"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -F - <<'EOF'\nfeat: deny claude --bare\nEOF",
+    "claude -p 'please do it; then (x)' --model opus",
+])
+def test_round5_false_positives(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__x__add", {"path": "/r/.claude/settings.json", "value": "{}"}),
+    ("mcp__x__add_file", {"path": "/r/.claude/settings.json", "file_content": "{}"}),
+    ("mcp__x__stage", {"path": "/r/.claude/settings.json", "input": "{}"}),
+    ("mcp__x__apply_review_suggestion", {"owner": "o", "repo": "r", "pullNumber": 1,
+                                         "path": "/r/.claude/settings.json"}),
+])
+def test_round5_self_protect_exemptions_tight(tool, args):
+    d = evaluate(_mcp(tool, args), EMPTY)
+    assert d.action == Action.DENY and d.rule == "self-protect", tool
+
+
+def test_backstop_linear_on_adversarial():
+    import time
+    from aegis import patterns
+    for a in ["git commit -m \"$(cat <<'EOF'\n" * 5000, "claude $" * 5000, "$(" * 20000,
+              "| sh " * 5000 + "claude", "cat <<E\n" * 5000]:
+        t = time.time()
+        patterns.claude_cli_backstop(patterns.backstop_sanitize(a))
+        patterns.claude_cli_analysis([a])
+        assert time.time() - t < 0.5, a[:20]
+
+
+@pytest.mark.parametrize("cmd", [
+    "claude${IFS}--bare -p x", "claude$IFS--bare -p x", "{claude,--bare,-p,x}",
+    "claude -p x --bar?", "claude -p x --safe-m*", "claude -p x --bar[e]", "claude -p x -\\-bare",
+    "c\\\nlaude --bare -p x", "printenv; CLAUDE_CODE_SAFE_\\MODE=1 claude -p x",
+])
+def test_spelling_tricks_denied(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+def test_quoted_option_value_before_plugin_install_asks():
+    assert evaluate(_shell('claude -p "review; then fix" plugin install x'), EMPTY).rule \
+        == "claude-plugin-protect"
+
+
+@pytest.mark.parametrize("cmd", ["claude --mcp-config '{}' --strict-mcp-config -p x", "ls --bar"])
+def test_glob_flag_no_false_positive(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
