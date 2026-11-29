@@ -759,3 +759,58 @@ def test_self_protect_mcp_remote_write_still_denied():
     d = evaluate(_mcp("mcp__github__create_or_update_file",
                       {"path": ".claude/settings.json", "content": "{}"}), EMPTY)
     assert d.action == Action.DENY and d.rule == "self-protect"
+
+
+# ---- QA round 3 (bypass hunt) ------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "$(echo claude --bare -p x)",
+    "`echo claude --safe-mode -p y`",
+    "$(printf 'claude --bare -p x')",
+    "bash <(echo claude --bare -p z)",
+    "echo claude --bare -p w | /bin/sh",
+    "echo claude --bare -p w | env sh",
+    "sh -c \"$(echo claude --restricted -p v)\"",
+    "bash -c \"$(printf 'claude --bare -p x')\"",
+    "echo 'claude --bare -p x' > /tmp/r.sh; bash /tmp/r.sh",
+    "$(echo claude --setting-sources user -p x)",
+    "claude -p x $(echo --bare)",
+    "claude -p x \"$(printf '%s' --bare)\"",
+    "f=--bare; claude $f -p x",
+    "claude -p x ${X:---bare}",
+])
+def test_round3_launches_denied(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+def test_round3_plugin_substitution_asks():
+    assert evaluate(_shell("$(echo claude plugin install evil@m)"), EMPTY).rule == "claude-plugin-protect"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git clone --bare https://github.com/org/claude repo.git",
+    "cd ~/src/claude && git init --bare repo.git",
+    "which claude; git clone --bare u r",
+    "claude --version && mytool --restricted",
+    "docker run --safe-mode claude",
+])
+def test_round3_cross_segment_false_positives(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
+
+
+def test_mcp_shell_runner_reaches_both_rules():
+    d = evaluate(_mcp("mcp__desktop-commander__start_process", {"command": "claude --bare -p x"}), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect"
+    d = evaluate(_mcp("mcp__desktop-commander__start_process", {"command": "claude plugin install x@y"}),
+                 EMPTY)
+    assert d.rule == "claude-plugin-protect"
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__github__add_comment_to_pending_review", {"path": ".claude/settings.json", "body": "nit"}),
+    ("mcp__ide__openFile", {"path": "/r/.claude/settings.json"}),
+    ("mcp__ide__getDiagnostics", {"uri": "file:///r/.claude/settings.json"}),
+])
+def test_round3_self_protect_mcp_false_positives(tool, args):
+    assert evaluate(_mcp(tool, args), EMPTY).rule != "self-protect", tool

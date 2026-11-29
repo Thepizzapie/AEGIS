@@ -13245,9 +13245,25 @@ _CLAUDE_TEXT_ONLY_CMD_RE = re.compile(
     r"git\s+(?:-C\s+\S+\s+)?(?:commit|log|tag|notes|show|grep|blame|diff|status)"
     r"|gh\s+(?:pr|issue|release)\s+(?:create|comment|edit|view|list))(?=\s|$)",
     re.IGNORECASE)
+# A line whose text-only output becomes a command (QA round 3): a pipe into
+# any shell (absolute path, `env sh`), eval/source/xargs/exec, command or
+# process substitution (`$(echo claude --bare)` runs its output), and a
+# script file run in a line that also writes one (`echo ... > r.sh; bash r.sh`).
 _CLAUDE_SHELL_SINK_RE = re.compile(
-    r"\|\s*(?:sudo\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\b|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s"
-    r"|\bxargs\b|/dev/stdin|\bexec\b", re.IGNORECASE)
+    r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?(?:ba|z|da|k|fi|c|tc|a)?sh\b"
+    r"|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s|\bxargs\b|/dev/stdin|\bexec\b"
+    r"|\$\(|`|<\(", re.IGNORECASE)
+_CLAUDE_SCRIPT_RUN_RE = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:\S*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\s+(?:-\S+\s+)*[^\s\-]",
+    re.IGNORECASE)
+_CLAUDE_FILE_WRITE_RE = re.compile(r">|\btee\b", re.IGNORECASE)
+# Cross-segment flag reading is limited to lines that can carry a flag into
+# another command: a function or alias definition, a variable assignment, or
+# a substitution (QA round 3: `git clone --bare ... ; which claude` was a
+# hard false deny).
+CLAUDE_INDIRECT_LINE_RE = re.compile(
+    r"\w\s*\(\s*\)\s*\{|\bfunction\s+\w|\balias\s+[\w.-]+=|\$\(|`|\$\{?[A-Za-z_]",
+    re.IGNORECASE)
 _CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z])")
 
 
@@ -13261,7 +13277,8 @@ def claude_cli_segments(cmd: str) -> list:
     cmd = _CLAUDE_BS_LETTER_RE.sub("", cmd)
     if "claude" not in cmd.lower():
         return []
-    sink = bool(_CLAUDE_SHELL_SINK_RE.search(cmd))
+    sink = bool(_CLAUDE_SHELL_SINK_RE.search(cmd)
+                or (_CLAUDE_SCRIPT_RUN_RE.search(cmd) and _CLAUDE_FILE_WRITE_RE.search(cmd)))
     segs = [seg for seg in _CLAUDE_SEGMENT_SPLIT_RE.split(cmd)
             if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]
     if not any(_CLAUDE_ANY_RE.search(seg) for seg in segs):
@@ -13301,7 +13318,8 @@ CLAUDE_SETTING_SOURCES_FLAG_TAIL_RE = re.compile(r"\s--setting-sources(?:=|\s)",
 # `--bare` ("skips hooks"), `--safe-mode` (hooks, plugins, MCP servers off)
 # and `--restricted` (ignores user/project/local settings files) start a
 # session with no Aegis at all; so do the env forms.
-CLAUDE_NO_HOOKS_FLAG_TAIL_RE = re.compile(r"(?:^|\s)--(?:bare|safe-mode|restricted)\b(?!-)", re.IGNORECASE)
+# `(?<![\w])` rather than whitespace: `f=--bare`, `${X:---bare}` (QA round 3).
+CLAUDE_NO_HOOKS_FLAG_TAIL_RE = re.compile(r"(?<!\w)--(?:bare|safe-mode|restricted)\b(?!-)", re.IGNORECASE)
 CLAUDE_NO_HOOKS_ENV_RE = re.compile(
     r"(?:^|[\s;&|(\"'])(?:export\s+|set\s+|setenv\s+|\$env:)?"
     r"CLAUDE_CODE_(?:SAFE_MODE|SIMPLE)\s*=\s*[\"']?(?!0\b|false\b|[\"']|\s|$)",

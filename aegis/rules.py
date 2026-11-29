@@ -227,6 +227,9 @@ def rule_containment(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- self-protection: never escapable ----------------------------------------
+# GitHub-style review/comment tools: their `path` names a location in a
+# remote diff, not a local file (QA round 3).
+_SELF_PROTECT_REMOTE_NOTE_RE = re.compile(r"comment|review|reply|diagnos", re.IGNORECASE)
 _SELF_PROTECT_NOWRITE_TOOL_RE = re.compile(
     r"^(?:open|goto|reveal|focus|show|navigate|select|highlight)(?:[_-]?file)?(?:[_-]in[_-]editor)?$"
     r"|^(?:open|goto|reveal|focus)[_-]"
@@ -287,7 +290,7 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
         # are allowed too (QA round 3). A remote-repo write tool
         # (`create_or_update_file` on .claude/settings.json) stays denied:
         # the change lands on the next pull.
-        if _SELF_PROTECT_NOWRITE_TOOL_RE.match(op):
+        if _SELF_PROTECT_NOWRITE_TOOL_RE.match(op) or _SELF_PROTECT_REMOTE_NOTE_RE.search(op):
             return None
         moving = bool(re.search(r"move|rename|delet|remov|\brm\b|unlink|trash", op, re.IGNORECASE))
         for raw in [_path(ev)] + _hd_pathish_values(ev.args or {}):
@@ -17587,8 +17590,16 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     ``git commit|log|show|tag``, ...) -- and even those count when the line
     feeds a shell (``| sh``, ``eval``, ``source``, ``xargs``). The hooks-off
     flags (``--bare``, ``--safe-mode``, ``--restricted``, ``--setting-sources``,
-    ``--settings``) are then read across every counting segment, so a shell
-    function or alias wrapping ``claude`` does not hide them.
+    ``--settings``) are read after the ``claude`` word and, in a line that can
+    carry a flag into the launch (a function/alias definition, a variable, a
+    ``$(...)``/backtick substitution), across every counting segment -- so
+    ``f(){ claude "$@"; }; f --bare``, ``f=--bare; claude $f`` and
+    ``claude $(echo --bare)`` are caught, while ``git clone --bare`` next to
+    an unrelated ``claude`` is not. A substitution, process substitution,
+    pipe into any shell, or a script written and run in the same line also
+    removes the text-only exemption (``$(echo claude --bare)``). MCP
+    shell-runner tools (a ``command``-shaped argument) get the same shell
+    checks.
 
     Default ``deny`` (unlike its ask-default siblings): this does not plant
     one auto-run command, it removes the enforcement layer itself — the
@@ -17644,6 +17655,14 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
             return None
         return would
 
+    if ev.action == ActionClass.MCP:
+        # An MCP shell-runner tool (`start_process {command}`) gets the shell
+        # checks (QA round 3).
+        for c in _la_mcp_commands(ev)[:8]:
+            sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": c}, cwd=ev.cwd)
+            d = _hooks_disable_eval(sub, policy)
+            if d is not None:
+                return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs: " + d.message)
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = next((t for t in _hd_targets(ev) if _hd_settings_target(t)), "")
         if not p:
@@ -17720,7 +17739,11 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
         # `claude` word: a shell function or alias (`f(){ claude "$@"; }; f
         # --bare`) carries the flag in another segment (QA round 2).
         segs = patterns.claude_cli_segments(cmd_nl)
-        tails = ["\n".join(segs)] if segs else []
+        tails = patterns.claude_cli_tails(cmd_nl)
+        if segs and patterns.CLAUDE_INDIRECT_LINE_RE.search(cmd_nl):
+            # Only a line that can carry a flag into the launch (function/
+            # alias body, variable, substitution) has its other commands read.
+            tails = tails + ["\n".join(segs)]
         if (any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
                 or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(cmd))):
             msg = ("`claude --bare`/`--safe-mode`/`--restricted` (or CLAUDE_CODE_SAFE_MODE/"
@@ -17883,6 +17906,12 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
     tail = ("A human can launch with AEGIS_ALLOW_CLAUDE_PLUGIN=1 after review; "
             "a spawned agent cannot.")
 
+    if ev.action == ActionClass.MCP:
+        for c in _la_mcp_commands(ev)[:8]:
+            sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": c}, cwd=ev.cwd)
+            d = _claude_plugin_eval(sub, policy)
+            if d is not None:
+                return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs: " + d.message)
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         targets = _hd_targets(ev)
         if not targets:
