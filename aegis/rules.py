@@ -11,6 +11,7 @@ destructive git/delete are escapable with an explicit '# aegis-allow'.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import json
 import os
 import posixpath
@@ -17526,6 +17527,17 @@ def _hd_glob_or_flag(t: str) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=64)
+def _hd_cli_views(raw: str) -> tuple:
+    """(parser tails, parser flag sources, backstop tails, backstop cross)
+    for one command string -- computed once and shared by the four rule
+    slots (both guards' early DENY and tail ASK slots), QA round 13."""
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": raw})
+    ctails, csources = patterns.claude_cli_analysis(_hd_renderings(ev))
+    btails, bcross = _hd_backstop(ev)
+    return tuple(ctails), tuple(csources), tuple(btails), tuple(bcross)
+
+
 def _hd_backstop(ev: Event):
     """``patterns.claude_cli_backstop`` over the de-obfuscated surface of the
     command with only verified-inert commit/PR heredoc bodies removed."""
@@ -17832,13 +17844,12 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
         # line that launches `claude` anywhere, not only the text after the
         # `claude` word: a shell function or alias (`f(){ claude "$@"; }; f
         # --bare`) carries the flag in another segment (QA round 2).
-        ctails, csources = patterns.claude_cli_analysis(_hd_renderings(ev))
-        btails, bcross = _hd_backstop(ev)
+        ctails, csources, btails, bcross = _hd_cli_views(_cmd(ev))
         # Flags are read after the `claude` word and in the commands that can
         # hand it flags -- by the parser (`patterns.claude_cli_analysis`) AND
         # the line-level backstop (`patterns.claude_cli_backstop`); either one
         # hitting is enough, so a parser blind spot is never an allow.
-        tails = ctails + csources + btails + (["\n".join(bcross)] if bcross else [])
+        tails = list(ctails) + list(csources) + list(btails) + (["\n".join(bcross)] if bcross else [])
         if (any(_hd_glob_or_flag(t) for t in tails)
                 or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(patterns.claude_prep(cmd)))):
             msg = ("`claude --bare`/`--safe-mode`/`--restricted` (or CLAUDE_CODE_SAFE_MODE/"
@@ -18063,8 +18074,8 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
         cmd = _shell_scan(ev)
         msg = None
         cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
-        ptails, _ = patterns.claude_cli_analysis(_hd_renderings(ev))
-        ptails = ptails + _hd_backstop(ev)[0]
+        pv = _hd_cli_views(_cmd(ev))
+        ptails = pv[0] + pv[2]
         if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in ptails):
             msg = ("The `claude` CLI is installing/enabling a plugin or adding a "
                    "marketplace (or loading one with --plugin-dir) — its hooks and "

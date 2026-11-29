@@ -1245,3 +1245,24 @@ def test_round12_escaped_backslash_eol_is_not_continuation(first, launch, rule):
 def test_real_continuation_still_joined():
     # `echo a \` + newline continues: the launch is echo's argument (text)
     assert evaluate(_shell("echo a \\\nclaude --bare"), EMPTY).rule != "hooks-disable-protect"
+
+
+# ---- QA round 13 (performance) -----------------------------------------------
+
+@pytest.mark.parametrize("n", [20000, 80000])
+@pytest.mark.parametrize("make", [
+    lambda n: "claude " + "<(" * (n // 2),
+    lambda n: "claude;" * (n // 7),
+    lambda n: "$(" * (n // 2) + "claude",
+])
+def test_round13_cli_views_linear(n, make):
+    import time
+    from aegis import rules
+    a = make(n)
+    rules._hd_cli_views.cache_clear()
+    t = time.time()
+    ev = _shell(a)
+    for r in (rules.rule_hooks_disable_protect, rules.rule_hooks_disable_protect_ask,
+              rules.rule_claude_plugin_protect, rules.rule_claude_plugin_protect_ask):
+        r(ev, EMPTY)
+    assert time.time() - t < 0.6, (n, a[:10])
