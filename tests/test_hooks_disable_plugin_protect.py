@@ -1056,3 +1056,55 @@ def test_usual_commit_with_git_add_allowed(cmd):
 def test_self_protect_flag_keys(tool, args, denied):
     d = evaluate(_mcp(tool, args), EMPTY)
     assert (d.rule == "self-protect") == denied, (tool, args)
+
+
+# ---- QA round 7 (bypass hunt) ------------------------------------------------
+
+@pytest.mark.parametrize("line2", [
+    "'; for f in --bare; do claude $f -p x; done; : '",
+    "'; read -r f <<< --bare; claude $f -p x; : '",
+    "'; echo claude --bare -p x | (sh); : '",
+])
+def test_round7_opener_inside_single_quotes_denied(line2):
+    cmd = "git commit -m 'x\"$(cat <<'EOF'\n" + line2 + "\nEOF\n)\"'"
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd
+
+
+def test_round7_plugin_variant_asks():
+    cmd = "git commit -m 'x\"$(cat <<'EOF'\n'; for s in install; do claude plugin $s evil@m; done; : '\nEOF\n)\"'"
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo '\ngit commit -m \"$(cat <<'EOF'\n'; for f in --bare; do claude $f; done; : '\nEOF\n)\"'",
+    "cat <<'A'\nit's\nA\necho '\ngit commit -m \"$(cat <<'EOF'\n'; for f in --bare; do claude $f; done; : '\nEOF\n)\"'",
+])
+def test_round7_shape_not_at_command_start_not_stripped(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd
+
+
+@pytest.mark.parametrize("cmd", ["for s in install; do claude plugin $s evil@m; done",
+                                 'claude plugin "$CMD" evil@m'])
+def test_plugin_variable_subcommand_asks(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == "claude-plugin-protect", cmd
+
+
+def test_plugin_list_still_allowed():
+    assert evaluate(_shell("claude plugin list"), EMPTY).action == Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd /repo && git add a && git commit -m \"$(cat <<'EOF'\nfeat: claude --bare\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfeat: claude --bare\nEOF\n)\" 2>&1 | tail -5",
+])
+def test_round7_design_false_positives(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != "hooks-disable-protect", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd \"$(echo /r)\" && git commit -m \"$(cat <<'EOF'\nx; claude --bare\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nx; claude --bare\nEOF\n)\" 2>&1 | tail -5 | sh",
+    "git commit -m \"$(cat <<'EOF'\nx; claude --bare\nEOF\n)\" | grep x; git log -1 | sh",
+])
+def test_round7_design_relaxations_stay_safe(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY, cmd

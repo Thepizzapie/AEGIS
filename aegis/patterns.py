@@ -13279,6 +13279,9 @@ CLAUDE_PLUGIN_CLI_TAIL_RE = re.compile(
     r"^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+"
     r"(?:install|i|enable|update|upgrade|marketplace\s+(?:add|update))\b"
     r"|^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+eval\b(?=[^\n]*--trust-plugin\b)"
+    # the subcommand itself from an expansion (`for s in install; do claude
+    # plugin $s ...`, QA round 7): cannot be read, so it asks
+    r"|^" + _CLAUDE_LEAD_OPTS + r"\s+plugins?\s+[\"']?(?:\$|`)"
     r"|\s--plugin-(?:dir|url)\b",
     re.IGNORECASE,
 )
@@ -13806,9 +13809,10 @@ _BS_INERT_HEREDOC_RE = re.compile(
     # Case-sensitive, `<<'D'` only (never `<<-`, whose tab-indented
     # terminator bash accepts but this body match would not -- QA round 6),
     # and the terminator line must be EXACTLY the delimiter, as bash requires.
-    r"(?m)^(?P<head>[ \t]*" + r"(?:git[ \t]+(?:add|status|diff|rm|mv)\b[^\n;&|`$<>()]*(?:&&|;)[ \t]*){0,4}"
-    r"(?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?(?:commit|tag|notes[ \t]+add)"
-    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment))\b[^\n;&|`$<>()]*?"
+    r"\A(?P<head>[ \t]*" + r"(?:cd[ \t]+[\w./~+-]+[ \t]*&&[ \t]*)?"
+    r"(?:git[ \t]+(?:add|status|diff|rm|mv)\b[^\n;&|`$<>()'\"\\]*(?:&&|;)[ \t]*){0,4}"
+    r"(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag|notes[ \t]+add)"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment))\b[^\n;&|`$<>()'\"\\]*?"
     r"\"\$\(cat[ \t]+<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
     r"(?P<body>(?:(?!(?P=d)\n)[^\n]*\n){0,2000}?)"
     r"(?P=d)\n(?P<close>[ \t]*\)\")")
@@ -13817,8 +13821,8 @@ _BS_INERT_HEREDOC_RE = re.compile(
 # `git commit -F - <<'EOF'` / `gh pr create --body-file - <<'EOF'`: the body
 # is the message on stdin, the delimiter quoted, nothing else on the line.
 _BS_INERT_STDIN_HEREDOC_RE = re.compile(
-    r"(?m)^(?P<head>[ \t]*(?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?(?:commit|tag)\b[^\n;&|`$<>()]*?[ \t]-F[ \t]*-"
-    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment)\b[^\n;&|`$<>()]*?[ \t]--body-file[ \t]*-)"
+    r"\A(?P<head>[ \t]*(?:git[ \t]+(?:-C[ \t]+[^\s'\"\\]+[ \t]+)?(?:commit|tag)\b[^\n;&|`$<>()'\"\\]*?[ \t]-F[ \t]*-"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment)\b[^\n;&|`$<>()'\"\\]*?[ \t]--body-file[ \t]*-)"
     r"[ \t]*<<[ \t]*(?P<q>['\"])(?P<d>[A-Za-z_]\w*)(?P=q)[ \t]*)\n"
     r"(?P<body>(?:(?!(?P=d)(?:\n|$))[^\n]*\n){0,2000}?)"
     r"(?P=d)(?=\n|$)")
@@ -13830,9 +13834,16 @@ def backstop_sanitize(raw: str) -> str:
     else is kept."""
     if "<<" not in raw or raw.count("<<") > 32 or len(raw) > 200_000:
         return raw          # nothing to do / pathological: fail safe (no removal)
+    # Exactly one strip, and only of a shape that STARTS the command (`\A`)
+    # with no quote or backslash before its opening `"` -- so bash's quote
+    # state there is known to be "none" and the `<<` really starts a heredoc
+    # (QA round 7: `git commit -m 'x"$(cat <<'EOF'` put the opener inside a
+    # single-quoted string, and the "body" was executed code).
     out = _BS_INERT_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d") + "\n"
-                                   + m.group("close"), raw)
-    out = _BS_INERT_STDIN_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d"), out)
+                                   + m.group("close"), raw, count=1)
+    if out == raw:
+        out = _BS_INERT_STDIN_HEREDOC_RE.sub(lambda m: m.group("head") + "\n" + m.group("d"), raw,
+                                             count=1)
     if out == raw:
         return raw
     # Only when NOTHING else in the command can run the git/gh command's
@@ -13840,6 +13851,10 @@ def backstop_sanitize(raw: str) -> str:
     # the message into a shell; `exec > >(sh)` earlier would too). The
     # residue is checked with each kept `$(cat <<'D'` opener blanked.
     residue = re.sub(r"\$\(cat[ \t]+<<[ \t]*['\"][A-Za-z_]\w*['\"]", "", out)
+    # a final display filter on the git/gh output (`2>&1 | tail -5`) cannot
+    # run it; only at the very end, one stage, plain arguments
+    residue = re.sub(r"[ \t]*(?:2>&1[ \t]*)?\|[ \t]*(?:tail|head|wc|cat|grep)(?:[ \t]+[\w.=+-]{1,40}){0,4}[ \t]*\Z",
+                     "", residue)
     if (_BS_PIPE_SINK_RE.search(residue) or _BS_RUN_RE.search(residue) or "$(" in residue
             or "`" in residue or "<(" in residue or ">(" in residue or re.search(r"\|", residue)):
         return raw
