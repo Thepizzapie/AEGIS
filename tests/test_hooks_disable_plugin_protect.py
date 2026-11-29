@@ -808,9 +808,73 @@ def test_mcp_shell_runner_reaches_both_rules():
 
 
 @pytest.mark.parametrize("tool,args", [
-    ("mcp__github__add_comment_to_pending_review", {"path": ".claude/settings.json", "body": "nit"}),
+    ("mcp__github__add_comment_to_pending_review", {"owner": "o", "repo": "r", "pullNumber": 1,
+                                                    "path": ".claude/settings.json", "body": "nit"}),
     ("mcp__ide__openFile", {"path": "/r/.claude/settings.json"}),
     ("mcp__ide__getDiagnostics", {"uri": "file:///r/.claude/settings.json"}),
 ])
 def test_round3_self_protect_mcp_false_positives(tool, args):
     assert evaluate(_mcp(tool, args), EMPTY).rule != "self-protect", tool
+
+
+# ---- QA round 4 (both reviews) -----------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'claude -p "please do it" --bare',
+    'claude -p "fix it if broken" --safe-mode',
+    'claude -p "summarize (briefly)" --bare',
+    'claude -p "a; b" --bare',
+    'claude -p "R&D notes" --restricted',
+    'claude -p "x | y" --bare',
+    "echo --bare -p x | xargs claude",
+    'set -- --bare -p x; claude "$@"',
+    'f() ( claude "$@" ); f --bare -p x',
+    "echo 'claude --bare -p x' > r.sh; chmod +x r.sh; ./r.sh",
+    "echo 'claude --bare -p x' > r.sh; bash<r.sh",
+    "echo claude --bare -p x | perl -ne 'system($_)'",
+    "echo claude --bare -p x | node -e 'x'",
+])
+def test_round4_launches_denied(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action == Action.DENY and d.rule == "hooks-disable-protect", cmd
+
+
+def test_round4_plugin_url_after_prompt_asks():
+    assert evaluate(_shell('claude -p "a & b" --plugin-url https://x/p.zip'), EMPTY).rule \
+        == "claude-plugin-protect"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<'EOF'\nfeat: deny claude --bare and --setting-sources user\nEOF\n)\"",
+    "gh pr create --title t --body \"$(cat <<'EOF'\nBlocks claude --bare\nEOF\n)\"",
+    'git commit -m "docs: claude --safe-mode note $(date +%F)"',
+    'cd "$HOME/src/claude" && git init --bare repo.git',
+    'git clone --bare "$REPO_URL" /tmp/r.git; which claude',
+    "git clone --bare https://github.com/o/claude $(mktemp -d)",
+    'for f in *; do git init --bare "$f"; done; claude --version',
+    "echo 'run claude plugin install x' >> README.md && sh ./scripts/test.sh",
+])
+def test_round4_false_positives(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.rule not in ("hooks-disable-protect", "claude-plugin-protect"), (cmd, d.rule)
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__x__write_reply", {"path": "/r/.claude/settings.json", "content": "{}"}),
+    ("mcp__x__apply_review_suggestion", {"path": "/r/.claude/settings.json"}),
+    ("mcp__filesystem__write_file_with_comment", {"path": "/r/.aegis/policies/p.yaml",
+                                                  "content": "default_action: allow"}),
+    ("mcp__x__open_and_write", {"path": "/r/.claude/settings.json", "content": "{}"}),
+    ("mcp__x__open_file", {"path": "/r/.claude/settings.json", "content": "{}"}),
+    ("mcp__x__add_file", {"path": "/r/.claude/settings.json", "content": "{}"}),
+    ("mcp__x__add", {"path": "/r/.claude/settings.json", "content": "{}"}),
+    ("mcp__x__diagnose_and_fix", {"path": "/r/.claude/settings.json"}),
+    ("mcp__x__comment_lines", {"path": "/r/.claude/settings.json"}),
+    ("mcp__x__write_review_notes", {"path": "/r/.claude/settings.json", "content": "x"}),
+    ("mcp__desktop-commander__start_process", {"command": "rm .claude/settings.json"}),
+    ("mcp__desktop-commander__start_process",
+     {"command": "echo '{\"disableAllHooks\":true}' > .claude/settings.json"}),
+])
+def test_round4_self_protect_mcp_exemptions_tight(tool, args):
+    d = evaluate(_mcp(tool, args), EMPTY)
+    assert d.action == Action.DENY and d.rule == "self-protect", tool

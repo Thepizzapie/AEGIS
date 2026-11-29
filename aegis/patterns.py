@@ -13224,11 +13224,13 @@ CLAUDE_PLUGIN_MANIFEST_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 # The `claude` CLI forms are matched per simple command, on the text after
-# its first `claude` word (`claude_cli_tails`) -- never with a
+# its first `claude` word (`claude_cli_analysis`) -- never with a
 # `\bclaude\b[^|;&\n]*` prefix, which restarts at every `claude` and went
 # quadratic (QA round 1).
 #
-# Which segments count (QA round 2, both reviewers): requiring `claude` in
+# Which segments count (QA rounds 2-4, both reviewers; see
+# `claude_cli_analysis` below for the parser that implements it): requiring
+# `claude` in
 # COMMAND position reopened every wrapper (`$(...)`, `then`, `xargs`,
 # `find -exec`, `sudo -u X`, `os.system(...)`, shell functions). So any
 # `claude` word counts, EXCEPT in a segment run by a text-only command
@@ -13245,56 +13247,7 @@ _CLAUDE_TEXT_ONLY_CMD_RE = re.compile(
     r"git\s+(?:-C\s+\S+\s+)?(?:commit|log|tag|notes|show|grep|blame|diff|status)"
     r"|gh\s+(?:pr|issue|release)\s+(?:create|comment|edit|view|list))(?=\s|$)",
     re.IGNORECASE)
-# A line whose text-only output becomes a command (QA round 3): a pipe into
-# any shell (absolute path, `env sh`), eval/source/xargs/exec, command or
-# process substitution (`$(echo claude --bare)` runs its output), and a
-# script file run in a line that also writes one (`echo ... > r.sh; bash r.sh`).
-_CLAUDE_SHELL_SINK_RE = re.compile(
-    r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?(?:ba|z|da|k|fi|c|tc|a)?sh\b"
-    r"|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s|\bxargs\b|/dev/stdin|\bexec\b"
-    r"|\$\(|`|<\(", re.IGNORECASE)
-_CLAUDE_SCRIPT_RUN_RE = re.compile(
-    r"(?:^|[;&|\n]\s*)(?:\S*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\s+(?:-\S+\s+)*[^\s\-]",
-    re.IGNORECASE)
-_CLAUDE_FILE_WRITE_RE = re.compile(r">|\btee\b", re.IGNORECASE)
-# Cross-segment flag reading is limited to lines that can carry a flag into
-# another command: a function or alias definition, a variable assignment, or
-# a substitution (QA round 3: `git clone --bare ... ; which claude` was a
-# hard false deny).
-CLAUDE_INDIRECT_LINE_RE = re.compile(
-    r"\w\s*\(\s*\)\s*\{|\bfunction\s+\w|\balias\s+[\w.-]+=|\$\(|`|\$\{?[A-Za-z_]",
-    re.IGNORECASE)
 _CLAUDE_BS_LETTER_RE = re.compile(r"\\(?=[A-Za-z])")
-
-
-def claude_cli_segments(cmd: str) -> list:
-    """The simple commands of ``cmd`` (split on operators, newlines,
-    substitutions, compound keywords) in which a ``claude`` word counts as a
-    launch, with backslash-before-letter escapes dropped (``cl\\aude``).
-    Empty when no counting segment names ``claude``. Linear in ``cmd``."""
-    if "claude" not in cmd.lower() and "\\" not in cmd:
-        return []
-    cmd = _CLAUDE_BS_LETTER_RE.sub("", cmd)
-    if "claude" not in cmd.lower():
-        return []
-    sink = bool(_CLAUDE_SHELL_SINK_RE.search(cmd)
-                or (_CLAUDE_SCRIPT_RUN_RE.search(cmd) and _CLAUDE_FILE_WRITE_RE.search(cmd)))
-    segs = [seg for seg in _CLAUDE_SEGMENT_SPLIT_RE.split(cmd)
-            if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]
-    if not any(_CLAUDE_ANY_RE.search(seg) for seg in segs):
-        return []
-    return segs
-
-
-def claude_cli_tails(cmd: str) -> list:
-    """For every counting segment (see ``claude_cli_segments``) naming
-    ``claude``, the text after its first ``claude`` word."""
-    out = []
-    for seg in claude_cli_segments(cmd):
-        m = _CLAUDE_ANY_RE.search(seg)
-        if m:
-            out.append(seg[m.end():])
-    return out
 
 
 # `claude plugin install|enable|update|marketplace add ...` (and `plugins`),
@@ -13380,3 +13333,274 @@ def plugin_tree_shell_write(cmd: str) -> bool:
         if (named or in_tree) and _plugin_seg_writes(seg):
             return True
     return False
+
+
+# ---- quote/heredoc/substitution-aware command analysis (QA round 4) ----------
+# The regex splitter above could not tell `claude -p "please do it" --bare`
+# (a prompt containing a keyword) from two commands, nor a commit message's
+# `$(cat <<'EOF' ... EOF)` from executed text. This small linear parser
+# splits on operators only OUTSIDE quotes, keeps a command's `$(...)`/backtick
+# text inline (so `claude -p x $(echo --bare)` sees the flag after `claude`),
+# parses every substitution body as commands of its own, treats heredoc
+# bodies as data unless a shell reads them, and records which text-only
+# commands feed a shell (pipe into sh/bash/perl/node/xargs, executed
+# substitution, process substitution read by a shell).
+_CP_KEYWORDS = ("then", "do", "else", "elif", "if", "while", "until", "{", "}", "!")
+_CP_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "busybox"}
+_CP_INTERP = _CP_SHELLS | {"perl", "node", "nodejs", "python", "python2", "python3", "ruby",
+                           "php", "deno", "bun", "lua", "xargs", "eval", "source", ".", "exec",
+                           "parallel", "env", "sudo", "doas", "su", "watch", "nohup", "setsid",
+                           "script", "tmux", "screen", "timeout", "nice", "time"}
+_CP_ASSIGN_RE = re.compile(r"^\s*(?:(?:export|local|declare|typeset|readonly)(?:\s+-\w+)*\s+)?"
+                           r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
+_CP_SETARGS_RE = re.compile(r"^\s*set\s+--(?:\s|$)")
+_CP_FUNCDEF_RE = re.compile(r"(?:^|[\s;&|])(?:function\s+[\w.:-]+|[\w.:-]+\s*\(\s*\))\s*[({]"
+                            r"|(?:^|[\s;&|])alias\s+[\w.:-]+=")
+_CP_POSARGS_RE = re.compile(r"\$(?:@|\*|\d|\{[@*\d])")
+_CP_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_CP_RUN_FILE_RE = re.compile(
+    r"^\s*(?:\S*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|^\s*(?:\S*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"|^\s*(?:source|\.)\s+(\S+)"
+    r"|^\s*(\.{1,2}/\S+|/\S+\.(?:sh|bash|zsh))(?=\s|$)",
+    re.IGNORECASE)
+_CP_WRITE_FILE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
+_CP_MAX_DEPTH = 8
+_CP_MAX_SEGS = 512
+
+
+def _cp_first_word(seg: str) -> str:
+    """The command word of a simple command: leading assignments and
+    `sudo`/`env`-style prefixes are NOT skipped (text-only checks use the
+    regex), only whitespace and grouping; path prefixes are dropped."""
+    t = seg.strip().lstrip("({!").strip()
+    m = re.match(r"(?:[A-Za-z_]\w*=\S*\s+)*([^\s;&|()<>]+)", t)
+    if not m:
+        return ""
+    w = m.group(1).strip("\"'")
+    return w.rsplit("/", 1)[-1].lower()
+
+
+def _cp_strip_heredocs(s: str):
+    """(text with heredoc bodies removed, [bodies read by a shell])."""
+    if "<<" not in s:
+        return s, []
+    lines = s.split("\n")
+    out, shell_bodies = [], []
+    i = 0
+    while i < len(lines) and len(out) < 20000:
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in list(_CP_HEREDOC_RE.finditer(line))[:8]:
+            if line[max(0, m.start() - 1):m.start()] == "<":      # `<<<` here-string
+                continue
+            delim, dash = m.group(3), m.group(1) == "-"
+            body = []
+            while i < len(lines):
+                ln = lines[i]
+                i += 1
+                if (ln.lstrip("\t") if dash else ln) == delim:
+                    break
+                body.append(ln)
+            head = line[:m.start()]
+            # the command word owning this heredoc: last simple command start
+            owner = _cp_first_word(re.split(r"[;&|(`]|\$\(", head)[-1] if head.strip() else "")
+            if owner in _CP_SHELLS or owner in ("source", ".", "eval", "xargs"):
+                shell_bodies.append("\n".join(body))
+    return "\n".join(out), shell_bodies
+
+
+def _cp_match_close(s: str, i: int):
+    """For `$(`/`<(`/`>(` at i, the index after its matching `)` (quotes and
+    nesting respected; end of text if unclosed) and the body."""
+    j = i + 2
+    depth, q, n = 1, None, len(s)
+    while j < n:
+        c = s[j]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            j += 1
+        elif q == '"':
+            if c == '"':
+                q = None
+            elif c == "$" and s.startswith("$(", j):
+                depth += 1
+                j += 1
+        elif c in "'\"":
+            q = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1, s[i + 2:j]
+        j += 1
+    return n, s[i + 2:]
+
+
+def _cp_parse(s: str, out: list, depth: int = 0, executed: bool = False) -> None:
+    """Append (segment_text, counts, pipeline_id, stage) records for ``s``.
+    ``counts`` is False for a text-only command whose output is NOT executed."""
+    if depth > _CP_MAX_DEPTH or len(out) > _CP_MAX_SEGS:
+        return
+    s, shell_bodies = _cp_strip_heredocs(s)
+    for b in shell_bodies[:4]:
+        _cp_parse(b, out, depth + 1, True)
+    segs = []            # (text, pipeline_id, stage)
+    subs = []            # (body, owning segment index, starts_command)
+    buf, q, i, n = [], None, 0, len(s)
+    pipe_id, stage = 0, 0
+    word = False         # has the current simple command any non-blank text?
+
+    def flush(new_pipe: bool):
+        nonlocal buf, pipe_id, stage, word
+        t = "".join(buf)
+        if t.strip():
+            segs.append((t, pipe_id, stage))
+        buf = []
+        word = False
+        if new_pipe:
+            pipe_id += 1
+            stage = 0
+        else:
+            stage += 1
+
+    while i < n:
+        c = s[i]
+        if not word and not c.isspace() and (q is not None or c not in ";&|\n()"):
+            word = True if (q is not None or c in "\"'\\$`<>") else word
+        if q == "'":
+            buf.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            buf.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == '"':
+            q = None if q == '"' else '"'
+            buf.append(c)
+            i += 1
+            continue
+        if c == "'" and q is None:
+            q = "'"
+            buf.append(c)
+            i += 1
+            continue
+        if (c == "$" and s.startswith("$(", i) and not s.startswith("$((", i)) or \
+                (q is None and c in "<>" and s.startswith("(", i + 1)):
+            j, body = _cp_match_close(s, i)
+            starts = not word and c == "$"
+            subs.append((body, len(segs), starts, c != "$"))
+            buf.append(s[i:j])
+            i = j
+            continue
+        if c == "`":
+            j = s.find("`", i + 1)
+            j = n if j < 0 else j
+            subs.append((s[i + 1:j], len(segs), not word, False))
+            buf.append(s[i:j + 1])
+            i = j + 1
+            continue
+        if q is None:
+            if c == "|" and not s.startswith("||", i):
+                flush(False)
+                i += 2 if s.startswith("|&", i) else 1
+                continue
+            if c in ";&\n" or s.startswith("||", i):
+                flush(True)
+                i += 2 if s.startswith(("||", "&&", ";;"), i) else 1
+                continue
+            if c in "()":
+                flush(True)
+                i += 1
+                continue
+            if (i == 0 or s[i - 1] in " \t") and not word:
+                m = re.match(r"(then|do|else|elif|if|while|until|\{|\}|!)(?=\s|$)", s[i:i + 8])
+                if m:
+                    flush(True)
+                    i += len(m.group(1))
+                    continue
+        buf.append(c)
+        if not c.isspace():
+            word = True
+        i += 1
+    flush(True)
+
+    # Which pipelines end in a shell/interpreter (feed text to execution)?
+    sink_pipes = set()
+    stages = {}
+    for t, p, st in segs:
+        stages.setdefault(p, []).append((st, t))
+    for p, lst in stages.items():
+        for st, t in lst:
+            if st > 0 and _cp_first_word(t) in _CP_INTERP:
+                sink_pipes.add(p)
+    # A script written by a text-only command and run in the same line
+    # (`echo ... > r.sh; bash r.sh`, `./r.sh`, `sh < r.sh`): the SAME file
+    # (QA rounds 3-4; any `>` plus any `sh x` was too coarse).
+    ran = set()
+    for t, p, st in segs:
+        for m in _CP_RUN_FILE_RE.finditer(t):
+            f = next(g for g in m.groups() if g)
+            ran.add(f.strip("\"'").rsplit("/", 1)[-1])
+    base = len(out)
+    for idx, (t, p, st) in enumerate(segs):
+        text_only = bool(_CLAUDE_TEXT_ONLY_CMD_RE.match(t)) and not executed and p not in sink_pipes
+        if text_only and ran:
+            wrote = {(w1 or w2).strip("\"'").rsplit("/", 1)[-1]
+                     for w1, w2 in _CP_WRITE_FILE_RE.findall(t)}
+            if wrote & ran:
+                text_only = False
+        out.append((t, not text_only, (depth, base, p), st))
+    for body, owner, starts, procsub in subs[:32]:
+        owner_t = segs[owner][0] if owner < len(segs) else ""
+        ow = _cp_first_word(owner_t)
+        run = (executed or starts or ow in _CP_SHELLS or ow in ("eval", "source", ".", "exec", "xargs")
+               or (procsub and ow in _CP_SHELLS | {"source", "."}))
+        _cp_parse(body, out, depth + 1, run)
+
+
+def claude_cli_analysis(renderings: list):
+    """(tails, flag_sources) over every rendering of a command.
+
+    ``tails``: for each counting command naming ``claude``, the text after its
+    first ``claude`` word (substitution text inline). ``flag_sources``: other
+    commands that can hand that launch its flags -- assignments (``f=--bare;
+    claude $f``), ``set --`` (with ``$@``), text-only stages piped into
+    ``xargs ... claude``, and, in a rendering that defines a function or
+    alias wrapping ``claude``, every command."""
+    tails, sources = [], []
+    for r in renderings[:16]:
+        if not r:
+            continue
+        r = _CLAUDE_BS_LETTER_RE.sub("", r)
+        if "claude" not in r.lower():
+            continue
+        recs = []
+        _cp_parse(r, recs)
+        rtails, launch_pipes = [], set()
+        for t, counts, pid, st in recs:
+            if not counts:
+                continue
+            m = _CLAUDE_ANY_RE.search(t)
+            if m:
+                rtails.append(t[m.end():])
+                if re.search(r"\bxargs\b", t[:m.start()]):
+                    launch_pipes.add(pid)
+        if not rtails:
+            continue
+        tails.extend(rtails)
+        joined = "\n".join(rtails)
+        wraps = bool(_CP_FUNCDEF_RE.search(r))
+        for t, counts, pid, st in recs:
+            if wraps or _CP_ASSIGN_RE.match(t) or (
+                    _CP_SETARGS_RE.match(t) and _CP_POSARGS_RE.search(joined)) or (
+                    pid in launch_pipes and st == 0):
+                sources.append(t)
+    return tails, sources

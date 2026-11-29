@@ -230,11 +230,14 @@ def rule_containment(ev: Event, policy=None) -> Optional[Decision]:
 # GitHub-style review/comment tools: their `path` names a location in a
 # remote diff, not a local file (QA round 3).
 _SELF_PROTECT_REMOTE_NOTE_RE = re.compile(r"comment|review|reply|diagnos", re.IGNORECASE)
+_SELF_PROTECT_CONTENT_KEYS = ("content", "contents", "text", "body", "new_string", "newText",
+                              "new_text", "edits", "data", "patch", "diff", "source_code", "code")
 _SELF_PROTECT_NOWRITE_TOOL_RE = re.compile(
-    r"^(?:open|goto|reveal|focus|show|navigate|select|highlight)(?:[_-]?file)?(?:[_-]in[_-]editor)?$"
-    r"|^(?:open|goto|reveal|focus)[_-]"
-    r"|^(?:add|stage)(?:[_-](?:files?|all|paths?))?$",
+    r"(?:open|goto|reveal|focus|show|navigate|select|highlight)(?:[_-]?files?)?(?:[_-]in[_-]editor)?"
+    r"|(?:get[_-]?)?diagnostics?"
+    r"|(?:add|stage)(?:[_-](?:files?|all|paths?))?",
     re.IGNORECASE)
+
 def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
     if _is_shell(ev):
         cmd = _shell_scan(ev)
@@ -290,8 +293,30 @@ def rule_self_protect(ev: Event, policy=None) -> Optional[Decision]:
         # are allowed too (QA round 3). A remote-repo write tool
         # (`create_or_update_file` on .claude/settings.json) stays denied:
         # the change lands on the next pull.
-        if _SELF_PROTECT_NOWRITE_TOOL_RE.match(op) or _SELF_PROTECT_REMOTE_NOTE_RE.search(op):
+        # Exemptions by tool name only when the call carries no content and
+        # the name has no write word (QA round 4: `add_file{path,content}`,
+        # `open_and_write`, `write_review_notes` were waved through). Exact
+        # `add`/`stage` (git staging) are the one write-word exception.
+        a_ = ev.args if isinstance(ev.args, dict) else {}
+        carries = any(k in a_ for k in _SELF_PROTECT_CONTENT_KEYS)
+        if (not carries and _SELF_PROTECT_NOWRITE_TOOL_RE.fullmatch(op)
+                and (re.fullmatch(r"(?:add|stage)(?:[_-](?:files?|all|paths?))?", op, re.IGNORECASE)
+                     or not _AGENT_RULES_WRITE_WORD_RE.search(re.sub(r"in[_-]editor", "", op,
+                                                                     flags=re.IGNORECASE)))) or (
+                # a remote review comment: its `body` is the comment, its
+                # `path` a location in the PR diff
+                (_SELF_PROTECT_REMOTE_NOTE_RE.search(op)
+                    and any(k in a_ for k in ("owner", "repo", "pullNumber", "pull_number"))
+                    and not re.search(r"write|edit|save|put|patch|delet|remov|move|renam|upload"
+                                      r"|push|file", op, re.IGNORECASE))):
             return None
+        for c in _la_mcp_commands(ev)[:8]:
+            # An MCP shell runner gets self-protect's shell checks (QA round 4:
+            # `start_process {command: "rm .claude/settings.json"}`).
+            sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": c}, cwd=ev.cwd)
+            d = rule_self_protect(sub, policy)
+            if d is not None:
+                return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs: " + d.message)
         moving = bool(re.search(r"move|rename|delet|remov|\brm\b|unlink|trash", op, re.IGNORECASE))
         for raw in [_path(ev)] + _hd_pathish_values(ev.args or {}):
             if not isinstance(raw, str) or not raw:
@@ -17461,6 +17486,18 @@ _HD_GIT_PLUMBING_RE = re.compile(
 _HD_SETTINGS_SUBSTR_RE = re.compile(r"\.claude[/\\]+settings\.local\.json\b", re.IGNORECASE)
 
 
+def _hd_renderings(ev: Event) -> list:
+    """The raw command and each de-obfuscated rendering of it, SEPARATELY
+    (parsing them joined would let an unbalanced quote in one swallow the
+    next)."""
+    raw = _cmd(ev)
+    try:
+        parts = normalize.scan_surface(raw, sep="\x00").split("\x00")
+    except Exception:
+        parts = []
+    return list(dict.fromkeys([raw] + [x for x in parts if x]))[:16]
+
+
 def _hd_all_keys(v, _depth: int = 0):
     if _depth > 12:
         return
@@ -17583,21 +17620,24 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     (asks: content invisible). Paths are matched as written, with ``..``
     folded and, when the directory exists, symlinks resolved; MCP
     ``destination``-style keys and ``directory`` + ``name`` count as targets.
-    CLI forms: a line counts as launching ``claude`` when any simple command
-    in it (split on operators, ``$(``/backticks/subshells, ``then``/``do``/
-    ...) names the ``claude``/``claude-code[@version]`` word, except one run
-    by a text-only command (``echo``, ``printf``, ``grep``/``rg``, ``cat``,
-    ``git commit|log|show|tag``, ...) -- and even those count when the line
-    feeds a shell (``| sh``, ``eval``, ``source``, ``xargs``). The hooks-off
-    flags (``--bare``, ``--safe-mode``, ``--restricted``, ``--setting-sources``,
-    ``--settings``) are read after the ``claude`` word and, in a line that can
-    carry a flag into the launch (a function/alias definition, a variable, a
-    ``$(...)``/backtick substitution), across every counting segment -- so
-    ``f(){ claude "$@"; }; f --bare``, ``f=--bare; claude $f`` and
-    ``claude $(echo --bare)`` are caught, while ``git clone --bare`` next to
-    an unrelated ``claude`` is not. A substitution, process substitution,
-    pipe into any shell, or a script written and run in the same line also
-    removes the text-only exemption (``$(echo claude --bare)``). MCP
+    CLI forms are read by ``patterns.claude_cli_analysis``, a linear
+    quote/heredoc/substitution-aware parser over the raw command and each
+    de-obfuscated rendering: operators split commands only outside quotes
+    (a prompt containing ``do``/``;``/``(`` does not end the command); a
+    command keeps its ``$(...)`` text inline and every substitution body is
+    parsed as commands too; heredoc bodies are data unless a shell reads
+    them. A ``claude``/``claude-code[@version]`` word counts except inside a
+    text-only command (``echo``, ``printf``, ``grep``/``rg``, ``cat``,
+    ``git commit|log|show``, ``gh pr create``, ...) whose output is not run --
+    it IS run when piped into a shell/interpreter/``xargs``, when it is an
+    executed substitution (``$(echo claude --bare)``, ``sh -c "$(...)"``,
+    ``bash <(...)``), or when it writes a script the same line runs. The
+    hooks-off flags are read after the ``claude`` word and in commands that
+    can hand it flags: assignments (``f=--bare; claude $f``), ``set --`` with
+    ``$@``, text piped into ``xargs claude``, and every command of a line
+    defining a function/alias that wraps ``claude``. So a commit message
+    written through ``$(cat <<'EOF' ... EOF)`` that mentions ``--bare`` is
+    not a launch, and neither is ``git init --bare`` beside ``$HOME``. MCP
     shell-runner tools (a ``command``-shaped argument) get the same shell
     checks.
 
@@ -17738,12 +17778,11 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
         # line that launches `claude` anywhere, not only the text after the
         # `claude` word: a shell function or alias (`f(){ claude "$@"; }; f
         # --bare`) carries the flag in another segment (QA round 2).
-        segs = patterns.claude_cli_segments(cmd_nl)
-        tails = patterns.claude_cli_tails(cmd_nl)
-        if segs and patterns.CLAUDE_INDIRECT_LINE_RE.search(cmd_nl):
-            # Only a line that can carry a flag into the launch (function/
-            # alias body, variable, substitution) has its other commands read.
-            tails = tails + ["\n".join(segs)]
+        ctails, csources = patterns.claude_cli_analysis(_hd_renderings(ev))
+        # Flags are read after the `claude` word and in the commands that can
+        # hand it flags (assignments, `set --`, xargs input, a wrapping
+        # function/alias) -- see `patterns.claude_cli_analysis`.
+        tails = ctails + csources
         if (any(patterns.CLAUDE_NO_HOOKS_FLAG_TAIL_RE.search(t) for t in tails)
                 or (tails and patterns.CLAUDE_NO_HOOKS_ENV_RE.search(cmd))):
             msg = ("`claude --bare`/`--safe-mode`/`--restricted` (or CLAUDE_CODE_SAFE_MODE/"
@@ -17968,7 +18007,8 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
         cmd = _shell_scan(ev)
         msg = None
         cmd_nl = normalize.scan_surface(_cmd(ev), sep="\n")
-        if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in patterns.claude_cli_tails(cmd_nl)):
+        ptails, _ = patterns.claude_cli_analysis(_hd_renderings(ev))
+        if any(patterns.CLAUDE_PLUGIN_CLI_TAIL_RE.search(t) for t in ptails):
             msg = ("The `claude` CLI is installing/enabling a plugin or adding a "
                    "marketplace (or loading one with --plugin-dir) — its hooks and "
                    "MCP servers run as you on the next session.")
