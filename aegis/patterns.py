@@ -13858,13 +13858,13 @@ _BS_PIPE_SINK_RE = re.compile(
     r"|(?:[^\s;&|()<>'\"]*/)?(?:perl|node|nodejs|python\d*(?:\.\d+)?|ruby|php|deno|bun|lua|awk|gawk|mawk|nawk"
     r"|busybox|xargs|parallel|source|eval|tclsh|wish|expect|vim?|nvim|ex"
     r"|sed\b[^|;&\n]*\be\b))"
-    r"|\|\s*while\s+read\b|\beval\b|\bsource\b|(?:^|[;&|]\s*)\.\s+\S|\bexec\b|/dev/stdin",
+    r"|\|\s*while\s+read\b|\beval\b|\bsource\b|(?:^|[;&|\n][ \t]*)\.[ \t]+\S|\bexec\b|/dev/stdin",
     re.IGNORECASE)
 _BS_RUN_RE = re.compile(
-    r"(?:^|[;&|\n(]\s*)(?:[^\s;&|()<>'\"]*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a|mk|ya)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
-    r"|(?:^|[;&|\n(]\s*)(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
-    r"|(?:^|[;&|\n(]\s*)(?:source|\.)\s+(\S+)"
-    r"|(?:^|[;&|\n(]\s*)(\.{1,2}/\S+|/\S+)(?=\s|$)",
+    r"(?:^|[;&|\n(][ \t]*)(?:[^\s;&|()<>'\"]*/)?(?:env\s+)?(?:ba|z|da|k|fi|c|tc|a|mk|ya)?sh\s+(?:-\S+\s+)*([^\s<>|;&-]\S*)"
+    r"|(?:^|[;&|\n(][ \t]*)(?:[^\s;&|()<>'\"]*/)?(?:ba|z|da|k|a)?sh\s*<\s*(\S+)"
+    r"|(?:^|[;&|\n(][ \t]*)(?:source|\.)\s+(\S+)"
+    r"|(?:^|[;&|\n(][ \t]*)(\.{1,2}/\S+|/\S+)(?=\s|$)",
     re.IGNORECASE)
 _BS_COPY_RE = re.compile(r"\b(?:cp|mv|ln|install|rsync)\s+(?:-\S+\s+)*([^\s;&|]+)\s+([^\s;&|]+)")
 _BS_WRITE_RE = re.compile(r">{1,2}\s*([^\s>|;&]+)|\btee\s+(?:-\S+\s+)*([^\s|;&]+)")
@@ -14043,6 +14043,7 @@ def claude_cli_backstop(cmd: str):
             if seg and seg.strip() and (sink or not _CLAUDE_TEXT_ONLY_CMD_RE.match(seg))]
     tails, expands = [], False
     cur, cursor = _BsQuoteCursor(cmd), 0
+    budget = 100_000          # total chars of quote-aware tails (QA round 14)
     for seg in segs:
         m = _CLAUDE_ANY_RE.search(seg)
         if m:
@@ -14056,7 +14057,15 @@ def claude_cli_backstop(cmd: str):
             k = cmd.find(seg, cursor)
             if k >= 0:
                 cursor = k + len(seg)
-                tails.extend(t2 for t2 in _bs_quoted_tails(cur, k + m.end()) if t2)
+                if budget <= 0:
+                    continue
+                new = [t2 for t2 in _bs_quoted_tails(cur, k + m.end()) if t2]
+                budget -= sum(len(t2) for t2 in new)
+                tails.extend(new)
+                if budget <= 0:
+                    # fail closed: past the budget, everything after this
+                    # launch is one raw tail -- any later flag still counts
+                    tails.append(cmd[k + m.end():])
             # the launch itself expands something (`claude $f`, "${a[@]}"):
             # its flags may come from another command
             if "$" in t:

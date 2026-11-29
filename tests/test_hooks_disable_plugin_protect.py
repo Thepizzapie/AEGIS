@@ -1286,3 +1286,28 @@ def test_round13_unbounded_prefix_still_linear(make):
     patterns.claude_cli_backstop(a)
     patterns.claude_cli_analysis([a])
     assert time.time() - t < 0.6
+
+
+# ---- QA round 14 (performance) -----------------------------------------------
+
+@pytest.mark.parametrize("a", [
+    "claude " + "\n" * 20000, "claude " + "\t\n" * 10000, "claude " + "\n " * 10000,
+    "<(claude " * 2500, "<(claude #" * 2000, ">(plugin claude " * 1300,
+    "claude;$'\\''for f in " * 1000, "sh a;$(claude " * 1500,
+])
+def test_round14_all_slots_fast(a):
+    import time
+    from aegis import rules
+    rules._hd_cli_views.cache_clear()
+    ev = _shell(a)
+    t = time.time()
+    for r in (rules.rule_self_protect, rules.rule_hooks_disable_protect, rules.rule_hooks_disable_protect_ask,
+              rules.rule_claude_plugin_protect, rules.rule_claude_plugin_protect_ask):
+        r(ev, EMPTY)
+    assert time.time() - t < 1.0, repr(a[:12])
+
+
+def test_round14_budget_fails_closed():
+    # past the quote-aware tail budget, a later flag still denies
+    cmd = 'claude -p "x" ; ' * 9000 + 'claude -p "a; b" --bare'
+    assert evaluate(_shell(cmd), EMPTY).action == Action.DENY
