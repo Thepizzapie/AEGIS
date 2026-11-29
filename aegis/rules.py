@@ -17716,6 +17716,21 @@ def _hooks_disable_eval(ev: Event, policy=None) -> Optional[Decision]:
     Config (``policy.hooks_disable``): ``mode`` (deny|ask|monitor|off,
     default deny), ``allow`` (regexes searched in the path / whole command).
 
+    QA history: two independent reviewers (design/consistency, and
+    adversarial bypass-hunting with a fuzzer that runs every case in real
+    bash against a fake ``claude``) over 15 rounds. Highlights: re-enabling
+    hooks was first denied (old side of an edit counted); planted AEGIS_*
+    env toggles; ``--bare``/``--safe-mode``/``--restricted``; command-
+    position anchoring reopened wrappers (``$(...)``, ``xargs``, functions);
+    regex segmenting split quoted prompts -> replaced by a quote/heredoc/
+    substitution-aware parser, then made fail-safe with a quote-blind
+    line-level backstop (either one denies); the backstop's commit-heredoc
+    sanitizer was attacked through ``<<-``, a single-quoted opener, a ``#``
+    comment and an escaped backslash at end of line; quadratic regexes on
+    ``<(``, ``\\S*/`` path prefixes and newline runs (up to ~170s on 20k
+    chars) were made linear. Final round: 0 bypasses over ~1,300 executed
+    risky launches, worst case 0.58s for all five slots at 80k chars.
+
     ``claude --settings FILE`` opens the file (bounded, 1 MB) and denies if it
     sets the switch; a file that cannot be read before the call runs (made
     in the same command, missing, too big) gets an ASK. An Edit or Write is
@@ -17981,6 +17996,11 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
     command: the plugin path and a write verb in the same command (or a
     ``cd`` into the tree earlier in the line). Placed LAST in
     ``_CORE_RULES`` so its ASK never pre-empts another guard's DENY.
+
+    QA history: reviewed alongside ``rule_hooks_disable_protect`` (same two
+    reviewers, same rounds); it shares that guard's CLI analysis
+    (``_hd_cli_views``) and was split into early-DENY / tail-ASK slots in
+    round 2 so ``mode: deny`` is never masked by a tail-block ask.
 
     Honest scope: the ``/plugin`` slash command typed by the human is not a
     tool call and is out of scope; a plugin tree relocated by
