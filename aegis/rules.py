@@ -18192,7 +18192,14 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     per-segment) write matching. All fixed with regression tests. Also not
     caught: a write reached by ``cd`` into the template's parent first
     (``cd /usr/share/git-core && cp h templates/hooks/x``); on Edit/Write a
-    policy ``allow`` regex matches the PATH only."""
+    policy ``allow`` regex matches the PATH only.
+    Round 3 (independent adversarial review) found cubic backtracking in the
+    YAML/Dockerfile env alternatives over blank lines (fail-open by hook
+    timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
+    global option hiding ``clone``, a two-call key rename, padding past the
+    INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
+    All fixed with regression tests. Also not caught: ``--template`` fed
+    through ``xargs``."""
     cfg = getattr(policy, "git_template", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -18266,7 +18273,8 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
             reason = f"'{p}' is inside a git template directory"
         elif content and (
                 patterns.git_template_ini_hit(content)
-                or (p and patterns.GIT_CONFIG_FILE_PATH_RE.search(p)
+                or (p and (patterns.GIT_CONFIG_FILE_PATH_RE.search(p)
+                           or patterns.GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE.search(p))
                     and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(content))):
             reason = f"'{p}' is being written with an init.templateDir redirect"
         elif content and patterns.GIT_TEMPLATE_ENV_CONTENT_RE.search(content):
@@ -18301,11 +18309,17 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # read as one `git init ... --template`, QA round 1), plus a copy with
     # in-word backslashes removed (`init.templateDi\r`).
     cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
+    if len(raw) > 20000:
+        # scan_surface truncates; scan the raw tail too so padding can't push
+        # the payload past the cut (QA round 3; engine-wide issue, closed here
+        # for this rule)
+        cmd += "\n" + patterns.git_template_shell_views(raw[-20000:])
     if (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
             or patterns.git_template_ini_hit(cmd)
             # a bare `templateDir =` line appended/inserted into a git-config
             # file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a templateDir=..'`)
-            or (patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
+            or ((patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
+                 or patterns.GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE.search(cmd))
                 and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(cmd)
                 and _git_template_writes(cmd))):
         return "git's init.templateDir is being set from a shell"

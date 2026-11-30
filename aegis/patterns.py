@@ -14134,7 +14134,8 @@ _INIT_TPL_KEY = r"\binit\.templatedir\b"
 # in an attacker-chosen VALUE must not suppress a real set.
 _GIT_TPL_NOT_READ_LOOKAHEAD = (
     r"(?!\s*(?:" + _GIT_CONFIG_FLAG_TOKEN_SRC + r"\s+){0,8}"
-    r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)|-l|get|unset|list)\b)"
+    r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list|show-origin|show-scope)"
+    r"|-l|get|unset|list)\b)"
 )
 # `[init] ... templateDir =` anywhere (path-INDEPENDENT): the block staged in
 # an arbitrarily named file that a later `include.path`/`GIT_CONFIG_GLOBAL`
@@ -14154,7 +14155,10 @@ def git_template_ini_hit(text: str) -> bool:
     for n, m in enumerate(_INIT_TPL_HEADER_RE.finditer(text)):
         if n >= 64:
             return True          # fail closed on a flood of headers
-        window = text[m.end():m.end() + 4000].replace("\\n", "\n").replace("\\t", "\t")
+        # to the next section header, no fixed window (QA round 3: 300 lines
+        # of padding past a 4000-char window hid the key); total work is
+        # bounded by the 64-header cap times the (truncated) text length
+        window = text[m.end():m.end() + 2_000_000].replace("\\n", "\n").replace("\\t", "\t")
         for k, line in enumerate(window.split("\n")):
             if k and line.lstrip().startswith(("[", "\\[")):
                 break            # next section header
@@ -14167,8 +14171,14 @@ def git_template_ini_hit(text: str) -> bool:
 # context) -- same reasoning as GIT_HOOKS_CONFIG_CONTENT_RE.
 # `\\[nt]`: a printf format string's literal `\t`/`\n` glued to the key
 # (`printf '\ttemplateDir = /t'`) leaves no word boundary (QA round 1).
+# No `=` required (QA round 3): a two-call rename (`templateDirx = /t`, then
+# Edit/sed `templateDirx` -> `templateDir`) never shows `templatedir =`.
 GIT_TEMPLATE_CONFIG_CONTENT_RE = re.compile(
-    r"(?:\\[nt]|\b)templatedir\s*=", re.IGNORECASE)
+    r"(?:\\[nt]|\b)templatedir\b", re.IGNORECASE)
+# A dotfiles-repo `gitconfig` (no leading dot, usually symlinked to
+# ~/.gitconfig) or `.gitconfig.local` include -- QA round 3.
+GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.?gitconfig(?:[._-][\w.-]{1,40})?" + _CI_END, re.IGNORECASE)
 # GIT_CONFIG_PARAMETERS (git's internal `-c` carrier, honored from the
 # environment: `GIT_CONFIG_PARAMETERS="'init.templateDir'='/t'" git clone`)
 # -- QA round 1, verified to run the template hook.
@@ -14176,6 +14186,9 @@ _GIT_CFG_PARAMS_TPL_SRC = r"\bGIT_CONFIG_PARAMETERS\b[^\n]{0,2000}?\binit['\"]?\
 GIT_TEMPLATE_CONFIG_RE = re.compile(
     r"\bgit\b[^|;&\n]{0,200}\bconfig\b" + _GIT_TPL_NOT_READ_LOOKAHEAD
     + r"[^|;&\n]{0,200}" + _INIT_TPL_KEY
+    # a value must follow: `git config --global init.templateDir` alone is a
+    # read (QA round 3)
+    + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"-])"
     + r"|(?<!\S)(?:-c|--config(?:-env)?)[\s=]+init\.templatedir\s*="
     + r"|\bGIT_CONFIG_KEY_\d+\s*=\s*['\"]?" + _INIT_TPL_KEY
     + r"|" + _GIT_CFG_PARAMS_TPL_SRC,
@@ -14208,14 +14221,16 @@ GIT_TEMPLATE_ENV_SHELL_RE = re.compile(
 GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
     r"['\"]GIT_TEMPLATE_DIR['\"]\s*[:,]\s*['\"]?[^\s'\"]"
     r"|\bGIT_TEMPLATE_DIR\s*=\s*['\"]?[^\s'\";&|]"
-    r"|(?:^|\n)\s*-?\s*GIT_TEMPLATE_DIR\s*:\s*['\"]?[^\s'\"]"
+    # `[ \t]` not `\s` around the optional `-`: `\s*-?\s*` over a run of
+    # blank lines backtracked cubically (QA round 3: 2000 newlines = 8s).
+    r"|^[ \t]*(?:-[ \t]*)?GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
     r"|\[['\"]GIT_TEMPLATE_DIR['\"]\]\s*="
     # Dockerfile `ENV GIT_TEMPLATE_DIR /t` (space form) -- QA round 2
-    r"|(?:^|\n)\s*ENV\s+GIT_TEMPLATE_DIR\s+[^\s=]"
+    r"|^[ \t]*ENV[ \t]+GIT_TEMPLATE_DIR[ \t]+[^\s=]"
     # env-block forms of git's config injection (QA round 1)
     r"|\bGIT_CONFIG_KEY_\d+['\"]?\s*[:=,]\s*['\"]?init\.templatedir\b"
     r"|" + _GIT_CFG_PARAMS_TPL_SRC,
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 # `git [global-opts] clone|init` -- each global option a whitespace-delimited
 # token with an optional separate argument, so the subcommand position is
@@ -14223,11 +14238,31 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
 # Also the dash binary (`$(git --exec-path)/git-clone`, verified to run the
 # hook) and `gh repo clone|fork`, which forwards args after `--` to git
 # clone (QA round 1).
-_GIT_CLONE_INIT_RE = re.compile(
-    r"\bgit(?:\.exe)?(?:(?:\s+-{1,2}[^\s|;&]{1,100}(?:\s+[^\s|;&-][^\s|;&]{0,300})?){0,8}?\s+|-)(?:clone|init)\b"
-    r"|\bgh\s+repo\s+(?:clone|fork)\b",
-    re.IGNORECASE,
-)
+# Not position-parsed: any `clone`/`init` word after `git` in the same simple
+# command counts. A strict subcommand-position parse missed a global option
+# with a quoted, spaced argument (`git -c 'user.name=A B' clone`, `git -C "my
+# dir" clone`) and a 9th global option (QA round 3, verified to run the hook).
+# The rare cost: `git commit -m "init" --template=x` asks.
+# Linear: find the first `git` word, then the first `clone`/`init` word after
+# it (no lookahead re-scanned from every `git` in a flood).
+_GIT_WORD_RE = re.compile(r"\bgit(?:\.exe)?\b", re.IGNORECASE)
+_CLONE_INIT_WORD_RE = re.compile(r"\b(?:clone|init)\b", re.IGNORECASE)
+_GIT_CLONE_INIT_DIRECT_RE = re.compile(
+    r"\bgit-(?:clone|init)\b|\bgh\s+repo\s+(?:clone|fork)\b", re.IGNORECASE)
+
+
+def _git_clone_init_end(seg: str) -> int:
+    """End offset of the clone/init word in a git clone/init segment, or -1."""
+    ends = []
+    m = _GIT_CLONE_INIT_DIRECT_RE.search(seg)
+    if m:
+        ends.append(m.end())
+    g = _GIT_WORD_RE.search(seg)
+    if g:
+        c = _CLONE_INIT_WORD_RE.search(seg, g.end())
+        if c:
+            ends.append(c.end())
+    return min(ends) if ends else -1
 # `--template=<dir>` / `--template <dir>`, including git's unambiguous
 # long-option abbreviations (`--templ=`, `--te=`; `--t=` for init). An empty
 # value (`--template=`) means "no template" and is not matched.
@@ -14262,9 +14297,9 @@ def git_template_flag_hit(cmd: str) -> bool:
     for seg in _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]:
         if "-" not in seg:
             continue
-        m = _GIT_CLONE_INIT_RE.search(seg)
         # The first clone/init word is enough: the flag search runs to the
         # end of the segment, so a later match could only see less of it.
-        if m and _GIT_TPL_FLAG_RE.search(seg, m.end()):
+        e = _git_clone_init_end(seg)
+        if e >= 0 and _GIT_TPL_FLAG_RE.search(seg, e):
             return True
     return False

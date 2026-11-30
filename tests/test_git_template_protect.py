@@ -525,3 +525,59 @@ def test_qa2_monitor_mode_records(monkeypatch):
     p = Policy(git_template={"mode": "monitor"})
     assert rule_git_template_protect(_write("/home/u/.git-templates/hooks/x"), p) is None
     assert seen == ["git-template-protect-monitor"]
+
+
+# ---- QA round 3 regressions ------------------------------------------------------
+
+def test_qa3_blank_line_flood_no_backtracking():
+    for pl in ("\n" * 50000, "    \n" * 10000, "\t\n" * 25000, "ENV " * 12000,
+               "- \n" * 16000):
+        t = time.time()
+        rule_git_template_protect(_write("/home/u/proj/README.md", "#!/bin/sh\n" + pl + "id\n"), EMPTY)
+        rule_git_template_protect(_shell("echo '" + pl + "'"), EMPTY)
+        assert time.time() - t < 0.5, repr(pl[:8])
+
+
+def test_qa3_yaml_and_dockerfile_env_still_caught():
+    assert _hit(_write(".gitlab-ci.yml.local", "variables:\n  GIT_TEMPLATE_DIR: /t\n"))
+    assert _hit(_write("compose.env.yaml", "env:\n  - GIT_TEMPLATE_DIR: /t\n"))
+    assert _hit(_write("Dockerfile", "FROM x\n  ENV GIT_TEMPLATE_DIR /t\n"))
+
+
+def test_qa3_payload_past_normalize_cut():
+    pad = "echo " + "a" * 19990 + "; "
+    for c in ("git clone --template=/t u", "git config --global init.templateDir /t",
+              "GIT_TEMPLATE_DIR=/t git clone u"):
+        assert _hit(_shell(pad + c)), c
+
+
+def test_qa3_spaced_or_many_global_options():
+    for c in ("git -c 'user.name=A B' clone --template=/t https://x/y",
+              'git -c "user.name=A B" init --template=/t',
+              'git -C "my dir" clone --template=/t u',
+              "git -C my\\ dir clone --template=/t u",
+              "git " + " ".join(f"-c a.b={i}" for i in range(12)) + " clone --template=/t u"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa3_two_call_key_rename():
+    # step 1 (`templateDirx = /t`) is inert on its own; step 2 completes it
+    assert _hit(_edit("/home/u/.gitconfig", "templateDir"))
+    assert _hit(_shell("sed -i s/templateDirx/templateDir/ ~/.gitconfig"))
+
+
+def test_qa3_padding_past_old_ini_window():
+    body = "[init]\n" + "\tdefaultBranch=main\n" * 300 + "\ttemplateDir = /t\n"
+    assert _hit(_write("/home/u/shared.inc", body))
+
+
+def test_qa3_dotfiles_gitconfig_basename():
+    assert _hit(_edit("/home/u/dotfiles/gitconfig", "\ttemplateDir = ~/.t"))
+    assert _hit(_edit("/home/u/.gitconfig.local", "\ttemplateDir = ~/.t"))
+
+
+def test_qa3_bare_key_reads_allowed():
+    for c in ("git config --global init.templateDir",
+              "git config --show-origin init.templateDir",
+              "git config --show-scope --get init.templateDir"):
+        assert _not_this_rule(_shell(c)), c
