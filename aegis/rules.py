@@ -18358,6 +18358,11 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # cannot dodge the fail-closed token check (QA round 9)
     # ANSI-C `$'..'` decoded first (`templ$'a'teDir`, QA round 10)
     low_raw = re.sub(r"[\\'\"$]", "", normalize._decode_ansic(raw).lower())
+    # Every detection below needs one of these tokens (key, env name, flag,
+    # template-dir name) in the de-obfuscated text; encoded payloads
+    # (base64|sh, -EncodedCommand) are hard-denied by rule_evasion first.
+    if "templat" not in low_raw and "--t" not in low_raw:
+        return None
     if len(raw) > 20000 and (
             "templatedir" in low_raw or "template_dir" in low_raw
             or "--t" in low_raw or patterns.GIT_TEMPLATE_DIR_RE.search(low_raw)
