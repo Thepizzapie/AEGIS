@@ -18208,6 +18208,11 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
     of a ``case`` pattern inside ``$(...)``; a template/config path read
     while a write in the same simple command goes elsewhere still asks.
+    Round 13 (release review): PASS. LOW items closed: ``{`` no longer
+    folded in joined views, heredoc body work capped, ``${T:+--template=..}``,
+    ``init.templateDir`` held as data in interpreter heredocs, Rust
+    ``.env()`` / Ruby ``=>`` / Perl ``$ENV{}`` / Go concat env forms. Left:
+    ``$((x<<y))`` read as a heredoc by the masker; YAML ``\\x`` escapes.
     Round 12 found ``f"--template={t}"``-style string prefixes, joined
     heredoc views gluing separate lines (newlines now folded only inside
     open brackets), ``cat <<EOF | python3`` / write-then-run scripts,
@@ -18427,6 +18432,12 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
             if (patterns.git_template_config_set_hit(j)
                     or patterns.git_template_flag_hit(j)):
                 return "A heredoc runs git with an init.templateDir / --template setting"
+            # interpreter code holding the key as data next to a git config
+            # call (`{"init.templateDir": t}` -> run([..., k, v])) -- QA r13
+            lb = body.lower()
+            if (interp and "init.templatedir" in lb and "git" in lb
+                    and "config" in lb):
+                return "Interpreter code passes init.templateDir to git config"
             if interp and (patterns.GIT_TEMPLATE_INSIDE_RE.search(body)
                            or patterns.GIT_TEMPLATE_DIR_RE.search(body)
                            or patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(body)):

@@ -920,3 +920,36 @@ def test_qa12_piped_or_written_then_run_scripts():
 
 def test_qa12_fish_set_gx():
     assert _hit(_write("/home/u/.config/fish/conf.d/git.fish", "set -gx GIT_TEMPLATE_DIR ~/.t\n"))
+
+
+# ---- QA round 13 (release review) LOW items ---------------------------------------
+
+def test_qa13_shell_function_heredoc_not_flagged():
+    c = ("cat > build.sh <<'EOF'\nbuild() {\n  git clone https://github.com/acme/theme\n"
+         "  pandoc docs/*.md --template=theme/default.html -o out.html\n}\nEOF")
+    assert _not_this_rule(_shell(c))
+
+
+def test_qa13_many_unterminated_heredocs_perf():
+    pl = "python3 <<A\n" + "cat <<A\n" * 31 + "," * 49000 + "templat"
+    t = time.time()
+    rule_git_template_protect(_shell(pl), EMPTY)
+    assert time.time() - t < 0.5
+
+
+def test_qa13_optional_flag_expansion():
+    assert _hit(_shell("T=$PWD/tpl; git clone ${T:+--template=$T} src dst"))
+
+
+def test_qa13_key_as_data_in_interpreter():
+    c = ("python3 - <<'EOF'\nimport subprocess\nfor k, v in {\"init.templateDir\": \"/opt/tpl\"}.items():\n"
+         "    subprocess.run([\"git\",\"config\",\"--global\",k,v])\nEOF")
+    assert _hit(_shell(c))
+
+
+def test_qa13_program_source_env_forms():
+    for path, body in (("main.rs", 'Command::new("git").env("GIT_TEMPLATE_DIR", &t)'),
+                       ("x.rb", 'system({"GIT_TEMPLATE_DIR" => d}, "git", "clone", u)'),
+                       ("x.pl", "$ENV{GIT_TEMPLATE_DIR} = $d;"),
+                       ("x.go", 'cmd.Env = append(os.Environ(), "GIT_TEMPLATE_DIR=" + dir)')):
+        assert _hit(_write(path, body)), path

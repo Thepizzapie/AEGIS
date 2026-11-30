@@ -14278,7 +14278,11 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
     # `:` (JSON/YAML key) only; a `,` only as a setter call's first argument
     # -- `["GIT_TEMPLATE_DIR", "GIT_DIR"]`/`env.pop(...)` are reads (QA r8)
     r"['\"]GIT_TEMPLATE_DIR['\"]\s*:\s*['\"]?[^\s'\"]"
-    r"|\b(?:setdefault|putenv|setenv|SetEnvironmentVariable|set|Setenv|insert|put|set_var)\s*\(\s*['\"]GIT_TEMPLATE_DIR['\"]\s*,"
+    r"|\b(?:setdefault|putenv|setenv|SetEnvironmentVariable|set|Setenv|insert|put|set_var|env|envs)\s*\(\s*['\"]GIT_TEMPLATE_DIR['\"]\s*,"
+    # Ruby/Perl hash forms, Go string concat (QA round 13)
+    r"|['\"]GIT_TEMPLATE_DIR['\"]\s*=>"
+    r"|\$ENV\{\s*['\"]?GIT_TEMPLATE_DIR['\"]?\s*\}\s*="
+    r"|['\"]GIT_TEMPLATE_DIR=['\"]\s*\+"
     r"|\bGIT_TEMPLATE_DIR\s*[:?]?=(?!=)\s*['\"]?[^\s'\";&|]"
     # YAML flow mapping / JS object key: `env: {GIT_TEMPLATE_DIR: /t}` (QA r9)
     r"|[{,][ \t]*GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
@@ -14340,7 +14344,8 @@ def _git_clone_init_end(seg: str) -> int:
 # long-option abbreviations (`--templ=`, `--te=`; `--t=` for init). An empty
 # value (`--template=`) means "no template" and is not matched.
 _GIT_TPL_FLAG_RE = re.compile(
-    r"(?<!\S)--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&]))",
+    # left edge also `${T:+--template=$T}` / brace expansion (QA round 13)
+    r"(?:(?<!\S)|(?<=[+:{,]))--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&]))",
     re.IGNORECASE,
 )
 # `>&` / `>|` / `&>` are redirects, not separators (QA round 9)
@@ -14491,12 +14496,20 @@ def heredoc_bodies(cmd: str) -> list:
     out = []
     interp_starts = {m.end() for m in _INTERP_HEREDOC_RE.finditer(cmd[:200_000])}
     runs_code = bool(_CODE_INTERP_WORD_RE.search(cmd[:200_000]))
+    body_end = -1
+    total = 0
     for n, m in enumerate(_ANY_HEREDOC_RE.finditer(cmd[:200_000])):
-        if n >= 32:
+        # an opener inside an earlier body is literal text; cap total body
+        # size (QA round 13: 32 unterminated heredocs x 49K = 0.58s)
+        if n >= 32 or total > 64_000:
             break
+        if m.start() < body_end:
+            continue
         delim = m.group(1)
         e = re.search(r"(?m)^[ \t]*" + re.escape(delim) + r"[ \t]*$", cmd[m.end():m.end() + 200_000])
         body = cmd[m.end():m.end() + (e.start() if e else 200_000)]
+        body_end = m.end() + len(body)
+        total += len(body)
         out.append((body, m.end() in interp_starts or runs_code))
     return out
 
@@ -14510,9 +14523,11 @@ def joined_code_view(body: str) -> str:
     out = []
     depth = 0
     for ch in body[:200_000]:
-        if ch in "[({":
+        # `[`/`(` only: folding inside `{` glued a shell function body's
+        # lines together (QA round 13)
+        if ch in "[(":
             depth += 1
-        elif ch in "])}" and depth:
+        elif ch in "])" and depth:
             depth -= 1
         elif ch in "\r\n" and depth:
             ch = " "
