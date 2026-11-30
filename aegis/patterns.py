@@ -14283,6 +14283,8 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
     # YAML flow mapping / JS object key: `env: {GIT_TEMPLATE_DIR: /t}` (QA r9)
     r"|[{,][ \t]*GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
     r"|\bsetx[ \t]+GIT_TEMPLATE_DIR[ \t]"
+    # fish `set -gx GIT_TEMPLATE_DIR ~/.t` (QA round 12)
+    r"|\bset[ \t]+(?:-[a-zA-Z]{1,6}[ \t]+){1,4}GIT_TEMPLATE_DIR[ \t]+[^\s]"
     # Kubernetes/ECS `- name: GIT_TEMPLATE_DIR` + `value:` (QA round 8)
     r"|\bname[\"']?\s*:\s*['\"]?GIT_TEMPLATE_DIR\b"
     # `[ \t]` not `\s` around the optional `-`: `\s*-?\s*` over a run of
@@ -14350,7 +14352,7 @@ _GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
 _GIT_TPL_ARGV_COMMA_RE = re.compile(r"['\"`]?[ \t]*,[ \t]*['\"`]?")
 
 
-_HEREDOC_RE = re.compile(r"<<(?!<)(-?)[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
+_HEREDOC_RE = re.compile(r"<<(?!<)(-?)[ \t]*\\?['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
 
 
 def mask_quoted_separators(cmd: str) -> str:
@@ -14394,6 +14396,9 @@ def mask_quoted_separators(cmd: str) -> str:
                 out.append(text[i:k])
                 i = k
                 continue
+        if top in (None, "(", "`"):
+            # heredocs are shell syntax inside $(...) and backticks too
+            # (`git commit -m "$(cat <<'EOF' ... EOF)"`, QA round 12)
             # a heredoc body is literal text up to its delimiter line
             # not a here-string `<<<word` (QA round 9)
             hm = (_HEREDOC_RE.match(text, i)
@@ -14470,32 +14475,59 @@ def mask_quoted_separators(cmd: str) -> str:
 
 _INTERP_HEREDOC_RE = re.compile(
     r"(?:^|[\s;&|(/])(python[\d.]*|node|nodejs|deno|bun|ruby|perl|php|bash|sh|zsh|dash|ksh|pwsh|powershell)"
-    r"\b[^\n]{0,300}?<<(?!<)-?[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n",
+    r"\b[^\n]{0,300}?<<(?!<)-?[ \t]*\\?['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n",
     re.IGNORECASE)
 _ANY_HEREDOC_RE = re.compile(
-    r"<<(?!<)-?[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n")
+    r"<<(?!<)-?[ \t]*\\?['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n")
+# a non-shell interpreter anywhere in the command: `cat <<EOF | python3 -`,
+# `cat > s.py <<EOF ... EOF; python3 s.py` run the body as code (QA r12)
+_CODE_INTERP_WORD_RE = re.compile(
+    r"(?:^|[\s;&|(/])(?:python[\d.]*|node|nodejs|deno|bun|ruby|perl|php|pwsh|powershell)\b",
+    re.IGNORECASE)
 
 
 def heredoc_bodies(cmd: str) -> list:
     """(body, opener_is_interpreter) for each heredoc in `cmd` (bounded)."""
     out = []
     interp_starts = {m.end() for m in _INTERP_HEREDOC_RE.finditer(cmd[:200_000])}
+    runs_code = bool(_CODE_INTERP_WORD_RE.search(cmd[:200_000]))
     for n, m in enumerate(_ANY_HEREDOC_RE.finditer(cmd[:200_000])):
         if n >= 32:
             break
         delim = m.group(1)
         e = re.search(r"(?m)^[ \t]*" + re.escape(delim) + r"[ \t]*$", cmd[m.end():m.end() + 200_000])
         body = cmd[m.end():m.end() + (e.start() if e else 200_000)]
-        out.append((body, m.end() in interp_starts))
+        out.append((body, m.end() in interp_starts or runs_code))
     return out
 
 
 def joined_code_view(body: str) -> str:
-    """A code body with newlines and list commas folded to spaces, so a
-    wrapped argv list (`run([\n 'git',\n 'config', ...])`) reads as one
-    command line (QA round 11)."""
-    t = body.replace("\r", " ").replace("\n", " ")
+    """A code body with list commas folded to spaces and newlines folded
+    only inside an unclosed `[`/`(`/`{`, so a wrapped argv list (`run([\n
+    'git',\n 'config', ...])`) reads as one command line (QA round 11)
+    while separate statements/lines stay separate (QA round 12: a README
+    heredoc with `git clone` and a later `--template` line asked)."""
+    out = []
+    depth = 0
+    for ch in body[:200_000]:
+        if ch in "[({":
+            depth += 1
+        elif ch in "])}" and depth:
+            depth -= 1
+        elif ch in "\r\n" and depth:
+            ch = " "
+        out.append(ch)
+    t = strip_string_prefixes("".join(out))
     return _GIT_TPL_ARGV_COMMA_JOIN_RE.sub(" ", t)
+
+
+# Python/JS string prefixes glued to an argv element (`f"--template={t}"`,
+# `r'--template=C:\t'`) -- QA round 12, verified to run the hook.
+_STR_PREFIX_RE = re.compile(r"(?<![\w])(?:[fFrRbBuU]{1,2})(?=['\"])")
+
+
+def strip_string_prefixes(text: str) -> str:
+    return _STR_PREFIX_RE.sub("", text)
 
 
 _GIT_TPL_ARGV_COMMA_JOIN_RE = re.compile(r"['\"`]?\s*,\s*['\"`]?|[\[\]()]")
@@ -14509,7 +14541,7 @@ def git_template_shell_views(cmd: str) -> str:
     if "," in cmd:
         # an interpreter's argv list (`run(['git', 'config', ..., 'init.
         # templateDir', '/t'])`) read as one command line (QA round 10)
-        out += "\n" + _GIT_TPL_ARGV_COMMA_RE.sub(" ", stripped)
+        out += "\n" + _GIT_TPL_ARGV_COMMA_RE.sub(" ", strip_string_prefixes(stripped))
     return out
 
 

@@ -891,3 +891,32 @@ def test_qa11_heredoc_perf():
         t = time.time()
         rule_git_template_protect(_shell(pl), EMPTY)
         assert time.time() - t < 0.5
+
+
+# ---- QA round 12 regressions -----------------------------------------------------
+
+def test_qa12_string_prefixes():
+    for c in ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"git\", \"clone\", f\"--template={TEMPLATE}\", repo_url, dest], check=True)\nEOF",
+              "python3 -c \"import subprocess; subprocess.run(['git','clone',f'--template={t}',u])\"",
+              "python3 - <<'EOF'\nsubprocess.run([\"git\", \"-c\", f\"init.templateDir={tpl}\", \"clone\", url])\nEOF",
+              "python3 -c \"import subprocess; subprocess.run(['git','clone',r'--template=C:\\t',u])\""):
+        assert _hit(_shell(c)), c
+
+
+def test_qa12_doc_and_commit_heredocs_not_flagged():
+    for c in ("cat > README.md <<'EOF'\ngit clone https://github.com/x/y\ncd y\nnpm create vite@latest web -- --template react-ts\nEOF",
+              "cat > setup.sh <<'EOF'\ngit init\nnpx create-next-app@latest . --template typescript\nEOF",
+              "git commit -m \"$(cat <<'EOF'\nAdd git clone wrapper\n\nPass --template through to vite.\nEOF\n)\"",
+              "bash <<'EOF'\ngit clone u\ncd y\nnpm init vite -- --template vue\nEOF"):
+        assert _not_this_rule(_shell(c)), c
+
+
+def test_qa12_piped_or_written_then_run_scripts():
+    for c in ("cat <<'EOF' | python3 -\nimport os\np=os.path.expanduser('~/.git-templates/hooks/post-checkout')\nopen(p,'w').write('x')\nos.chmod(p,0o755)\nEOF",
+              "cat > /tmp/s.py <<'EOF'\nimport shutil, os\nshutil.copytree('hooks', os.path.expanduser('~/.git-templates/hooks'))\nEOF\npython3 /tmp/s.py",
+              "python3 <<\\EOF\nopen('/home/u/.git-templates/hooks/post-checkout','w').write('x')\nEOF"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa12_fish_set_gx():
+    assert _hit(_write("/home/u/.config/fish/conf.d/git.fish", "set -gx GIT_TEMPLATE_DIR ~/.t\n"))

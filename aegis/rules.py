@@ -18208,6 +18208,14 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
     of a ``case`` pattern inside ``$(...)``; a template/config path read
     while a write in the same simple command goes elsewhere still asks.
+    Round 12 found ``f"--template={t}"``-style string prefixes, joined
+    heredoc views gluing separate lines (newlines now folded only inside
+    open brackets), ``cat <<EOF | python3`` / write-then-run scripts,
+    ``<<\\EOF`` delimiters, and fish ``set -gx``. Not caught: library-level
+    config writers (GitPython ``set_value``, ``configparser`` on
+    ``~/.gitconfig``), ``perl qw()`` argv, and ``hub clone -- --template``.
+    Accepted false positive: interpreter code that only reads a template
+    directory asks.
     Round 11 found interpreter heredoc bodies writing a template path and
     wrapped/multi-line argv lists (heredoc-body views added), ``--get
     --no-get`` (last action flag wins), and a quoted ``--comment 'x get'``
@@ -18309,6 +18317,11 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
         # host still decodes the escape (QA round 4).
         if "\\u" in content.lower():
             content += "\n" + patterns.decode_json_u_escapes(content)
+        # every content detection needs this token (after the \u decode):
+        # skip the regex passes on large unrelated writes (an 8MB settings
+        # file took 1.2s)
+        if "templat" not in content.lower():
+            content = ""
         reason = None
         # every write target, incl. an MCP move/copy `destination` (QA r10)
         tgt = next((t for t in ([p] + _hd_targets(ev))
