@@ -625,3 +625,24 @@ def test_qa5_masking_perf():
         t = time.time()
         rule_git_template_protect(_shell(pl), EMPTY)
         assert time.time() - t < 0.5
+
+
+# ---- QA round 6 regressions ------------------------------------------------------
+
+def test_qa6_newline_backtick_and_long_values():
+    for c in ("git -c 'a.b=x\ny' clone --template=/t u",
+              "git -c a.b=`echo x;echo y` clone --template=/t u",
+              "git -c 'a.b=" + "x" * 300 + "' config --global init.templateDir /t",
+              "git --git-dir=/" + "d" * 300 + " config --global init.templateDir /t",
+              'git -c "a.b=x\n" config --global init.templateDir /t',
+              "git -c a.b=" + "y" * 5000 + " config init.templateDir /t"):
+        assert _hit(_shell(c)), c[:60]
+
+
+def test_qa6_linear_config_scan_perf():
+    for pl in ("git " + "config " * 8000 + "init.templateDir",
+               "git " + "x" * 50000 + " config init.templatedir",
+               ("git config templatedir; " * 2000)):
+        t = time.time()
+        rule_git_template_protect(_shell(pl), EMPTY)
+        assert time.time() - t < 0.5

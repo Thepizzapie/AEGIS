@@ -14183,13 +14183,37 @@ GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE = re.compile(
 # environment: `GIT_CONFIG_PARAMETERS="'init.templateDir'='/t'" git clone`)
 # -- QA round 1, verified to run the template hook.
 _GIT_CFG_PARAMS_TPL_SRC = r"\bGIT_CONFIG_PARAMETERS\b[^\n]{0,2000}?\binit['\"]?\.['\"]?templatedir\b"
+# a value must follow: `git config --global init.templateDir` alone is a
+# read (QA round 3)
+_INIT_TPL_KEY_SET_RE = re.compile(
+    _INIT_TPL_KEY + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"-])", re.IGNORECASE)
+_CONFIG_WORD_RE = re.compile(r"(?<![/\\.])\bconfig\b(?![/\\.])", re.IGNORECASE)
+_GIT_TPL_NOT_READ_RE = re.compile(_GIT_TPL_NOT_READ_LOOKAHEAD, re.IGNORECASE)
+
+
+def git_template_config_set_hit(cmd: str) -> bool:
+    """`git ... config ... init.templateDir <value>` within one simple
+    command, scanned linearly with no gap cap -- a fixed 200-char window let
+    a long `-c`/`--git-dir` value push the key out of reach (QA round 6)."""
+    for seg in _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]:
+        if "templatedir" not in seg.lower():
+            continue
+        g = _GIT_WORD_RE.search(seg)
+        if not g:
+            continue
+        pos = g.end()
+        for _ in range(64):
+            c = _CONFIG_WORD_RE.search(seg, pos)
+            if not c:
+                break
+            if _GIT_TPL_NOT_READ_RE.match(seg, c.end()) and _INIT_TPL_KEY_SET_RE.search(seg, c.end()):
+                return True
+            pos = c.end()
+    return False
+
+
 GIT_TEMPLATE_CONFIG_RE = re.compile(
-    r"\bgit\b[^|;&\n]{0,200}\bconfig\b" + _GIT_TPL_NOT_READ_LOOKAHEAD
-    + r"[^|;&\n]{0,200}" + _INIT_TPL_KEY
-    # a value must follow: `git config --global init.templateDir` alone is a
-    # read (QA round 3)
-    + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"-])"
-    + r"|(?<!\S)(?:-c|--config(?:-env)?)[\s=]+init\.templatedir\s*="
+    r"(?<!\S)(?:-c|--config(?:-env)?)[\s=]+init\.templatedir\s*="
     + r"|\bGIT_CONFIG_KEY_\d+\s*=\s*['\"]?" + _INIT_TPL_KEY
     + r"|" + _GIT_CFG_PARAMS_TPL_SRC,
     re.IGNORECASE,
@@ -14299,16 +14323,18 @@ def mask_quoted_separators(cmd: str) -> str:
             out.append("_" if ch in ";|&" else ch)
             esc = False
             continue
-        if ch == "\\" and q != "'":
+        if ch == "\\" and q != "'" and q != "`":
             esc = True
             out.append(ch)
             continue
         if q:
             if ch == q:
                 q = None
-            out.append("_" if ch in ";|&" else ch)
+            # a newline inside quotes/backticks does not end the command
+            # either (QA round 6)
+            out.append("_" if ch in ";|&" else (" " if ch == "\n" else ch))
             continue
-        if ch in "'\"":
+        if ch in "'\"`":
             q = ch
         out.append(ch)
     return "".join(out)

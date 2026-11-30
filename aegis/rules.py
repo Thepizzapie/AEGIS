@@ -18198,6 +18198,9 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
     global option hiding ``clone``, a two-call key rename, padding past the
     INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
+    Round 6 (probed in-session after the reviewer stopped) found a newline
+    inside a quoted ``-c`` value, backticks, and a >200-char option value
+    defeating the segment/window logic (masking extended; linear scan).
     Round 5 found a quoted/escaped ``;|&`` inside a ``-c`` value splitting
     the scan into fake segments (added a quote-aware masked view).
     Round 4 found the ``\\u``-escape decode skipped for Edit fragments and
@@ -18327,6 +18330,7 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # cheap substring pre-filter: GIT_TEMPLATE_CONFIG_RE restarts a bounded
     # scan at every git/config token, ~0.6s on a 50KB flood (QA round 4)
     if (("templatedir" in low and (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
+                                   or patterns.git_template_config_set_hit(cmd)
                                    or patterns.git_template_ini_hit(cmd)))
             # a bare `templateDir =` line appended/inserted into a git-config
             # file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a templateDir=..'`)
