@@ -18198,6 +18198,16 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
     global option hiding ``clone``, a two-call key rename, padding past the
     INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
+    Round 8 found a >20K gap between ``git`` and its payload (now fails
+    closed past 20K when any of this rule's tokens appears), a tail slice
+    starting inside a quote, ``#`` comments / heredoc bodies with an
+    apostrophe breaking the masker, process substitution, mid-word
+    backslash-newline, a 1.4s ``[init]``-flood, dash-leading values,
+    ``/dev/null`` redirects counted as writes, list/``==``/``pop`` read
+    FPs, ``git -C <tpl> pull``/``patch`` into a template dir, and the
+    Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
+    of a ``case`` pattern inside ``$(...)``; a template/config path read
+    while a write in the same simple command goes elsewhere still asks.
     Round 7 found ANSI-C ``$'\\';'``, ``$(...)``/backtick nesting inside
     double quotes, and a >20K prefix (unmasked tail view) still splitting
     the command (masker rewritten as a stack parser; tail masked).
@@ -18304,7 +18314,12 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+_GIT_TPL_DEVNULL_RE = re.compile(r"\d?>>?\s*/dev/null\b|\d?>&\d|&>\s*/dev/null\b")
+
+
 def _git_template_writes(text: str) -> bool:
+    # `2>/dev/null`, `>/dev/null`, `2>&1` write nothing anywhere (QA round 8)
+    text = _GIT_TPL_DEVNULL_RE.sub(" ", text)
     return bool(patterns.WRITE_REDIRECT_RE.search(text)
                 or patterns.INPLACE_WRITE_RE.search(text)
                 or patterns.FORCED_LINK_WRITE_RE.search(text)
@@ -18319,6 +18334,21 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # onto the first of the next (`... && git init` + `npx ... --template ts`
     # read as one `git init ... --template`, QA round 1), plus a copy with
     # in-word backslashes removed (`init.templateDi\r`).
+    # Bash drops a backslash-newline before tokenizing, even mid-word
+    # (`git con\\\nfig`, `GIT_TEMPLATE\\\n_DIR=`) -- QA round 8.
+    if "\\\n" in raw:
+        raw = raw.replace("\\\n", "")
+    low_raw = raw.lower()
+    if len(raw) > 20000 and (
+            "templatedir" in low_raw or "template_dir" in low_raw
+            or "--t" in low_raw or patterns.GIT_TEMPLATE_DIR_RE.search(raw)
+            or patterns.GIT_TEMPLATE_INSIDE_RE.search(raw)):
+        # Past scan_surface's 20K cut no view holds a whole simple command
+        # (`git` in the head, the payload in the tail) and a tail slice can
+        # start inside a quote -- fail closed when any of this rule's
+        # tokens appears at all (QA round 8).
+        return ("A very long shell command mentions git's template directory "
+                "settings and cannot be fully inspected")
     cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
     # only the head scan_surface keeps (it truncates at 20K); the tail is
     # masked separately below -- masking all of a 200KB command is wasted work
@@ -18327,15 +18357,6 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     if masked != head:
         cmd += "\n" + patterns.git_template_shell_views(
             normalize.scan_surface(masked, sep="\n"))
-    if len(raw) > 20000:
-        # scan_surface truncates; scan the raw tail too so padding can't push
-        # the payload past the cut (QA round 3; engine-wide issue, closed here
-        # for this rule)
-        tail_raw = raw[-20000:]
-        cmd += "\n" + patterns.git_template_shell_views(tail_raw)
-        # the masked view must reach the tail too (QA round 7)
-        cmd += "\n" + patterns.git_template_shell_views(
-            patterns.mask_quoted_separators(tail_raw))
     low = cmd.lower()
     # cheap substring pre-filter: GIT_TEMPLATE_CONFIG_RE restarts a bounded
     # scan at every git/config token, ~0.6s on a 50KB flood (QA round 4)

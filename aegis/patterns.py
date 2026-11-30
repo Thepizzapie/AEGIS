@@ -14122,7 +14122,10 @@ GIT_TEMPLATE_DIR_RE = re.compile(
 # hooks/ included (QA round 1). Deletion (`rm`) is deliberately NOT a write.
 GIT_TEMPLATE_PLACE_VERB_RE = re.compile(
     r"\b(?:mv|move-item|mi|move|ren|rename-item|ln|copy-item|cpi|new-item|ni"
-    r"|chmod|install|ditto|robocopy|xcopy|clone)\b",
+    r"|chmod|install|ditto|robocopy|xcopy|clone|patch)\b"
+    # git updating a versioned template checkout (`git -C ~/.git-templates
+    # pull`, QA round 8); not a hook NAME like `post-checkout`/`pre-merge-commit`
+    r"|(?<![-/.\w])(?:pull|checkout|reset|apply|am|merge|switch|restore)\b(?![-/.])",
     re.IGNORECASE,
 )
 _INIT_TPL_KEY = r"\binit\.templatedir\b"
@@ -14152,19 +14155,30 @@ def git_template_ini_hit(text: str) -> bool:
     """True if `text` holds an `[init]` section assigning `templateDir`."""
     if "init" not in text.lower():
         return False
-    for n, m in enumerate(_INIT_TPL_HEADER_RE.finditer(text)):
-        if n >= 64:
+    scanned_to = -1
+    n = 0
+    for m in _INIT_TPL_HEADER_RE.finditer(text):
+        # a header inside a region an earlier header's scan already covered
+        # can only see a subset of the same lines (QA round 8: 63 headers on
+        # one line x 50K lines = 1.4s)
+        if m.start() < scanned_to:
+            continue
+        n += 1
+        if n > 64:
             return True          # fail closed on a flood of headers
         # to the next section header, no fixed window (QA round 3: 300 lines
         # of padding past a 4000-char window hid the key); total work is
         # bounded by the 64-header cap times the (truncated) text length
         window = text[m.end():m.end() + 2_000_000].replace("\\n", "\n").replace("\\t", "\t")
+        off = 0
         for k, line in enumerate(window.split("\n")):
             if k and line.lstrip().startswith(("[", "\\[")):
                 break            # next section header
+            off += len(line) + 1
             body = re.split(r"[#;]", line, maxsplit=1)[0]
             if _INIT_TPL_KEYLINE_RE.search(" " + body):
                 return True
+        scanned_to = m.end() + off
     return False
 # Bare `templateDir =` line, only for a CONFIRMED git-config path (an Edit's
 # new_string is usually just the inserted line, the `[init]` header being old
@@ -14186,7 +14200,7 @@ _GIT_CFG_PARAMS_TPL_SRC = r"\bGIT_CONFIG_PARAMETERS\b[^\n]{0,2000}?\binit['\"]?\
 # a value must follow: `git config --global init.templateDir` alone is a
 # read (QA round 3)
 _INIT_TPL_KEY_SET_RE = re.compile(
-    _INIT_TPL_KEY + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"-])", re.IGNORECASE)
+    _INIT_TPL_KEY + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"])", re.IGNORECASE)
 _CONFIG_WORD_RE = re.compile(r"(?<![/\\.])\bconfig\b(?![/\\.])", re.IGNORECASE)
 _GIT_TPL_NOT_READ_RE = re.compile(_GIT_TPL_NOT_READ_LOOKAHEAD, re.IGNORECASE)
 
@@ -14233,7 +14247,7 @@ GIT_TEMPLATE_CONFIG_RE = re.compile(
 # `${GIT_TEMPLATE_DIR=/t}` assign despite looking like an expansion.
 GIT_TEMPLATE_ENV_SHELL_RE = re.compile(
     r"(?<!\$)(?<!\$\{)(?<!unset )(?<!printenv )(?<!-u )\bGIT_TEMPLATE_DIR\b"
-    r"|\bGIT_TEMPLATE_DIR\s*\+?="
+    r"|\bGIT_TEMPLATE_DIR\s*\+?=(?!=)"
     r"|\$\{GIT_TEMPLATE_DIR:?="
     r"|\$env:GIT_TEMPLATE_DIR\s*=",
     re.IGNORECASE,
@@ -14243,8 +14257,13 @@ GIT_TEMPLATE_ENV_SHELL_RE = re.compile(
 # devcontainer containerEnv, VS Code terminal env), a shell/env-file
 # assignment (`export GIT_TEMPLATE_DIR=...`), a YAML `GIT_TEMPLATE_DIR: ...`.
 GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
-    r"['\"]GIT_TEMPLATE_DIR['\"]\s*[:,]\s*['\"]?[^\s'\"]"
-    r"|\bGIT_TEMPLATE_DIR\s*=\s*['\"]?[^\s'\";&|]"
+    # `:` (JSON/YAML key) only; a `,` only as a setter call's first argument
+    # -- `["GIT_TEMPLATE_DIR", "GIT_DIR"]`/`env.pop(...)` are reads (QA r8)
+    r"['\"]GIT_TEMPLATE_DIR['\"]\s*:\s*['\"]?[^\s'\"]"
+    r"|\b(?:setdefault|putenv|setenv|SetEnvironmentVariable|set|Setenv|insert)\s*\(\s*['\"]GIT_TEMPLATE_DIR['\"]\s*,"
+    r"|\bGIT_TEMPLATE_DIR\s*=(?!=)\s*['\"]?[^\s'\";&|]"
+    # Kubernetes/ECS `- name: GIT_TEMPLATE_DIR` + `value:` (QA round 8)
+    r"|\bname[\"']?\s*:\s*['\"]?GIT_TEMPLATE_DIR\b"
     # `[ \t]` not `\s` around the optional `-`: `\s*-?\s*` over a run of
     # blank lines backtracked cubically (QA round 3: 2000 newlines = 8s).
     r"|^[ \t]*(?:-[ \t]*)?GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
@@ -14298,7 +14317,7 @@ def _git_clone_init_end(seg: str) -> int:
 # long-option abbreviations (`--templ=`, `--te=`; `--t=` for init). An empty
 # value (`--template=`) means "no template" and is not matched.
 _GIT_TPL_FLAG_RE = re.compile(
-    r"(?<!\S)--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&-]))",
+    r"(?<!\S)--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&]))",
     re.IGNORECASE,
 )
 _GIT_TPL_SEG_SPLIT_RE = re.compile(r"[|;&\n]+")
@@ -14306,6 +14325,9 @@ _GIT_TPL_SEG_SPLIT_RE = re.compile(r"[|;&\n]+")
 # drops it, git sees the real name (QA round 1). Used to build an extra,
 # backslash-free scan view; the raw view is kept for the literal-`\n` forms.
 _GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
+
+
+_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
 
 
 def mask_quoted_separators(cmd: str) -> str:
@@ -14338,6 +14360,37 @@ def mask_quoted_separators(cmd: str) -> str:
             i += 1
             continue
         nxt = text[i + 1] if i + 1 < n else ""
+        if top is None:
+            prev = text[i - 1] if i else "\n"
+            # a top-level `#` comment runs to end of line and changes no
+            # quoting state (`# it's ...`, QA round 8)
+            if ch == "#" and prev in " \t\n;|&()":
+                k = text.find("\n", i)
+                k = n if k < 0 else k
+                out.append(text[i:k])
+                i = k
+                continue
+            # a heredoc body is literal text up to its delimiter line
+            hm = _HEREDOC_RE.match(text, i) if ch == "<" else None
+            if hm:
+                delim = hm.group(2)
+                strip_tabs = bool(hm.group(1))
+                k = text.find("\n", hm.end())
+                if k >= 0:
+                    out.append(text[i:k + 1])
+                    j = k + 1
+                    while j < n:
+                        e = text.find("\n", j)
+                        e = n if e < 0 else e
+                        line = text[j:e]
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            break
+                        j = e + 1
+                    # the body is data; mask its separators (it may be fed to
+                    # a shell, but the scan views see it unmasked too)
+                    out.append(text[k + 1:j])
+                    i = j
+                    continue
         if top == "'":
             if ch == "'":
                 st.pop()
@@ -14365,9 +14418,10 @@ def mask_quoted_separators(cmd: str) -> str:
                     out.append("$'")
                     i += 2
                     continue
-                if ch == "$" and nxt == "(":
+                if ch in "$<>" and nxt == "(":
+                    # $(...) and process substitution <(...) / >(...)
                     st.append("(")
-                    out.append("$(")
+                    out.append(ch + "(")
                     i += 2
                     continue
                 if ch in "'\"`":
@@ -14387,7 +14441,7 @@ def mask_quoted_separators(cmd: str) -> str:
 def git_template_shell_views(cmd: str) -> str:
     """`cmd` plus a copy with unquoted in-word backslashes removed, newline-
     joined so no segment of one view glues onto the next."""
-    stripped = _GIT_TPL_INWORD_BS_RE.sub("", cmd)
+    stripped = _GIT_TPL_INWORD_BS_RE.sub("", cmd.replace("\\\n", ""))
     return cmd if stripped == cmd else cmd + "\n" + stripped
 
 

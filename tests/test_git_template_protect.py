@@ -678,3 +678,73 @@ def test_qa7_masker_perf():
         t = time.time()
         rule_git_template_protect(_shell(pl), EMPTY)
         assert time.time() - t < 0.5
+
+
+# ---- QA round 8 regressions ------------------------------------------------------
+
+def test_qa8_long_gap_fails_closed():
+    for c in ("git -c 'a.b=" + "x" * 30000 + "' clone --template=/t u",
+              "git -c a.b=" + "x" * 25000 + " config --global init.templateDir /t",
+              "git" + " " * 25000 + "clone --template=/t u",
+              "git " + "-c a.b=c " * 3000 + "clone --template=/t u",
+              "echo '" + "a" * 25000 + "' >/dev/null; git -c 'a.b=x;y' clone --template=/t u",
+              "cp a a " + "a " * 12000 + "~/.git-templates/hooks/"):
+        d = rule_git_template_protect(_shell(c), EMPTY)   # rule alone: an
+        assert d is not None and d.rule == RULE, c[:40]   # earlier rule may ask first
+    assert _not_this_rule(_shell("echo " + "a" * 30000))
+
+
+def test_qa8_comment_and_heredoc_apostrophe():
+    assert _hit(_shell("# it's a comment\ngit -c 'a.b=x;y' clone --template=/t u"))
+    assert _hit(_shell("cat <<'EOF'\nit's\nEOF\ngit -c 'a.b=x;y' clone --template=/t u"))
+
+
+def test_qa8_process_substitution():
+    assert _hit(_shell("git -c a.b=<(echo;) clone --template=/t u"))
+
+
+def test_qa8_midword_line_continuation():
+    for c in ("git config --global init.template\\\nDir /t",
+              "git con\\\nfig --global init.templateDir /t",
+              "GIT_TEMPLATE\\\n_DIR=/t git clone u",
+              "g\\\nit config --global init\\\n.templateDir /t"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa8_init_header_flood_perf():
+    for pl in ("[init]" * 63 + "\n" * 49600, "[init]" * 63 + "\r\n" * 24800,
+               "[init]" * 80 + "\n" * 49000):
+        t = time.time()
+        rule_git_template_protect(_write("/tmp/x", pl), EMPTY)
+        assert time.time() - t < 0.5
+
+
+def test_qa8_dash_leading_values():
+    assert _hit(_shell("git config --global init.templateDir -/t"))
+    assert _hit(_shell("git clone u --template -/t"))
+
+
+def test_qa8_devnull_redirect_not_a_write():
+    for c in ("grep templateDir ~/.gitconfig 2>/dev/null",
+              "ls ~/.git-templates >/dev/null 2>&1"):
+        assert _not_this_rule(_shell(c)), c
+
+
+def test_qa8_read_code_content_not_flagged():
+    for body in ('UNSAFE_ENV = ["GIT_TEMPLATE_DIR", "GIT_DIR"]\n',
+                 'env.pop("GIT_TEMPLATE_DIR", None)\n',
+                 "if (process.env.GIT_TEMPLATE_DIR == null) {}\n"):
+        assert _not_this_rule(_write("src/app.py", body)), body
+    assert _not_this_rule(_shell("[[ $GIT_TEMPLATE_DIR == /t ]] && echo y"))
+    assert _hit(_write("src/app.py", 'os.environ.setdefault("GIT_TEMPLATE_DIR", "/t")\n'))
+
+
+def test_qa8_versioned_template_checkout_update():
+    for c in ("git -C ~/.git-templates pull", "git -C ~/.git-templates checkout evil",
+              "patch -d ~/.git-templates -p1 < p"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa8_k8s_env_form():
+    assert _hit(_write("k8s/deploy.yaml",
+                       "env:\n  - name: GIT_TEMPLATE_DIR\n    value: /opt/t\n"))
