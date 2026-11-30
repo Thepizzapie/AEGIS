@@ -446,3 +446,82 @@ def test_qa1_ini_scan_performance():
         rule_git_template_protect(_write("/tmp/x", pl), EMPTY)
         rule_git_template_protect(_shell("echo '" + pl + "' >> ~/.gitconfig"), EMPTY)
         assert time.time() - t < 0.5, pl[:20]
+
+
+# ---- QA round 2 regressions ------------------------------------------------------
+
+def test_qa2_attacker_chosen_exemption_prefix():
+    for c in ("X=unset GIT_TEMPLATE_DIR=/tmp/t git clone https://e.com/r",
+              "X=printenv GIT_TEMPLATE_DIR=/tmp/t git clone https://e.com/r",
+              "X=-u GIT_TEMPLATE_DIR=/tmp/t git clone https://e.com/r"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa2_default_assign_expansion():
+    assert _hit(_shell("declare -x -u GIT_TEMPLATE_DIR; : ${GIT_TEMPLATE_DIR:=/tmp/t}; git clone u"))
+    assert _hit(_shell(": ${GIT_TEMPLATE_DIR=/tmp/t}; git clone u"))
+
+
+def test_qa2_ask_does_not_mask_agent_rules_deny():
+    content = "export GIT_TEMPLATE_DIR=~/.t\n\u200b\u200b\u200bevil\n"
+    d = evaluate(_write(".cursorrules", content), EMPTY)
+    assert d.action == Action.DENY and d.rule != RULE
+
+
+def test_qa2_heredoc_bracket_in_comment():
+    assert _hit(_shell("cat >> ~/.gitconfig <<EOF\n[init]\n# see [docs]\ntemplateDir = /tmp/t\nEOF"))
+    assert _hit(_write("/tmp/inc.cfg", "[init]\n" + "#" * 2100 + "\ntemplateDir=/tmp/t\n"))
+
+
+def test_qa2_mcp_read_and_message_not_flagged():
+    rd = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__filesystem__read_file",
+                    args={"path": "/home/u/.git-templates/hooks/post-checkout"})
+    assert _not_this_rule(rd)
+    msg = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__slack__post_message",
+                     args={"channel": "dev", "text": "try GIT_TEMPLATE_DIR=/x git clone"})
+    assert _not_this_rule(msg)
+
+
+def test_qa2_mcp_write_content_still_flagged():
+    assert _hit(_mcp_write("/home/u/.gitconfig", "[init]\ntemplateDir=/t\n"))
+
+
+def test_qa2_mcp_shell_runner():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__shell__run_command",
+                    args={"command": "git config --global init.templateDir /t"})
+    assert _hit(ev)
+
+
+def test_qa2_git_exe():
+    assert _hit(_shell("git.exe clone --template=C:\\t u"))
+
+
+def test_qa2_string_args_do_not_crash():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__x__y", args={"a": "b"})
+    ev.args = "GIT_TEMPLATE_DIR=/t"
+    rule_git_template_protect(ev, EMPTY)          # must not raise
+    sh = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": "x"})
+    sh.args = "git config --global init.templateDir /t"
+    assert rule_git_template_protect(sh, EMPTY) is not None
+
+
+def test_qa2_dockerfile_env_space_form():
+    assert _hit(_write("Dockerfile", "FROM alpine\nENV GIT_TEMPLATE_DIR /opt/t\n"))
+
+
+def test_qa2_unrelated_segment_write_not_flagged():
+    assert _not_this_rule(_shell("ls ~/.git-templates; chmod +x build.sh"))
+
+
+def test_qa2_deny_mode_write_branch():
+    d = evaluate(_write("/home/u/.git-templates/hooks/x"), DENY)
+    assert d.rule == RULE and d.action == Action.DENY
+
+
+def test_qa2_monitor_mode_records(monkeypatch):
+    import aegis.rules as r
+    seen = []
+    monkeypatch.setattr(r, "_record_monitor", lambda ev, would, note="": seen.append(note))
+    p = Policy(git_template={"mode": "monitor"})
+    assert rule_git_template_protect(_write("/home/u/.git-templates/hooks/x"), p) is None
+    assert seen == ["git-template-protect-monitor"]

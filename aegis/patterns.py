@@ -14190,8 +14190,14 @@ GIT_TEMPLATE_CONFIG_RE = re.compile(
 # `[Environment]::SetEnvironmentVariable('GIT_TEMPLATE_DIR', ...)`, and an
 # interpreter `os.environ["GIT_TEMPLATE_DIR"] = ...`. The name has no other
 # use, so a bare-mention match costs essentially nothing.
+# The exemptions only apply to a mention NOT followed by `=`: the preceding
+# text is attacker-chosen (`X=unset GIT_TEMPLATE_DIR=/t git clone` -- QA
+# round 2, verified to run the hook). `${GIT_TEMPLATE_DIR:=/t}` /
+# `${GIT_TEMPLATE_DIR=/t}` assign despite looking like an expansion.
 GIT_TEMPLATE_ENV_SHELL_RE = re.compile(
     r"(?<!\$)(?<!\$\{)(?<!unset )(?<!printenv )(?<!-u )\bGIT_TEMPLATE_DIR\b"
+    r"|\bGIT_TEMPLATE_DIR\s*\+?="
+    r"|\$\{GIT_TEMPLATE_DIR:?="
     r"|\$env:GIT_TEMPLATE_DIR\s*=",
     re.IGNORECASE,
 )
@@ -14204,6 +14210,8 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
     r"|\bGIT_TEMPLATE_DIR\s*=\s*['\"]?[^\s'\";&|]"
     r"|(?:^|\n)\s*-?\s*GIT_TEMPLATE_DIR\s*:\s*['\"]?[^\s'\"]"
     r"|\[['\"]GIT_TEMPLATE_DIR['\"]\]\s*="
+    # Dockerfile `ENV GIT_TEMPLATE_DIR /t` (space form) -- QA round 2
+    r"|(?:^|\n)\s*ENV\s+GIT_TEMPLATE_DIR\s+[^\s=]"
     # env-block forms of git's config injection (QA round 1)
     r"|\bGIT_CONFIG_KEY_\d+['\"]?\s*[:=,]\s*['\"]?init\.templatedir\b"
     r"|" + _GIT_CFG_PARAMS_TPL_SRC,
@@ -14216,7 +14224,7 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
 # hook) and `gh repo clone|fork`, which forwards args after `--` to git
 # clone (QA round 1).
 _GIT_CLONE_INIT_RE = re.compile(
-    r"\bgit(?:(?:\s+-{1,2}[^\s|;&]{1,100}(?:\s+[^\s|;&-][^\s|;&]{0,300})?){0,8}?\s+|-)(?:clone|init)\b"
+    r"\bgit(?:\.exe)?(?:(?:\s+-{1,2}[^\s|;&]{1,100}(?:\s+[^\s|;&-][^\s|;&]{0,300})?){0,8}?\s+|-)(?:clone|init)\b"
     r"|\bgh\s+repo\s+(?:clone|fork)\b",
     re.IGNORECASE,
 )
@@ -14239,6 +14247,11 @@ def git_template_shell_views(cmd: str) -> str:
     joined so no segment of one view glues onto the next."""
     stripped = _GIT_TPL_INWORD_BS_RE.sub("", cmd)
     return cmd if stripped == cmd else cmd + "\n" + stripped
+
+
+def git_template_segments(cmd: str) -> list:
+    """`cmd` split into simple commands (bounded)."""
+    return _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]
 
 
 def git_template_flag_hit(cmd: str) -> bool:

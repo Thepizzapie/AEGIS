@@ -18182,8 +18182,17 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``init.templateDi\\r``), the ``git-clone`` dash binary and ``gh repo
     clone -- --template``, a JSON ``\\u`` escape of the env name, and ``git
     clone`` into a template dir; plus a false positive where newline-less
-    view joining glued ``git init`` onto a scaffolder's ``--template``. All
-    fixed with regression tests."""
+    view joining glued ``git init`` onto a scaffolder's ``--template``.
+    Round 2 (independent code review) found the ``unset``/``printenv``
+    exemption defeated by an attacker-chosen prefix (``X=unset
+    GIT_TEMPLATE_DIR=/t``) and ``${GIT_TEMPLATE_DIR:=/t}``, this rule's ASK
+    masking agent-rules-protect's DENY (moved after it), MCP reads/messages
+    false-flagged, MCP shell runners unchecked, ``git.exe``, non-dict args
+    crashing, Dockerfile ``ENV`` space form, and whole-command (not
+    per-segment) write matching. All fixed with regression tests. Also not
+    caught: a write reached by ``cd`` into the template's parent first
+    (``cd /usr/share/git-core && cp h templates/hooks/x``); on Edit/Write a
+    policy ``allow`` regex matches the PATH only."""
     cfg = getattr(policy, "git_template", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -18200,16 +18209,51 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         return would
 
+    if ev.args is not None and not isinstance(ev.args, dict):
+        # a non-dict payload must not crash the rule (crash = fail-open) --
+        # QA round 2, same normalization rule_editor_startup_protect uses
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={("command" if ev.action == ActionClass.SHELL
+                               else "value"): ev.args})
+
+    def _deny_shell(raw: str) -> Optional[Decision]:
+        msg = _git_template_shell_msg(raw)
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_GIT_TEMPLATE")
+                or _git_template_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "git-template-protect",
+                         f"{msg} -- {tail} A human may append '# aegis-allow', "
+                         "or set AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
+
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)
         a = ev.args or {}
+        if ev.action == ActionClass.MCP:
+            # A read-shaped MCP tool (`read_file` of a template hook) writes
+            # nothing -- QA round 2.
+            if _http_rc_mcp_read_only(ev):
+                return None
+            # An MCP shell runner's command is judged as a shell command
+            # (`mcp__shell__run_command{command: "git config ..."}`, QA round 2).
+            for c in _la_mcp_commands(ev)[:8]:
+                d = _deny_shell(c)
+                if d is not None:
+                    return d
         content = str(a.get("content") or a.get("new_string") or "")
         edits = a.get("edits")
         if isinstance(edits, list):
             content += "\n" + "\n".join(str(e.get("new_string") or "")
                                         for e in edits if isinstance(e, dict))
         if ev.action == ActionClass.MCP:
-            content += "\n" + " ".join(_flatten_strings(a))
+            # Path-independent content checks only for a tool that writes a
+            # file (a path argument, or a write word in its name) -- a chat
+            # message or issue body mentioning GIT_TEMPLATE_DIR is not a
+            # config write (QA round 2).
+            words = _http_rc_words(str(ev.tool or "").split("__")[-1])
+            if p or (words & _HTTP_RC_WRITE_WORDS):
+                content += "\n" + "\n".join(_http_rc_written_strings(a))
         # JSON `\uXXXX` escapes decode to the real key name for whoever reads
         # the file (`"GIT_TEMPLATE\u005fDIR"`, QA round 1): add a decoded view.
         if "\\u" in content and len(content) <= 1_000_000:
@@ -18237,42 +18281,47 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
 
     if _is_shell(ev):
-        # Newline-joined views, so the last segment of one rendering never
-        # glues onto the first of the next (`... && git init` + `npx ...
-        # --template ts` read as one `git init ... --template`, QA round 1),
-        # plus a copy with in-word backslashes removed (`init.templateDi\r`).
-        cmd = patterns.git_template_shell_views(
-            normalize.scan_surface(_cmd(ev), sep="\n"))
-        writes = bool(patterns.WRITE_REDIRECT_RE.search(cmd)
-                      or patterns.INPLACE_WRITE_RE.search(cmd)
-                      or patterns.FORCED_LINK_WRITE_RE.search(cmd)
-                      or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(cmd)
-                      or patterns.GIT_TEMPLATE_PLACE_VERB_RE.search(cmd))
-        msg = None
-        if (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
-                or patterns.git_template_ini_hit(cmd)
-                # a bare `templateDir =` line appended/inserted into a
-                # git-config file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a
-                # templateDir=...'`) -- QA round 1
-                or (writes and patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
-                    and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(cmd))):
-            msg = "git's init.templateDir is being set from a shell"
-        elif patterns.git_template_flag_hit(cmd):
-            msg = "`git clone`/`git init` is being run with --template"
-        elif patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(cmd):
-            msg = "GIT_TEMPLATE_DIR is being set from a shell"
-        elif ((patterns.GIT_TEMPLATE_INSIDE_RE.search(cmd)
-               or patterns.GIT_TEMPLATE_DIR_RE.search(cmd))
-              and writes):
-            msg = "A shell command is writing into a git template directory"
-        if msg is None:
-            return None
-        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_GIT_TEMPLATE")
-                or _git_template_allowed_by_policy(cfg, _cmd(ev))):
-            return None
-        return _finish(Decision(action, "git-template-protect",
-                         f"{msg} -- {tail} A human may append '# aegis-allow', "
-                         "or set AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
+        return _deny_shell(_cmd(ev))
+    return None
+
+
+def _git_template_writes(text: str) -> bool:
+    return bool(patterns.WRITE_REDIRECT_RE.search(text)
+                or patterns.INPLACE_WRITE_RE.search(text)
+                or patterns.FORCED_LINK_WRITE_RE.search(text)
+                or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(text)
+                or patterns.GIT_TEMPLATE_PLACE_VERB_RE.search(text))
+
+
+def _git_template_shell_msg(raw: str) -> Optional[str]:
+    """Why shell command `raw` points git at, or writes into, a template
+    directory -- or None."""
+    # Newline-joined views, so the last segment of one rendering never glues
+    # onto the first of the next (`... && git init` + `npx ... --template ts`
+    # read as one `git init ... --template`, QA round 1), plus a copy with
+    # in-word backslashes removed (`init.templateDi\r`).
+    cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
+    if (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
+            or patterns.git_template_ini_hit(cmd)
+            # a bare `templateDir =` line appended/inserted into a git-config
+            # file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a templateDir=..'`)
+            or (patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
+                and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(cmd)
+                and _git_template_writes(cmd))):
+        return "git's init.templateDir is being set from a shell"
+    if patterns.git_template_flag_hit(cmd):
+        return "`git clone`/`git init` is being run with --template"
+    if patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(cmd):
+        return "GIT_TEMPLATE_DIR is being set from a shell"
+    # Path and write verb in the SAME simple command, so `ls ~/.git-templates;
+    # chmod +x build.sh` is not a write into the template dir (QA round 2).
+    if (patterns.GIT_TEMPLATE_INSIDE_RE.search(cmd)
+            or patterns.GIT_TEMPLATE_DIR_RE.search(cmd)):
+        for seg in patterns.git_template_segments(cmd):
+            if ((patterns.GIT_TEMPLATE_INSIDE_RE.search(seg)
+                 or patterns.GIT_TEMPLATE_DIR_RE.search(seg))
+                    and _git_template_writes(seg)):
+                return "A shell command is writing into a git template directory"
     return None
 
 
@@ -18349,9 +18398,11 @@ _CORE_RULES = (
     rule_lint_config_exec_protect,
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
-    # Path/content/command ASK; tail-block so it never pre-empts a later DENY.
-    rule_git_template_protect,
     rule_agent_rules_protect,
+    # Path/content/command ASK. After agent_rules_protect: its content checks
+    # are path-independent, so an ASK here must not mask that rule's
+    # hidden-character DENY on a rules file (QA round 2).
+    rule_git_template_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

@@ -170,7 +170,7 @@ git_template:
     - "init\\.templateDir /opt/company-git-templates$"
 ```
 
-Escapes: `AEGIS_ALLOW_GIT_TEMPLATE=1` at launch, or `# aegis-allow` on the shell command (human only). Read-only queries (`git config --get`/`--unset`/`get`/`unset`/`--list`) and `$GIT_TEMPLATE_DIR` expansions are not gated. Not covered: files written into an arbitrarily named template directory (the redirect that points git at it is caught), a `GIT_CONFIG_GLOBAL`/`include.path` redirect to a config staged in an earlier call (an `[init] templateDir` block written anywhere is caught), and keys or paths assembled across shell variables.
+Escapes: `AEGIS_ALLOW_GIT_TEMPLATE=1` at launch, or `# aegis-allow` on the shell command (human only). Read-only queries (`git config --get`/`--unset`/`get`/`unset`/`--list`) and `$GIT_TEMPLATE_DIR` expansions are not gated. Not covered: files written into an arbitrarily named template directory (the redirect that points git at it is caught), a `GIT_CONFIG_GLOBAL`/`include.path` redirect to a config staged in an earlier call (an `[init] templateDir` block written anywhere is caught), keys or paths assembled across shell variables, and a write reached by `cd`-ing into the template dir's parent first. On Edit/Write, `allow` regexes match the file path only; on the shell they match the whole command, so anchor them.
 
 Validate with `aegis validate`. Policy resolves env → `./.aegis/policies` → `~/.aegis/policies`, so a repo can ship its own guardrails.
 
