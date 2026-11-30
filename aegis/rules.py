@@ -18208,6 +18208,12 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
     of a ``case`` pattern inside ``$(...)``; a template/config path read
     while a write in the same simple command goes elsewhere still asks.
+    Round 10 found interpreter argv lists (``run(['git', 'config', ...])``),
+    download/copy tools (wget -P, scp, aws s3 sync, degit, ...), ``-f get``
+    read as the ``get`` subcommand, a heredoc's opening line left unmasked,
+    ANSI-C quoting dodging the >20K check, and MCP ``move_file``
+    destinations. A commented-out key in a git config or a docs example of
+    the setting still asks (accepted).
     Round 9 found ``--show-scope`` treated as a read (git sets the value),
     quote/backslash-split tokens dodging the >20K check, a ``<<<`` here-string
     parsed as a heredoc, YAML flow-mapping env, ``>&``/``>|`` split as
@@ -18296,7 +18302,11 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
         if "\\u" in content.lower():
             content += "\n" + patterns.decode_json_u_escapes(content)
         reason = None
-        if p and patterns.GIT_TEMPLATE_INSIDE_RE.search(p):
+        # every write target, incl. an MCP move/copy `destination` (QA r10)
+        tgt = next((t for t in ([p] + _hd_targets(ev))
+                    if t and patterns.GIT_TEMPLATE_INSIDE_RE.search(t)), None)
+        if tgt:
+            p = tgt
             reason = f"'{p}' is inside a git template directory"
         elif content and (
                 patterns.git_template_ini_hit(content)
@@ -18346,7 +18356,8 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
         raw = raw.replace("\\\n", "")
     # quotes/backslashes removed so `init.template''Dir` / `GIT_TEMPLATE_DI\\R`
     # cannot dodge the fail-closed token check (QA round 9)
-    low_raw = re.sub(r"[\\'\"]", "", raw.lower())
+    # ANSI-C `$'..'` decoded first (`templ$'a'teDir`, QA round 10)
+    low_raw = re.sub(r"[\\'\"$]", "", normalize._decode_ansic(raw).lower())
     if len(raw) > 20000 and (
             "templatedir" in low_raw or "template_dir" in low_raw
             or "--t" in low_raw or patterns.GIT_TEMPLATE_DIR_RE.search(low_raw)

@@ -14122,7 +14122,9 @@ GIT_TEMPLATE_DIR_RE = re.compile(
 # hooks/ included (QA round 1). Deletion (`rm`) is deliberately NOT a write.
 GIT_TEMPLATE_PLACE_VERB_RE = re.compile(
     r"\b(?:mv|move-item|mi|move|ren|rename-item|ln|copy-item|cpi|new-item|ni"
-    r"|chmod|install|ditto|robocopy|xcopy|clone|patch)\b"
+    r"|chmod|install|ditto|robocopy|xcopy|clone|patch"
+    # download/copy tools that drop a file into a directory (QA round 10)
+    r"|scp|wget|wget2|curl|aria2c|bsdtar|degit|rclone|s3|download|gsutil|azcopy)\b"
     # git updating a versioned template checkout (`git -C ~/.git-templates
     # pull`, QA round 8); not a hook NAME like `post-checkout`/`pre-merge-commit`
     r"|(?<![-/.\w])(?:pull|checkout|reset|apply|am|merge|switch|restore)\b(?![-/.])",
@@ -14135,8 +14137,13 @@ _INIT_TPL_KEY = r"\binit\.templatedir\b"
 # the token position right after `config` (plus up to 8 flag tokens), same
 # shape and same reason as `_GIT_CONFIG_NOT_GET_LOOKAHEAD`: a `--get` buried
 # in an attacker-chosen VALUE must not suppress a real set.
+# value-taking flags consume their value, so `-f get` is not the `get`
+# subcommand (QA round 10)
+_GIT_TPL_VALUE_FLAG_NAMES = r"(?:-f|--file|--blob|--type|--comment|--default|--value)"
+_GIT_TPL_VALUE_FLAG_SRC = _GIT_TPL_VALUE_FLAG_NAMES + r"\s+[^\s|;&]{1,300}"
 _GIT_TPL_NOT_READ_LOOKAHEAD = (
-    r"(?!\s*(?:" + _GIT_CONFIG_FLAG_TOKEN_SRC + r"\s+){0,8}"
+    r"(?!\s*(?:(?:" + _GIT_TPL_VALUE_FLAG_SRC + r"|(?!" + _GIT_TPL_VALUE_FLAG_NAMES
+    + r"\s)" + _GIT_CONFIG_FLAG_TOKEN_SRC + r")\s+){0,8}"
     # (not --show-origin/--show-scope: display modifiers, and git 2.43 sets
     # a value alongside --show-scope -- QA round 9)
     r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)"
@@ -14331,6 +14338,7 @@ _GIT_TPL_SEG_SPLIT_RE = re.compile(r"(?<![>])[|;&\n]+(?!>)")
 # drops it, git sees the real name (QA round 1). Used to build an extra,
 # backslash-free scan view; the raw view is kept for the literal-`\n` forms.
 _GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
+_GIT_TPL_ARGV_COMMA_RE = re.compile(r"['\"`]?[ \t]*,[ \t]*['\"`]?")
 
 
 _HEREDOC_RE = re.compile(r"<<(?!<)(-?)[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
@@ -14348,6 +14356,7 @@ def mask_quoted_separators(cmd: str) -> str:
     can add a detection but never remove one."""
     out = []
     st = []                      # context stack: ' " $' ` (
+    pending = []                 # heredocs whose body starts at next newline
     esc = False
     text = cmd[:200_000]
     n = len(text)
@@ -14381,24 +14390,28 @@ def mask_quoted_separators(cmd: str) -> str:
             hm = (_HEREDOC_RE.match(text, i)
                   if ch == "<" and (i == 0 or text[i - 1] != "<") else None)
             if hm:
-                delim = hm.group(2)
-                strip_tabs = bool(hm.group(1))
-                k = text.find("\n", hm.end())
-                if k >= 0:
-                    out.append(text[i:k + 1])
-                    j = k + 1
+                # the rest of the opening line is still shell (`cat <<X; git
+                # ...`, QA round 10); the body starts at the next newline
+                if len(pending) < 32:
+                    pending.append((hm.group(2), bool(hm.group(1))))
+                out.append(hm.group(0))
+                i = hm.end()
+                continue
+            if ch == "\n" and pending:
+                out.append("\n")
+                j = i + 1
+                for delim, strip_tabs in pending:
                     while j < n:
                         e = text.find("\n", j)
                         e = n if e < 0 else e
                         line = text[j:e]
+                        out.append(text[j:min(e + 1, n)])
+                        j = e + 1
                         if (line.lstrip("\t") if strip_tabs else line) == delim:
                             break
-                        j = e + 1
-                    # the body is data; mask its separators (it may be fed to
-                    # a shell, but the scan views see it unmasked too)
-                    out.append(text[k + 1:j])
-                    i = j
-                    continue
+                pending = []
+                i = j
+                continue
         if top == "'":
             if ch == "'":
                 st.pop()
@@ -14450,7 +14463,12 @@ def git_template_shell_views(cmd: str) -> str:
     """`cmd` plus a copy with unquoted in-word backslashes removed, newline-
     joined so no segment of one view glues onto the next."""
     stripped = _GIT_TPL_INWORD_BS_RE.sub("", cmd.replace("\\\n", ""))
-    return cmd if stripped == cmd else cmd + "\n" + stripped
+    out = cmd if stripped == cmd else cmd + "\n" + stripped
+    if "," in cmd:
+        # an interpreter's argv list (`run(['git', 'config', ..., 'init.
+        # templateDir', '/t'])`) read as one command line (QA round 10)
+        out += "\n" + _GIT_TPL_ARGV_COMMA_RE.sub(" ", stripped)
+    return out
 
 
 def git_template_segments(cmd: str) -> list:

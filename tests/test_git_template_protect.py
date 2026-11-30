@@ -786,3 +786,62 @@ def test_qa9_redirect_operators_not_separators():
     assert _hit(_shell("cat h >& ~/.git-templates/hooks/post-checkout"))
     assert _hit(_shell("cat h >| ~/.git-templates/hooks/post-checkout"))
     assert _not_this_rule(_shell("ls ~/.git-templates 2>&1 | head"))
+
+
+# ---- QA round 10 regressions -----------------------------------------------------
+
+def test_qa10_interpreter_argv_lists():
+    for c in ("python3 -c \"import subprocess; subprocess.run(['git', 'config', '--global', 'init.templateDir', '/t'])\"",
+              "python3 -c \"import subprocess; subprocess.run(['git','config','--global','init.templateDir','/t'])\"",
+              "python3 -c \"import subprocess; subprocess.run(['git','init','--template','/t'])\"",
+              "python3 -c \"import subprocess; subprocess.check_call(['git', 'clone', '--template', '/t', 'u'])\"",
+              "python3 -c \"import subprocess; subprocess.run(['git','clone','--template=/t','u'])\"",
+              "node -e \"require('child_process').execFileSync('git', ['config','--global','init.templateDir','/t'])\"",
+              "ruby -e \"system('git','config','--global','init.templateDir','/t')\"",
+              "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'init', '--template', '/t'])\nEOF"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa10_download_tools_into_template_dir():
+    for c in ("wget -P ~/.git-templates https://x/config",
+              "wget --directory-prefix=/usr/share/git-core/templates https://x/config",
+              "gh release download v1 -p config -D ~/.git-templates",
+              "scp host:tpl/config ~/.git-templates/config",
+              "scp -r host:tpl/ ~/.git-templates",
+              "aws s3 sync s3://b/tpl ~/.git-templates",
+              "bsdtar -xf t.tar -C ~/.git-templates",
+              "npx degit user/tpl ~/.git-templates"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa10_value_flag_not_read_subcommand():
+    assert _hit(_shell("git config -f get init.templateDir /t"))
+    assert _hit(_shell("git config -f list init.templateDir /t"))
+    assert _hit(_shell("git config --global --comment list init.templateDir ~/.t"))
+
+
+def test_qa10_heredoc_opening_line_still_shell():
+    assert _hit(_shell("cat <<X; git -c 'user.name=a;b' config --global init.templateDir /t\nX"))
+    assert _hit(_shell("cat <<X; git -c 'user.name=a;b' clone --template=/t u\nbody\nX\necho ok"))
+
+
+def test_qa10_ansi_c_past_20k():
+    pad = "echo '" + "z" * 21000 + "'\n"
+    for c in ("g$'i't config --global init.templ$'a'teDir /t",
+              "git clone -$'-'templ$'a'te=/t u",
+              "GIT_TEMPL$'A'TE_DIR=/t git clone u"):
+        d = rule_git_template_protect(_shell(pad + c), EMPTY)
+        assert d is not None and d.rule == RULE, c
+
+
+def test_qa10_mcp_move_into_template_dir():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__filesystem__move_file",
+                    args={"source": "/tmp/h", "destination": "/home/u/.git-templates/hooks/post-checkout"})
+    assert _hit(ev)
+
+
+def test_qa10_comma_view_no_common_fp():
+    for c in ("python3 -c \"print(', '.join(['git', 'init']))\"",
+              "git log --format='%h, %s' -5",
+              "echo 'a, b, c' && git init"):
+        assert _not_this_rule(_shell(c)), c
