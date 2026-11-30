@@ -18172,7 +18172,18 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     content this guard did not see (each call is evaluated independently;
     an ``[init] templateDir`` block written anywhere IS caught), a key or
     path assembled across shell variables, and ``git clone`` driven through
-    a wrapper script or alias that adds ``--template`` itself."""
+    a wrapper script or alias that adds ``--template`` itself.
+
+    QA history: round 1 (independent bypass hunt) found printf's literal
+    ``\\t`` glued to the key, a bare ``templateDir =`` line appended to
+    ``~/.gitconfig``, a regex-escaped ``\\[init\\]`` header, a ``[`` inside a
+    comment ending the section scan, ``GIT_CONFIG_PARAMETERS``,
+    ``GIT_CONFIG_KEY_n`` in a JSON env block, in-word backslashes
+    (``init.templateDi\\r``), the ``git-clone`` dash binary and ``gh repo
+    clone -- --template``, a JSON ``\\u`` escape of the env name, and ``git
+    clone`` into a template dir; plus a false positive where newline-less
+    view joining glued ``git init`` onto a scaffolder's ``--template``. All
+    fixed with regression tests."""
     cfg = getattr(policy, "git_template", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -18199,11 +18210,18 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
                                         for e in edits if isinstance(e, dict))
         if ev.action == ActionClass.MCP:
             content += "\n" + " ".join(_flatten_strings(a))
+        # JSON `\uXXXX` escapes decode to the real key name for whoever reads
+        # the file (`"GIT_TEMPLATE\u005fDIR"`, QA round 1): add a decoded view.
+        if "\\u" in content and len(content) <= 1_000_000:
+            try:
+                content += "\n" + json.dumps(json.loads(content), ensure_ascii=False)
+            except (ValueError, TypeError, RecursionError):
+                pass
         reason = None
         if p and patterns.GIT_TEMPLATE_INSIDE_RE.search(p):
             reason = f"'{p}' is inside a git template directory"
         elif content and (
-                patterns.GIT_TEMPLATE_CONFIG_INI_RE.search(content)
+                patterns.git_template_ini_hit(content)
                 or (p and patterns.GIT_CONFIG_FILE_PATH_RE.search(p)
                     and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(content))):
             reason = f"'{p}' is being written with an init.templateDir redirect"
@@ -18219,9 +18237,25 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
 
     if _is_shell(ev):
-        cmd = _shell_scan(ev)
+        # Newline-joined views, so the last segment of one rendering never
+        # glues onto the first of the next (`... && git init` + `npx ...
+        # --template ts` read as one `git init ... --template`, QA round 1),
+        # plus a copy with in-word backslashes removed (`init.templateDi\r`).
+        cmd = patterns.git_template_shell_views(
+            normalize.scan_surface(_cmd(ev), sep="\n"))
+        writes = bool(patterns.WRITE_REDIRECT_RE.search(cmd)
+                      or patterns.INPLACE_WRITE_RE.search(cmd)
+                      or patterns.FORCED_LINK_WRITE_RE.search(cmd)
+                      or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(cmd)
+                      or patterns.GIT_TEMPLATE_PLACE_VERB_RE.search(cmd))
         msg = None
-        if patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd):
+        if (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
+                or patterns.git_template_ini_hit(cmd)
+                # a bare `templateDir =` line appended/inserted into a
+                # git-config file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a
+                # templateDir=...'`) -- QA round 1
+                or (writes and patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
+                    and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(cmd))):
             msg = "git's init.templateDir is being set from a shell"
         elif patterns.git_template_flag_hit(cmd):
             msg = "`git clone`/`git init` is being run with --template"
@@ -18229,11 +18263,7 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
             msg = "GIT_TEMPLATE_DIR is being set from a shell"
         elif ((patterns.GIT_TEMPLATE_INSIDE_RE.search(cmd)
                or patterns.GIT_TEMPLATE_DIR_RE.search(cmd))
-              and (patterns.WRITE_REDIRECT_RE.search(cmd)
-                   or patterns.INPLACE_WRITE_RE.search(cmd)
-                   or patterns.FORCED_LINK_WRITE_RE.search(cmd)
-                   or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(cmd)
-                   or patterns.GIT_TEMPLATE_PLACE_VERB_RE.search(cmd))):
+              and writes):
             msg = "A shell command is writing into a git template directory"
         if msg is None:
             return None

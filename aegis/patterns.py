@@ -14118,10 +14118,11 @@ GIT_TEMPLATE_DIR_RE = re.compile(
 # rename, link, copy cmdlets, chmod (a template hook only runs if executable),
 # coreutils install. Combined with WRITE_REDIRECT_RE / INPLACE_WRITE_RE (cp,
 # dd, sed -i, interpreter -c) / FORCED_LINK_WRITE_RE / GIT_HOOKS_ARCHIVE_VERB_RE
-# by the rule. Deletion (`rm`) is deliberately NOT a write here.
+# by the rule. `clone`: `git clone <url> ~/.git-templates` fills the dir,
+# hooks/ included (QA round 1). Deletion (`rm`) is deliberately NOT a write.
 GIT_TEMPLATE_PLACE_VERB_RE = re.compile(
     r"\b(?:mv|move-item|mi|move|ren|rename-item|ln|copy-item|cpi|new-item|ni"
-    r"|chmod|install|ditto|robocopy|xcopy)\b",
+    r"|chmod|install|ditto|robocopy|xcopy|clone)\b",
     re.IGNORECASE,
 )
 _INIT_TPL_KEY = r"\binit\.templatedir\b"
@@ -14135,22 +14136,49 @@ _GIT_TPL_NOT_READ_LOOKAHEAD = (
     r"(?!\s*(?:" + _GIT_CONFIG_FLAG_TOKEN_SRC + r"\s+){0,8}"
     r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)|-l|get|unset|list)\b)"
 )
-_INIT_TPL_INI_SRC = r"\[init\][^\[]{0,2000}(?:\btemplatedir|\\ntemplatedir)\s*="
 # `[init] ... templateDir =` anywhere (path-INDEPENDENT): the block staged in
 # an arbitrarily named file that a later `include.path`/`GIT_CONFIG_GLOBAL`
-# points git at -- same reasoning as GIT_HOOKS_CONFIG_INI_RE.
-GIT_TEMPLATE_CONFIG_INI_RE = re.compile(_INIT_TPL_INI_SRC, re.IGNORECASE)
+# points git at -- same reasoning as GIT_HOOKS_CONFIG_INI_RE. A small
+# line-based scan (not one regex) so that, like git's own parser, a `[` inside
+# a `#`/`;` comment does not end the section, only a line STARTING with `[`
+# does; printf's literal `\n`/`\t` are expanded first; the header may be
+# regex-escaped (`sed '/\[init\]/a templateDir=/t'`) -- all QA round 1.
+_INIT_TPL_HEADER_RE = re.compile(r"\\?\[\s*init\s*\\?\]", re.IGNORECASE)
+_INIT_TPL_KEYLINE_RE = re.compile(r"(?:^|\s)templatedir\s*=", re.IGNORECASE)
+
+
+def git_template_ini_hit(text: str) -> bool:
+    """True if `text` holds an `[init]` section assigning `templateDir`."""
+    if "init" not in text.lower():
+        return False
+    for n, m in enumerate(_INIT_TPL_HEADER_RE.finditer(text)):
+        if n >= 64:
+            return True          # fail closed on a flood of headers
+        window = text[m.end():m.end() + 4000].replace("\\n", "\n").replace("\\t", "\t")
+        for k, line in enumerate(window.split("\n")):
+            if k and line.lstrip().startswith(("[", "\\[")):
+                break            # next section header
+            body = re.split(r"[#;]", line, maxsplit=1)[0]
+            if _INIT_TPL_KEYLINE_RE.search(" " + body):
+                return True
+    return False
 # Bare `templateDir =` line, only for a CONFIRMED git-config path (an Edit's
 # new_string is usually just the inserted line, the `[init]` header being old
 # context) -- same reasoning as GIT_HOOKS_CONFIG_CONTENT_RE.
+# `\\[nt]`: a printf format string's literal `\t`/`\n` glued to the key
+# (`printf '\ttemplateDir = /t'`) leaves no word boundary (QA round 1).
 GIT_TEMPLATE_CONFIG_CONTENT_RE = re.compile(
-    r"(?:\btemplatedir|\\ntemplatedir)\s*=", re.IGNORECASE)
+    r"(?:\\[nt]|\b)templatedir\s*=", re.IGNORECASE)
+# GIT_CONFIG_PARAMETERS (git's internal `-c` carrier, honored from the
+# environment: `GIT_CONFIG_PARAMETERS="'init.templateDir'='/t'" git clone`)
+# -- QA round 1, verified to run the template hook.
+_GIT_CFG_PARAMS_TPL_SRC = r"\bGIT_CONFIG_PARAMETERS\b[^\n]{0,2000}?\binit['\"]?\.['\"]?templatedir\b"
 GIT_TEMPLATE_CONFIG_RE = re.compile(
     r"\bgit\b[^|;&\n]{0,200}\bconfig\b" + _GIT_TPL_NOT_READ_LOOKAHEAD
     + r"[^|;&\n]{0,200}" + _INIT_TPL_KEY
     + r"|(?<!\S)(?:-c|--config(?:-env)?)[\s=]+init\.templatedir\s*="
     + r"|\bGIT_CONFIG_KEY_\d+\s*=\s*['\"]?" + _INIT_TPL_KEY
-    + r"|" + _INIT_TPL_INI_SRC,
+    + r"|" + _GIT_CFG_PARAMS_TPL_SRC,
     re.IGNORECASE,
 )
 # GIT_TEMPLATE_DIR in a shell command: any mention that is not an expansion
@@ -14175,14 +14203,21 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
     r"['\"]GIT_TEMPLATE_DIR['\"]\s*[:,]\s*['\"]?[^\s'\"]"
     r"|\bGIT_TEMPLATE_DIR\s*=\s*['\"]?[^\s'\";&|]"
     r"|(?:^|\n)\s*-?\s*GIT_TEMPLATE_DIR\s*:\s*['\"]?[^\s'\"]"
-    r"|\[['\"]GIT_TEMPLATE_DIR['\"]\]\s*=",
+    r"|\[['\"]GIT_TEMPLATE_DIR['\"]\]\s*="
+    # env-block forms of git's config injection (QA round 1)
+    r"|\bGIT_CONFIG_KEY_\d+['\"]?\s*[:=,]\s*['\"]?init\.templatedir\b"
+    r"|" + _GIT_CFG_PARAMS_TPL_SRC,
     re.IGNORECASE,
 )
 # `git [global-opts] clone|init` -- each global option a whitespace-delimited
 # token with an optional separate argument, so the subcommand position is
 # found deterministically (real token boundaries, bounded repetition).
+# Also the dash binary (`$(git --exec-path)/git-clone`, verified to run the
+# hook) and `gh repo clone|fork`, which forwards args after `--` to git
+# clone (QA round 1).
 _GIT_CLONE_INIT_RE = re.compile(
-    r"\bgit(?:\s+-{1,2}[^\s|;&]{1,100}(?:\s+[^\s|;&-][^\s|;&]{0,300})?){0,8}?\s+(?:clone|init)\b",
+    r"\bgit(?:(?:\s+-{1,2}[^\s|;&]{1,100}(?:\s+[^\s|;&-][^\s|;&]{0,300})?){0,8}?\s+|-)(?:clone|init)\b"
+    r"|\bgh\s+repo\s+(?:clone|fork)\b",
     re.IGNORECASE,
 )
 # `--template=<dir>` / `--template <dir>`, including git's unambiguous
@@ -14193,6 +14228,17 @@ _GIT_TPL_FLAG_RE = re.compile(
     re.IGNORECASE,
 )
 _GIT_TPL_SEG_SPLIT_RE = re.compile(r"[|;&\n]+")
+# In-word backslash (`init.templateDi\r`, `GIT_TEMPLATE_DI\R=`) -- the shell
+# drops it, git sees the real name (QA round 1). Used to build an extra,
+# backslash-free scan view; the raw view is kept for the literal-`\n` forms.
+_GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
+
+
+def git_template_shell_views(cmd: str) -> str:
+    """`cmd` plus a copy with unquoted in-word backslashes removed, newline-
+    joined so no segment of one view glues onto the next."""
+    stripped = _GIT_TPL_INWORD_BS_RE.sub("", cmd)
+    return cmd if stripped == cmd else cmd + "\n" + stripped
 
 
 def git_template_flag_hit(cmd: str) -> bool:
