@@ -748,3 +748,41 @@ def test_qa8_versioned_template_checkout_update():
 def test_qa8_k8s_env_form():
     assert _hit(_write("k8s/deploy.yaml",
                        "env:\n  - name: GIT_TEMPLATE_DIR\n    value: /opt/t\n"))
+
+
+# ---- QA round 9 regressions ------------------------------------------------------
+
+def test_qa9_show_scope_is_not_a_read():
+    assert _hit(_shell("git config --global --show-scope init.templateDir /t"))
+    assert _hit(_shell("git config --show-scope --global init.templateDir /t"))
+    assert _not_this_rule(_shell("git config --show-scope init.templateDir"))
+
+
+def test_qa9_obfuscated_token_past_20k():
+    pad = "echo '" + "z" * 21000 + "' | wc -c\n"
+    for c in ("git config --global init.template''Dir /t",
+              "git config --global init.templateDi\\r /t",
+              'GIT_TEMPLATE_""DIR=/t git clone u',
+              "cp h ~/.git-templat''es/hooks/post-checkout"):
+        d = rule_git_template_protect(_shell(pad + c), EMPTY)
+        assert d is not None and d.rule == RULE, c
+
+
+def test_qa9_here_string_not_heredoc():
+    assert _hit(_shell("grep -q x <<<x\ngit -c 'a.b=x;y' clone --template=/t u"))
+    assert _hit(_shell("read a <<<hi\ngit -c 'a.b=x;y' config --global init.templateDir /t"))
+
+
+def test_qa9_yaml_flow_mapping_and_setters():
+    assert _hit(_write("docker-compose.yml", "services:\n  a:\n    env: {GIT_TEMPLATE_DIR: /t}\n"))
+    assert _hit(_write("a.js", "spawn('git', [], {env: {...process.env, GIT_TEMPLATE_DIR: '/t'}})\n"))
+    assert _hit(_write("A.java", 'pb.environment().put("GIT_TEMPLATE_DIR", "/t");\n'))
+    assert _hit(_write("main.rs", 'std::env::set_var("GIT_TEMPLATE_DIR", "/t");\n'))
+    assert _hit(_write("Makefile", "export GIT_TEMPLATE_DIR := /t\n"))
+    assert _hit(_write("setup.cmd", "setx GIT_TEMPLATE_DIR C:\\t\n"))
+
+
+def test_qa9_redirect_operators_not_separators():
+    assert _hit(_shell("cat h >& ~/.git-templates/hooks/post-checkout"))
+    assert _hit(_shell("cat h >| ~/.git-templates/hooks/post-checkout"))
+    assert _not_this_rule(_shell("ls ~/.git-templates 2>&1 | head"))

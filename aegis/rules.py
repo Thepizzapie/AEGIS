@@ -18208,6 +18208,12 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
     of a ``case`` pattern inside ``$(...)``; a template/config path read
     while a write in the same simple command goes elsewhere still asks.
+    Round 9 found ``--show-scope`` treated as a read (git sets the value),
+    quote/backslash-split tokens dodging the >20K check, a ``<<<`` here-string
+    parsed as a heredoc, YAML flow-mapping env, ``>&``/``>|`` split as
+    separators, and more env setters (``put``, ``set_var``, ``setx``, ``:=``).
+    Also not caught: NotebookEdit cell source, bare-key edits to git config
+    files under unrecognized names (an ``[init]`` block is caught).
     Round 7 found ANSI-C ``$'\\';'``, ``$(...)``/backtick nesting inside
     double quotes, and a >20K prefix (unmasked tail view) still splitting
     the command (masker rewritten as a stack parser; tail masked).
@@ -18338,11 +18344,14 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # (`git con\\\nfig`, `GIT_TEMPLATE\\\n_DIR=`) -- QA round 8.
     if "\\\n" in raw:
         raw = raw.replace("\\\n", "")
-    low_raw = raw.lower()
+    # quotes/backslashes removed so `init.template''Dir` / `GIT_TEMPLATE_DI\\R`
+    # cannot dodge the fail-closed token check (QA round 9)
+    low_raw = re.sub(r"[\\'\"]", "", raw.lower())
     if len(raw) > 20000 and (
             "templatedir" in low_raw or "template_dir" in low_raw
-            or "--t" in low_raw or patterns.GIT_TEMPLATE_DIR_RE.search(raw)
-            or patterns.GIT_TEMPLATE_INSIDE_RE.search(raw)):
+            or "--t" in low_raw or patterns.GIT_TEMPLATE_DIR_RE.search(low_raw)
+            or patterns.GIT_TEMPLATE_INSIDE_RE.search(low_raw)
+            or ("git" in low_raw and "templat" in low_raw)):
         # Past scan_surface's 20K cut no view holds a whole simple command
         # (`git` in the head, the payload in the tail) and a tail slice can
         # start inside a quote -- fail closed when any of this rule's
@@ -18350,8 +18359,8 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
         return ("A very long shell command mentions git's template directory "
                 "settings and cannot be fully inspected")
     cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
-    # only the head scan_surface keeps (it truncates at 20K); the tail is
-    # masked separately below -- masking all of a 200KB command is wasted work
+    # only the head scan_surface keeps (it truncates at 20K; longer commands
+    # took the fail-closed path above)
     head = raw[:20000]
     masked = patterns.mask_quoted_separators(head)
     if masked != head:

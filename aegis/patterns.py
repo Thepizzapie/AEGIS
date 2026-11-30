@@ -14137,7 +14137,9 @@ _INIT_TPL_KEY = r"\binit\.templatedir\b"
 # in an attacker-chosen VALUE must not suppress a real set.
 _GIT_TPL_NOT_READ_LOOKAHEAD = (
     r"(?!\s*(?:" + _GIT_CONFIG_FLAG_TOKEN_SRC + r"\s+){0,8}"
-    r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list|show-origin|show-scope)"
+    # (not --show-origin/--show-scope: display modifiers, and git 2.43 sets
+    # a value alongside --show-scope -- QA round 9)
+    r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)"
     r"|-l|get|unset|list)\b)"
 )
 # `[init] ... templateDir =` anywhere (path-INDEPENDENT): the block staged in
@@ -14260,8 +14262,11 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
     # `:` (JSON/YAML key) only; a `,` only as a setter call's first argument
     # -- `["GIT_TEMPLATE_DIR", "GIT_DIR"]`/`env.pop(...)` are reads (QA r8)
     r"['\"]GIT_TEMPLATE_DIR['\"]\s*:\s*['\"]?[^\s'\"]"
-    r"|\b(?:setdefault|putenv|setenv|SetEnvironmentVariable|set|Setenv|insert)\s*\(\s*['\"]GIT_TEMPLATE_DIR['\"]\s*,"
-    r"|\bGIT_TEMPLATE_DIR\s*=(?!=)\s*['\"]?[^\s'\";&|]"
+    r"|\b(?:setdefault|putenv|setenv|SetEnvironmentVariable|set|Setenv|insert|put|set_var)\s*\(\s*['\"]GIT_TEMPLATE_DIR['\"]\s*,"
+    r"|\bGIT_TEMPLATE_DIR\s*[:?]?=(?!=)\s*['\"]?[^\s'\";&|]"
+    # YAML flow mapping / JS object key: `env: {GIT_TEMPLATE_DIR: /t}` (QA r9)
+    r"|[{,][ \t]*GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
+    r"|\bsetx[ \t]+GIT_TEMPLATE_DIR[ \t]"
     # Kubernetes/ECS `- name: GIT_TEMPLATE_DIR` + `value:` (QA round 8)
     r"|\bname[\"']?\s*:\s*['\"]?GIT_TEMPLATE_DIR\b"
     # `[ \t]` not `\s` around the optional `-`: `\s*-?\s*` over a run of
@@ -14320,14 +14325,15 @@ _GIT_TPL_FLAG_RE = re.compile(
     r"(?<!\S)--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&]))",
     re.IGNORECASE,
 )
-_GIT_TPL_SEG_SPLIT_RE = re.compile(r"[|;&\n]+")
+# `>&` / `>|` / `&>` are redirects, not separators (QA round 9)
+_GIT_TPL_SEG_SPLIT_RE = re.compile(r"(?<![>])[|;&\n]+(?!>)")
 # In-word backslash (`init.templateDi\r`, `GIT_TEMPLATE_DI\R=`) -- the shell
 # drops it, git sees the real name (QA round 1). Used to build an extra,
 # backslash-free scan view; the raw view is kept for the literal-`\n` forms.
 _GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
 
 
-_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
+_HEREDOC_RE = re.compile(r"<<(?!<)(-?)[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
 
 
 def mask_quoted_separators(cmd: str) -> str:
@@ -14371,7 +14377,9 @@ def mask_quoted_separators(cmd: str) -> str:
                 i = k
                 continue
             # a heredoc body is literal text up to its delimiter line
-            hm = _HEREDOC_RE.match(text, i) if ch == "<" else None
+            # not a here-string `<<<word` (QA round 9)
+            hm = (_HEREDOC_RE.match(text, i)
+                  if ch == "<" and (i == 0 or text[i - 1] != "<") else None)
             if hm:
                 delim = hm.group(2)
                 strip_tabs = bool(hm.group(1))
