@@ -14284,6 +14284,36 @@ _GIT_TPL_SEG_SPLIT_RE = re.compile(r"[|;&\n]+")
 _GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
 
 
+def mask_quoted_separators(cmd: str) -> str:
+    """`cmd` with every `;`/`|`/`&` that sits inside quotes or behind a
+    backslash replaced by `_` -- quote-aware, single pass. Quote stripping
+    and backslash removal otherwise turn `git -c 'a.b=x;y' config ...` into
+    two "commands", stranding the key from its `git` (QA round 5, verified:
+    the clone ran the template hook). Used as an ADDITIONAL view only, so it
+    can add a detection but never remove one."""
+    out = []
+    q = None
+    esc = False
+    for ch in cmd[:200_000]:
+        if esc:
+            out.append("_" if ch in ";|&" else ch)
+            esc = False
+            continue
+        if ch == "\\" and q != "'":
+            esc = True
+            out.append(ch)
+            continue
+        if q:
+            if ch == q:
+                q = None
+            out.append("_" if ch in ";|&" else ch)
+            continue
+        if ch in "'\"":
+            q = ch
+        out.append(ch)
+    return "".join(out)
+
+
 def git_template_shell_views(cmd: str) -> str:
     """`cmd` plus a copy with unquoted in-word backslashes removed, newline-
     joined so no segment of one view glues onto the next."""

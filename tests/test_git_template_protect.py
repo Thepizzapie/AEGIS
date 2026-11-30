@@ -607,3 +607,21 @@ def test_qa4_path_component_git_init_not_flagged():
               "git -C ~/src/init commit --template .gitmessage"):
         assert _not_this_rule(_shell(c)), c
     assert _hit(_shell("/usr/bin/git clone --template=/t u"))
+
+
+# ---- QA round 5 regressions ------------------------------------------------------
+
+def test_qa5_separator_inside_c_value():
+    for c in ("git -c 'a.b=x;y' config --global init.templateDir /t",
+              "git -c a.b=x\;y config --global init.templateDir /ev",
+              "git clone -c 'a.b=x;y' --template=/tmp/tpl src d",
+              "git -c 'a.b=x|y' init --template=/tmp/tpl zzz",
+              'git -c "protocol.version=2&x" clone --template=/t u'):
+        assert _hit(_shell(c)), c
+
+
+def test_qa5_masking_perf():
+    for pl in ("'" + ";" * 50000, "\;" * 25000, "\"'" * 25000):
+        t = time.time()
+        rule_git_template_protect(_shell(pl), EMPTY)
+        assert time.time() - t < 0.5

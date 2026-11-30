@@ -18198,6 +18198,8 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
     global option hiding ``clone``, a two-call key rename, padding past the
     INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
+    Round 5 found a quoted/escaped ``;|&`` inside a ``-c`` value splitting
+    the scan into fake segments (added a quote-aware masked view).
     Round 4 found the ``\\u``-escape decode skipped for Edit fragments and
     JSONC (now regex-decoded) and a 0.6s 50KB ``git config`` flood (substring
     pre-filter). All fixed with regression tests. Also not caught: a two-call
@@ -18312,6 +18314,10 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # read as one `git init ... --template`, QA round 1), plus a copy with
     # in-word backslashes removed (`init.templateDi\r`).
     cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
+    masked = patterns.mask_quoted_separators(raw)
+    if masked != raw:
+        cmd += "\n" + patterns.git_template_shell_views(
+            normalize.scan_surface(masked, sep="\n"))
     if len(raw) > 20000:
         # scan_surface truncates; scan the raw tail too so padding can't push
         # the payload past the cut (QA round 3; engine-wide issue, closed here
