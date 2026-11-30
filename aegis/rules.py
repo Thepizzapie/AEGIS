@@ -18320,8 +18320,11 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     # read as one `git init ... --template`, QA round 1), plus a copy with
     # in-word backslashes removed (`init.templateDi\r`).
     cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
-    masked = patterns.mask_quoted_separators(raw)
-    if masked != raw:
+    # only the head scan_surface keeps (it truncates at 20K); the tail is
+    # masked separately below -- masking all of a 200KB command is wasted work
+    head = raw[:20000]
+    masked = patterns.mask_quoted_separators(head)
+    if masked != head:
         cmd += "\n" + patterns.git_template_shell_views(
             normalize.scan_surface(masked, sep="\n"))
     if len(raw) > 20000:
