@@ -14076,3 +14076,136 @@ def claude_cli_backstop(cmd: str):
     cross = ([seg for seg in _BS_SPLIT_RE.split(cmd)[:4096] if seg and seg.strip()]
              if (expands or _CP_FUNCDEF_RE.search(cmd)) else [])
     return tails, cross
+
+
+# ---- git template-directory hijack (init.templateDir / --template / GIT_TEMPLATE_DIR)
+# git copies EVERY file in its template directory into `$GIT_DIR` on every
+# `git init` AND every `git clone` -- and `git init` re-run inside an existing
+# repo adds any template file the repo is missing. A `hooks/post-checkout` in
+# the template runs at the end of the clone itself (verified against git
+# 2.43). So one config write (`init.templateDir`), one env var
+# (`GIT_TEMPLATE_DIR`), or one write into the default system template dir
+# (`<prefix>/share/git-core/templates`) plants a hook -- or a template
+# `config` carrying `core.fsmonitor`/`core.sshCommand` -- into every repo the
+# human clones or inits from then on, with no diff in any of them.
+# `GIT_HOOKS_PATH_RE` only sees `.git/hooks/*`; `GIT_HOOKS_CONFIG_RE` only
+# sees `core.hooksPath`. See rules.rule_git_template_protect.
+_GIT_TPL_LEAD = r"(?:^|[\s'\"/\\=:]|-o)"
+# Recognized template-directory names: git's own default location (any
+# prefix: /usr/share, /usr/local/share, Homebrew, Git for Windows'
+# mingw64/share) and the names the common setup guides use for a per-user
+# template dir. `.config/git/template` (singular) is only matched as a
+# DIRECTORY with something inside it -- the bare file of that name is a
+# common `commit.template` message file, not a template dir.
+_GIT_TPL_DIR_NAMES = (
+    r"(?:git-core" + _WIN_TRIM + _SEP + r"templates"
+    r"|\.git[-_]?templates?"
+    r"|\.config" + _WIN_TRIM + _SEP + r"git" + _WIN_TRIM + _SEP + r"templates)"
+)
+# A path INSIDE a template directory (a file being written there).
+GIT_TEMPLATE_INSIDE_RE = re.compile(
+    _GIT_TPL_LEAD + r"(?:" + _GIT_TPL_DIR_NAMES
+    + r"|\.config" + _WIN_TRIM + _SEP + r"git" + _WIN_TRIM + _SEP + r"template)"
+    + _WIN_TRIM + _SEP + r"[^\s'\"/\;&|]",
+    re.IGNORECASE,
+)
+# The template directory itself (a copy/sync/extract destination).
+GIT_TEMPLATE_DIR_RE = re.compile(
+    _GIT_TPL_LEAD + _GIT_TPL_DIR_NAMES + _CI_END,
+    re.IGNORECASE,
+)
+# Shell verbs that put a file into a directory without a redirect: move/
+# rename, link, copy cmdlets, chmod (a template hook only runs if executable),
+# coreutils install. Combined with WRITE_REDIRECT_RE / INPLACE_WRITE_RE (cp,
+# dd, sed -i, interpreter -c) / FORCED_LINK_WRITE_RE / GIT_HOOKS_ARCHIVE_VERB_RE
+# by the rule. Deletion (`rm`) is deliberately NOT a write here.
+GIT_TEMPLATE_PLACE_VERB_RE = re.compile(
+    r"\b(?:mv|move-item|mi|move|ren|rename-item|ln|copy-item|cpi|new-item|ni"
+    r"|chmod|install|ditto|robocopy|xcopy)\b",
+    re.IGNORECASE,
+)
+_INIT_TPL_KEY = r"\binit\.templatedir\b"
+# Read-only / removal forms of `git config` -- old flag syntax (`--get`,
+# `--get-all`, `--get-regexp`, `--unset`, `--unset-all`, `--list`/`-l`) and
+# the git 2.46+ subcommand syntax (`git config get|unset|list`). Anchored to
+# the token position right after `config` (plus up to 8 flag tokens), same
+# shape and same reason as `_GIT_CONFIG_NOT_GET_LOOKAHEAD`: a `--get` buried
+# in an attacker-chosen VALUE must not suppress a real set.
+_GIT_TPL_NOT_READ_LOOKAHEAD = (
+    r"(?!\s*(?:" + _GIT_CONFIG_FLAG_TOKEN_SRC + r"\s+){0,8}"
+    r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)|-l|get|unset|list)\b)"
+)
+_INIT_TPL_INI_SRC = r"\[init\][^\[]{0,2000}(?:\btemplatedir|\\ntemplatedir)\s*="
+# `[init] ... templateDir =` anywhere (path-INDEPENDENT): the block staged in
+# an arbitrarily named file that a later `include.path`/`GIT_CONFIG_GLOBAL`
+# points git at -- same reasoning as GIT_HOOKS_CONFIG_INI_RE.
+GIT_TEMPLATE_CONFIG_INI_RE = re.compile(_INIT_TPL_INI_SRC, re.IGNORECASE)
+# Bare `templateDir =` line, only for a CONFIRMED git-config path (an Edit's
+# new_string is usually just the inserted line, the `[init]` header being old
+# context) -- same reasoning as GIT_HOOKS_CONFIG_CONTENT_RE.
+GIT_TEMPLATE_CONFIG_CONTENT_RE = re.compile(
+    r"(?:\btemplatedir|\\ntemplatedir)\s*=", re.IGNORECASE)
+GIT_TEMPLATE_CONFIG_RE = re.compile(
+    r"\bgit\b[^|;&\n]{0,200}\bconfig\b" + _GIT_TPL_NOT_READ_LOOKAHEAD
+    + r"[^|;&\n]{0,200}" + _INIT_TPL_KEY
+    + r"|(?<!\S)(?:-c|--config(?:-env)?)[\s=]+init\.templatedir\s*="
+    + r"|\bGIT_CONFIG_KEY_\d+\s*=\s*['\"]?" + _INIT_TPL_KEY
+    + r"|" + _INIT_TPL_INI_SRC,
+    re.IGNORECASE,
+)
+# GIT_TEMPLATE_DIR in a shell command: any mention that is not an expansion
+# (`$GIT_TEMPLATE_DIR`, `${GIT_TEMPLATE_DIR}`) or a removal/read by name
+# (`unset`, `printenv`, `env -u`). A bare `export GIT_TEMPLATE_DIR` or a
+# `grep GIT_TEMPLATE_DIR` still asks -- the conservative direction.
+# Covers `GIT_TEMPLATE_DIR=x git clone`, `export`, `env`, `declare -x`, csh
+# `setenv`, cmd `set`/`setx`, PowerShell `$env:GIT_TEMPLATE_DIR =`,
+# `[Environment]::SetEnvironmentVariable('GIT_TEMPLATE_DIR', ...)`, and an
+# interpreter `os.environ["GIT_TEMPLATE_DIR"] = ...`. The name has no other
+# use, so a bare-mention match costs essentially nothing.
+GIT_TEMPLATE_ENV_SHELL_RE = re.compile(
+    r"(?<!\$)(?<!\$\{)(?<!unset )(?<!printenv )(?<!-u )\bGIT_TEMPLATE_DIR\b"
+    r"|\$env:GIT_TEMPLATE_DIR\s*=",
+    re.IGNORECASE,
+)
+# GIT_TEMPLATE_DIR set inside written file CONTENT (path-independent): a JSON
+# env block (`"GIT_TEMPLATE_DIR": "..."` -- .claude/settings*.json `env`,
+# devcontainer containerEnv, VS Code terminal env), a shell/env-file
+# assignment (`export GIT_TEMPLATE_DIR=...`), a YAML `GIT_TEMPLATE_DIR: ...`.
+GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
+    r"['\"]GIT_TEMPLATE_DIR['\"]\s*[:,]\s*['\"]?[^\s'\"]"
+    r"|\bGIT_TEMPLATE_DIR\s*=\s*['\"]?[^\s'\";&|]"
+    r"|(?:^|\n)\s*-?\s*GIT_TEMPLATE_DIR\s*:\s*['\"]?[^\s'\"]"
+    r"|\[['\"]GIT_TEMPLATE_DIR['\"]\]\s*=",
+    re.IGNORECASE,
+)
+# `git [global-opts] clone|init` -- each global option a whitespace-delimited
+# token with an optional separate argument, so the subcommand position is
+# found deterministically (real token boundaries, bounded repetition).
+_GIT_CLONE_INIT_RE = re.compile(
+    r"\bgit(?:\s+-{1,2}[^\s|;&]{1,100}(?:\s+[^\s|;&-][^\s|;&]{0,300})?){0,8}?\s+(?:clone|init)\b",
+    re.IGNORECASE,
+)
+# `--template=<dir>` / `--template <dir>`, including git's unambiguous
+# long-option abbreviations (`--templ=`, `--te=`; `--t=` for init). An empty
+# value (`--template=`) means "no template" and is not matched.
+_GIT_TPL_FLAG_RE = re.compile(
+    r"(?<!\S)--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&-]))",
+    re.IGNORECASE,
+)
+_GIT_TPL_SEG_SPLIT_RE = re.compile(r"[|;&\n]+")
+
+
+def git_template_flag_hit(cmd: str) -> bool:
+    """True if a `git clone`/`git init` segment of `cmd` passes `--template`
+    (or an abbreviation of it) with a non-empty directory. Segment-split in
+    Python rather than one regex spanning `git ... clone ... --template`, so
+    no two unbounded quantifiers overlap on the same text."""
+    for seg in _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]:
+        if "-" not in seg:
+            continue
+        m = _GIT_CLONE_INIT_RE.search(seg)
+        # The first clone/init word is enough: the flag search runs to the
+        # end of the segment, so a later match could only see less of it.
+        if m and _GIT_TPL_FLAG_RE.search(seg, m.end()):
+            return True
+    return False

@@ -11236,6 +11236,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.YARNRC_YML_PATH_RE, "Yarn Berry's .yarnrc.yml exec-loader config"),
     (patterns.NPMRC_EXEC_PATH_RE, "an npm/pnpm/Yarn Classic config file (script-shell/node-options)"),
     (patterns.GIT_CONFIG_FILE_PATH_RE, "a git config file"),
+    (patterns.GIT_TEMPLATE_INSIDE_RE, "a git template directory (copied into every clone/init)"),
     (patterns.GIT_ATTRS_PATH_RE, "a .gitattributes file"),
     (patterns.GITMODULES_PATH_RE, "a .gitmodules submodule config"),
     (patterns.SYSTEMD_UNIT_PATH_RE, "a systemd unit"),
@@ -18122,6 +18123,129 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- git template-directory hijack: escapable with human confirmation --------
+def _git_template_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block pointing git at an attacker-staged template directory
+    (``init.templateDir``, ``GIT_TEMPLATE_DIR``, ``git clone|init
+    --template=<dir>``) and writing into a template directory itself.
+
+    THREAT MODEL: git copies every file in its template directory into
+    ``$GIT_DIR`` on every ``git init`` AND every ``git clone`` -- and
+    ``git init`` re-run in an existing repo adds whatever template file the
+    repo is missing. A ``hooks/post-checkout`` in the template runs at the
+    end of the clone itself; a template ``config`` carrying
+    ``core.fsmonitor``/``core.sshCommand`` runs on the first ``git status``.
+    So ONE write -- ``git config --global init.templateDir ~/.t``, an
+    ``[init] templateDir =`` line in ``~/.gitconfig``, a ``GIT_TEMPLATE_DIR``
+    in ``.claude/settings.local.json``'s ``env`` block, or a file dropped into
+    ``/usr/share/git-core/templates/hooks/`` -- plants a hook into every
+    repository the human (or CI, or another agent) clones or inits from then
+    on, by any tool, with no diff in any of them. ``rule_git_hooks_protect``
+    sees only ``.git/hooks/*`` and ``core.hooksPath``; every form above
+    evaluated to ALLOW before this guard.
+
+    Config (``policy.git_template``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command that skip the
+    gate). Default ``ask``: a team-wide template dir is a real, if rare,
+    practice -- it just needs a human to have looked at what's in it.
+
+    Escapable only by a human: a trailing '# aegis-allow' on the shell form,
+    or ``AEGIS_ALLOW_GIT_TEMPLATE=1`` set before launch.
+
+    Honest scope: template directories are recognized by location/name
+    (git's default ``<prefix>/share/git-core/templates``, ``.git-template(s)``,
+    ``.git_template(s)``, ``.gittemplate(s)``, ``.config/git/template(s)/``);
+    files written into an arbitrarily named directory are not caught by the
+    path check -- but pointing git at that directory still is, and that
+    redirect is the step the attack needs. Not caught: a ``GIT_CONFIG_GLOBAL``/
+    ``include.path`` redirect to a config staged in an EARLIER call whose
+    content this guard did not see (each call is evaluated independently;
+    an ``[init] templateDir`` block written anywhere IS caught), a key or
+    path assembled across shell variables, and ``git clone`` driven through
+    a wrapper script or alias that adds ``--template`` itself."""
+    cfg = getattr(policy, "git_template", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+    tail = ("git copies its template directory into every repository it "
+            "clones or inits from then on, so a hook or config there runs "
+            "with the user's full privileges in each of them, with no diff.")
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "git-template-protect-monitor")
+            return None
+        return would
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        a = ev.args or {}
+        content = str(a.get("content") or a.get("new_string") or "")
+        edits = a.get("edits")
+        if isinstance(edits, list):
+            content += "\n" + "\n".join(str(e.get("new_string") or "")
+                                        for e in edits if isinstance(e, dict))
+        if ev.action == ActionClass.MCP:
+            content += "\n" + " ".join(_flatten_strings(a))
+        reason = None
+        if p and patterns.GIT_TEMPLATE_INSIDE_RE.search(p):
+            reason = f"'{p}' is inside a git template directory"
+        elif content and (
+                patterns.GIT_TEMPLATE_CONFIG_INI_RE.search(content)
+                or (p and patterns.GIT_CONFIG_FILE_PATH_RE.search(p)
+                    and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(content))):
+            reason = f"'{p}' is being written with an init.templateDir redirect"
+        elif content and patterns.GIT_TEMPLATE_ENV_CONTENT_RE.search(content):
+            reason = f"'{p}' is being written with a GIT_TEMPLATE_DIR setting"
+        if reason is None:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_GIT_TEMPLATE")
+                or _git_template_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "git-template-protect",
+                         f"{reason} -- {tail} Review it, then confirm with "
+                         "AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        msg = None
+        if patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd):
+            msg = "git's init.templateDir is being set from a shell"
+        elif patterns.git_template_flag_hit(cmd):
+            msg = "`git clone`/`git init` is being run with --template"
+        elif patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(cmd):
+            msg = "GIT_TEMPLATE_DIR is being set from a shell"
+        elif ((patterns.GIT_TEMPLATE_INSIDE_RE.search(cmd)
+               or patterns.GIT_TEMPLATE_DIR_RE.search(cmd))
+              and (patterns.WRITE_REDIRECT_RE.search(cmd)
+                   or patterns.INPLACE_WRITE_RE.search(cmd)
+                   or patterns.FORCED_LINK_WRITE_RE.search(cmd)
+                   or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(cmd)
+                   or patterns.GIT_TEMPLATE_PLACE_VERB_RE.search(cmd))):
+            msg = "A shell command is writing into a git template directory"
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_GIT_TEMPLATE")
+                or _git_template_allowed_by_policy(cfg, _cmd(ev))):
+            return None
+        return _finish(Decision(action, "git-template-protect",
+                         f"{msg} -- {tail} A human may append '# aegis-allow', "
+                         "or set AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -18195,6 +18319,8 @@ _CORE_RULES = (
     rule_lint_config_exec_protect,
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
+    # Path/content/command ASK; tail-block so it never pre-empts a later DENY.
+    rule_git_template_protect,
     rule_agent_rules_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.

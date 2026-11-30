@@ -116,6 +116,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^claude plugin install our-plugin@our-marketplace$']   # anchor shell regexes
 
+# git template-directory hijack (optional tuning). Built in and ON by default
+# (mode: ask): init.templateDir, GIT_TEMPLATE_DIR, `git clone|init --template`,
+# and writes into a template dir (git-core/templates, ~/.git-templates, ...).
+# git copies that dir into every future clone/init, hooks included. Human
+# escapes: AEGIS_ALLOW_GIT_TEMPLATE=1 or a trailing '# aegis-allow'.
+#   git_template:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['init\.templateDir /opt/company-git-templates$']
+
 default_action: allow
 on_error: allow
 
