@@ -613,7 +613,7 @@ def test_qa4_path_component_git_init_not_flagged():
 
 def test_qa5_separator_inside_c_value():
     for c in ("git -c 'a.b=x;y' config --global init.templateDir /t",
-              "git -c a.b=x\;y config --global init.templateDir /ev",
+              r"git -c a.b=x\;y config --global init.templateDir /ev",
               "git clone -c 'a.b=x;y' --template=/tmp/tpl src d",
               "git -c 'a.b=x|y' init --template=/tmp/tpl zzz",
               'git -c "protocol.version=2&x" clone --template=/t u'):
@@ -621,7 +621,7 @@ def test_qa5_separator_inside_c_value():
 
 
 def test_qa5_masking_perf():
-    for pl in ("'" + ";" * 50000, "\;" * 25000, "\"'" * 25000):
+    for pl in ("'" + ";" * 50000, r"\;" * 25000, "\"'" * 25000):
         t = time.time()
         rule_git_template_protect(_shell(pl), EMPTY)
         assert time.time() - t < 0.5
@@ -643,6 +643,38 @@ def test_qa6_linear_config_scan_perf():
     for pl in ("git " + "config " * 8000 + "init.templateDir",
                "git " + "x" * 50000 + " config init.templatedir",
                ("git config templatedir; " * 2000)):
+        t = time.time()
+        rule_git_template_protect(_shell(pl), EMPTY)
+        assert time.time() - t < 0.5
+
+
+# ---- QA round 7 regressions ------------------------------------------------------
+
+def test_qa7_ansi_c_and_substitution_quoting():
+    for c in ("git -c $'a.b=\\';' config --global init.templateDir /t",
+              "git -c a.b=$'\\';' config --global init.templateDir /t",
+              'git -c "a.b=$(echo "x;y")" config --global init.templateDir /t',
+              'git -c "a.b=`echo ";"`" config --global init.templateDir /t',
+              "git -c $'x.y=\\';' clone --template=/tmp/tpl src dst"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa7_long_prefix_with_quoted_separator():
+    for c in ("; git -c 'a.b=x;y' config --global init.templateDir /t",
+              '; git -c "a.b=x\ny" config --global init.templateDir /t'):
+        assert _hit(_shell("x" * 20100 + c)), c
+
+
+def test_qa7_masker_unit():
+    from aegis.patterns import mask_quoted_separators as m
+    assert m("a 'b;c' d; e") == "a 'b_c' d; e"
+    assert m("a $'b\\';c' ; d") == "a $'b\\'_c' ; d"
+    assert m('a "$(x;y)" ; z') == 'a "$(x_y)" ; z'
+    assert m("a $(b; c) ; d") == "a $(b_ c) ; d"
+
+
+def test_qa7_masker_perf():
+    for pl in ("$(" * 25000, "\"`" * 25000, "$'" * 25000, "\\'" * 25000):
         t = time.time()
         rule_git_template_protect(_shell(pl), EMPTY)
         assert time.time() - t < 0.5

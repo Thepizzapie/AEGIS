@@ -18198,6 +18198,9 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
     global option hiding ``clone``, a two-call key rename, padding past the
     INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
+    Round 7 found ANSI-C ``$'\\';'``, ``$(...)``/backtick nesting inside
+    double quotes, and a >20K prefix (unmasked tail view) still splitting
+    the command (masker rewritten as a stack parser; tail masked).
     Round 6 (probed in-session after the reviewer stopped) found a newline
     inside a quoted ``-c`` value, backticks, and a >200-char option value
     defeating the segment/window logic (masking extended; linear scan).
@@ -18325,7 +18328,11 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
         # scan_surface truncates; scan the raw tail too so padding can't push
         # the payload past the cut (QA round 3; engine-wide issue, closed here
         # for this rule)
-        cmd += "\n" + patterns.git_template_shell_views(raw[-20000:])
+        tail_raw = raw[-20000:]
+        cmd += "\n" + patterns.git_template_shell_views(tail_raw)
+        # the masked view must reach the tail too (QA round 7)
+        cmd += "\n" + patterns.git_template_shell_views(
+            patterns.mask_quoted_separators(tail_raw))
     low = cmd.lower()
     # cheap substring pre-filter: GIT_TEMPLATE_CONFIG_RE restarts a bounded
     # scan at every git/config token, ~0.6s on a 50KB flood (QA round 4)

@@ -14309,34 +14309,78 @@ _GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
 
 
 def mask_quoted_separators(cmd: str) -> str:
-    """`cmd` with every `;`/`|`/`&` that sits inside quotes or behind a
-    backslash replaced by `_` -- quote-aware, single pass. Quote stripping
-    and backslash removal otherwise turn `git -c 'a.b=x;y' config ...` into
-    two "commands", stranding the key from its `git` (QA round 5, verified:
-    the clone ran the template hook). Used as an ADDITIONAL view only, so it
+    """`cmd` with every `;`/`|`/`&` (and newline) that sits inside quoting or
+    a command substitution, or behind a backslash, replaced (`_` / space).
+    Quote stripping and backslash removal otherwise turn `git -c 'a.b=x;y'
+    config ...` into two "commands", stranding the key from its `git` (QA
+    round 5, verified: the clone ran the template hook). A small stack
+    parser: `'...'`, `"..."`, ANSI-C `$'...'` (where `\\'` does not close),
+    backticks and `$(...)` (each a fresh quoting context, nestable inside
+    double quotes) -- QA rounds 6-7. Used as an ADDITIONAL view only, so it
     can add a detection but never remove one."""
     out = []
-    q = None
+    st = []                      # context stack: ' " $' ` (
     esc = False
-    for ch in cmd[:200_000]:
+    text = cmd[:200_000]
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        top = st[-1] if st else None
         if esc:
-            out.append("_" if ch in ";|&" else ch)
             esc = False
+            out.append("_" if ch in ";|&" else (" " if ch == "\n" else ch))
+            i += 1
             continue
-        if ch == "\\" and q != "'" and q != "`":
+        if top != "'" and ch == "\\":
             esc = True
             out.append(ch)
+            i += 1
             continue
-        if q:
-            if ch == q:
-                q = None
-            # a newline inside quotes/backticks does not end the command
-            # either (QA round 6)
-            out.append("_" if ch in ";|&" else (" " if ch == "\n" else ch))
-            continue
-        if ch in "'\"`":
-            q = ch
-        out.append(ch)
+        nxt = text[i + 1] if i + 1 < n else ""
+        if top == "'":
+            if ch == "'":
+                st.pop()
+        elif top == "$'":
+            if ch == "'":
+                st.pop()
+        elif top == '"':
+            if ch == '"':
+                st.pop()
+            elif ch == "`" and len(st) < 256:
+                st.append("`")
+            elif ch == "$" and nxt == "(" and len(st) < 256:
+                st.append("(")
+                out.append("$(")
+                i += 2
+                continue
+        else:                    # top level, inside `...`, or inside $(...)
+            if top == "`" and ch == "`":
+                st.pop()
+            elif top == "(" and ch == ")":
+                st.pop()
+            elif len(st) < 256:
+                if ch == "$" and nxt == "'":
+                    st.append("$'")
+                    out.append("$'")
+                    i += 2
+                    continue
+                if ch == "$" and nxt == "(":
+                    st.append("(")
+                    out.append("$(")
+                    i += 2
+                    continue
+                if ch in "'\"`":
+                    st.append(ch)
+                elif ch == "(" and top == "(":
+                    st.append("(")
+        if st and ch in ";|&":
+            out.append("_")
+        elif st and ch == "\n":
+            out.append(" ")
+        else:
+            out.append(ch)
+        i += 1
     return "".join(out)
 
 
