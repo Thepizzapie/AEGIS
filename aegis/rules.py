@@ -18208,6 +18208,14 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
     of a ``case`` pattern inside ``$(...)``; a template/config path read
     while a write in the same simple command goes elsewhere still asks.
+    Round 11 found interpreter heredoc bodies writing a template path and
+    wrapped/multi-line argv lists (heredoc-body views added), ``--get
+    --no-get`` (last action flag wins), and a quoted ``--comment 'x get'``
+    value exposing ``get``. Accepted false positive: a quoted ``sh -c``/
+    ``ssh`` body running ``git init`` then a scaffolder's ``--template``
+    asks (masking its separators is what catches ``git clone -c 'a=;'
+    --template``). Not caught: a multi-line argv list in a file written by
+    Write and run later (file content is not parsed as shell).
     Round 10 found interpreter argv lists (``run(['git', 'config', ...])``),
     download/copy tools (wget -P, scp, aws s3 sync, degit, ...), ``-f get``
     read as the ``get`` subcommand, a heredoc's opening line left unmasked,
@@ -18397,6 +18405,19 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
         return "git's init.templateDir is being set from a shell"
     if "--t" in low and patterns.git_template_flag_hit(cmd):
         return "`git clone`/`git init` is being run with --template"
+    # Heredoc bodies: a wrapped/multi-line argv list read as one line, and
+    # an interpreter heredoc naming a template path treated as a write
+    # (`python3 <<'EOF' open('~/.git-templates/hooks/x','w')...`) -- QA r11.
+    if "<<" in raw:
+        for body, interp in patterns.heredoc_bodies(raw):
+            j = patterns.joined_code_view(body)
+            if (patterns.git_template_config_set_hit(j)
+                    or patterns.git_template_flag_hit(j)):
+                return "A heredoc runs git with an init.templateDir / --template setting"
+            if interp and (patterns.GIT_TEMPLATE_INSIDE_RE.search(body)
+                           or patterns.GIT_TEMPLATE_DIR_RE.search(body)
+                           or patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(body)):
+                return "An interpreter heredoc touches a git template directory or GIT_TEMPLATE_DIR"
     if patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(cmd):
         return "GIT_TEMPLATE_DIR is being set from a shell"
     # Path and write verb in the SAME simple command, so `ls ~/.git-templates;

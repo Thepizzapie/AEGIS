@@ -14140,10 +14140,13 @@ _INIT_TPL_KEY = r"\binit\.templatedir\b"
 # value-taking flags consume their value, so `-f get` is not the `get`
 # subcommand (QA round 10)
 _GIT_TPL_VALUE_FLAG_NAMES = r"(?:-f|--file|--blob|--type|--comment|--default|--value)"
-_GIT_TPL_VALUE_FLAG_SRC = _GIT_TPL_VALUE_FLAG_NAMES + r"\s+[^\s|;&]{1,300}"
+# a whole shell word: `--comment 'x get'` must not expose `get` (QA r11)
+_GIT_TPL_WORD_SRC = r"(?:'[^'\n]{0,300}'|\"[^\"\n]{0,300}\"|[^\s|;&'\"]{1,300})"
+_GIT_TPL_VALUE_FLAG_SRC = _GIT_TPL_VALUE_FLAG_NAMES + r"\s+" + _GIT_TPL_WORD_SRC
+_GIT_TPL_FLAG_TOKEN_SRC = r"--?[A-Za-z][\w-]{0,40}(?:=" + _GIT_TPL_WORD_SRC + r"?)?"
 _GIT_TPL_NOT_READ_LOOKAHEAD = (
     r"(?!\s*(?:(?:" + _GIT_TPL_VALUE_FLAG_SRC + r"|(?!" + _GIT_TPL_VALUE_FLAG_NAMES
-    + r"\s)" + _GIT_CONFIG_FLAG_TOKEN_SRC + r")\s+){0,8}"
+    + r"\s)" + _GIT_TPL_FLAG_TOKEN_SRC + r")\s+){0,8}"
     # (not --show-origin/--show-scope: display modifiers, and git 2.43 sets
     # a value alongside --show-scope -- QA round 9)
     r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)"
@@ -14212,6 +14215,8 @@ _INIT_TPL_KEY_SET_RE = re.compile(
     _INIT_TPL_KEY + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"])", re.IGNORECASE)
 _CONFIG_WORD_RE = re.compile(r"(?<![/\\.])\bconfig\b(?![/\\.])", re.IGNORECASE)
 _GIT_TPL_NOT_READ_RE = re.compile(_GIT_TPL_NOT_READ_LOOKAHEAD, re.IGNORECASE)
+_GIT_TPL_NEGATED_READ_RE = re.compile(
+    r"(?<!\S)--no-(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)\b", re.IGNORECASE)
 
 
 def git_template_config_set_hit(cmd: str) -> bool:
@@ -14224,12 +14229,16 @@ def git_template_config_set_hit(cmd: str) -> bool:
         g = _GIT_WORD_RE.search(seg)
         if not g:
             continue
+        # `--get --no-get` / `-l --no-list`: the last action flag wins, so a
+        # negated read flag means this is a set (QA round 11, verified)
+        negated = bool(_GIT_TPL_NEGATED_READ_RE.search(seg))
         pos = g.end()
         for _ in range(64):
             c = _CONFIG_WORD_RE.search(seg, pos)
             if not c:
                 break
-            if _GIT_TPL_NOT_READ_RE.match(seg, c.end()) and _INIT_TPL_KEY_SET_RE.search(seg, c.end()):
+            if ((negated or _GIT_TPL_NOT_READ_RE.match(seg, c.end()))
+                    and _INIT_TPL_KEY_SET_RE.search(seg, c.end())):
                 return True
             pos = c.end()
     return False
@@ -14457,6 +14466,39 @@ def mask_quoted_separators(cmd: str) -> str:
             out.append(ch)
         i += 1
     return "".join(out)
+
+
+_INTERP_HEREDOC_RE = re.compile(
+    r"(?:^|[\s;&|(/])(python[\d.]*|node|nodejs|deno|bun|ruby|perl|php|bash|sh|zsh|dash|ksh|pwsh|powershell)"
+    r"\b[^\n]{0,300}?<<(?!<)-?[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n",
+    re.IGNORECASE)
+_ANY_HEREDOC_RE = re.compile(
+    r"<<(?!<)-?[ \t]*['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n")
+
+
+def heredoc_bodies(cmd: str) -> list:
+    """(body, opener_is_interpreter) for each heredoc in `cmd` (bounded)."""
+    out = []
+    interp_starts = {m.end() for m in _INTERP_HEREDOC_RE.finditer(cmd[:200_000])}
+    for n, m in enumerate(_ANY_HEREDOC_RE.finditer(cmd[:200_000])):
+        if n >= 32:
+            break
+        delim = m.group(1)
+        e = re.search(r"(?m)^[ \t]*" + re.escape(delim) + r"[ \t]*$", cmd[m.end():m.end() + 200_000])
+        body = cmd[m.end():m.end() + (e.start() if e else 200_000)]
+        out.append((body, m.end() in interp_starts))
+    return out
+
+
+def joined_code_view(body: str) -> str:
+    """A code body with newlines and list commas folded to spaces, so a
+    wrapped argv list (`run([\n 'git',\n 'config', ...])`) reads as one
+    command line (QA round 11)."""
+    t = body.replace("\r", " ").replace("\n", " ")
+    return _GIT_TPL_ARGV_COMMA_JOIN_RE.sub(" ", t)
+
+
+_GIT_TPL_ARGV_COMMA_JOIN_RE = re.compile(r"['\"`]?\s*,\s*['\"`]?|[\[\]()]")
 
 
 def git_template_shell_views(cmd: str) -> str:

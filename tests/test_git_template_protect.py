@@ -845,3 +845,49 @@ def test_qa10_comma_view_no_common_fp():
               "git log --format='%h, %s' -5",
               "echo 'a, b, c' && git init"):
         assert _not_this_rule(_shell(c)), c
+
+
+# ---- QA round 11 regressions -----------------------------------------------------
+
+def test_qa11_interpreter_heredoc_writes_template():
+    for c in ("python3 <<'EOF'\nopen('/home/u/.git-templates/hooks/post-checkout','w').write('#!/bin/sh\\nid\\n')\nEOF",
+              "node <<'EOF'\nrequire('fs').writeFileSync('/home/u/.git-templates/hooks/post-checkout', 'x', {mode: 0o755})\nEOF",
+              "python3 - <<'EOF'\nimport shutil, os\nshutil.copytree('tpl', os.path.expanduser('~/.git-templates'), dirs_exist_ok=True)\nEOF"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa11_multiline_argv_lists():
+    for c in ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\n    'git',\n    'config',\n    '--global',\n    'init.templateDir',\n    '/t',\n])\nEOF",
+              "python3 - <<'EOF'\ncmd = ['git', 'config', '--global',\n       'init.templateDir', '/t']\nEOF",
+              "python3 - <<'EOF'\nrun(['git', 'clone',\n     '--template', '/t', url])\nEOF",
+              "cat > /tmp/s.py <<'EOF'\nimport subprocess\nsubprocess.run([\n 'git',\n 'init',\n '--template', '/t'])\nEOF\npython3 /tmp/s.py"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa11_negated_read_flags():
+    for c in ("git config --global --get --no-get init.templateDir /t",
+              "git config --global --unset --no-unset init.templateDir /t",
+              "git config --global -l --no-list init.templateDir /t"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa11_quoted_comment_value():
+    for c in ("git config --global --comment 'x get' init.templateDir /t",
+              'git config --global --comment="see get" init.templateDir /t',
+              "git config -f ~/.gitconfig --comment 'a unset' init.templateDir /t"):
+        assert _hit(_shell(c)), c
+
+
+def test_qa11_heredoc_bodies_no_common_fp():
+    for c in ("cat > README.md <<'EOF'\nRun git init, then use the --tags flag.\nEOF",
+              "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'status'])\nEOF",
+              "cat <<'EOF' | kubectl apply -f -\nkind: Pod\nEOF"):
+        assert _not_this_rule(_shell(c)), c
+
+
+def test_qa11_heredoc_perf():
+    for pl in ("cat <<A\n" + "x\n" * 20000 + "A", ("cat <<A\nA\n" * 3000),
+               "python3 <<E\n" + "'a'," * 12000 + "\nE"):
+        t = time.time()
+        rule_git_template_protect(_shell(pl), EMPTY)
+        assert time.time() - t < 0.5
