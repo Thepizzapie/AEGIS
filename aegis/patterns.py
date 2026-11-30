@@ -14076,3 +14076,506 @@ def claude_cli_backstop(cmd: str):
     cross = ([seg for seg in _BS_SPLIT_RE.split(cmd)[:4096] if seg and seg.strip()]
              if (expands or _CP_FUNCDEF_RE.search(cmd)) else [])
     return tails, cross
+
+
+# ---- git template-directory hijack (init.templateDir / --template / GIT_TEMPLATE_DIR)
+# git copies EVERY file in its template directory into `$GIT_DIR` on every
+# `git init` AND every `git clone` -- and `git init` re-run inside an existing
+# repo adds any template file the repo is missing. A `hooks/post-checkout` in
+# the template runs at the end of the clone itself (verified against git
+# 2.43). So one config write (`init.templateDir`), one env var
+# (`GIT_TEMPLATE_DIR`), or one write into the default system template dir
+# (`<prefix>/share/git-core/templates`) plants a hook -- or a template
+# `config` carrying `core.fsmonitor`/`core.sshCommand` -- into every repo the
+# human clones or inits from then on, with no diff in any of them.
+# `GIT_HOOKS_PATH_RE` only sees `.git/hooks/*`; `GIT_HOOKS_CONFIG_RE` only
+# sees `core.hooksPath`. See rules.rule_git_template_protect.
+_GIT_TPL_LEAD = r"(?:^|[\s'\"/\\=:]|-o)"
+# Recognized template-directory names: git's own default location (any
+# prefix: /usr/share, /usr/local/share, Homebrew, Git for Windows'
+# mingw64/share) and the names the common setup guides use for a per-user
+# template dir. `.config/git/template` (singular) is only matched as a
+# DIRECTORY with something inside it -- the bare file of that name is a
+# common `commit.template` message file, not a template dir.
+_GIT_TPL_DIR_NAMES = (
+    r"(?:git-core" + _WIN_TRIM + _SEP + r"templates"
+    r"|\.git[-_]?templates?"
+    r"|\.config" + _WIN_TRIM + _SEP + r"git" + _WIN_TRIM + _SEP + r"templates)"
+)
+# A path INSIDE a template directory (a file being written there).
+GIT_TEMPLATE_INSIDE_RE = re.compile(
+    _GIT_TPL_LEAD + r"(?:" + _GIT_TPL_DIR_NAMES
+    + r"|\.config" + _WIN_TRIM + _SEP + r"git" + _WIN_TRIM + _SEP + r"template)"
+    + _WIN_TRIM + _SEP + r"[^\s'\"/\;&|]",
+    re.IGNORECASE,
+)
+# The template directory itself (a copy/sync/extract destination).
+GIT_TEMPLATE_DIR_RE = re.compile(
+    _GIT_TPL_LEAD + _GIT_TPL_DIR_NAMES + _CI_END,
+    re.IGNORECASE,
+)
+# Shell verbs that put a file into a directory without a redirect: move/
+# rename, link, copy cmdlets, chmod (a template hook only runs if executable),
+# coreutils install. Combined with WRITE_REDIRECT_RE / INPLACE_WRITE_RE (cp,
+# dd, sed -i, interpreter -c) / FORCED_LINK_WRITE_RE / GIT_HOOKS_ARCHIVE_VERB_RE
+# by the rule. `clone`: `git clone <url> ~/.git-templates` fills the dir,
+# hooks/ included (QA round 1). Deletion (`rm`) is deliberately NOT a write.
+GIT_TEMPLATE_PLACE_VERB_RE = re.compile(
+    r"\b(?:mv|move-item|mi|move|ren|rename-item|ln|copy-item|cpi|new-item|ni"
+    r"|chmod|install|ditto|robocopy|xcopy|clone|patch"
+    # download/copy tools that drop a file into a directory (QA round 10)
+    r"|scp|wget|wget2|curl|aria2c|bsdtar|degit|rclone|s3|download|gsutil|azcopy)\b"
+    # git updating a versioned template checkout (`git -C ~/.git-templates
+    # pull`, QA round 8); not a hook NAME like `post-checkout`/`pre-merge-commit`
+    r"|(?<![-/.\w])(?:pull|checkout|reset|apply|am|merge|switch|restore)\b(?![-/.])",
+    re.IGNORECASE,
+)
+_INIT_TPL_KEY = r"\binit\.templatedir\b"
+# Read-only / removal forms of `git config` -- old flag syntax (`--get`,
+# `--get-all`, `--get-regexp`, `--unset`, `--unset-all`, `--list`/`-l`) and
+# the git 2.46+ subcommand syntax (`git config get|unset|list`). Anchored to
+# the token position right after `config` (plus up to 8 flag tokens), same
+# shape and same reason as `_GIT_CONFIG_NOT_GET_LOOKAHEAD`: a `--get` buried
+# in an attacker-chosen VALUE must not suppress a real set.
+# value-taking flags consume their value, so `-f get` is not the `get`
+# subcommand (QA round 10)
+_GIT_TPL_VALUE_FLAG_NAMES = r"(?:-f|--file|--blob|--type|--comment|--default|--value)"
+# a whole shell word: `--comment 'x get'` must not expose `get` (QA r11)
+_GIT_TPL_WORD_SRC = r"(?:'[^'\n]{0,300}'|\"[^\"\n]{0,300}\"|[^\s|;&'\"]{1,300})"
+_GIT_TPL_VALUE_FLAG_SRC = _GIT_TPL_VALUE_FLAG_NAMES + r"\s+" + _GIT_TPL_WORD_SRC
+_GIT_TPL_FLAG_TOKEN_SRC = r"--?[A-Za-z][\w-]{0,40}(?:=" + _GIT_TPL_WORD_SRC + r"?)?"
+_GIT_TPL_NOT_READ_LOOKAHEAD = (
+    r"(?!\s*(?:(?:" + _GIT_TPL_VALUE_FLAG_SRC + r"|(?!" + _GIT_TPL_VALUE_FLAG_NAMES
+    + r"\s)" + _GIT_TPL_FLAG_TOKEN_SRC + r")\s+){0,8}"
+    # (not --show-origin/--show-scope: display modifiers, and git 2.43 sets
+    # a value alongside --show-scope -- QA round 9)
+    r"(?:--(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)"
+    r"|-l|get|unset|list)\b)"
+)
+# `[init] ... templateDir =` anywhere (path-INDEPENDENT): the block staged in
+# an arbitrarily named file that a later `include.path`/`GIT_CONFIG_GLOBAL`
+# points git at -- same reasoning as GIT_HOOKS_CONFIG_INI_RE. A small
+# line-based scan (not one regex) so that, like git's own parser, a `[` inside
+# a `#`/`;` comment does not end the section, only a line STARTING with `[`
+# does; printf's literal `\n`/`\t` are expanded first; the header may be
+# regex-escaped (`sed '/\[init\]/a templateDir=/t'`) -- all QA round 1.
+_INIT_TPL_HEADER_RE = re.compile(r"\\?\[\s*init\s*\\?\]", re.IGNORECASE)
+_INIT_TPL_KEYLINE_RE = re.compile(r"(?:^|\s)templatedir\s*=", re.IGNORECASE)
+
+
+def git_template_ini_hit(text: str) -> bool:
+    """True if `text` holds an `[init]` section assigning `templateDir`."""
+    if "init" not in text.lower():
+        return False
+    scanned_to = -1
+    n = 0
+    for m in _INIT_TPL_HEADER_RE.finditer(text):
+        # a header inside a region an earlier header's scan already covered
+        # can only see a subset of the same lines (QA round 8: 63 headers on
+        # one line x 50K lines = 1.4s)
+        if m.start() < scanned_to:
+            continue
+        n += 1
+        if n > 64:
+            return True          # fail closed on a flood of headers
+        # to the next section header, no fixed window (QA round 3: 300 lines
+        # of padding past a 4000-char window hid the key); total work is
+        # bounded by the 64-header cap times the (truncated) text length
+        window = text[m.end():m.end() + 2_000_000].replace("\\n", "\n").replace("\\t", "\t")
+        off = 0
+        for k, line in enumerate(window.split("\n")):
+            if k and line.lstrip().startswith(("[", "\\[")):
+                break            # next section header
+            off += len(line) + 1
+            body = re.split(r"[#;]", line, maxsplit=1)[0]
+            if _INIT_TPL_KEYLINE_RE.search(" " + body):
+                return True
+        scanned_to = m.end() + off
+    return False
+# Bare `templateDir =` line, only for a CONFIRMED git-config path (an Edit's
+# new_string is usually just the inserted line, the `[init]` header being old
+# context) -- same reasoning as GIT_HOOKS_CONFIG_CONTENT_RE.
+# `\\[nt]`: a printf format string's literal `\t`/`\n` glued to the key
+# (`printf '\ttemplateDir = /t'`) leaves no word boundary (QA round 1).
+# No `=` required (QA round 3): a two-call rename (`templateDirx = /t`, then
+# Edit/sed `templateDirx` -> `templateDir`) never shows `templatedir =`.
+GIT_TEMPLATE_CONFIG_CONTENT_RE = re.compile(
+    r"(?:\\[nt]|\b)templatedir\b", re.IGNORECASE)
+# A dotfiles-repo `gitconfig` (no leading dot, usually symlinked to
+# ~/.gitconfig) or `.gitconfig.local` include -- QA round 3.
+GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.?gitconfig(?:[._-][\w.-]{1,40})?" + _CI_END, re.IGNORECASE)
+# GIT_CONFIG_PARAMETERS (git's internal `-c` carrier, honored from the
+# environment: `GIT_CONFIG_PARAMETERS="'init.templateDir'='/t'" git clone`)
+# -- QA round 1, verified to run the template hook.
+_GIT_CFG_PARAMS_TPL_SRC = r"\bGIT_CONFIG_PARAMETERS\b[^\n]{0,2000}?\binit['\"]?\.['\"]?templatedir\b"
+# a value must follow: `git config --global init.templateDir` alone is a
+# read (QA round 3)
+_INIT_TPL_KEY_SET_RE = re.compile(
+    _INIT_TPL_KEY + r"(?=[ \t]*=|[ \t]+['\"]?[^\s|;&'\"])", re.IGNORECASE)
+_CONFIG_WORD_RE = re.compile(r"(?<![/\\.])\bconfig\b(?![/\\.])", re.IGNORECASE)
+_GIT_TPL_NOT_READ_RE = re.compile(_GIT_TPL_NOT_READ_LOOKAHEAD, re.IGNORECASE)
+_GIT_TPL_NEGATED_READ_RE = re.compile(
+    r"(?<!\S)--no-(?:get(?:-all|-regexp|-urlmatch)?|unset(?:-all)?|list)\b", re.IGNORECASE)
+
+
+def git_template_config_set_hit(cmd: str) -> bool:
+    """`git ... config ... init.templateDir <value>` within one simple
+    command, scanned linearly with no gap cap -- a fixed 200-char window let
+    a long `-c`/`--git-dir` value push the key out of reach (QA round 6)."""
+    for seg in _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]:
+        if "templatedir" not in seg.lower():
+            continue
+        g = _GIT_WORD_RE.search(seg)
+        if not g:
+            continue
+        # `--get --no-get` / `-l --no-list`: the last action flag wins, so a
+        # negated read flag means this is a set (QA round 11, verified)
+        negated = bool(_GIT_TPL_NEGATED_READ_RE.search(seg))
+        pos = g.end()
+        for _ in range(64):
+            c = _CONFIG_WORD_RE.search(seg, pos)
+            if not c:
+                break
+            if ((negated or _GIT_TPL_NOT_READ_RE.match(seg, c.end()))
+                    and _INIT_TPL_KEY_SET_RE.search(seg, c.end())):
+                return True
+            pos = c.end()
+    return False
+
+
+GIT_TEMPLATE_CONFIG_RE = re.compile(
+    r"(?<!\S)(?:-c|--config(?:-env)?)[\s=]+init\.templatedir\s*="
+    + r"|\bGIT_CONFIG_KEY_\d+\s*=\s*['\"]?" + _INIT_TPL_KEY
+    + r"|" + _GIT_CFG_PARAMS_TPL_SRC,
+    re.IGNORECASE,
+)
+# GIT_TEMPLATE_DIR in a shell command: any mention that is not an expansion
+# (`$GIT_TEMPLATE_DIR`, `${GIT_TEMPLATE_DIR}`) or a removal/read by name
+# (`unset`, `printenv`, `env -u`). A bare `export GIT_TEMPLATE_DIR` or a
+# `grep GIT_TEMPLATE_DIR` still asks -- the conservative direction.
+# Covers `GIT_TEMPLATE_DIR=x git clone`, `export`, `env`, `declare -x`, csh
+# `setenv`, cmd `set`/`setx`, PowerShell `$env:GIT_TEMPLATE_DIR =`,
+# `[Environment]::SetEnvironmentVariable('GIT_TEMPLATE_DIR', ...)`, and an
+# interpreter `os.environ["GIT_TEMPLATE_DIR"] = ...`. The name has no other
+# use, so a bare-mention match costs essentially nothing.
+# The exemptions only apply to a mention NOT followed by `=`: the preceding
+# text is attacker-chosen (`X=unset GIT_TEMPLATE_DIR=/t git clone` -- QA
+# round 2, verified to run the hook). `${GIT_TEMPLATE_DIR:=/t}` /
+# `${GIT_TEMPLATE_DIR=/t}` assign despite looking like an expansion.
+GIT_TEMPLATE_ENV_SHELL_RE = re.compile(
+    r"(?<!\$)(?<!\$\{)(?<!unset )(?<!printenv )(?<!-u )\bGIT_TEMPLATE_DIR\b"
+    r"|\bGIT_TEMPLATE_DIR\s*\+?=(?!=)"
+    r"|\$\{GIT_TEMPLATE_DIR:?="
+    r"|\$env:GIT_TEMPLATE_DIR\s*=",
+    re.IGNORECASE,
+)
+# GIT_TEMPLATE_DIR set inside written file CONTENT (path-independent): a JSON
+# env block (`"GIT_TEMPLATE_DIR": "..."` -- .claude/settings*.json `env`,
+# devcontainer containerEnv, VS Code terminal env), a shell/env-file
+# assignment (`export GIT_TEMPLATE_DIR=...`), a YAML `GIT_TEMPLATE_DIR: ...`.
+GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
+    # `:` (JSON/YAML key) only; a `,` only as a setter call's first argument
+    # -- `["GIT_TEMPLATE_DIR", "GIT_DIR"]`/`env.pop(...)` are reads (QA r8)
+    r"['\"]GIT_TEMPLATE_DIR['\"]\s*:\s*['\"]?[^\s'\"]"
+    r"|\b(?:setdefault|putenv|setenv|SetEnvironmentVariable|set|Setenv|insert|put|set_var|env|envs)\s*\(\s*['\"]GIT_TEMPLATE_DIR['\"]\s*,"
+    # Ruby/Perl hash forms, Go string concat (QA round 13)
+    r"|['\"]GIT_TEMPLATE_DIR['\"]\s*=>"
+    r"|\$ENV\{\s*['\"]?GIT_TEMPLATE_DIR['\"]?\s*\}\s*="
+    r"|['\"]GIT_TEMPLATE_DIR=['\"]\s*\+"
+    r"|\bGIT_TEMPLATE_DIR\s*[:?]?=(?!=)\s*['\"]?[^\s'\";&|]"
+    # YAML flow mapping / JS object key: `env: {GIT_TEMPLATE_DIR: /t}` (QA r9)
+    r"|[{,][ \t]*GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
+    r"|\bsetx[ \t]+GIT_TEMPLATE_DIR[ \t]"
+    # fish `set -gx GIT_TEMPLATE_DIR ~/.t` (QA round 12)
+    r"|\bset[ \t]+(?:-[a-zA-Z]{1,6}[ \t]+){1,4}GIT_TEMPLATE_DIR[ \t]+[^\s]"
+    # Kubernetes/ECS `- name: GIT_TEMPLATE_DIR` + `value:` (QA round 8)
+    r"|\bname[\"']?\s*:\s*['\"]?GIT_TEMPLATE_DIR\b"
+    # `[ \t]` not `\s` around the optional `-`: `\s*-?\s*` over a run of
+    # blank lines backtracked cubically (QA round 3: 2000 newlines = 8s).
+    r"|^[ \t]*(?:-[ \t]*)?GIT_TEMPLATE_DIR[ \t]*:[ \t]*['\"]?[^\s'\"]"
+    r"|\[['\"]GIT_TEMPLATE_DIR['\"]\]\s*="
+    # Dockerfile `ENV GIT_TEMPLATE_DIR /t` (space form) -- QA round 2
+    r"|^[ \t]*ENV[ \t]+GIT_TEMPLATE_DIR[ \t]+[^\s=]"
+    # env-block forms of git's config injection (QA round 1)
+    r"|\bGIT_CONFIG_KEY_\d+['\"]?\s*[:=,]\s*['\"]?init\.templatedir\b"
+    r"|" + _GIT_CFG_PARAMS_TPL_SRC,
+    re.IGNORECASE | re.MULTILINE,
+)
+# `git [global-opts] clone|init` -- each global option a whitespace-delimited
+# token with an optional separate argument, so the subcommand position is
+# found deterministically (real token boundaries, bounded repetition).
+# Also the dash binary (`$(git --exec-path)/git-clone`, verified to run the
+# hook) and `gh repo clone|fork`, which forwards args after `--` to git
+# clone (QA round 1).
+# Not position-parsed: any `clone`/`init` word after `git` in the same simple
+# command counts. A strict subcommand-position parse missed a global option
+# with a quoted, spaced argument (`git -c 'user.name=A B' clone`, `git -C "my
+# dir" clone`) and a 9th global option (QA round 3, verified to run the hook).
+# The rare cost: `git commit -m "init" --template=x` asks.
+# Linear: find the first `git` word, then the first `clone`/`init` word after
+# it (no lookahead re-scanned from every `git` in a flood).
+# Not a path component (`~/git/app`, `-C ~/src/init`) -- QA round 4 FPs.
+_GIT_WORD_RE = re.compile(r"\bgit(?:\.exe)?\b(?![/\\])", re.IGNORECASE)
+_CLONE_INIT_WORD_RE = re.compile(r"(?<![/\\.])\b(?:clone|init)\b(?![/\\.])", re.IGNORECASE)
+_JSON_U_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def decode_json_u_escapes(text: str) -> str:
+    """`text` with JSON `\\uXXXX` escapes decoded (scan-only view)."""
+    return _JSON_U_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+_GIT_CLONE_INIT_DIRECT_RE = re.compile(
+    r"\bgit-(?:clone|init)\b|\bgh\s+repo\s+(?:clone|fork)\b", re.IGNORECASE)
+
+
+def _git_clone_init_end(seg: str) -> int:
+    """End offset of the clone/init word in a git clone/init segment, or -1."""
+    ends = []
+    m = _GIT_CLONE_INIT_DIRECT_RE.search(seg)
+    if m:
+        ends.append(m.end())
+    g = _GIT_WORD_RE.search(seg)
+    if g:
+        c = _CLONE_INIT_WORD_RE.search(seg, g.end())
+        if c:
+            ends.append(c.end())
+    return min(ends) if ends else -1
+# `--template=<dir>` / `--template <dir>`, including git's unambiguous
+# long-option abbreviations (`--templ=`, `--te=`; `--t=` for init). An empty
+# value (`--template=`) means "no template" and is not matched.
+_GIT_TPL_FLAG_RE = re.compile(
+    # left edge also `${T:+--template=$T}` / brace expansion (QA round 13)
+    r"(?:(?<!\S)|(?<=[+:{,]))--t(?:e(?:m(?:p(?:l(?:a(?:t(?:e)?)?)?)?)?)?)?(?:=(?=[^\s|;&])|\s+(?=[^\s|;&]))",
+    re.IGNORECASE,
+)
+# `>&` / `>|` / `&>` are redirects, not separators (QA round 9)
+_GIT_TPL_SEG_SPLIT_RE = re.compile(r"(?<![>])[|;&\n]+(?!>)")
+# In-word backslash (`init.templateDi\r`, `GIT_TEMPLATE_DI\R=`) -- the shell
+# drops it, git sees the real name (QA round 1). Used to build an extra,
+# backslash-free scan view; the raw view is kept for the literal-`\n` forms.
+_GIT_TPL_INWORD_BS_RE = re.compile(r"\\(?=[^\n])")
+_GIT_TPL_ARGV_COMMA_RE = re.compile(r"['\"`]?[ \t]*,[ \t]*['\"`]?")
+
+
+_HEREDOC_RE = re.compile(r"<<(?!<)(-?)[ \t]*\\?['\"]?([A-Za-z_][\w-]{0,40})['\"]?")
+
+
+def mask_quoted_separators(cmd: str) -> str:
+    """`cmd` with every `;`/`|`/`&` (and newline) that sits inside quoting or
+    a command substitution, or behind a backslash, replaced (`_` / space).
+    Quote stripping and backslash removal otherwise turn `git -c 'a.b=x;y'
+    config ...` into two "commands", stranding the key from its `git` (QA
+    round 5, verified: the clone ran the template hook). A small stack
+    parser: `'...'`, `"..."`, ANSI-C `$'...'` (where `\\'` does not close),
+    backticks and `$(...)` (each a fresh quoting context, nestable inside
+    double quotes) -- QA rounds 6-7. Used as an ADDITIONAL view only, so it
+    can add a detection but never remove one."""
+    out = []
+    st = []                      # context stack: ' " $' ` (
+    pending = []                 # heredocs whose body starts at next newline
+    esc = False
+    text = cmd[:200_000]
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        top = st[-1] if st else None
+        if esc:
+            esc = False
+            out.append("_" if ch in ";|&" else (" " if ch == "\n" else ch))
+            i += 1
+            continue
+        if top != "'" and ch == "\\":
+            esc = True
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1] if i + 1 < n else ""
+        if top is None:
+            prev = text[i - 1] if i else "\n"
+            # a top-level `#` comment runs to end of line and changes no
+            # quoting state (`# it's ...`, QA round 8)
+            if ch == "#" and prev in " \t\n;|&()":
+                k = text.find("\n", i)
+                k = n if k < 0 else k
+                out.append(text[i:k])
+                i = k
+                continue
+        if top in (None, "(", "`"):
+            # heredocs are shell syntax inside $(...) and backticks too
+            # (`git commit -m "$(cat <<'EOF' ... EOF)"`, QA round 12)
+            # a heredoc body is literal text up to its delimiter line
+            # not a here-string `<<<word` (QA round 9)
+            hm = (_HEREDOC_RE.match(text, i)
+                  if ch == "<" and (i == 0 or text[i - 1] != "<") else None)
+            if hm:
+                # the rest of the opening line is still shell (`cat <<X; git
+                # ...`, QA round 10); the body starts at the next newline
+                if len(pending) < 32:
+                    pending.append((hm.group(2), bool(hm.group(1))))
+                out.append(hm.group(0))
+                i = hm.end()
+                continue
+            if ch == "\n" and pending:
+                out.append("\n")
+                j = i + 1
+                for delim, strip_tabs in pending:
+                    while j < n:
+                        e = text.find("\n", j)
+                        e = n if e < 0 else e
+                        line = text[j:e]
+                        out.append(text[j:min(e + 1, n)])
+                        j = e + 1
+                        if (line.lstrip("\t") if strip_tabs else line) == delim:
+                            break
+                pending = []
+                i = j
+                continue
+        if top == "'":
+            if ch == "'":
+                st.pop()
+        elif top == "$'":
+            if ch == "'":
+                st.pop()
+        elif top == '"':
+            if ch == '"':
+                st.pop()
+            elif ch == "`" and len(st) < 256:
+                st.append("`")
+            elif ch == "$" and nxt == "(" and len(st) < 256:
+                st.append("(")
+                out.append("$(")
+                i += 2
+                continue
+        else:                    # top level, inside `...`, or inside $(...)
+            if top == "`" and ch == "`":
+                st.pop()
+            elif top == "(" and ch == ")":
+                st.pop()
+            elif len(st) < 256:
+                if ch == "$" and nxt == "'":
+                    st.append("$'")
+                    out.append("$'")
+                    i += 2
+                    continue
+                if ch in "$<>" and nxt == "(":
+                    # $(...) and process substitution <(...) / >(...)
+                    st.append("(")
+                    out.append(ch + "(")
+                    i += 2
+                    continue
+                if ch in "'\"`":
+                    st.append(ch)
+                elif ch == "(" and top == "(":
+                    st.append("(")
+        if st and ch in ";|&":
+            out.append("_")
+        elif st and ch == "\n":
+            out.append(" ")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_INTERP_HEREDOC_RE = re.compile(
+    r"(?:^|[\s;&|(/])(python[\d.]*|node|nodejs|deno|bun|ruby|perl|php|bash|sh|zsh|dash|ksh|pwsh|powershell)"
+    r"\b[^\n]{0,300}?<<(?!<)-?[ \t]*\\?['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n",
+    re.IGNORECASE)
+_ANY_HEREDOC_RE = re.compile(
+    r"<<(?!<)-?[ \t]*\\?['\"]?([A-Za-z_][\w-]{0,40})['\"]?[^\n]*\n")
+# a non-shell interpreter anywhere in the command: `cat <<EOF | python3 -`,
+# `cat > s.py <<EOF ... EOF; python3 s.py` run the body as code (QA r12)
+_CODE_INTERP_WORD_RE = re.compile(
+    r"(?:^|[\s;&|(/])(?:python[\d.]*|node|nodejs|deno|bun|ruby|perl|php|pwsh|powershell)\b",
+    re.IGNORECASE)
+
+
+def heredoc_bodies(cmd: str) -> list:
+    """(body, opener_is_interpreter) for each heredoc in `cmd` (bounded)."""
+    out = []
+    interp_starts = {m.end() for m in _INTERP_HEREDOC_RE.finditer(cmd[:200_000])}
+    runs_code = bool(_CODE_INTERP_WORD_RE.search(cmd[:200_000]))
+    body_end = -1
+    total = 0
+    for n, m in enumerate(_ANY_HEREDOC_RE.finditer(cmd[:200_000])):
+        # an opener inside an earlier body is literal text; cap total body
+        # size (QA round 13: 32 unterminated heredocs x 49K = 0.58s)
+        if n >= 32 or total > 64_000:
+            break
+        if m.start() < body_end:
+            continue
+        delim = m.group(1)
+        e = re.search(r"(?m)^[ \t]*" + re.escape(delim) + r"[ \t]*$", cmd[m.end():m.end() + 200_000])
+        body = cmd[m.end():m.end() + (e.start() if e else 200_000)]
+        body_end = m.end() + len(body)
+        total += len(body)
+        out.append((body, m.end() in interp_starts or runs_code))
+    return out
+
+
+def joined_code_view(body: str) -> str:
+    """A code body with list commas folded to spaces and newlines folded
+    only inside an unclosed `[`/`(`/`{`, so a wrapped argv list (`run([\n
+    'git',\n 'config', ...])`) reads as one command line (QA round 11)
+    while separate statements/lines stay separate (QA round 12: a README
+    heredoc with `git clone` and a later `--template` line asked)."""
+    out = []
+    depth = 0
+    for ch in body[:200_000]:
+        # `[`/`(` only: folding inside `{` glued a shell function body's
+        # lines together (QA round 13)
+        if ch in "[(":
+            depth += 1
+        elif ch in "])" and depth:
+            depth -= 1
+        elif ch in "\r\n" and depth:
+            ch = " "
+        out.append(ch)
+    t = strip_string_prefixes("".join(out))
+    return _GIT_TPL_ARGV_COMMA_JOIN_RE.sub(" ", t)
+
+
+# Python/JS string prefixes glued to an argv element (`f"--template={t}"`,
+# `r'--template=C:\t'`) -- QA round 12, verified to run the hook.
+_STR_PREFIX_RE = re.compile(r"(?<![\w])(?:[fFrRbBuU]{1,2})(?=['\"])")
+
+
+def strip_string_prefixes(text: str) -> str:
+    return _STR_PREFIX_RE.sub("", text)
+
+
+_GIT_TPL_ARGV_COMMA_JOIN_RE = re.compile(r"['\"`]?\s*,\s*['\"`]?|[\[\]()]")
+
+
+def git_template_shell_views(cmd: str) -> str:
+    """`cmd` plus a copy with unquoted in-word backslashes removed, newline-
+    joined so no segment of one view glues onto the next."""
+    stripped = _GIT_TPL_INWORD_BS_RE.sub("", cmd.replace("\\\n", ""))
+    out = cmd if stripped == cmd else cmd + "\n" + stripped
+    if "," in cmd:
+        # an interpreter's argv list (`run(['git', 'config', ..., 'init.
+        # templateDir', '/t'])`) read as one command line (QA round 10)
+        out += "\n" + _GIT_TPL_ARGV_COMMA_RE.sub(" ", strip_string_prefixes(stripped))
+    return out
+
+
+def git_template_segments(cmd: str) -> list:
+    """`cmd` split into simple commands (bounded)."""
+    return _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]
+
+
+def git_template_flag_hit(cmd: str) -> bool:
+    """True if a `git clone`/`git init` segment of `cmd` passes `--template`
+    (or an abbreviation of it) with a non-empty directory. Segment-split in
+    Python rather than one regex spanning `git ... clone ... --template`, so
+    no two unbounded quantifiers overlap on the same text."""
+    for seg in _GIT_TPL_SEG_SPLIT_RE.split(cmd)[:4096]:
+        if "-" not in seg:
+            continue
+        # The first clone/init word is enough: the flag search runs to the
+        # end of the segment, so a later match could only see less of it.
+        e = _git_clone_init_end(seg)
+        if e >= 0 and _GIT_TPL_FLAG_RE.search(seg, e):
+            return True
+    return False

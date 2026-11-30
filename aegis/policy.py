@@ -492,6 +492,11 @@ class Policy:
     # hook off, Aegis included), `claude --settings` carrying it, and
     # `claude --setting-sources`. See rules.rule_hooks_disable_protect.
     hooks_disable: dict = field(default_factory=dict)
+    # git template-directory hijack: {mode: deny|ask|monitor|off, allow:
+    # [regex on path / whole command]}. Empty -> defaults (mode=ask). Covers
+    # init.templateDir, GIT_TEMPLATE_DIR, `git clone|init --template`, and
+    # writes into a template dir. See rules.rule_git_template_protect.
+    git_template: dict = field(default_factory=dict)
     # Claude Code plugin surface: {mode: deny|ask|monitor|off, allow: [regex]}.
     # Empty -> defaults (mode=ask). Covers enabledPlugins /
     # extraKnownMarketplaces in .claude/settings.local.json, writes into

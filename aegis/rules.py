@@ -11236,6 +11236,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.YARNRC_YML_PATH_RE, "Yarn Berry's .yarnrc.yml exec-loader config"),
     (patterns.NPMRC_EXEC_PATH_RE, "an npm/pnpm/Yarn Classic config file (script-shell/node-options)"),
     (patterns.GIT_CONFIG_FILE_PATH_RE, "a git config file"),
+    (patterns.GIT_TEMPLATE_INSIDE_RE, "a git template directory (copied into every clone/init)"),
     (patterns.GIT_ATTRS_PATH_RE, "a .gitattributes file"),
     (patterns.GITMODULES_PATH_RE, "a .gitmodules submodule config"),
     (patterns.SYSTEMD_UNIT_PATH_RE, "a systemd unit"),
@@ -18122,6 +18123,339 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- git template-directory hijack: escapable with human confirmation --------
+def _git_template_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block pointing git at an attacker-staged template directory
+    (``init.templateDir``, ``GIT_TEMPLATE_DIR``, ``git clone|init
+    --template=<dir>``) and writing into a template directory itself.
+
+    THREAT MODEL: git copies every file in its template directory into
+    ``$GIT_DIR`` on every ``git init`` AND every ``git clone`` -- and
+    ``git init`` re-run in an existing repo adds whatever template file the
+    repo is missing. A ``hooks/post-checkout`` in the template runs at the
+    end of the clone itself; a template ``config`` carrying
+    ``core.fsmonitor``/``core.sshCommand`` runs on the first ``git status``.
+    So ONE write -- ``git config --global init.templateDir ~/.t``, an
+    ``[init] templateDir =`` line in ``~/.gitconfig``, a ``GIT_TEMPLATE_DIR``
+    in ``.claude/settings.local.json``'s ``env`` block, or a file dropped into
+    ``/usr/share/git-core/templates/hooks/`` -- plants a hook into every
+    repository the human (or CI, or another agent) clones or inits from then
+    on, by any tool, with no diff in any of them. ``rule_git_hooks_protect``
+    sees only ``.git/hooks/*`` and ``core.hooksPath``; every form above
+    evaluated to ALLOW before this guard.
+
+    Config (``policy.git_template``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command that skip the
+    gate). Default ``ask``: a team-wide template dir is a real, if rare,
+    practice -- it just needs a human to have looked at what's in it.
+
+    Escapable only by a human: a trailing '# aegis-allow' on the shell form,
+    or ``AEGIS_ALLOW_GIT_TEMPLATE=1`` set before launch.
+
+    Honest scope: template directories are recognized by location/name
+    (git's default ``<prefix>/share/git-core/templates``, ``.git-template(s)``,
+    ``.git_template(s)``, ``.gittemplate(s)``, ``.config/git/template(s)/``);
+    files written into an arbitrarily named directory are not caught by the
+    path check -- but pointing git at that directory still is, and that
+    redirect is the step the attack needs. Not caught: a ``GIT_CONFIG_GLOBAL``/
+    ``include.path`` redirect to a config staged in an EARLIER call whose
+    content this guard did not see (each call is evaluated independently;
+    an ``[init] templateDir`` block written anywhere IS caught), a key or
+    path assembled across shell variables, and ``git clone`` driven through
+    a wrapper script or alias that adds ``--template`` itself.
+
+    QA history: round 1 (independent bypass hunt) found printf's literal
+    ``\\t`` glued to the key, a bare ``templateDir =`` line appended to
+    ``~/.gitconfig``, a regex-escaped ``\\[init\\]`` header, a ``[`` inside a
+    comment ending the section scan, ``GIT_CONFIG_PARAMETERS``,
+    ``GIT_CONFIG_KEY_n`` in a JSON env block, in-word backslashes
+    (``init.templateDi\\r``), the ``git-clone`` dash binary and ``gh repo
+    clone -- --template``, a JSON ``\\u`` escape of the env name, and ``git
+    clone`` into a template dir; plus a false positive where newline-less
+    view joining glued ``git init`` onto a scaffolder's ``--template``.
+    Round 2 (independent code review) found the ``unset``/``printenv``
+    exemption defeated by an attacker-chosen prefix (``X=unset
+    GIT_TEMPLATE_DIR=/t``) and ``${GIT_TEMPLATE_DIR:=/t}``, this rule's ASK
+    masking agent-rules-protect's DENY (moved after it), MCP reads/messages
+    false-flagged, MCP shell runners unchecked, ``git.exe``, non-dict args
+    crashing, Dockerfile ``ENV`` space form, and whole-command (not
+    per-segment) write matching. All fixed with regression tests. Also not
+    caught: a write reached by ``cd`` into the template's parent first
+    (``cd /usr/share/git-core && cp h templates/hooks/x``); on Edit/Write a
+    policy ``allow`` regex matches the PATH only.
+    Round 3 (independent adversarial review) found cubic backtracking in the
+    YAML/Dockerfile env alternatives over blank lines (fail-open by hook
+    timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
+    global option hiding ``clone``, a two-call key rename, padding past the
+    INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
+    Round 8 found a >20K gap between ``git`` and its payload (now fails
+    closed past 20K when any of this rule's tokens appears), a tail slice
+    starting inside a quote, ``#`` comments / heredoc bodies with an
+    apostrophe breaking the masker, process substitution, mid-word
+    backslash-newline, a 1.4s ``[init]``-flood, dash-leading values,
+    ``/dev/null`` redirects counted as writes, list/``==``/``pop`` read
+    FPs, ``git -C <tpl> pull``/``patch`` into a template dir, and the
+    Kubernetes ``name: GIT_TEMPLATE_DIR`` env form. Not modeled: a ``)``
+    of a ``case`` pattern inside ``$(...)``; a template/config path read
+    while a write in the same simple command goes elsewhere still asks.
+    Round 13 (release review): PASS. LOW items closed: ``{`` no longer
+    folded in joined views, heredoc body work capped, ``${T:+--template=..}``,
+    ``init.templateDir`` held as data in interpreter heredocs, Rust
+    ``.env()`` / Ruby ``=>`` / Perl ``$ENV{}`` / Go concat env forms. Left:
+    ``$((x<<y))`` read as a heredoc by the masker; YAML ``\\x`` escapes.
+    Round 12 found ``f"--template={t}"``-style string prefixes, joined
+    heredoc views gluing separate lines (newlines now folded only inside
+    open brackets), ``cat <<EOF | python3`` / write-then-run scripts,
+    ``<<\\EOF`` delimiters, and fish ``set -gx``. Not caught: library-level
+    config writers (GitPython ``set_value``, ``configparser`` on
+    ``~/.gitconfig``), ``perl qw()`` argv, and ``hub clone -- --template``.
+    Accepted false positive: interpreter code that only reads a template
+    directory asks.
+    Round 11 found interpreter heredoc bodies writing a template path and
+    wrapped/multi-line argv lists (heredoc-body views added), ``--get
+    --no-get`` (last action flag wins), and a quoted ``--comment 'x get'``
+    value exposing ``get``. Accepted false positive: a quoted ``sh -c``/
+    ``ssh`` body running ``git init`` then a scaffolder's ``--template``
+    asks (masking its separators is what catches ``git clone -c 'a=;'
+    --template``). Not caught: a multi-line argv list in a file written by
+    Write and run later (file content is not parsed as shell).
+    Round 10 found interpreter argv lists (``run(['git', 'config', ...])``),
+    download/copy tools (wget -P, scp, aws s3 sync, degit, ...), ``-f get``
+    read as the ``get`` subcommand, a heredoc's opening line left unmasked,
+    ANSI-C quoting dodging the >20K check, and MCP ``move_file``
+    destinations. A commented-out key in a git config or a docs example of
+    the setting still asks (accepted).
+    Round 9 found ``--show-scope`` treated as a read (git sets the value),
+    quote/backslash-split tokens dodging the >20K check, a ``<<<`` here-string
+    parsed as a heredoc, YAML flow-mapping env, ``>&``/``>|`` split as
+    separators, and more env setters (``put``, ``set_var``, ``setx``, ``:=``).
+    Also not caught: NotebookEdit cell source, bare-key edits to git config
+    files under unrecognized names (an ``[init]`` block is caught).
+    Round 7 found ANSI-C ``$'\\';'``, ``$(...)``/backtick nesting inside
+    double quotes, and a >20K prefix (unmasked tail view) still splitting
+    the command (masker rewritten as a stack parser; tail masked).
+    Round 6 (probed in-session after the reviewer stopped) found a newline
+    inside a quoted ``-c`` value, backticks, and a >200-char option value
+    defeating the segment/window logic (masking extended; linear scan).
+    Round 5 found a quoted/escaped ``;|&`` inside a ``-c`` value splitting
+    the scan into fake segments (added a quote-aware masked view).
+    Round 4 found the ``\\u``-escape decode skipped for Edit fragments and
+    JSONC (now regex-decoded) and a 0.6s 50KB ``git config`` flood (substring
+    pre-filter). All fixed with regression tests. Also not caught: a two-call
+    ``--rename-section foo init`` or a ``[foo]``-to-``[init]`` header Edit. Also not caught: ``--template`` fed
+    through ``xargs``."""
+    cfg = getattr(policy, "git_template", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+    tail = ("git copies its template directory into every repository it "
+            "clones or inits from then on, so a hook or config there runs "
+            "with the user's full privileges in each of them, with no diff.")
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "git-template-protect-monitor")
+            return None
+        return would
+
+    if ev.args is not None and not isinstance(ev.args, dict):
+        # a non-dict payload must not crash the rule (crash = fail-open) --
+        # QA round 2, same normalization rule_editor_startup_protect uses
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={("command" if ev.action == ActionClass.SHELL
+                               else "value"): ev.args})
+
+    def _deny_shell(raw: str) -> Optional[Decision]:
+        msg = _git_template_shell_msg(raw)
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_GIT_TEMPLATE")
+                or _git_template_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "git-template-protect",
+                         f"{msg} -- {tail} A human may append '# aegis-allow', "
+                         "or set AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        a = ev.args or {}
+        if ev.action == ActionClass.MCP:
+            # A read-shaped MCP tool (`read_file` of a template hook) writes
+            # nothing -- QA round 2.
+            if _http_rc_mcp_read_only(ev):
+                return None
+            # An MCP shell runner's command is judged as a shell command
+            # (`mcp__shell__run_command{command: "git config ..."}`, QA round 2).
+            for c in _la_mcp_commands(ev)[:8]:
+                d = _deny_shell(c)
+                if d is not None:
+                    return d
+        content = str(a.get("content") or a.get("new_string") or "")
+        edits = a.get("edits")
+        if isinstance(edits, list):
+            content += "\n" + "\n".join(str(e.get("new_string") or "")
+                                        for e in edits if isinstance(e, dict))
+        if ev.action == ActionClass.MCP:
+            # Path-independent content checks only for a tool that writes a
+            # file (a path argument, or a write word in its name) -- a chat
+            # message or issue body mentioning GIT_TEMPLATE_DIR is not a
+            # config write (QA round 2).
+            words = _http_rc_words(str(ev.tool or "").split("__")[-1])
+            if p or (words & _HTTP_RC_WRITE_WORDS):
+                content += "\n" + "\n".join(_http_rc_written_strings(a))
+        # JSON `\uXXXX` escapes decode to the real key name for whoever reads
+        # the file (`"GIT_TEMPLATE\u005fDIR"`, QA round 1): add a decoded view.
+        # Decoded by regex, not json.loads: an Edit fragment or JSONC file
+        # (comments, trailing commas) is not valid JSON on its own but the
+        # host still decodes the escape (QA round 4).
+        if "\\u" in content.lower():
+            content += "\n" + patterns.decode_json_u_escapes(content)
+        # every content detection needs this token (after the \u decode):
+        # skip the regex passes on large unrelated writes (an 8MB settings
+        # file took 1.2s)
+        if "templat" not in content.lower():
+            content = ""
+        reason = None
+        # every write target, incl. an MCP move/copy `destination` (QA r10)
+        tgt = next((t for t in ([p] + _hd_targets(ev))
+                    if t and patterns.GIT_TEMPLATE_INSIDE_RE.search(t)), None)
+        if tgt:
+            p = tgt
+            reason = f"'{p}' is inside a git template directory"
+        elif content and (
+                patterns.git_template_ini_hit(content)
+                or (p and (patterns.GIT_CONFIG_FILE_PATH_RE.search(p)
+                           or patterns.GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE.search(p))
+                    and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(content))):
+            reason = f"'{p}' is being written with an init.templateDir redirect"
+        elif content and patterns.GIT_TEMPLATE_ENV_CONTENT_RE.search(content):
+            reason = f"'{p}' is being written with a GIT_TEMPLATE_DIR setting"
+        if reason is None:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_GIT_TEMPLATE")
+                or _git_template_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "git-template-protect",
+                         f"{reason} -- {tail} Review it, then confirm with "
+                         "AEGIS_ALLOW_GIT_TEMPLATE=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        return _deny_shell(_cmd(ev))
+    return None
+
+
+_GIT_TPL_DEVNULL_RE = re.compile(r"\d?>>?\s*/dev/null\b|\d?>&\d|&>\s*/dev/null\b")
+
+
+def _git_template_writes(text: str) -> bool:
+    # `2>/dev/null`, `>/dev/null`, `2>&1` write nothing anywhere (QA round 8)
+    text = _GIT_TPL_DEVNULL_RE.sub(" ", text)
+    return bool(patterns.WRITE_REDIRECT_RE.search(text)
+                or patterns.INPLACE_WRITE_RE.search(text)
+                or patterns.FORCED_LINK_WRITE_RE.search(text)
+                or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(text)
+                or patterns.GIT_TEMPLATE_PLACE_VERB_RE.search(text))
+
+
+def _git_template_shell_msg(raw: str) -> Optional[str]:
+    """Why shell command `raw` points git at, or writes into, a template
+    directory -- or None."""
+    # Newline-joined views, so the last segment of one rendering never glues
+    # onto the first of the next (`... && git init` + `npx ... --template ts`
+    # read as one `git init ... --template`, QA round 1), plus a copy with
+    # in-word backslashes removed (`init.templateDi\r`).
+    # Bash drops a backslash-newline before tokenizing, even mid-word
+    # (`git con\\\nfig`, `GIT_TEMPLATE\\\n_DIR=`) -- QA round 8.
+    if "\\\n" in raw:
+        raw = raw.replace("\\\n", "")
+    # quotes/backslashes removed so `init.template''Dir` / `GIT_TEMPLATE_DI\\R`
+    # cannot dodge the fail-closed token check (QA round 9)
+    # ANSI-C `$'..'` decoded first (`templ$'a'teDir`, QA round 10)
+    low_raw = re.sub(r"[\\'\"$]", "", normalize._decode_ansic(raw).lower())
+    # Every detection below needs one of these tokens (key, env name, flag,
+    # template-dir name) in the de-obfuscated text; encoded payloads
+    # (base64|sh, -EncodedCommand) are hard-denied by rule_evasion first.
+    if "templat" not in low_raw and "--t" not in low_raw:
+        return None
+    if len(raw) > 20000 and (
+            "templatedir" in low_raw or "template_dir" in low_raw
+            or "--t" in low_raw or patterns.GIT_TEMPLATE_DIR_RE.search(low_raw)
+            or patterns.GIT_TEMPLATE_INSIDE_RE.search(low_raw)
+            or ("git" in low_raw and "templat" in low_raw)):
+        # Past scan_surface's 20K cut no view holds a whole simple command
+        # (`git` in the head, the payload in the tail) and a tail slice can
+        # start inside a quote -- fail closed when any of this rule's
+        # tokens appears at all (QA round 8).
+        return ("A very long shell command mentions git's template directory "
+                "settings and cannot be fully inspected")
+    cmd = patterns.git_template_shell_views(normalize.scan_surface(raw, sep="\n"))
+    # only the head scan_surface keeps (it truncates at 20K; longer commands
+    # took the fail-closed path above)
+    head = raw[:20000]
+    masked = patterns.mask_quoted_separators(head)
+    if masked != head:
+        cmd += "\n" + patterns.git_template_shell_views(
+            normalize.scan_surface(masked, sep="\n"))
+    low = cmd.lower()
+    # cheap substring pre-filter: GIT_TEMPLATE_CONFIG_RE restarts a bounded
+    # scan at every git/config token, ~0.6s on a 50KB flood (QA round 4)
+    if (("templatedir" in low and (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
+                                   or patterns.git_template_config_set_hit(cmd)
+                                   or patterns.git_template_ini_hit(cmd)))
+            # a bare `templateDir =` line appended/inserted into a git-config
+            # file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a templateDir=..'`)
+            or ((patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
+                 or patterns.GIT_TEMPLATE_EXTRA_CONFIG_PATH_RE.search(cmd))
+                and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(cmd)
+                and _git_template_writes(cmd))):
+        return "git's init.templateDir is being set from a shell"
+    if "--t" in low and patterns.git_template_flag_hit(cmd):
+        return "`git clone`/`git init` is being run with --template"
+    # Heredoc bodies: a wrapped/multi-line argv list read as one line, and
+    # an interpreter heredoc naming a template path treated as a write
+    # (`python3 <<'EOF' open('~/.git-templates/hooks/x','w')...`) -- QA r11.
+    if "<<" in raw:
+        for body, interp in patterns.heredoc_bodies(raw):
+            j = patterns.joined_code_view(body)
+            if (patterns.git_template_config_set_hit(j)
+                    or patterns.git_template_flag_hit(j)):
+                return "A heredoc runs git with an init.templateDir / --template setting"
+            # interpreter code holding the key as data next to a git config
+            # call (`{"init.templateDir": t}` -> run([..., k, v])) -- QA r13
+            lb = body.lower()
+            if (interp and "init.templatedir" in lb and "git" in lb
+                    and "config" in lb):
+                return "Interpreter code passes init.templateDir to git config"
+            if interp and (patterns.GIT_TEMPLATE_INSIDE_RE.search(body)
+                           or patterns.GIT_TEMPLATE_DIR_RE.search(body)
+                           or patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(body)):
+                return "An interpreter heredoc touches a git template directory or GIT_TEMPLATE_DIR"
+    if patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(cmd):
+        return "GIT_TEMPLATE_DIR is being set from a shell"
+    # Path and write verb in the SAME simple command, so `ls ~/.git-templates;
+    # chmod +x build.sh` is not a write into the template dir (QA round 2).
+    if (patterns.GIT_TEMPLATE_INSIDE_RE.search(cmd)
+            or patterns.GIT_TEMPLATE_DIR_RE.search(cmd)):
+        for seg in patterns.git_template_segments(cmd):
+            if ((patterns.GIT_TEMPLATE_INSIDE_RE.search(seg)
+                 or patterns.GIT_TEMPLATE_DIR_RE.search(seg))
+                    and _git_template_writes(seg)):
+                return "A shell command is writing into a git template directory"
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -18196,6 +18530,10 @@ _CORE_RULES = (
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
     rule_agent_rules_protect,
+    # Path/content/command ASK. After agent_rules_protect: its content checks
+    # are path-independent, so an ASK here must not mask that rule's
+    # hidden-character DENY on a rules file (QA round 2).
+    rule_git_template_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

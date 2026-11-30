@@ -602,7 +602,10 @@ def test_registered_after_the_hard_deny_shell_guards():
     # last core rule except the ASK-only tail slots of split guards placed
     # after it (their DENYs run from an early slot, so nothing can mask them;
     # placed after so their ask never masks this rule's hidden-character deny).
-    ask_only_after = {"rule_hooks_disable_protect_ask", "rule_claude_plugin_protect_ask"}
+    # git_template_protect: ASK by default, content checks path-independent
+    # (QA round 2 of that guard moved it here for this exact reason).
+    ask_only_after = {"rule_hooks_disable_protect_ask", "rule_claude_plugin_protect_ask",
+                      "rule_git_template_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 
