@@ -14245,8 +14245,15 @@ GIT_TEMPLATE_ENV_CONTENT_RE = re.compile(
 # The rare cost: `git commit -m "init" --template=x` asks.
 # Linear: find the first `git` word, then the first `clone`/`init` word after
 # it (no lookahead re-scanned from every `git` in a flood).
-_GIT_WORD_RE = re.compile(r"\bgit(?:\.exe)?\b", re.IGNORECASE)
-_CLONE_INIT_WORD_RE = re.compile(r"\b(?:clone|init)\b", re.IGNORECASE)
+# Not a path component (`~/git/app`, `-C ~/src/init`) -- QA round 4 FPs.
+_GIT_WORD_RE = re.compile(r"\bgit(?:\.exe)?\b(?![/\\])", re.IGNORECASE)
+_CLONE_INIT_WORD_RE = re.compile(r"(?<![/\\.])\b(?:clone|init)\b(?![/\\.])", re.IGNORECASE)
+_JSON_U_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def decode_json_u_escapes(text: str) -> str:
+    """`text` with JSON `\\uXXXX` escapes decoded (scan-only view)."""
+    return _JSON_U_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
 _GIT_CLONE_INIT_DIRECT_RE = re.compile(
     r"\bgit-(?:clone|init)\b|\bgh\s+repo\s+(?:clone|fork)\b", re.IGNORECASE)
 

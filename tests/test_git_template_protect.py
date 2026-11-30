@@ -581,3 +581,29 @@ def test_qa3_bare_key_reads_allowed():
               "git config --show-origin init.templateDir",
               "git config --show-scope --get init.templateDir"):
         assert _not_this_rule(_shell(c)), c
+
+
+# ---- QA round 4 regressions ------------------------------------------------------
+
+def test_qa4_u_escape_in_edit_fragment_and_jsonc():
+    assert _hit(_edit("/repo/.claude/settings.local.json",
+                      '"env": {\n "GIT_TEMPLATE\\u005fDIR": "/t",'))
+    assert _hit(_edit("/repo/.claude/settings.local.json",
+                      '"GIT_CONFIG_KEY_0":"init.template\\u0044ir",'))
+    assert _hit(_write("/repo/.claude/settings.local.json",
+                       '{\n "env": {\n  "GIT_TEMPLATE\\u005fDIR": "/t",\n },\n}\n'))
+
+
+def test_qa4_config_flood_perf():
+    for unit in ("git\\-config-a=", "git\\-git\\-config\\-", "git\\ config\\ ", "git config "):
+        pl = unit * (50000 // len(unit))
+        t = time.time()
+        rule_git_template_protect(_shell(pl), EMPTY)
+        assert time.time() - t < 0.5, unit
+
+
+def test_qa4_path_component_git_init_not_flagged():
+    for c in ("npm --prefix ~/git/app init vite -- --template react",
+              "git -C ~/src/init commit --template .gitmessage"):
+        assert _not_this_rule(_shell(c)), c
+    assert _hit(_shell("/usr/bin/git clone --template=/t u"))

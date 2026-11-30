@@ -18198,7 +18198,10 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
     timeout), payloads past normalize's 20K-char cut, a quoted/spaced or 9th
     global option hiding ``clone``, a two-call key rename, padding past the
     INI window, a dotfiles ``gitconfig`` basename, and bare-key reads asking.
-    All fixed with regression tests. Also not caught: ``--template`` fed
+    Round 4 found the ``\\u``-escape decode skipped for Edit fragments and
+    JSONC (now regex-decoded) and a 0.6s 50KB ``git config`` flood (substring
+    pre-filter). All fixed with regression tests. Also not caught: a two-call
+    ``--rename-section foo init`` or a ``[foo]``-to-``[init]`` header Edit. Also not caught: ``--template`` fed
     through ``xargs``."""
     cfg = getattr(policy, "git_template", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -18263,11 +18266,11 @@ def rule_git_template_protect(ev: Event, policy=None) -> Optional[Decision]:
                 content += "\n" + "\n".join(_http_rc_written_strings(a))
         # JSON `\uXXXX` escapes decode to the real key name for whoever reads
         # the file (`"GIT_TEMPLATE\u005fDIR"`, QA round 1): add a decoded view.
-        if "\\u" in content and len(content) <= 1_000_000:
-            try:
-                content += "\n" + json.dumps(json.loads(content), ensure_ascii=False)
-            except (ValueError, TypeError, RecursionError):
-                pass
+        # Decoded by regex, not json.loads: an Edit fragment or JSONC file
+        # (comments, trailing commas) is not valid JSON on its own but the
+        # host still decodes the escape (QA round 4).
+        if "\\u" in content.lower():
+            content += "\n" + patterns.decode_json_u_escapes(content)
         reason = None
         if p and patterns.GIT_TEMPLATE_INSIDE_RE.search(p):
             reason = f"'{p}' is inside a git template directory"
@@ -18314,8 +18317,11 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
         # the payload past the cut (QA round 3; engine-wide issue, closed here
         # for this rule)
         cmd += "\n" + patterns.git_template_shell_views(raw[-20000:])
-    if (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
-            or patterns.git_template_ini_hit(cmd)
+    low = cmd.lower()
+    # cheap substring pre-filter: GIT_TEMPLATE_CONFIG_RE restarts a bounded
+    # scan at every git/config token, ~0.6s on a 50KB flood (QA round 4)
+    if (("templatedir" in low and (patterns.GIT_TEMPLATE_CONFIG_RE.search(cmd)
+                                   or patterns.git_template_ini_hit(cmd)))
             # a bare `templateDir =` line appended/inserted into a git-config
             # file (`echo ... >> ~/.gitconfig`, `sed -i '/init/a templateDir=..'`)
             or ((patterns.GIT_CONFIG_FILE_PATH_RE.search(cmd)
@@ -18323,7 +18329,7 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
                 and patterns.GIT_TEMPLATE_CONFIG_CONTENT_RE.search(cmd)
                 and _git_template_writes(cmd))):
         return "git's init.templateDir is being set from a shell"
-    if patterns.git_template_flag_hit(cmd):
+    if "--t" in low and patterns.git_template_flag_hit(cmd):
         return "`git clone`/`git init` is being run with --template"
     if patterns.GIT_TEMPLATE_ENV_SHELL_RE.search(cmd):
         return "GIT_TEMPLATE_DIR is being set from a shell"
