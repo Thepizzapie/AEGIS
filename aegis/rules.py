@@ -18437,7 +18437,9 @@ def _pg_managed_text(c: str) -> bool:
                 or patterns.PERMISSION_GRANT_MANAGED_REL_RE.search(c))
 
 
-_PG_GLOB_TOKEN_RE = re.compile(r"[^\s'\"<>|;&()=]*[*?\[][^\s'\"<>|;&()]*")
+# split, not a `[^...]*[*?[][^...]*` scan: that backtracked quadratically on
+# long glob-free runs (4 s on 200k chars)
+_PG_TOKEN_SPLIT_RE = re.compile(r"[\s'\"<>|;&()=]+")
 
 
 def _pg_glob_hits(c: str, cwd: Optional[str]) -> bool:
@@ -18447,7 +18449,11 @@ def _pg_glob_hits(c: str, cwd: Optional[str]) -> bool:
     is exact where a regex over the spelling never converged. Bounded: 16
     tokens, 64 matches each."""
     import glob as _glob
-    for tok in _PG_GLOB_TOKEN_RE.findall(c)[:16]:
+    if not any(ch in c for ch in "*?["):
+        return False
+    toks = [t for t in _PG_TOKEN_SPLIT_RE.split(c)
+            if len(t) <= 512 and any(ch in t for ch in "*?[")]
+    for tok in toks[:16]:
         t = os.path.expanduser(tok)
         if not os.path.isabs(t):
             t = os.path.join(cwd or os.getcwd(), t)
@@ -18488,8 +18494,16 @@ def _pg_managed_view_hit(c: str, cwd: Optional[str] = None) -> bool:
     interpreters included (QA rounds 2-5: every write/delete verb list
     leaked: archivers, ``sort -o``, ``renameSync``, Perl/Ruby calls without
     parentheses, reader-named functions)."""
-    if not _pg_managed_named(c, cwd):
+    # cheap text match first; the read-only test before any filesystem glob
+    if not _pg_managed_text(c) and not any(ch in c for ch in "*?[") \
+            and not patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c):
         return False
+    if not _pg_not_read_only(c):
+        return False
+    return _pg_managed_named(c, cwd)
+
+
+def _pg_not_read_only(c: str) -> bool:
     s2 = _PG_DEVNULL_RE.sub(" ", c)
     if _PG_LINE_UNSAFE_RE.search(s2) or ">" in s2:
         return True
