@@ -116,6 +116,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^claude plugin install our-plugin@our-marketplace$']   # anchor shell regexes
 
+# Claude Code permission self-grant (optional tuning). Built in and ON by
+# default (mode: ask): a settings.local.json write that adds permissions.allow
+# / additionalDirectories, drops deny/ask rules, sets defaultMode acceptEdits
+# or loosens sandbox; any managed-settings.json write; and `claude
+# --allowedTools|--add-dir|--permission-mode|--settings` grants. Human
+# escapes: AEGIS_ALLOW_PERMISSION_GRANT=1 or a trailing '# aegis-allow'.
+#   permission_grant:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^claude -p .* --allowedTools "Bash\(npm test\)"$']   # anchor shell regexes
+
 # git template-directory hijack (optional tuning). Built in and ON by default
 # (mode: ask): init.templateDir, GIT_TEMPLATE_DIR, `git clone|init --template`,
 # and writes into a template dir (git-core/templates, ~/.git-templates, ...).

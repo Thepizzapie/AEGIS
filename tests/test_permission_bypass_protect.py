@@ -93,7 +93,9 @@ def test_other_default_mode_values_not_gated():
     for value in ("acceptEdits", "plan", "default"):
         d = evaluate(_write(".claude/settings.local.json",
                              f'"permissions": {{"defaultMode": "{value}"}}'), EMPTY)
-        assert not _gated(d), value
+        assert d.rule != "permission-bypass-protect", value
+        # acceptEdits is now permission-grant-protect's (self-granted edits)
+        assert _gated(d) == (value == "acceptEdits"), value
 
 
 def test_bare_default_mode_key_alone_not_gated():
@@ -117,7 +119,9 @@ def test_additional_directories_not_gated():
     d = evaluate(_write(".claude/settings.local.json",
                          '{"permissions": {"additionalDirectories": ["../docs"], '
                          '"allow": ["Bash(git diff:*)"]}}'), EMPTY)
-    assert not _gated(d)
+    assert d.rule != "permission-bypass-protect"
+    # ... they are permission-grant-protect's (an agent self-granting)
+    assert d.rule == "permission-grant-protect"
 
 
 def test_extra_whitespace_between_key_and_value_gated():
@@ -191,7 +195,7 @@ def test_mcp_nested_json_dict_key_shape_gated():
 def test_mcp_nested_json_other_value_not_gated():
     d = evaluate(_mcp_nested_json(".claude/settings.local.json",
                                    {"permissions": {"defaultMode": "acceptEdits"}}), EMPTY)
-    assert not _gated(d)
+    assert d.rule != "permission-bypass-protect"
 
 
 def test_mcp_struct_key_depth_capped():
@@ -274,7 +278,7 @@ def test_jq_default_mode_other_value_not_gated():
     d = evaluate(_shell(
         'jq \'.permissions.defaultMode = "acceptEdits"\' .claude/settings.local.json '
         '| sponge .claude/settings.local.json'), EMPTY)
-    assert not _gated(d)
+    assert d.rule != "permission-bypass-protect"
 
 
 def test_shell_sponge_without_jq_gated():
@@ -388,7 +392,7 @@ def test_mcp_dotted_key_set_config_shape_gated():
 def test_mcp_dotted_key_other_value_not_gated():
     d = evaluate(_mcp_key_value(".claude/settings.local.json", "permissions.defaultMode",
                                  "acceptEdits"), EMPTY)
-    assert not _gated(d)
+    assert d.rule != "permission-bypass-protect"
 
 
 def test_flat_dotted_key_write_content_gated():
@@ -517,7 +521,8 @@ def test_cli_dangerously_skip_permissions_no_settings_file_still_gated():
 def test_cli_permission_mode_other_value_not_gated():
     for mode in ("acceptEdits", "plan", "default"):
         d = evaluate(_shell(f'claude --permission-mode {mode} -p "go"'), EMPTY)
-        assert not _gated(d), mode
+        assert d.rule != "permission-bypass-protect", mode
+        assert _gated(d) == (mode == "acceptEdits"), mode   # permission-grant-protect
 
 
 def test_cli_flag_without_claude_binary_not_gated():

@@ -504,6 +504,14 @@ class Policy:
     # install|enable|marketplace add` / `--plugin-dir`.
     # See rules.rule_claude_plugin_protect.
     claude_plugin: dict = field(default_factory=dict)
+    # Claude Code permission self-grant: {mode: deny|ask|monitor|off, allow:
+    # [regex]}. Empty -> defaults (mode=ask). Covers permissions.allow /
+    # deny / ask / additionalDirectories / defaultMode / sandbox changes in
+    # .claude/settings.local.json that widen what runs without a prompt,
+    # writes to managed-settings files, and `claude --allowedTools` /
+    # `--add-dir` / `--permission-mode` / `--settings` grants.
+    # See rules.rule_permission_grant_protect.
+    permission_grant: dict = field(default_factory=dict)
     # Terraform provisioner / external-data-source exec-hijack protection:
     # {mode: deny|ask|monitor|off, allow: [regex on path/command]}. Empty ->
     # defaults (mode=ask) apply. Covers a `provisioner "local-exec"`/
