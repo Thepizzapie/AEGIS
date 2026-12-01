@@ -18415,7 +18415,7 @@ def _pg_mcp_targets(ev: Event) -> list:
 _PG_DEVNULL_RE = re.compile(r"\d?>&?\s*/dev/null|\d>&\d|2>\s*nul\b", re.IGNORECASE)
 
 
-def _pg_managed_shell_hit(cmd: str) -> bool:
+def _pg_managed_shell_hit(cmd: str, cwd: Optional[str] = None) -> bool:
     """A shell command naming managed settings that is not plainly read-only
     (see `_pg_managed_view_hit`), after undoing spellings that hide the
     directory: ``//``,
@@ -18427,15 +18427,46 @@ def _pg_managed_shell_hit(cmd: str) -> bool:
     views = []
     for c in dict.fromkeys((cmd.replace("\\ ", " "), patterns.claude_prep(cmd).replace("\\ ", " "))):
         views.append(re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", c)))
-    return any(_pg_managed_view_hit(c) for c in views)
+    return any(_pg_managed_view_hit(c, cwd) for c in views)
 
 
-def _pg_managed_named(c: str) -> bool:
+def _pg_managed_text(c: str) -> bool:
     return bool(patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(c)
                 or patterns.CLAUDE_MANAGED_DIR_RE.search(c)
                 or patterns.PERMISSION_GRANT_MANAGED_LOOSE_RE.search(c)
+                or patterns.PERMISSION_GRANT_MANAGED_REL_RE.search(c))
+
+
+_PG_GLOB_TOKEN_RE = re.compile(r"[^\s'\"<>|;&()=]*[*?\[][^\s'\"<>|;&()]*")
+
+
+def _pg_glob_hits(c: str, cwd: Optional[str]) -> bool:
+    """A glob token that expands, ON THIS HOST, to a managed-settings path
+    (`/etc/clau*`, `/e?c/claude-code`, `c[l]aude-code` -- QA round 6). Only
+    existing paths can be removed, so expanding against the real filesystem
+    is exact where a regex over the spelling never converged. Bounded: 16
+    tokens, 64 matches each."""
+    import glob as _glob
+    for tok in _PG_GLOB_TOKEN_RE.findall(c)[:16]:
+        t = os.path.expanduser(tok)
+        if not os.path.isabs(t):
+            t = os.path.join(cwd or os.getcwd(), t)
+        try:
+            for m in _glob.glob(t)[:64]:
+                for f in (m, os.path.realpath(m)):
+                    if _pg_managed_text(" " + f) or re.search(
+                            r"[/\\]etc[/\\]+claude-code(?:[/\\]|$)", f, re.IGNORECASE):
+                        return True
+        except (OSError, ValueError, RecursionError):
+            continue
+    return False
+
+
+def _pg_managed_named(c: str, cwd: Optional[str] = None) -> bool:
+    return bool(_pg_managed_text(c)
                 or (patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c)
-                    and patterns.PERMISSION_GRANT_MANAGED_BARE_RE.search(c)))
+                    and patterns.PERMISSION_GRANT_MANAGED_BARE_RE.search(c))
+                or _pg_glob_hits(c, cwd))
 
 
 # Whole-line constructs that can run something other than the visible
@@ -18447,7 +18478,7 @@ _PG_LINE_UNSAFE_RE = re.compile(
     re.IGNORECASE)
 
 
-def _pg_managed_view_hit(c: str) -> bool:
+def _pg_managed_view_hit(c: str, cwd: Optional[str] = None) -> bool:
     """A line naming a managed-settings path passes only when it is plainly
     read-only: every simple command (pipelines, ``;``/``&&`` lists and
     ``<(...)`` bodies included) run by a strict reader (`_PG_READERS`;
@@ -18457,7 +18488,7 @@ def _pg_managed_view_hit(c: str) -> bool:
     interpreters included (QA rounds 2-5: every write/delete verb list
     leaked: archivers, ``sort -o``, ``renameSync``, Perl/Ruby calls without
     parentheses, reader-named functions)."""
-    if not _pg_managed_named(c):
+    if not _pg_managed_named(c, cwd):
         return False
     s2 = _PG_DEVNULL_RE.sub(" ", c)
     if _PG_LINE_UNSAFE_RE.search(s2) or ">" in s2:
@@ -18477,12 +18508,13 @@ def _pg_managed_view_hit(c: str) -> bool:
 
 
 _PG_READERS = frozenset((
-    # programs with no file-writing option (QA round 5 removed sort -o,
-    # uniq IN OUT, xxd -r, tree -o, view/vim)
-    "cat", "ls", "dir", "ll", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "jq", "head",
-    "tail", "less", "more", "stat", "file", "wc", "find", "test", "[", "[[", "echo",
+    # programs with no file-writing or command-running option (QA round 5
+    # removed sort -o, uniq IN OUT, xxd -r, tree -o, view/vim; round 6 rg
+    # --pre, bat/less/more pagers and log files, ag --pager)
+    "cat", "ls", "dir", "ll", "grep", "egrep", "fgrep", "diff", "cmp", "jq", "head",
+    "tail", "stat", "file", "wc", "find", "test", "[", "[[", "echo",
     "printf", "cd", "pushd", "popd", "sha256sum", "sha1sum", "sha512sum", "md5sum", "shasum",
-    "b2sum", "cksum", "readlink", "realpath", "du", "type", "which", "bat", "get-content", "gc",
+    "b2sum", "cksum", "readlink", "realpath", "du", "type", "which", "get-content", "gc",
     "get-childitem", "gci", "test-path", "nl", "od", "hexdump", "strings", "column",
     "basename", "dirname", "lsattr", "getfacl", "namei", "true", "false", ":"))
 _PG_WRAPPERS = frozenset(("sudo", "doas", "env", "command", "builtin", "nice", "nohup", "time",
@@ -18758,7 +18790,11 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     naming a managed path is now judged as a whole, allowlist-style: it
     passes only when every simple command is a strict reader with no
     redirect, function, assignment, ``xargs``/``eval`` or substitution --
-    interpreters always ask.
+    interpreters always ask. Round 6 (bypass hunter): ``rg --pre CMD``,
+    ``find -fls FILE``, pager options (``bat --pager``, ``less -o``) --
+    ``rg``/``ag``/``bat``/``less``/``more`` left the reader set; globs
+    (``/etc/clau*``, ``/e?c/claude-code``) are now expanded on the hook host
+    (only existing paths can be removed); relative ``etc/claude-code``.
 
     Honest scope: any sandbox change other than switching it on asks, even
     a tightening one (removing ``excludedCommands``, adding a ``false``
@@ -18926,7 +18962,8 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
                        "asking the human.")
         # renderings newline-joined, so two of them never fuse into one
         # simple command (QA round 2)
-        if msg is None and _pg_managed_shell_hit(normalize.scan_surface(_cmd(ev), sep="\n")):
+        if msg is None and _pg_managed_shell_hit(normalize.scan_surface(_cmd(ev), sep="\n"),
+                                                 ev.cwd):
             msg = ("A shell command is writing or removing Claude Code's managed "
                    "(organisation) settings — they override every other settings "
                    "file, deny rules included.")

@@ -799,7 +799,7 @@ def test_r5_managed_not_plainly_read_only(cmd):
     f"test -f {M} && echo yes",
     f"[ -f {M} ] && cat {M}",
     f"stat -c %s {M}",
-    f"jq . {M} | less",
+    f"jq . {M} | head -50",
     "ls -la /etc/ | grep claude",
     f"diff <(cat {M}) expected.json",
 ])
@@ -812,7 +812,39 @@ def test_r5_plain_reads_pass(cmd):
     "ls /etc/claude-code; echo hi > /tmp/out",
     f"python3 -c 'print(open(\"{M}\").read())'",
     f"sed -n 1,20p {M}",
+    f"jq . {M} | less",          # pagers can run commands / write logs (r6)
 ])
 def test_r5_conservative_asks_documented(cmd):
     # not plainly read-only by the allowlist: asks (documented trade-off)
     assert _asks(_shell(cmd))
+
+
+# ---- QA round 6 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    f"rg --pre rm . {M}",
+    "rg --pre rm -l . /etc/claude-code",
+    f"find /etc/claude-code -fls {M}",
+    f"bat --paging=always --pager 'rm -f {M}' {M}",
+    f"less -o {M} /dev/null",
+    "cd / && mv etc/claude-code /tmp/x",
+])
+def test_r6_reader_options_and_relative(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("glob_spelling", [
+    "e?c/claude-code", "et*/claude-code", "etc/clau*", "etc/*laude-code", "etc/c[l]aude-code",
+])
+def test_r6_glob_expanded_on_host(tmp_path, glob_spelling):
+    d = tmp_path / "etc" / "claude-code"
+    d.mkdir(parents=True)
+    (d / "managed-settings.json").write_text("{}")
+    assert evaluate(_shell(f"mv {glob_spelling} /tmp/x", cwd=str(tmp_path)), EMPTY).action \
+        != Action.ALLOW
+
+
+def test_r6_glob_not_matching_passes(tmp_path):
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "hosts").write_text("x")
+    assert _passes(_shell("mv e?c/hos* /tmp/x", cwd=str(tmp_path)))
