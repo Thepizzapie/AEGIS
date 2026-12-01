@@ -13425,7 +13425,8 @@ PERMISSION_GRANT_MANAGED_BARE_RE = re.compile(
 # over it.
 PERMISSION_GRANT_PY_FS_RE = re.compile(
     r"\b(?:rmtree|rename|renames|replace|remove|removedirs|unlink|rmdir|rmSync|rm|"
-    r"move|copyfile|copytree|writeFile\w*|write_text|mount|bind)\b",
+    r"move|copyfile|copytree|writeFile\w*|write_text|write_bytes|open)\s*\("
+    r"|\b(?:mount|bind)\b",
     re.IGNORECASE,
 )
 # Shell verbs that can replace or remove the managed file (write verbs of

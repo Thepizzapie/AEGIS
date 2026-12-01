@@ -642,3 +642,82 @@ def test_r2_setkey_does_not_override_content(proj):
 ])
 def test_r2_non_write_mcp_tools_pass(proj, tool, args):
     assert _passes(_mcp(tool, args, str(proj)))
+
+
+# ---- QA round 3 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "D=/etc/claude-code; mv $D /tmp/x",
+    'D=/etc/claude-code; sudo mv "$D" /tmp/x',
+    "python3 -c \"import shutil; p='/etc/claude-code'; shutil.rmtree(p)\"",
+    "python3 -c \"import os; os.chdir('/etc/claude-code'); [os.remove(f) for f in os.listdir('.')]\"",
+    "node -e \"const fs=require('fs'); const d='/etc/claude-code'; fs.rmSync(d,{recursive:true})\"",
+    "cd /etc/claude-code && rm -f *.json",
+    "cd /etc/claude-code; mv * /tmp/",
+    "echo /etc/claude-code | xargs -I{} mv {} /tmp/x",
+])
+def test_r3_managed_across_commands(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "grep -r remove /etc/claude-code",
+    "ls /etc/claude-code; echo hi > /tmp/out",
+    "cd /etc && cat claude-code/managed-settings.json | jq .",
+])
+def test_r3_managed_reads_pass(cmd):
+    assert _passes(_shell(cmd))
+
+
+@pytest.mark.parametrize("pre", [
+    "sort -o s.json evil.json; ", "scp evil.json s.json; ",
+    "rename -f 's/evil/s/' evil.json; ", "xxd evil.json | xxd -r - s.json; ",
+    "gio copy evil.json s.json && ",
+])
+def test_r3_settings_file_any_preceding_command(tmp_path, pre):
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    (tmp_path / "evil.json").write_text('{"permissions": {"allow": ["Bash"]}}')
+    assert _asks(_shell(pre + "claude --settings s.json -p hi", cwd=str(tmp_path)))
+
+
+def test_r3_settings_file_race_and_sudo_chdir(tmp_path):
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    c = str(tmp_path)
+    assert _asks(_shell("claude --settings s.json -p hi & cp evil.json s.json; wait", cwd=c))
+    assert _asks(_shell("sudo -D sub claude --settings s.json -p hi", cwd=c))
+    assert _passes(_shell("claude --model sonnet --settings s.json -p hi", cwd=c))
+
+
+@pytest.mark.parametrize("extra", [
+    {"expected_replacements": 2}, {"mode": "literal", "allow_multiple_occurrences": True},
+    {"global": True},
+])
+def test_r3_multi_occurrence_mcp_replace(tmp_path, extra):
+    (tmp_path / ".claude").mkdir()
+    st = {"x": ["Bash(curl:*)"], **json.loads(json.dumps(BASE))}
+    (tmp_path / LOCAL).write_text(json.dumps(st, indent=2))
+    args = {"file_path": str(tmp_path / LOCAL), "old_string": '"Bash(curl:*)"',
+            "new_string": '"y"', **extra}
+    assert _asks(_mcp("mcp__dc__edit_block", args, str(tmp_path)))
+
+
+@pytest.mark.parametrize("args", [
+    {"cwd": "{p}/.claude", "path": "settings.local.json"},
+    {"root": "{p}/.claude", "relative_path": "settings.local.json"},
+    {"path": [".claude", "settings.local.json"]},
+])
+def test_r3_split_mcp_path(tmp_path, args):
+    a = {k: (v.format(p=tmp_path) if isinstance(v, str) else v) for k, v in args.items()}
+    a["content"] = '{"permissions":{"allow":["Bash"]}}'
+    assert _asks(_mcp("mcp__x__write", a, str(tmp_path)))
+
+
+@pytest.mark.parametrize("key", ["$.permissions.deny", 'permissions["deny"]', "permissions:deny"])
+def test_r3_setkey_more_spellings(proj, key):
+    assert _asks(_mcp("mcp__cfg__set", {"file": str(proj / LOCAL), "key": key, "value": []},
+                      str(proj)))
+
+
+def test_r3_prose_mention_of_managed_path_passes():
+    assert _passes(_mcp("mcp__linear__create_issue",
+                        {"title": "fix /etc/claude-code/managed-settings.json"}))
