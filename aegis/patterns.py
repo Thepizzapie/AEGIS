@@ -13376,9 +13376,14 @@ PERMISSION_GRANT_DYNAMIC_RE = re.compile(
 # `--dangerously-skip-permissions` are left to PERMISSION_BYPASS_CLI_RE's
 # guard, whose escape and mode knobs govern them.
 PERMISSION_GRANT_CLI_TAIL_RE = re.compile(
-    r"(?<![\w-])--(?:allowed-?tools|add-dirs?|allow-dangerously-skip-permissions)(?![\w-])"
-    r"|(?<![\w-])--permission-mode(?:=|\s+)[\"']?"
-    r"(?!(?:default|plan|dontAsk|bypassPermissions)(?![\w-]))"
+    r"(?<![\w-])--(?:allowed-?tools|add-dirs?|allow-dangerously-skip-permissions"
+    # hands every permission prompt to an MCP tool the agent may control
+    r"|permission-prompt-tool)(?![\w-])"
+    # the optional quote sits INSIDE the lookahead: outside it, `[\"']?`
+    # backtracked to empty and `'plan'` asked / `'bypassPermissions'`
+    # was re-flagged (QA round 1)
+    r"|(?<![\w-])--permission-mode(?:=|\s+)"
+    r"(?![\"']?(?:default|plan|dontAsk|bypassPermissions)(?![\w-]))"
     r"|^\s*(?:--?[\w-]+(?:=\S*)?\s+){0,8}config\s+(?:set|add)\b[^\n]*?"
     r"\b(?:allowedTools|permissions|additionalDirectories|sandbox|defaultMode)\b",
     re.IGNORECASE,
@@ -13391,11 +13396,19 @@ CLAUDE_MANAGED_SETTINGS_PATH_RE = re.compile(
     + r"(?:\.json" + _CI_END + r"|\.d(?:[/\\]|" + _CI_END + r"))",
     re.IGNORECASE,
 )
+# The managed-settings DIRECTORIES themselves: `mv /etc/claude-code x`,
+# `rm /etc/claude-code/*.json` remove the file without naming it (QA round 1).
+CLAUDE_MANAGED_DIR_RE = re.compile(
+    r"(?:^|[\s'\"=])(?:/etc/claude-code|/Library/Application Support/ClaudeCode"
+    r"|[A-Za-z]:[/\\]+ProgramData[/\\]+ClaudeCode)" + _WIN_TRIM + r"(?=[/\\\s'\"*]|$)",
+    re.IGNORECASE,
+)
 # Shell verbs that can replace or remove the managed file (write verbs of
 # `_HD_SHELL_WRITE_RE` in rules.py plus deletion: removing it drops the
 # org's deny rules).
 PERMISSION_GRANT_DELETE_RE = re.compile(
-    r"\b(?:rm|unlink|truncate|shred|chmod|chown|remove-item|del|erase)\b", re.IGNORECASE)
+    r"\b(?:rm|rmdir|unlink|truncate|shred|chmod|chown|mv|remove-item|move-item|rename-item|del|erase)\b",
+    re.IGNORECASE)
 
 
 # Shell verbs that write/replace files under the plugin tree, matched per

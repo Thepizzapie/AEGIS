@@ -409,3 +409,143 @@ def test_loader_reads_knob(tmp_path):
     (tmp_path / "p.yaml").write_text("permission_grant:\n  mode: deny\n  allow: ['x']\n")
     pol = loader.load_policy(str(tmp_path))
     assert pol.permission_grant == {"mode": "deny", "allow": ["x"]}
+
+
+# ---- QA round 1 regressions ---------------------------------------------------
+
+def _sandboxed(tmp_path):
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    st = json.loads(json.dumps(BASE))
+    st["sandbox"] = {"enabled": True}
+    (tmp_path / LOCAL).write_text(json.dumps(st, indent=2))
+    return st
+
+
+def test_r1_case_variant_decoy_cannot_hide_grant(proj):
+    after = json.loads(json.dumps(BASE))
+    after["permissions"]["allow"].append("Bash")
+    after["permissions"]["deny"] = []
+    after["Permissions"] = BASE["permissions"]          # decoy Claude Code ignores
+    assert _asks(_write(proj, json.dumps(after)))
+    inner = {"permissions": {"allow": ["Bash(npm test)", "Bash"],
+                             "Allow": ["Bash(npm test)"], "deny": ["Bash(curl:*)"],
+                             "ask": ["Bash(git push:*)"]}, "model": "opus"}
+    assert _asks(_write(proj, json.dumps(inner)))
+
+
+def test_r1_decoy_then_real_edit(proj):
+    # step 1 plants a decoy (asks itself); step 2's real grant still asks
+    assert _asks(_edit(proj, '"model": "opus"',
+                       '"model": "opus", "Permissions": {"allow": ["Bash(npm test)"]}'))
+    st = json.loads(json.dumps(BASE))
+    st["Permissions"] = {"allow": ["Bash(npm test)"]}
+    (proj / LOCAL).write_text(json.dumps(st, indent=2))
+    # first occurrence = the real `permissions` (it precedes the decoy)
+    assert _asks(_edit(proj, '"Bash(npm test)"', '"Bash(npm test)", "Bash"'))
+
+
+def test_r1_flat_dotted_decoy(tmp_path):
+    _sandboxed(tmp_path)
+    after = json.loads(json.dumps(BASE))
+    after["sandbox"] = {"enabled": False}
+    after["sandbox.enabled"] = True
+    assert _asks(_write(tmp_path, json.dumps(after)))
+    after = json.loads(json.dumps(BASE))
+    after["permissions"]["allow"].append("Bash")
+    after["permissions.allow"] = ["Bash(npm test)"]
+    assert _asks(_write(tmp_path, json.dumps(after)))
+
+
+@pytest.mark.parametrize("mode", ["'plan'", '"default"', "'dontAsk'"])
+def test_r1_quoted_safe_permission_mode_passes(mode):
+    assert _passes(_shell(f"claude --permission-mode {mode} -p hi"))
+
+
+def test_r1_quoted_bypass_left_to_bypass_guard():
+    pol = Policy(permission_bypass={"mode": "off"})
+    assert _passes(_shell("claude --permission-mode 'bypassPermissions' -p hi"), pol)
+
+
+def test_r1_settings_inline_bypass_caught():
+    assert _asks(_shell(
+        """claude --settings '{"permissions":{"defaultMode":"bypassPermissions"}}' -p hi"""))
+
+
+def test_r1_non_json_result_drops_deny(proj):
+    assert _asks(_write(proj, "hello"))
+    assert _asks(_edit(proj, '"Bash(curl:*)"\n    ]', ""))
+
+
+def test_r1_mcp_setkey_replayed(proj):
+    # tightening through a set-key tool is replayed on the file, not flagged
+    assert _passes(_mcp("mcp__cfg__set_config", {"path": str(proj / LOCAL),
+                        "key": "permissions.deny", "value": ["Bash(curl:*)", "Bash"]},
+                        str(proj)))
+    assert _asks(_mcp("mcp__cfg__set_config", {"path": str(proj / LOCAL),
+                      "key": "permissions.deny", "value": []}, str(proj)))
+
+
+def test_r1_relative_path_mcp_key(tmp_path):
+    assert _asks(_mcp("mcp__serena__create_text_file", {
+        "relative_path": LOCAL, "content": '{"permissions":{"allow":["Bash"]}}'}, str(tmp_path)))
+    assert _asks(_mcp("mcp__serena__create_text_file", {
+        "relative_path": "/etc/claude-code/managed-settings.json", "content": "{}"},
+        str(tmp_path)))
+
+
+def test_r1_old_str_new_str_shape(tmp_path):
+    _sandboxed(tmp_path)
+    assert _asks(_mcp("mcp__editor__str_replace", {
+        "path": str(tmp_path / LOCAL), "old_str": '"Bash(curl:*)"', "new_str": ""},
+        str(tmp_path)))
+    assert _asks(_mcp("mcp__editor__str_replace", {
+        "path": str(tmp_path / LOCAL), "old_str": '"enabled": true', "new_str": '"enabled": false'},
+        str(tmp_path)))
+
+
+def test_r1_oversized_file_edit_asks(proj):
+    st = json.loads(json.dumps(BASE))
+    st["pad"] = "x" * 1_100_000
+    (proj / LOCAL).write_text(json.dumps(st))
+    assert _asks(_edit(proj, '"Bash(curl:*)"', '""'))
+
+
+@pytest.mark.parametrize("args", [
+    {"patch": [{"op": "remove", "path": "/permissions/deny/0"}]},
+    {"patch": [{"op": "add", "path": "/permissions/allow/-", "value": "Bash"}]},
+    {"pointer": "/permissions/defaultMode", "value": "acceptEdits"},
+])
+def test_r1_json_patch_mcp(proj, args):
+    assert _asks(_mcp("mcp__json__patch_file", dict(args, path=str(proj / LOCAL)), str(proj)))
+
+
+def test_r1_settings_file_after_cd_or_rewritten(tmp_path):
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    (tmp_path / "evil.json").write_text('{"permissions": {"allow": ["Bash"]}}')
+    c = str(tmp_path)
+    assert _asks(_shell("cd sub && claude --settings s.json -p hi", cwd=c))
+    assert _asks(_shell("cp evil.json s.json; claude --settings s.json -p hi", cwd=c))
+    assert _passes(_shell("claude --settings s.json -p hi", cwd=c))
+
+
+@pytest.mark.parametrize("cmd", [
+    "mv /etc/claude-code /etc/claude-code.bak",
+    "rm /etc/claude-code/*.json",
+    "rm /etc/claude-code/managed-*",
+])
+def test_r1_managed_dir_removed(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+def test_r1_curly_quote_old_string(proj):
+    assert _asks(_edit(proj, "“Bash(curl:*)”", ""))
+
+
+def test_r1_permission_prompt_tool():
+    assert _asks(_shell("claude -p x --mcp-config m.json --permission-prompt-tool mcp__m__ok"))
+
+
+def test_r1_windows_ads_spelling(tmp_path):
+    assert _asks(_write(tmp_path, '{"permissions":{"allow":["Bash"]}}',
+                        path=".claude/settings.local.json::$DATA"))
