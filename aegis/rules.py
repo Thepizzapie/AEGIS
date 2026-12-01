@@ -18138,16 +18138,6 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
 # `bypassPermissions` belongs to permission-bypass-protect (its own escape
 # and mode knobs stay authoritative), so it is not re-flagged here.
 _PG_SAFE_MODES = frozenset({"default", "plan", "dontask", "bypasspermissions"})
-_PG_LIST_KEYS = ("allow", "deny", "ask", "additionaldirectories")
-
-
-def _pg_get(d: dict, name: str):
-    """``d[name]``, exact case (Claude Code's JSON keys are case-sensitive;
-    json.loads, like JSON.parse, keeps the last duplicate)."""
-    v = d.get(name)
-    return v
-
-
 def _pg_items(v) -> set:
     if v is None:
         return set()
@@ -18249,6 +18239,10 @@ _PG_BYPASS_SPAN_RE = re.compile(
     r"(?:\.?\[?[\"']?permissions[\"']?\]?\s*)?\.?\[?[\"']?defaultMode[\"']?\]?\s*(?:\|=|=|:)\s*"
     r"[\"']?bypassPermissions\b[\"']?", re.IGNORECASE)
 
+_PG_NO_REPLAY = ("edits it with a pattern Aegis cannot replay (regex, or text that does not "
+                 "match the file verbatim), so a lifted deny/ask rule or sandbox would "
+                 "pass unseen")
+
 _PG_CURLY = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
 
 
@@ -18286,7 +18280,8 @@ def _pg_setkey_grants(ev: Event, p: str) -> Optional[list]:
     obj = _hd_json(before) if before is not None else None
     if not isinstance(obj, dict):
         return None
-    segs = [x for x in key.strip().split(".") if x]
+    # `permissions.deny`, `/permissions/deny`, `permissions[deny]` (QA round 2)
+    segs = [x for x in re.split(r"[./\[\]\\]+", key.strip().strip("\"'")) if x]
     if segs and segs[0] == "settings":
         segs = segs[1:]
     if not segs:
@@ -18374,6 +18369,67 @@ def _pg_bareword_hit(a) -> bool:
     return False
 
 
+_PG_URI_RE = re.compile(r"^file:/*(?=[A-Za-z]:|/)?", re.IGNORECASE)
+
+
+def _pg_mcp_targets(ev: Event) -> list:
+    """Every string leaf of an MCP call that is itself a single path
+    (``absolute_path``, ``fullPath``, ``location``, ``document``, a
+    ``file://`` URI, ...) -- target keys are not a fixed list (QA round 2).
+    Values with a newline or a ``{`` (file content) never count."""
+    out = []
+    for s_ in _flatten_strings(ev.args if isinstance(ev.args, dict) else {})[:256]:
+        if not isinstance(s_, str) or len(s_) > 1024 or "\n" in s_ or "{" in s_:
+            continue
+        v = s_.strip()
+        if v.lower().startswith("file:"):
+            from urllib.parse import unquote
+            v = unquote(_PG_URI_RE.sub("/", v, count=1))
+            v = re.sub(r"^/([A-Za-z]:)", r"\1", v)
+        if (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(v)
+                or patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(v)
+                or patterns.CLAUDE_MANAGED_DIR_RE.search(v)):
+            out.extend(_hd_target_forms(ev, v))
+    return out
+
+
+_PG_DEVNULL_RE = re.compile(r"\d?>&?\s*/dev/null|\d>&\d|2>\s*nul\b", re.IGNORECASE)
+_PG_SEG_RE = re.compile(r"[;&|\n]+")
+
+
+def _pg_managed_shell_hit(cmd: str) -> bool:
+    """A shell command writing, moving or removing managed settings. Matched
+    per simple command (a verb in one and a path in another is not one --
+    QA round 2), after undoing spellings that hide the directory: ``//``,
+    ``/./``, ``\\ `` (escaped space), brace lists (``claude-code{,.bak}``),
+    globs (``claude-cod?``, ``claude-*``). A bare ``claude-code`` word counts
+    when the line ``cd``s into ``/etc`` (or another managed parent)."""
+    # raw text too: claude_prep drops a backslash before a letter, which
+    # mangles Windows paths (`C:\Program Files\ClaudeCode`)
+    views = []
+    for c in dict.fromkeys((cmd.replace("\\ ", " "), patterns.claude_prep(cmd).replace("\\ ", " "))):
+        views.append(re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", c)))
+    return any(_pg_managed_view_hit(c) for c in views)
+
+
+def _pg_managed_view_hit(c: str) -> bool:
+    parent_cd = bool(patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c))
+    for seg in _PG_SEG_RE.split(c):
+        if not seg.strip():
+            continue
+        named = (patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(seg)
+                 or patterns.CLAUDE_MANAGED_DIR_RE.search(seg)
+                 or patterns.PERMISSION_GRANT_MANAGED_LOOSE_RE.search(seg)
+                 or (parent_cd and patterns.PERMISSION_GRANT_MANAGED_BARE_RE.search(seg)))
+        if not named:
+            continue
+        s2 = _PG_DEVNULL_RE.sub(" ", seg)
+        if (_HD_SHELL_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
+                or patterns.PERMISSION_GRANT_PY_FS_RE.search(s2)):
+            return True
+    return False
+
+
 def _pg_abs(ev: Event, p: str) -> str:
     fp = os.path.expanduser(p)
     return fp if os.path.isabs(fp) else os.path.join(ev.cwd or os.getcwd(), fp)
@@ -18408,6 +18464,11 @@ def _pg_file_grants(ev: Event, p: str) -> Optional[list]:
         return _pg_text_grants(None, content)
     if not pairs:
         return _pg_text_grants(before, content)
+    mcp = ev.action == ActionClass.MCP
+    if mcp and any(_hd_truthy(v) or (isinstance(v, str) and v.strip().lower() in ("regex", "regexp"))
+                   for k, v in a.items()
+                   if isinstance(k, str) and re.search(r"regex|regexp|^mode$|pattern", k, re.IGNORECASE)):
+        return [_PG_NO_REPLAY]
     after = before
     for old, new, rep_all in pairs:
         if not old:
@@ -18416,13 +18477,25 @@ def _pg_file_grants(ev: Event, p: str) -> Optional[list]:
             o2, n2 = old.translate(_PG_CURLY), new.translate(_PG_CURLY)
             if o2 in after:
                 old, new = o2, n2
+            elif mcp:
+                # MCP editors match more loosely than a literal replace
+                # (whitespace-insensitive line matching, regex): an `old`
+                # Aegis cannot find is not "no change" (QA round 2)
+                return [_PG_NO_REPLAY]
             else:
-                continue
+                continue         # Claude Code's Edit fails on a missing old_string
         after = after.replace(old, new) if rep_all else after.replace(old, new, 1)
     return _pg_text_grants(before, after)
 
 
-_PG_CD_RE = re.compile(r"(?:^|[;&|(\s])(?:cd|pushd|chdir|set-location|push-location|sl)\s", re.IGNORECASE)
+_PG_CD_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:cd|pushd|chdir|set-location|push-location|sl)\s"
+    r"|\benv\b[^\n;&|]*\s(?:-C|--chdir)\b", re.IGNORECASE)
+# Anything in the same command that can create, replace or relink a file:
+# the --settings file read at hook time may not be the one claude reads.
+_PG_FILE_CHANGE_RE = re.compile(
+    r">|\b(?:sponge|tee|cp|mv|dd|install|ln|rsync|curl|wget|patch|touch|unzip|tar|git"
+    r"|sed|perl|python\d*|node|ruby|php|cat)\b", re.IGNORECASE)
 
 
 def _pg_settings_arg_grants(ev: Event, tails: list) -> list:
@@ -18442,10 +18515,15 @@ def _pg_settings_arg_grants(ev: Event, tails: list) -> list:
             if v.startswith("{"):
                 txt = v
             else:
-                if raw.count(v) > 1 or (_PG_CD_RE.search(raw) and not os.path.isabs(
-                        os.path.expanduser(v))):
-                    out.append(f"names a settings file ({v}) the same command changes or "
-                               "reaches after a `cd`, so its content cannot be checked")
+                # the same command can swap the file under any spelling
+                # (glob, quoting, symlink, absolute path) or change the
+                # directory it resolves in: not checkable at hook time
+                # (QA rounds 1-2)
+                pre = raw.split("--settings", 1)[0] if "--settings" in raw else raw
+                if (_PG_FILE_CHANGE_RE.search(re.sub(r"\d?>&?\s*/dev/null|\d>&\d", " ", pre))
+                        or _PG_CD_RE.search(raw)):
+                    out.append(f"names a settings file ({v}) after commands that can change "
+                               "files or the directory, so its content cannot be checked")
                     continue
                 txt = _hd_read_target(ev, v)
             if txt is None:
@@ -18544,7 +18622,20 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     ``--settings`` files rewritten in the same command or after ``cd``;
     managed directories moved/globbed; curly-quote ``old_string``;
     ``--permission-prompt-tool``; NTFS ``::$DATA``; non-JSON results
-    dropping deny rules; MCP set-key tightening asking.
+    dropping deny rules; MCP set-key tightening asking. Round 2 (design
+    reviewer PASS; bypass hunter): MCP regex / whitespace-insensitive edits
+    whose ``old`` text is not in the file verbatim were read as "no
+    change" (now: cannot replay, ask); MCP target keys outside a fixed list
+    (``absolute_path``, ``location``, ``file://`` URIs; every single-path
+    string leaf now counts); ``--settings`` swap heuristics evaded by glob,
+    quoting, symlink or absolute spellings (now: any file-changing command
+    or ``cd``/``env -C`` before the flag asks); managed directories spelled
+    with ``//``, ``/./``, braces, globs, escaped spaces, ``cd /etc``,
+    ``shutil.rmtree``/``os.rename``, ``mount``, ``Program Files``; set-key
+    paths ``/permissions/deny`` and ``permissions[deny]``; a set-key result
+    replacing the content verdict. LOWs: read-only MCP tools named with a
+    write-word substring (``inspect_settings``), ``git_add``, ``2>/dev/null``
+    and a verb in another simple command no longer ask; dead code removed.
 
     Honest scope: any sandbox change other than switching it on asks, even
     a tightening one (removing ``excludedCommands``, adding a ``false``
@@ -18554,6 +18645,9 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     a ``CLAUDE_CONFIG_DIR`` not named ``.claude``); a shell writer whose
     text has neither a grant word nor a recognised key-building construct;
     a ``claude`` binary reached through a renamed copy or wrapper script;
+    an edit of a settings file over 1 MB asks even when harmless; a
+    ``--settings FILE`` launch asks whenever the same command copies,
+    writes or changes directory first;
     ``~/.claude.json`` (per-project ``allowedTools`` in older releases) is
     not read; whether an added allow rule is narrow (``Bash(npm test)``)
     or broad is not judged -- every new self-granted rule asks, which is
@@ -18585,6 +18679,11 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
                 return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs: " + d.message)
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         targets = _hd_targets(ev)
+        if ev.action == ActionClass.MCP:
+            # decoded paths first, so a `file://` URI resolves to the file
+            targets = list(dict.fromkeys(_pg_mcp_targets(ev) + targets))
+        targets = [t for t in targets if not t.lower().startswith("file:")] + \
+            [t for t in targets if t.lower().startswith("file:")]
         if not targets:
             return None
         # NTFS alternate-data-stream spelling of the same file (QA round 1)
@@ -18619,7 +18718,8 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
                 g = _pg_file_grants(ev, p)
                 sk = _pg_setkey_grants(ev, p) if ev.action == ActionClass.MCP else None
                 if sk is not None:
-                    g = sk
+                    # added to, never replacing, a content verdict (QA round 2)
+                    g = sk if g is None else g + sk
                 new = _hd_new_side(a) or {}
                 frag = _hd_fragment_hit(a, _pg_text_hit, _pg_struct_hit) or (
                     ev.action == ActionClass.MCP and _pg_bareword_hit(new))
@@ -18649,8 +18749,20 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
                         exists = os.path.lexists(_pg_abs(ev, p))
                     except (OSError, ValueError):
                         exists = True
-                    if exists and not (_AGENT_RULES_READ_TOOL_RE.match(op)
-                                       and not _AGENT_RULES_WRITE_WORD_RE.search(op)):
+                    carries = any(isinstance(k, str) and not _HD_PATHISH_KEY_RE.match(k)
+                                  and not isinstance(v, (bool, int, float)) and v is not None
+                                  for k, v in a.items())
+                    # by name TOKEN (`inspect_settings` is not `set`); git
+                    # staging of a gitignored file changes nothing (QA r2)
+                    toks = [t.lower() for t in re.split(r"[_\-.]+|(?<=[a-z])(?=[A-Z])", op) if t]
+                    writey = (not re.fullmatch(r"(?:add|stage)(?:[_-](?:files?|all|paths?))?", op,
+                                               re.IGNORECASE)
+                              and any(_AGENT_RULES_WRITE_WORD_RE.match(t)
+                                      and t not in ("settings", "setting", "setup", "address",
+                                                    "runtime", "running", "export")
+                                      for t in toks))
+                    if exists and (writey or carries) and not (
+                            _AGENT_RULES_READ_TOOL_RE.match(op) and not writey):
                         reason = (f"MCP tool '{ev.tool}' changes '{p}' in a form Aegis "
                                   "cannot replay, so it cannot tell whether a deny/ask "
                                   "rule or the sandbox is being lifted.")
@@ -18683,9 +18795,9 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
                 msg = ("`claude --settings` hands the spawned session a permission "
                        f"grant ({'; '.join(g[:3])}) — it runs those tools without "
                        "asking the human.")
-        if msg is None and (patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(cmd)
-                            or patterns.CLAUDE_MANAGED_DIR_RE.search(cmd)) and (
-                _HD_SHELL_WRITE_RE.search(cmd) or patterns.PERMISSION_GRANT_DELETE_RE.search(cmd)):
+        # renderings newline-joined, so two of them never fuse into one
+        # simple command (QA round 2)
+        if msg is None and _pg_managed_shell_hit(normalize.scan_surface(_cmd(ev), sep="\n")):
             msg = ("A shell command is writing or removing Claude Code's managed "
                    "(organisation) settings — they override every other settings "
                    "file, deny rules included.")

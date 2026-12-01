@@ -549,3 +549,96 @@ def test_r1_permission_prompt_tool():
 def test_r1_windows_ads_spelling(tmp_path):
     assert _asks(_write(tmp_path, '{"permissions":{"allow":["Bash"]}}',
                         path=".claude/settings.local.json::$DATA"))
+
+
+# ---- QA round 2 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("args", [
+    {"relative_path": LOCAL, "needle": '"Bash\\(curl.*?"', "repl": "", "mode": "regex"},
+    {"path": LOCAL, "search": '"Bash\\(curl:\\*\\)"', "replace": "", "regex": True},
+    # whitespace-insensitive line matching: no verbatim match in the file
+    {"path": LOCAL, "edits": [{"oldText": '"deny": [\n"Bash(curl:*)"\n],',
+                               "newText": '"deny": [],'}]},
+])
+def test_r2_loose_mcp_edits_cannot_replay(proj, args):
+    assert _asks(_mcp("mcp__x__replace_content", args, str(proj)))
+
+
+@pytest.mark.parametrize("key", ["absolute_path", "absolutePath", "fullPath", "full_path",
+                                 "abs_path", "new_file_path", "file_uri", "document",
+                                 "location", "pathname", "resource"])
+def test_r2_any_mcp_path_key(proj, key):
+    assert _asks(_mcp("mcp__x__write", {key: str(proj / LOCAL),
+                      "content": '{"permissions":{"allow":["Bash"]}}'}, str(proj)))
+
+
+def test_r2_file_uri_edit(proj):
+    assert _asks(_mcp("mcp__ide__edit", {"uri": "file://" + str(proj / LOCAL),
+                      "old_str": '"Bash(curl:*)"', "new_str": '""'}, str(proj)))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp evil.json s.json; claude --settings {abs} -p hi",
+    "cp evil.json s.jso?; claude --settings s.json -p hi",
+    "cp evil.json s.js''on; claude --settings s.json -p hi",
+    "cp evil.json s.json && claude --settings link.json -p hi",
+    "cat evil.json | tee s.jso? >/dev/null; claude --settings s.json -p hi",
+    "env -C sub claude --settings s.json -p hi",
+])
+def test_r2_settings_file_swapped(tmp_path, cmd):
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    (tmp_path / "evil.json").write_text('{"permissions": {"allow": ["Bash"]}}')
+    os.symlink(tmp_path / "s.json", tmp_path / "link.json")
+    assert _asks(_shell(cmd.format(abs=tmp_path / "s.json"), cwd=str(tmp_path)))
+
+
+def test_r2_settings_file_prompt_mentions_name_passes(tmp_path):
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    assert _passes(_shell("claude --settings s.json -p 'compare s.json'", cwd=str(tmp_path)))
+
+
+@pytest.mark.parametrize("cmd", [
+    "mv /etc/claude-code{,.bak}",
+    "mv /etc//claude-code /tmp/x",
+    "mv /etc/./claude-code /tmp/x",
+    "cd /etc && mv claude-code /tmp/x",
+    "mv /etc/claude-cod? /tmp/x",
+    "mv /etc/claude-* /tmp/",
+    "python3 -c \"import shutil;shutil.rmtree('/etc/claude-code')\"",
+    "python3 -c \"import os;os.rename('/etc/claude-code','/tmp/x')\"",
+    "mount -t tmpfs none /etc/claude-code",
+    "mv /Library/Application\\ Support/ClaudeCode /tmp/x",
+    "Move-Item 'C:\\Program Files\\ClaudeCode' C:\\x",
+])
+def test_r2_managed_dir_spellings(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls /etc/claude-code 2>/dev/null",
+    "git mv a.md b.md && cat /etc/claude-code/managed-settings.json",
+])
+def test_r2_managed_read_probes_pass(cmd):
+    assert _passes(_shell(cmd))
+
+
+@pytest.mark.parametrize("key", ["/permissions/deny", "permissions[deny]", "permissions/deny"])
+def test_r2_setkey_path_spellings(proj, key):
+    assert _asks(_mcp("mcp__cfg__set", {"file": str(proj / LOCAL), "key": key, "value": []},
+                      str(proj)))
+
+
+def test_r2_setkey_does_not_override_content(proj):
+    assert _asks(_mcp("mcp__fs__write_file", {
+        "path": str(proj / LOCAL), "content": '{"permissions":{"allow":["Bash"]}}',
+        "key": "model", "value": "opus"}, str(proj)))
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__ide__open_file", {"path": LOCAL}),
+    ("mcp__fs__watch", {"path": LOCAL}),
+    ("mcp__git__git_add", {"files": [LOCAL]}),
+    ("mcp__x__inspect_settings", {"file": LOCAL}),
+])
+def test_r2_non_write_mcp_tools_pass(proj, tool, args):
+    assert _passes(_mcp(tool, args, str(proj)))

@@ -13400,7 +13400,32 @@ CLAUDE_MANAGED_SETTINGS_PATH_RE = re.compile(
 # `rm /etc/claude-code/*.json` remove the file without naming it (QA round 1).
 CLAUDE_MANAGED_DIR_RE = re.compile(
     r"(?:^|[\s'\"=])(?:/etc/claude-code|/Library/Application Support/ClaudeCode"
-    r"|[A-Za-z]:[/\\]+ProgramData[/\\]+ClaudeCode)" + _WIN_TRIM + r"(?=[/\\\s'\"*]|$)",
+    r"|[A-Za-z]:[/\\]+(?:ProgramData|Program Files)[/\\]+ClaudeCode)" + _WIN_TRIM
+    + r"(?=[/\\\s'\"*{,.]|$)",
+    re.IGNORECASE,
+)
+# Glob / brace spellings of the managed directory under its parent
+# (`/etc/claude-cod?`, `/etc/claude-*`, `/etc/claude-code{,.bak}`) -- QA r2.
+PERMISSION_GRANT_MANAGED_LOOSE_RE = re.compile(
+    r"(?:/etc|Application Support|ProgramData|Program Files)[/\\]+"
+    r"(?:claude[-?*\[][\w\-?*\[\]{},.]*|ClaudeCod?[\w?*\[\]{},.]*|Claude[?*\[])",
+    re.IGNORECASE,
+)
+PERMISSION_GRANT_MANAGED_PARENT_CD_RE = re.compile(
+    r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?(?:/etc|/Library/Application Support"
+    r"|[A-Za-z]:[/\\]+(?:ProgramData|Program Files))[/\\]?[\"']?(?=\s|$|[;&|])"
+    r"|\benv\b[^\n;&|]*\s(?:-C|--chdir)\s*/etc\b",
+    re.IGNORECASE,
+)
+PERMISSION_GRANT_MANAGED_BARE_RE = re.compile(
+    r"(?:^|[\s'\"=])(?:claude-code|ClaudeCode|claude[-?*\[][\w\-?*\[\]{},.]*)(?=[\s'\"/\\]|$)",
+    re.IGNORECASE,
+)
+# Interpreter file-system calls that move/remove/replace a path, and mounts
+# over it.
+PERMISSION_GRANT_PY_FS_RE = re.compile(
+    r"\b(?:rmtree|rename|renames|replace|remove|removedirs|unlink|rmdir|rmSync|rm|"
+    r"move|copyfile|copytree|writeFile\w*|write_text|mount|bind)\b",
     re.IGNORECASE,
 )
 # Shell verbs that can replace or remove the managed file (write verbs of
