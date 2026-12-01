@@ -13421,12 +13421,20 @@ PERMISSION_GRANT_MANAGED_BARE_RE = re.compile(
     r"(?:^|[\s'\"=])(?:claude-code|ClaudeCode|claude[-?*\[][\w\-?*\[\]{},.]*)(?=[\s'\"/\\]|$)",
     re.IGNORECASE,
 )
+# `find` actions that change what they match.
+PERMISSION_GRANT_FIND_ACT_RE = re.compile(
+    r"\bfind\b.*\s-(?:delete|exec|execdir|ok|okdir|fprint\w*)\b", re.IGNORECASE)
 # Interpreter file-system calls that move/remove/replace a path, and mounts
 # over it.
 PERMISSION_GRANT_PY_FS_RE = re.compile(
     r"\b(?:rmtree|rename|renames|replace|remove|removedirs|unlink|rmdir|rmSync|rm|"
-    r"move|copyfile|copytree|writeFile\w*|write_text|write_bytes|open)\s*\("
-    r"|\b(?:mount|bind)\b",
+    r"move|copyfile|copytree|writeFile\w*|write_text|write_bytes)\s*\("
+    # open() only in a write/append/create mode (QA round 4: a read asked)
+    r"|\bopen\s*\([^()]{0,300}?,\s*(?:mode\s*=\s*)?[\"'][^\"']{0,4}[wax+]"
+    r"|\b(?:mount|bind)\b"
+    # interpreter code that spawns a program can run any verb on the path
+    r"|\b(?:system|popen|spawn\w*|exec\w*|check_call|check_output|call|run|"
+    r"Popen|execSync|spawnSync|backticks|qx)\s*\(|`",
     re.IGNORECASE,
 )
 # Shell verbs that can replace or remove the managed file (write verbs of

@@ -721,3 +721,48 @@ def test_r3_setkey_more_spellings(proj, key):
 def test_r3_prose_mention_of_managed_path_passes():
     assert _passes(_mcp("mcp__linear__create_issue",
                         {"title": "fix /etc/claude-code/managed-settings.json"}))
+
+
+# ---- QA round 4 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'echo " #"; cp evil.json s.json; claude --settings s.json -p hi',
+    ": ' #' && cp evil.json s.json && claude --settings s.json -p hi",
+])
+def test_r4_quoted_hash_does_not_hide_swap(tmp_path, cmd):
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    assert _asks(_shell(cmd, cwd=str(tmp_path)))
+
+
+@pytest.mark.parametrize("cmd", [
+    "gzip /etc/claude-code/managed-settings.json",
+    "bzip2 /etc/claude-code/managed-settings.json",
+    "gzip -r /etc/claude-code",
+    "tar --remove-files -cf /tmp/x.tar /etc/claude-code",
+    "7z a -sdel /tmp/x.7z /etc/claude-code",
+    "sudo -u root gzip /etc/claude-code/managed-settings.json",
+    "find /etc/claude-code -name '*.json' -delete",
+])
+def test_r4_managed_unlisted_verbs(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c 'print(open(\"/etc/claude-code/managed-settings.json\").read())'",
+    "sudo cat /etc/claude-code/managed-settings.json",
+    "find /etc/claude-code -name '*.json'",
+    "jq . /etc/claude-code/managed-settings.json",
+    "cd /etc/claude-code && cat managed-settings.json",
+    "claude --settings s.json -p 'see issue #4'",
+])
+def test_r4_reads_pass(cmd):
+    assert _passes(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"import os;os.system('gzip /etc/claude-code/managed-settings.json')\"",
+    "python3 -c \"import subprocess;subprocess.run(['gzip','/etc/claude-code/managed-settings.json'])\"",
+    "node -e \"require('child_process').execSync('gzip /etc/claude-code/managed-settings.json')\"",
+])
+def test_r4_interpreter_spawning_on_managed(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW

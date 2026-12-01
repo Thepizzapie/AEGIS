@@ -18412,6 +18412,12 @@ def _pg_mcp_targets(ev: Event) -> list:
     return out
 
 
+# `_HD_SHELL_WRITE_RE` without its bare `open(`: a read-only open() is not a
+# write; write-mode opens are matched by PERMISSION_GRANT_PY_FS_RE (QA r4).
+_PG_WRITE_RE = re.compile(
+    r">|\b(?:sponge|tee|cp|mv|dd|install|ln|rsync|curl|wget|patch)\b"
+    r"|\b(?:sed|perl)\b[^\n]{0,200}\s-i|\bwrite(?:File|_text|FileSync)?\b|\bjson\.dump"
+    r"|\bset-content\b|\bout-file\b", re.IGNORECASE)
 _PG_DEVNULL_RE = re.compile(r"\d?>&?\s*/dev/null|\d>&\d|2>\s*nul\b", re.IGNORECASE)
 _PG_SEG_RE = re.compile(r"[;&|\n]+")
 
@@ -18450,7 +18456,7 @@ def _pg_managed_whole_hit(c: str) -> bool:
     if not named:
         return False
     s2 = _PG_DEVNULL_RE.sub(" ", c)
-    return bool(_HD_SHELL_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
+    return bool(_PG_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
                 or patterns.PERMISSION_GRANT_PY_FS_RE.search(s2))
 
 
@@ -18466,10 +18472,54 @@ def _pg_managed_view_hit(c: str) -> bool:
         if not named:
             continue
         s2 = _PG_DEVNULL_RE.sub(" ", seg)
-        if (_HD_SHELL_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
+        if (_PG_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
                 or patterns.PERMISSION_GRANT_PY_FS_RE.search(s2)):
             return True
+        # Allowlist (QA round 4: gzip, bzip2, `tar --remove-files`, `7z -sdel`
+        # each remove the file with a verb no list named): a simple command
+        # naming a managed path passes only when it is run by a known reader.
+        # Interpreter code (`python3 -c`, `node -e`) is judged by its calls
+        # (PERMISSION_GRANT_PY_FS_RE above), not by the program name.
+        w = _pg_cmd_word(s2)
+        code = bool(re.match(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*[\w.$]+\s*\(", s2))   # decoded inner code
+        if ((w not in _PG_READERS and not _PG_INTERP_WORD_RE.fullmatch(w) and not code)
+                or patterns.PERMISSION_GRANT_FIND_ACT_RE.search(s2)):
+            return True
     return False
+
+
+_PG_READERS = frozenset((
+    "cat", "ls", "dir", "ll", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "jq", "head",
+    "tail", "less", "more", "stat", "file", "wc", "find", "test", "[", "[[", "echo", "printf",
+    "cd", "pushd", "popd", "sha256sum", "sha1sum", "md5sum", "shasum", "readlink", "realpath",
+    "tree", "du", "type", "which", "bat", "view", "get-content", "gc", "get-childitem", "gci",
+    "test-path", "nl", "od", "xxd", "hexdump", "strings", "sort", "uniq", "column", "basename",
+    "dirname", "lsattr", "getfacl", "namei", "true", ":"))
+_PG_INTERP_WORD_RE = re.compile(
+    r"python[\d.]*|pypy\d*|node|nodejs|deno|bun|ruby|perl|php|lua|luajit|tclsh|Rscript", re.IGNORECASE)
+_PG_WRAPPERS = frozenset(("sudo", "doas", "env", "command", "builtin", "nice", "nohup", "time",
+                          "exec", "stdbuf", "ionice", "timeout"))
+
+
+def _pg_cmd_word(seg: str) -> str:
+    """The program a simple command runs: past ``VAR=x`` assignments and
+    wrappers (``sudo``, ``env``, ...; their options skipped), basename,
+    lower-case. ``""`` when nothing is left."""
+    toks = seg.replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").split()
+    i = 0
+    while i < len(toks):
+        t = toks[i].strip("\"'")
+        if re.match(r"^[A-Za-z_]\w*=", t) or t in ("!", "then", "do", "else", "if", "while"):
+            i += 1
+            continue
+        b = t.rsplit("/", 1)[-1].lower()
+        if b in _PG_WRAPPERS:
+            i += 1
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 1
+            continue
+        return b
+    return ""
 
 
 def _pg_abs(ev: Event, p: str) -> str:
@@ -18575,7 +18625,9 @@ def _pg_settings_arg_grants(ev: Event, tails: list) -> list:
                 # one simple command of the line, with no redirect,
                 # substitution or directory change; anything else could
                 # swap the file between the hook and the read.
-                lone = _PG_DEVNULL_RE.sub(" ", raw.split("#", 1)[0] if " #" in raw else raw)
+                # nothing is stripped as a "comment": a quoted ` #` would
+                # hide the commands after it (QA round 4)
+                lone = _PG_DEVNULL_RE.sub(" ", re.sub(r"\s#\s*aegis-allow\s*$", "", raw))
                 if (re.search(r"[;&|\n<>`]|\$\(", lone) or _PG_CD_RE.search(raw)):
                     out.append(f"names a settings file ({v}) in a command line that could "
                                "change it or the directory first, so its content cannot be "
@@ -18702,7 +18754,14 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     replayed as single (now both readings, grants unioned); MCP paths split
     across ``cwd``/``root`` + relative path or a list; set-key ``$.``,
     ``["deny"]``, ``:`` spellings. LOWs: prose MCP fields mentioning a
-    managed path, ``grep -r remove /etc/claude-code``.
+    managed path, ``grep -r remove /etc/claude-code``. Round 4 (bypass
+    hunter): a quoted `` #`` cut the ``--settings`` lone-command check short
+    (nothing is stripped now); archivers/compressors removing the managed
+    file (``gzip``, ``tar --remove-files``, ``7z -sdel``) -- a simple
+    command naming a managed path now passes only when run by a known
+    reader (``cat``, ``ls``, ``grep``, ``jq``, ``find`` without actions,
+    ...); interpreter code is judged by its calls (write-mode ``open()``,
+    ``rmtree``, ``os.system``/``subprocess``/``execSync``, ...).
 
     Honest scope: any sandbox change other than switching it on asks, even
     a tightening one (removing ``excludedCommands``, adding a ``false``
