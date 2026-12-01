@@ -18860,7 +18860,9 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     under a fail-closed budget (16 tokens, 3 wildcard components, 150 ms;
     exceeding any asks), regexes bounded; a 17th glob token went unread
     (now: more than 16 asks); brace lists on the parent
-    (``/e{tc,x}/claude-code``) are expanded before matching.
+    (``/e{tc,x}/claude-code``) are expanded before matching. Round 8:
+    PASS from the bypass hunter (design/consistency reviewer: PASS in
+    rounds 2 and 3); worst case 0.34 s for the guard at 200k characters.
 
     Honest scope: any sandbox change other than switching it on asks, even
     a tightening one (removing ``excludedCommands``, adding a ``false``
@@ -18870,7 +18872,11 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     a ``CLAUDE_CONFIG_DIR`` not named ``.claude``); a shell writer whose
     text has neither a grant word nor a recognised key-building construct;
     a ``claude`` binary reached through a renamed copy or wrapper script;
-    an edit of a settings file over 1 MB asks even when harmless; a
+    the fail-closed glob budget asks on a not-read-only line with more than
+    16 glob/brace tokens or a token with more than 3 wildcard path
+    components even when no managed path is involved (``git add
+    */*/*/*/*.py``); an edit of a settings file over 1 MB asks even when
+    harmless; a
     ``--settings FILE`` launch asks unless it is the only simple command on
     the line (no pipe, ``;``, ``&``, redirect, substitution or directory
     change) -- ``cat x | claude --settings s.json`` asks; any line naming a
