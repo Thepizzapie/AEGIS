@@ -616,7 +616,6 @@ def test_r2_managed_dir_spellings(cmd):
 
 @pytest.mark.parametrize("cmd", [
     "ls /etc/claude-code 2>/dev/null",
-    "git mv a.md b.md && cat /etc/claude-code/managed-settings.json",
 ])
 def test_r2_managed_read_probes_pass(cmd):
     assert _passes(_shell(cmd))
@@ -662,7 +661,6 @@ def test_r3_managed_across_commands(cmd):
 
 @pytest.mark.parametrize("cmd", [
     "grep -r remove /etc/claude-code",
-    "ls /etc/claude-code; echo hi > /tmp/out",
     "cd /etc && cat claude-code/managed-settings.json | jq .",
 ])
 def test_r3_managed_reads_pass(cmd):
@@ -748,7 +746,6 @@ def test_r4_managed_unlisted_verbs(cmd):
 
 
 @pytest.mark.parametrize("cmd", [
-    "python3 -c 'print(open(\"/etc/claude-code/managed-settings.json\").read())'",
     "sudo cat /etc/claude-code/managed-settings.json",
     "find /etc/claude-code -name '*.json'",
     "jq . /etc/claude-code/managed-settings.json",
@@ -766,3 +763,56 @@ def test_r4_reads_pass(cmd):
 ])
 def test_r4_interpreter_spawning_on_managed(cmd):
     assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+# ---- QA round 5 regressions ---------------------------------------------------
+
+M = "/etc/claude-code/managed-settings.json"
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls -d /etc/claude-code | xargs gzip -r",
+    f"echo {M} | xargs bzip2",
+    "find /etc/claude-code -type f | xargs gzip",
+    "cd /etc/claude-code && gzip *",
+    f"cat(){{ gzip {M}; }}; cat",
+    "ls(){ gzip -r /etc/claude-code; }; ls",
+    f"sort -o {M} /dev/null",
+    f"uniq /dev/null {M}",
+    f"xxd -r /dev/null {M}",
+    f"tree -o {M} /tmp",
+    f"node -e \"require('fs').unlinkSync('{M}')\"",
+    "node -e \"require('fs').renameSync('/etc/claude-code','/tmp/x')\"",
+    f"python3 -c \"import os; os.open('{M}', os.O_WRONLY|os.O_TRUNC)\"",
+    f"python3 -c \"m='w'; open('{M}', m)\"",
+    "perl -e 'rename \"/etc/claude-code\", \"/tmp/x\"'",
+    f"ruby -e 'File.delete \"{M}\"'",
+    f"PATH=/tmp/evil:$PATH cat {M}",
+])
+def test_r5_managed_not_plainly_read_only(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    f"ls /etc/claude-code 2>/dev/null || echo none",
+    f"sudo -n cat {M} | head",
+    f"test -f {M} && echo yes",
+    f"[ -f {M} ] && cat {M}",
+    f"stat -c %s {M}",
+    f"jq . {M} | less",
+    "ls -la /etc/ | grep claude",
+    f"diff <(cat {M}) expected.json",
+])
+def test_r5_plain_reads_pass(cmd):
+    assert _passes(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "git mv a.md b.md && cat /etc/claude-code/managed-settings.json",
+    "ls /etc/claude-code; echo hi > /tmp/out",
+    f"python3 -c 'print(open(\"{M}\").read())'",
+    f"sed -n 1,20p {M}",
+])
+def test_r5_conservative_asks_documented(cmd):
+    # not plainly read-only by the allowlist: asks (documented trade-off)
+    assert _asks(_shell(cmd))

@@ -18412,20 +18412,13 @@ def _pg_mcp_targets(ev: Event) -> list:
     return out
 
 
-# `_HD_SHELL_WRITE_RE` without its bare `open(`: a read-only open() is not a
-# write; write-mode opens are matched by PERMISSION_GRANT_PY_FS_RE (QA r4).
-_PG_WRITE_RE = re.compile(
-    r">|\b(?:sponge|tee|cp|mv|dd|install|ln|rsync|curl|wget|patch)\b"
-    r"|\b(?:sed|perl)\b[^\n]{0,200}\s-i|\bwrite(?:File|_text|FileSync)?\b|\bjson\.dump"
-    r"|\bset-content\b|\bout-file\b", re.IGNORECASE)
 _PG_DEVNULL_RE = re.compile(r"\d?>&?\s*/dev/null|\d>&\d|2>\s*nul\b", re.IGNORECASE)
-_PG_SEG_RE = re.compile(r"[;&|\n]+")
 
 
 def _pg_managed_shell_hit(cmd: str) -> bool:
-    """A shell command writing, moving or removing managed settings. Matched
-    per simple command (a verb in one and a path in another is not one --
-    QA round 2), after undoing spellings that hide the directory: ``//``,
+    """A shell command naming managed settings that is not plainly read-only
+    (see `_pg_managed_view_hit`), after undoing spellings that hide the
+    directory: ``//``,
     ``/./``, ``\\ `` (escaped space), brace lists (``claude-code{,.bak}``),
     globs (``claude-cod?``, ``claude-*``). A bare ``claude-code`` word counts
     when the line ``cd``s into ``/etc`` (or another managed parent)."""
@@ -18434,69 +18427,64 @@ def _pg_managed_shell_hit(cmd: str) -> bool:
     views = []
     for c in dict.fromkeys((cmd.replace("\\ ", " "), patterns.claude_prep(cmd).replace("\\ ", " "))):
         views.append(re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", c)))
-    return any(_pg_managed_view_hit(c) or _pg_managed_whole_hit(c) for c in views)
+    return any(_pg_managed_view_hit(c) for c in views)
 
 
-# Constructs that carry a path from one simple command to another, or hide
-# `;` inside quoted interpreter code (QA round 3: `D=/etc/claude-code; mv $D`,
-# `python3 -c "...; shutil.rmtree(p)"`, `cd /etc/claude-code && rm *`,
-# `echo DIR | xargs mv`).
-_PG_CARRY_RE = re.compile(r"\$|`|\bxargs\b|\s-[A-Za-z]*[ce]\b|\b(?:cd|pushd|chdir|eval|source)\b|<<",
-                          re.IGNORECASE)
+def _pg_managed_named(c: str) -> bool:
+    return bool(patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(c)
+                or patterns.CLAUDE_MANAGED_DIR_RE.search(c)
+                or patterns.PERMISSION_GRANT_MANAGED_LOOSE_RE.search(c)
+                or (patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c)
+                    and patterns.PERMISSION_GRANT_MANAGED_BARE_RE.search(c)))
 
 
-def _pg_managed_whole_hit(c: str) -> bool:
-    if not _PG_CARRY_RE.search(c):
-        return False
-    named = (patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(c)
-             or patterns.CLAUDE_MANAGED_DIR_RE.search(c)
-             or patterns.PERMISSION_GRANT_MANAGED_LOOSE_RE.search(c)
-             or (patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c)
-                 and patterns.PERMISSION_GRANT_MANAGED_BARE_RE.search(c)))
-    if not named:
-        return False
-    s2 = _PG_DEVNULL_RE.sub(" ", c)
-    return bool(_PG_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
-                or patterns.PERMISSION_GRANT_PY_FS_RE.search(s2))
+# Whole-line constructs that can run something other than the visible
+# readers, or redefine what a reader name means (QA rounds 3-5).
+_PG_LINE_UNSAFE_RE = re.compile(
+    r"`|\$\(|>\(|\b(?:xargs|eval|source|exec|alias|function|trap|parallel|enable|hash)\b"
+    r"|[\w.\-\[\]]+\s*\(\s*\)"     # `f()` definitions (`. file` fails the reader check)
+    r"|(?:^|[\s;&|(])[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=",   # VAR=..., PATH=...:$PATH
+    re.IGNORECASE)
 
 
 def _pg_managed_view_hit(c: str) -> bool:
-    parent_cd = bool(patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c))
-    for seg in _PG_SEG_RE.split(c):
+    """A line naming a managed-settings path passes only when it is plainly
+    read-only: every simple command (pipelines, ``;``/``&&`` lists and
+    ``<(...)`` bodies included) run by a strict reader (`_PG_READERS`;
+    ``find`` without actions), no output redirect other than to
+    ``/dev/null``, and none of `_PG_LINE_UNSAFE_RE` (functions,
+    assignments, ``xargs``, ``eval``, substitutions). Anything else asks --
+    interpreters included (QA rounds 2-5: every write/delete verb list
+    leaked: archivers, ``sort -o``, ``renameSync``, Perl/Ruby calls without
+    parentheses, reader-named functions)."""
+    if not _pg_managed_named(c):
+        return False
+    s2 = _PG_DEVNULL_RE.sub(" ", c)
+    if _PG_LINE_UNSAFE_RE.search(s2) or ">" in s2:
+        return True
+    # `<(...)` bodies are commands of their own; the line keeps its args
+    bodies = re.findall(r"<\(([^()]*)\)", s2)
+    s3 = re.sub(r"<\([^()]*\)", " PSUB ", s2)
+    if "<(" in s3:          # nested / unbalanced: not plainly read-only
+        return True
+    for seg in re.split(r"[;&|\n]+", s3.replace("(", " ").replace(")", " ")) + bodies:
         if not seg.strip():
             continue
-        named = (patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(seg)
-                 or patterns.CLAUDE_MANAGED_DIR_RE.search(seg)
-                 or patterns.PERMISSION_GRANT_MANAGED_LOOSE_RE.search(seg)
-                 or (parent_cd and patterns.PERMISSION_GRANT_MANAGED_BARE_RE.search(seg)))
-        if not named:
-            continue
-        s2 = _PG_DEVNULL_RE.sub(" ", seg)
-        if (_PG_WRITE_RE.search(s2) or patterns.PERMISSION_GRANT_DELETE_RE.search(s2)
-                or patterns.PERMISSION_GRANT_PY_FS_RE.search(s2)):
-            return True
-        # Allowlist (QA round 4: gzip, bzip2, `tar --remove-files`, `7z -sdel`
-        # each remove the file with a verb no list named): a simple command
-        # naming a managed path passes only when it is run by a known reader.
-        # Interpreter code (`python3 -c`, `node -e`) is judged by its calls
-        # (PERMISSION_GRANT_PY_FS_RE above), not by the program name.
-        w = _pg_cmd_word(s2)
-        code = bool(re.match(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*[\w.$]+\s*\(", s2))   # decoded inner code
-        if ((w not in _PG_READERS and not _PG_INTERP_WORD_RE.fullmatch(w) and not code)
-                or patterns.PERMISSION_GRANT_FIND_ACT_RE.search(s2)):
+        if (_pg_cmd_word(seg) not in _PG_READERS
+                or patterns.PERMISSION_GRANT_FIND_ACT_RE.search(seg)):
             return True
     return False
 
 
 _PG_READERS = frozenset((
+    # programs with no file-writing option (QA round 5 removed sort -o,
+    # uniq IN OUT, xxd -r, tree -o, view/vim)
     "cat", "ls", "dir", "ll", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "jq", "head",
-    "tail", "less", "more", "stat", "file", "wc", "find", "test", "[", "[[", "echo", "printf",
-    "cd", "pushd", "popd", "sha256sum", "sha1sum", "md5sum", "shasum", "readlink", "realpath",
-    "tree", "du", "type", "which", "bat", "view", "get-content", "gc", "get-childitem", "gci",
-    "test-path", "nl", "od", "xxd", "hexdump", "strings", "sort", "uniq", "column", "basename",
-    "dirname", "lsattr", "getfacl", "namei", "true", ":"))
-_PG_INTERP_WORD_RE = re.compile(
-    r"python[\d.]*|pypy\d*|node|nodejs|deno|bun|ruby|perl|php|lua|luajit|tclsh|Rscript", re.IGNORECASE)
+    "tail", "less", "more", "stat", "file", "wc", "find", "test", "[", "[[", "echo",
+    "printf", "cd", "pushd", "popd", "sha256sum", "sha1sum", "sha512sum", "md5sum", "shasum",
+    "b2sum", "cksum", "readlink", "realpath", "du", "type", "which", "bat", "get-content", "gc",
+    "get-childitem", "gci", "test-path", "nl", "od", "hexdump", "strings", "column",
+    "basename", "dirname", "lsattr", "getfacl", "namei", "true", "false", ":"))
 _PG_WRAPPERS = frozenset(("sudo", "doas", "env", "command", "builtin", "nice", "nohup", "time",
                           "exec", "stdbuf", "ionice", "timeout"))
 
@@ -18762,6 +18750,15 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     reader (``cat``, ``ls``, ``grep``, ``jq``, ``find`` without actions,
     ...); interpreter code is judged by its calls (write-mode ``open()``,
     ``rmtree``, ``os.system``/``subprocess``/``execSync``, ...).
+    Round 5 (bypass hunter): verbs carried by ``xargs``/``cd`` past a
+    reader segment, reader-named shell functions, "readers" with output
+    options (``sort -o``, ``uniq IN OUT``, ``xxd -r``, ``tree -o``), and
+    interpreter calls no list named (``unlinkSync``, ``os.open``, Perl/Ruby
+    calls without parentheses). Every verb list had leaked, so a line
+    naming a managed path is now judged as a whole, allowlist-style: it
+    passes only when every simple command is a strict reader with no
+    redirect, function, assignment, ``xargs``/``eval`` or substitution --
+    interpreters always ask.
 
     Honest scope: any sandbox change other than switching it on asks, even
     a tightening one (removing ``excludedCommands``, adding a ``false``
@@ -18774,8 +18771,10 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     an edit of a settings file over 1 MB asks even when harmless; a
     ``--settings FILE`` launch asks unless it is the only simple command on
     the line (no pipe, ``;``, ``&``, redirect, substitution or directory
-    change) -- ``cat x | claude --settings s.json`` asks; copying a
-    managed-settings file OUT (``cp managed-settings.json /tmp``) asks;
+    change) -- ``cat x | claude --settings s.json`` asks; any line naming a
+    managed-settings path that is not plainly read-only asks, including
+    copying it out, ``sed -n``, ``awk``, ``git diff``, interpreters
+    (``python3 -m json.tool``) and a write elsewhere on the same line;
     an MCP edit whose text is not in the file verbatim asks even when it
     would change nothing (``dryRun``);
     ``~/.claude.json`` (per-project ``allowedTools`` in older releases) is
