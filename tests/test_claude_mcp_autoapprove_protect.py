@@ -461,7 +461,7 @@ def test_cli_config_add_any_value_gated():
 def test_permission_rule_naming_key_not_gated():
     d = evaluate(_write(LOCAL, '{"permissions": {"allow": ["Bash(grep enableAllProjectMcpServers:*)"]}}'),
                  EMPTY)
-    assert not _gated(d)
+    assert not _ours(d)   # a new allow rule is permission-grant-protect's
 
 
 def test_mcp_filepath_arg_gated():
@@ -632,7 +632,7 @@ def test_r2_deeply_nested_json_does_not_crash():
 
 def test_r2_edit_adding_permission_rule_naming_key_not_gated():
     d = evaluate(_edit(LOCAL, '["Bash(grep enableAllProjectMcpServers:*)",', old_string="["), EMPTY)
-    assert not _gated(d)
+    assert not _ours(d)   # a new allow rule is permission-grant-protect's
 
 
 # ---- QA round 3 regressions -----------------------------------------------------

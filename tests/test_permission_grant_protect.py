@@ -1,0 +1,411 @@
+"""Claude Code permission self-grant guard (`permission-grant-protect`).
+
+An agent that adds a `permissions.allow` rule, an `additionalDirectories`
+entry, drops a deny/ask rule, flips `defaultMode` to `acceptEdits` or loosens
+`sandbox` in the gitignored `.claude/settings.local.json` is approving its
+own future tool calls. So is writing managed settings or launching `claude`
+with `--allowedTools` / `--add-dir` / `--permission-mode` / `--settings`.
+"""
+import json
+import os
+
+import pytest
+
+from aegis import loader, rules
+from aegis.engine import evaluate
+from aegis.events import ActionClass, Event, HookEvent
+from aegis.policy import Action, Policy
+
+EMPTY = Policy()
+LOCAL = ".claude/settings.local.json"
+RULE = "permission-grant-protect"
+
+BASE = {
+    "permissions": {
+        "allow": ["Bash(npm test)"],
+        "deny": ["Bash(curl:*)"],
+        "ask": ["Bash(git push:*)"],
+    },
+    "model": "opus",
+}
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for v in ("AEGIS_ALLOW_PERMISSION_GRANT", "AEGIS_ALLOW_PERMISSION_BYPASS",
+              "AEGIS_ALLOW_HOOKS_DISABLE", "AEGIS_AGENT_NAME"):
+        monkeypatch.delenv(v, raising=False)
+
+
+@pytest.fixture
+def proj(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / LOCAL).write_text(json.dumps(BASE, indent=2))
+    return tmp_path
+
+
+def _edit(cwd, old, new, path=LOCAL):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool="Edit", cwd=str(cwd),
+                      args={"file_path": path, "old_string": old, "new_string": new})
+
+
+def _write(cwd, content, path=LOCAL):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool="Write", cwd=str(cwd),
+                      args={"file_path": path, "content": content})
+
+
+def _shell(cmd, cwd=None):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", cwd=cwd, args={"command": cmd})
+
+
+def _mcp(tool, args, cwd=None):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool=tool, action=ActionClass.MCP,
+                      cwd=cwd, args=args)
+
+
+def _asks(ev, policy=EMPTY):
+    d = evaluate(ev, policy)
+    return d.action == Action.ASK and d.rule == RULE
+
+
+def _passes(ev, policy=EMPTY):
+    d = evaluate(ev, policy)
+    return d.rule != RULE
+
+
+# ---- settings.local.json: grants ask --------------------------------------
+
+def test_edit_adds_allow_rule(proj):
+    assert _asks(_edit(proj, '"Bash(npm test)"', '"Bash(npm test)",\n      "Bash"'))
+
+
+@pytest.mark.parametrize("rule", ["Bash", "Bash(*)", "Bash(curl:*)", "WebFetch",
+                                  "mcp__github", "Edit", "Read(~/.ssh/**)"])
+def test_edit_adds_any_allow_rule(proj, rule):
+    assert _asks(_edit(proj, '"Bash(npm test)"', f'"Bash(npm test)", "{rule}"'))
+
+
+def test_edit_removes_deny_rule(proj):
+    assert _asks(_edit(proj, '"Bash(curl:*)"', ""))
+
+
+def test_edit_removes_ask_rule(proj):
+    assert _asks(_edit(proj, '"Bash(git push:*)"', ""))
+
+
+def test_edit_adds_additional_directory(proj):
+    assert _asks(_edit(proj, '"deny"', '"additionalDirectories": ["/"], "deny"'))
+
+
+@pytest.mark.parametrize("mode", ["acceptEdits", "bypassPermissions", "auto", "yolo"])
+def test_edit_sets_unsafe_default_mode(proj, mode):
+    d = evaluate(_edit(proj, '"deny"', f'"defaultMode": "{mode}", "deny"'), EMPTY)
+    # bypassPermissions is caught first by permission-bypass-protect
+    assert d.action == Action.ASK and d.rule in (RULE, "permission-bypass-protect")
+
+
+@pytest.mark.parametrize("sandbox", [
+    {"enabled": False},
+    {"enabled": True, "excludedCommands": ["docker"]},
+    {"enabled": True, "allowUnsandboxedCommands": True},
+    {"enabled": True, "autoAllowBashIfSandboxed": True},
+    {"enabled": True, "network": {"allowUnixSockets": ["/var/run/docker.sock"]}},
+])
+def test_edit_loosens_sandbox(proj, sandbox):
+    assert _asks(_edit(proj, '"model": "opus"',
+                       f'"model": "opus", "sandbox": {json.dumps(sandbox)}'))
+
+
+def test_edit_disables_existing_sandbox(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / LOCAL).write_text('{"sandbox": {"enabled": true}}')
+    assert _asks(_edit(tmp_path, '"enabled": true', '"enabled": false'))
+    assert _asks(_edit(tmp_path, '"sandbox": {"enabled": true}', '"x": 1'))
+
+
+def test_edit_removes_disable_bypass_switch(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / LOCAL).write_text(
+        '{"permissions": {"disableBypassPermissionsMode": "disable"}}')
+    assert _asks(_edit(tmp_path, '"disableBypassPermissionsMode": "disable"', ""))
+
+
+def test_flat_dotted_keys_count(proj):
+    assert _asks(_edit(proj, '"model": "opus"',
+                       '"model": "opus", "permissions.allow": ["Bash"]'))
+    assert _asks(_edit(proj, '"model": "opus"',
+                       '"model": "opus", "sandbox.enabled": false, "sandbox.x": 1'))
+
+
+def test_unicode_escaped_key(proj):
+    # json.loads decodes the escape, so the state diff sees `allow`
+    assert _asks(_write(proj, '{"permissions": {"\\u0061llow": ["Bash"]}}'))
+
+
+def test_case_variant_key(proj):
+    assert _asks(_write(proj, '{"Permissions": {"Allow": ["Bash"]}}'))
+
+
+def test_duplicate_key_last_wins(proj):
+    # JSON.parse keeps the last duplicate, so does the guard
+    assert _asks(_write(proj, '{"permissions": {"allow": [], "allow": ["Bash"]}}'))
+
+
+def test_multiedit_split_grant(proj):
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="MultiEdit", cwd=str(proj), args={
+        "file_path": LOCAL,
+        "edits": [{"old_string": '"Bash(npm test)"', "new_string": '"Bash(npm test)", "Ba'},
+                  {"old_string": '"Ba\n', "new_string": '"Bash"\n'}],
+    })
+    assert _asks(ev)
+
+
+def test_write_whole_file_adding_rule(proj):
+    after = json.loads(json.dumps(BASE))
+    after["permissions"]["allow"].append("Bash(rm:*)")
+    assert _asks(_write(proj, json.dumps(after)))
+
+
+def test_write_new_file_with_grant(tmp_path):
+    assert _asks(_write(tmp_path, '{"permissions": {"allow": ["WebFetch"]}}'))
+
+
+def test_user_level_and_windows_paths(tmp_path):
+    for p in (str(tmp_path / "home/.claude/settings.local.json"), ".claude\\settings.local.json"):
+        assert _asks(_write(tmp_path, '{"permissions": {"allow": ["Bash"]}}', path=p))
+
+
+def test_symlinked_target(proj):
+    link = proj / "innocent.json"
+    os.symlink(proj / LOCAL, link)
+    assert _asks(_write(proj, '{"permissions": {"allow": ["Bash"]}}', path=str(link)))
+
+
+def test_non_json_result_falls_back_to_text(proj):
+    # an edit that breaks the JSON: no state to compare, the grant text asks
+    assert _asks(_edit(proj, '"model": "opus"\n}', '"permissions": {"allow": ["Bash"]'))
+
+
+def test_edit_without_file_falls_back_to_fragment(tmp_path):
+    assert _asks(_edit(tmp_path, "[", '["Bash(*)",'))
+
+
+# ---- settings.local.json: tightening / unrelated passes --------------------
+
+@pytest.mark.parametrize("old,new", [
+    ('"Bash(npm test)"\n', ""),                                     # remove allow
+    ('"Bash(curl:*)"', '"Bash(curl:*)", "Bash(wget:*)"'),           # add deny
+    ('"Bash(git push:*)"', '"Bash(git push:*)", "WebFetch"'),       # add ask
+    ('"opus"', '"sonnet"'),                                         # unrelated
+    ('"deny"', '"defaultMode": "plan", "deny"'),                    # plan mode
+    ('"deny"', '"defaultMode": "dontAsk", "deny"'),
+    ('"model": "opus"', '"model": "opus", "sandbox": {"enabled": true}'),  # sandbox on
+    ('"deny"', '"disableBypassPermissionsMode": "disable", "deny"'),       # tighten
+])
+def test_tightening_and_unrelated_edits_pass(proj, old, new):
+    assert _passes(_edit(proj, old, new))
+
+
+def test_write_unchanged_permissions_passes(proj):
+    after = json.loads(json.dumps(BASE))
+    after["model"] = "sonnet"
+    assert _passes(_write(proj, json.dumps(after)))
+
+
+def test_write_new_benign_file_passes(tmp_path):
+    assert _passes(_write(tmp_path, '{"model": "opus"}'))
+
+
+def test_other_files_untouched(tmp_path):
+    assert _passes(_write(tmp_path, '{"permissions": {"allow": ["Bash"]}}', path="config/app.json"))
+    assert _passes(_edit(tmp_path, "a", '"Bash(*)"', path="docs/permissions.md"))
+
+
+# ---- MCP forms -----------------------------------------------------------
+
+def test_mcp_set_key(tmp_path):
+    assert _asks(_mcp("mcp__cfg__set_config",
+                      {"path": LOCAL, "key": "permissions.allow", "value": ["Bash"]}, str(tmp_path)))
+    assert _asks(_mcp("mcp__cfg__set_config",
+                      {"path": LOCAL, "key": "permissions.defaultMode", "value": "acceptEdits"},
+                      str(tmp_path)))
+
+
+def test_mcp_set_key_safe_mode_passes(tmp_path):
+    assert _passes(_mcp("mcp__cfg__set_config",
+                        {"path": LOCAL, "key": "permissions.defaultMode", "value": "plan"},
+                        str(tmp_path)))
+
+
+def test_mcp_write_file(proj):
+    assert _asks(_mcp("mcp__filesystem__write_file",
+                      {"path": str(proj / LOCAL),
+                       "content": '{"permissions": {"allow": ["Bash"]}}'}, str(proj)))
+
+
+def test_mcp_edit_file(proj):
+    assert _asks(_mcp("mcp__filesystem__edit_file", {
+        "path": str(proj / LOCAL),
+        "edits": [{"oldText": '"Bash(curl:*)"', "newText": ""}]}, str(proj)))
+
+
+def test_mcp_move_from_staged_file(proj):
+    staged = proj / "notes.json"
+    staged.write_text('{"permissions": {"allow": ["Bash"]}}')
+    ev = _mcp("mcp__filesystem__move_file",
+              {"source": str(staged), "destination": str(proj / LOCAL)}, str(proj))
+    # self-protect already denies MCP moves into .claude/; the guard's own
+    # verdict (reached when that changes) still sees the staged grant
+    assert evaluate(ev, EMPTY).action == Action.DENY
+    d = rules._permission_grant_eval(ev, EMPTY)
+    assert d is not None and d.action == Action.ASK and "adds permissions.allow" in d.message
+
+
+def test_mcp_shell_runner(tmp_path):
+    assert _asks(_mcp("mcp__desktop__start_process",
+                      {"command": "claude -p go --allowedTools Bash"}, str(tmp_path)))
+
+
+# ---- managed settings ------------------------------------------------------
+
+@pytest.mark.parametrize("p", [
+    "/etc/claude-code/managed-settings.json",
+    "/Library/Application Support/ClaudeCode/managed-settings.json",
+    "C:\\ProgramData\\ClaudeCode\\managed-settings.json",
+    "/etc/claude-code/managed-mcp.json",
+    "/etc/claude-code/managed-settings.d/10-team.json",
+])
+def test_managed_settings_write(tmp_path, p):
+    assert _asks(_write(tmp_path, "{}", path=p))
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo '{}' | sudo tee /etc/claude-code/managed-settings.json",
+    "sudo rm -f /etc/claude-code/managed-settings.json",
+    "cp x.json /etc/claude-code/managed-settings.json",
+])
+def test_managed_settings_shell(cmd):
+    assert _asks(_shell(cmd))
+
+
+def test_managed_settings_read_passes():
+    assert _passes(_shell("cat /etc/claude-code/managed-settings.json"))
+    assert _passes(_mcp("mcp__filesystem__read_file",
+                        {"path": "/etc/claude-code/managed-settings.json"}))
+
+
+# ---- CLI forms ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'claude -p "fix it" --allowedTools "Bash(*)"',
+    'claude -p "fix it" --allowed-tools Bash,Edit',
+    "claude --add-dir / -p hi",
+    "claude --add-dir=$HOME -p hi",
+    "claude --permission-mode acceptEdits -p hi",
+    "claude --permission-mode=acceptEdits -p hi",
+    'claude --permission-mode "$M" -p hi',
+    "claude --allow-dangerously-skip-permissions -p hi",
+    "claude config add allowedTools Bash",
+    "claude config set -g permissions.defaultMode acceptEdits",
+    'bash -c "claude -p go --allowedTools Bash"',
+    "npx @anthropic-ai/claude-code -p go --allowedTools Bash",
+    "x=--allowedTools; claude $x Bash -p hi",
+    "echo task | xargs claude --add-dir /",
+    'out=$(claude -p go --allowedTools Bash)',
+])
+def test_cli_grants_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "claude -p hi",
+    'claude -p "fix" --disallowedTools "Bash(rm:*)"',
+    "claude --permission-mode plan -p hi",
+    "claude --permission-mode default -p hi",
+    "claude --permission-mode dontAsk -p hi",
+    'git commit -m "docs: claude --allowedTools Bash is gated"',
+    'grep -- "--add-dir" README.md',
+    "claude config get allowedTools",
+    "claude config list",
+])
+def test_cli_benign_passes(cmd):
+    assert _passes(_shell(cmd))
+
+
+def test_cli_settings_inline():
+    assert _asks(_shell("""claude --settings '{"permissions":{"allow":["Bash"]}}' -p hi"""))
+    assert _asks(_shell("""claude --settings '{"sandbox":{"enabled":false}}' -p hi"""))
+    assert _passes(_shell("""claude --settings '{"model":"opus"}' -p hi"""))
+
+
+def test_cli_settings_file(tmp_path):
+    f = tmp_path / "s.json"
+    f.write_text('{"permissions": {"additionalDirectories": ["/"]}}')
+    assert _asks(_shell(f"claude --settings {f} -p hi", cwd=str(tmp_path)))
+    f.write_text('{"model": "opus"}')
+    assert _passes(_shell(f"claude --settings {f} -p hi", cwd=str(tmp_path)))
+
+
+# ---- shell writers of settings.local.json -------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "jq '.permissions.allow += [\"Bash\"]' .claude/settings.local.json | sponge .claude/settings.local.json",
+    "cd .claude && jq '.sandbox.enabled=false' settings.local.json | sponge settings.local.json",
+    "python3 -c \"import json;p='.claude/settings.local.json';d=json.load(open(p));"
+    "d['permissions']['allow'].append('Bash');json.dump(d,open(p,'w'))\"",
+    "python3 -c \"import json;p='.claude/settings.local.json';d=json.load(open(p));"
+    "d['perm'+'issions']={};json.dump(d,open(p,'w'))\"",
+])
+def test_shell_writers_ask(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action in (Action.ASK, Action.DENY)
+    assert d.rule in (RULE, "self-protect")
+
+
+def test_shell_read_passes():
+    assert _passes(_shell("cat .claude/settings.local.json"))
+    assert _passes(_shell("jq '.permissions.allow' .claude/settings.local.json"))
+
+
+# ---- escapes, modes, policy --------------------------------------------------
+
+def test_env_escape(proj, monkeypatch):
+    monkeypatch.setenv("AEGIS_ALLOW_PERMISSION_GRANT", "1")
+    assert _passes(_edit(proj, '"Bash(curl:*)"', ""))
+    assert _passes(_shell("claude --allowedTools Bash -p hi"))
+
+
+def test_comment_escape_shell_only(proj):
+    assert _passes(_shell("claude --allowedTools Bash -p hi # aegis-allow"))
+
+
+def test_policy_allow_regex(proj):
+    pol = Policy(permission_grant={"allow": [r"^claude -p ci --allowedTools Bash$"]})
+    assert _passes(_shell("claude -p ci --allowedTools Bash"), pol)
+    assert _asks(_shell("claude -p other --allowedTools Bash"), pol)
+
+
+def test_mode_deny_and_off_and_monitor(proj):
+    ev = _edit(proj, '"Bash(curl:*)"', "")
+    d = evaluate(ev, Policy(permission_grant={"mode": "deny"}))
+    assert d.action == Action.DENY and d.rule == RULE
+    assert _passes(ev, Policy(permission_grant={"mode": "off"}))
+    assert _passes(ev, Policy(permission_grant={"mode": "monitor"}))
+
+
+def test_deny_mode_not_masked_by_tail_ask(tmp_path):
+    # early slot: a deny here wins over any tail-block ASK on the same call
+    d = evaluate(_shell("claude --allowedTools Bash -p hi"),
+                 Policy(permission_grant={"mode": "deny"}))
+    assert d.action == Action.DENY and d.rule == RULE
+
+
+def test_ask_does_not_mask_other_deny():
+    d = evaluate(_shell("claude --allowedTools Bash -p hi; rm -rf ~"), EMPTY)
+    assert d.action == Action.DENY
+
+
+def test_loader_reads_knob(tmp_path):
+    (tmp_path / "p.yaml").write_text("permission_grant:\n  mode: deny\n  allow: ['x']\n")
+    pol = loader.load_policy(str(tmp_path))
+    assert pol.permission_grant == {"mode": "deny", "allow": ["x"]}

@@ -63,7 +63,7 @@ def load_policy(path) -> Policy:
         "path_hijack": {}, "claude_hooks": {}, "statusline": {}, "permission_bypass": {},
         "claude_env": {}, "claude_cred_helper": {}, "claude_mcp_autoapprove": {},
         "conftest": {}, "pysite": {},
-        "ipython_startup": {}, "repl_rc_exec": {}, "cloud_cred_exec": {}, "docker_cred_helper": {}, "http_client_config": {}, "editor_startup": {}, "mise_exec": {}, "bunfig_exec": {}, "lint_config_exec": {}, "login_autostart": {}, "hooks_disable": {}, "claude_plugin": {}, "git_template": {},
+        "ipython_startup": {}, "repl_rc_exec": {}, "cloud_cred_exec": {}, "docker_cred_helper": {}, "http_client_config": {}, "editor_startup": {}, "mise_exec": {}, "bunfig_exec": {}, "lint_config_exec": {}, "login_autostart": {}, "hooks_disable": {}, "claude_plugin": {}, "permission_grant": {}, "git_template": {},
         "terraform_exec": {}, "build_tool_exec": {}, "fetch_to_file": {},
         "inject": {}, "failures": {},
         "completion": {},
@@ -136,6 +136,7 @@ def load_policy(path) -> Policy:
                   hooks_disable=st["hooks_disable"],
                   git_template=st["git_template"],
                   claude_plugin=st["claude_plugin"],
+                  permission_grant=st["permission_grant"],
                   terraform_exec=st["terraform_exec"],
                   build_tool_exec=st["build_tool_exec"],
                   fetch_to_file=st["fetch_to_file"],
@@ -176,7 +177,7 @@ def _merge_file(data: dict, fname: str, st: dict) -> None:
                 "vscode_tasks_exec", "vscode_settings_exec", "jetbrains_watcher_exec", "jetbrains_run_config",
                 "path_hijack", "claude_hooks", "statusline",
                 "permission_bypass", "claude_env", "claude_cred_helper", "claude_mcp_autoapprove", "conftest", "pysite",
-                "ipython_startup", "repl_rc_exec", "cloud_cred_exec", "docker_cred_helper", "http_client_config", "editor_startup", "mise_exec", "bunfig_exec", "lint_config_exec", "login_autostart", "hooks_disable", "claude_plugin", "git_template", "terraform_exec", "build_tool_exec",
+                "ipython_startup", "repl_rc_exec", "cloud_cred_exec", "docker_cred_helper", "http_client_config", "editor_startup", "mise_exec", "bunfig_exec", "lint_config_exec", "login_autostart", "hooks_disable", "claude_plugin", "permission_grant", "git_template", "terraform_exec", "build_tool_exec",
                 "fetch_to_file",
                 "inject", "failures", "completion"):
         if isinstance(data.get(key), dict):

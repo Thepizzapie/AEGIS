@@ -18123,6 +18123,453 @@ def _claude_plugin_eval(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- Claude Code permission-grant protection (permission-grant-protect) -----
+# `bypassPermissions` belongs to permission-bypass-protect (its own escape
+# and mode knobs stay authoritative), so it is not re-flagged here.
+_PG_SAFE_MODES = frozenset({"default", "plan", "dontask", "bypasspermissions"})
+_PG_LIST_KEYS = ("allow", "deny", "ask", "additionaldirectories")
+
+
+def _pg_get(d: dict, name: str):
+    """``d[name]`` matched case-insensitively (last one wins, as with
+    duplicate JSON keys)."""
+    out = None
+    for k, v in d.items():
+        if isinstance(k, str) and k.strip().lower() == name:
+            out = v
+    return out
+
+
+def _pg_items(v) -> set:
+    if v is None:
+        return set()
+    if isinstance(v, (list, tuple)):
+        return {x.strip() if isinstance(x, str) else json.dumps(x, sort_keys=True) for x in v}
+    return {v.strip() if isinstance(v, str) else json.dumps(v, sort_keys=True)}
+
+
+def _pg_state(obj) -> Optional[dict]:
+    """Comparable permission state of a parsed settings object: the
+    allow/deny/ask/additionalDirectories sets, ``defaultMode``, every other
+    ``permissions`` key, and the ``sandbox`` subtree. Flat dotted top-level
+    keys (``"permissions.allow"``, ``"sandbox.enabled"``) are folded in, so
+    a config-set tool's convention reads the same as the nested form."""
+    if not isinstance(obj, dict):
+        return None
+    perms = {}
+    p = _pg_get(obj, "permissions")
+    if isinstance(p, dict):
+        perms.update({k.strip().lower(): v for k, v in p.items() if isinstance(k, str)})
+    elif p is not None:
+        perms["<permissions>"] = p
+    sandbox = {}
+    sb = _pg_get(obj, "sandbox")
+    if isinstance(sb, dict):
+        sandbox.update({k.strip().lower(): v for k, v in sb.items() if isinstance(k, str)})
+    elif sb is not None:
+        sandbox["<sandbox>"] = sb
+    for k, v in obj.items():
+        if not isinstance(k, str):
+            continue
+        kl = k.strip().lower()
+        for pre in ("settings.", ""):
+            if kl.startswith(pre + "permissions."):
+                perms[kl[len(pre) + 12:]] = v
+            elif kl.startswith(pre + "sandbox."):
+                sandbox[kl[len(pre) + 8:]] = v
+        if kl == "allowedtools":      # legacy top-level spelling
+            perms["allow"] = list(_pg_items(perms.get("allow"))) + list(_pg_items(v))
+    mode = perms.get("defaultmode")
+    return {
+        "allow": _pg_items(perms.get("allow")),
+        "deny": _pg_items(perms.get("deny")),
+        "ask": _pg_items(perms.get("ask")),
+        "dirs": _pg_items(perms.get("additionaldirectories")),
+        "mode": (mode.strip().lower() if isinstance(mode, str) else
+                 (None if mode is None else json.dumps(mode))),
+        "other": {k: json.dumps(v, sort_keys=True) for k, v in perms.items()
+                  if k not in _PG_LIST_KEYS and k != "defaultmode"},
+        "sandbox": {k: json.dumps(v, sort_keys=True) for k, v in sandbox.items()},
+    }
+
+
+def _pg_grants(before: dict, after: dict) -> list:
+    """What ``after`` lets the agent do without asking that ``before`` did
+    not. Tightening (removing an allow entry, adding a deny, enabling the
+    sandbox, switching to plan mode) is never listed."""
+    out = []
+    new_allow = sorted(after["allow"] - before["allow"])
+    if new_allow:
+        out.append("adds permissions.allow " + ", ".join(new_allow[:4]))
+    gone = sorted(before["deny"] - after["deny"])
+    if gone:
+        out.append("removes permissions.deny " + ", ".join(gone[:4]))
+    gone = sorted(before["ask"] - after["ask"])
+    if gone:
+        out.append("removes permissions.ask " + ", ".join(gone[:4]))
+    new_dirs = sorted(after["dirs"] - before["dirs"])
+    if new_dirs:
+        out.append("adds additionalDirectories " + ", ".join(new_dirs[:4]))
+    if after["mode"] != before["mode"] and after["mode"] is not None \
+            and after["mode"] not in _PG_SAFE_MODES:
+        out.append(f"sets defaultMode {after['mode']}")
+    for k in sorted(set(before["other"]) | set(after["other"])):
+        b, a = before["other"].get(k), after["other"].get(k)
+        # adding a new key (`disableBypassPermissionsMode`) only tightens;
+        # changing or removing an existing one may loosen
+        if b is not None and a != b:
+            out.append(f"changes permissions.{k}")
+    sb, sa = dict(before["sandbox"]), dict(after["sandbox"])
+    if sb != sa:
+        en = sa.pop("enabled", None)
+        sb.pop("enabled", None)
+        # turning the sandbox ON (and nothing else) is a tightening
+        if not (sb == sa and en is not None and _hd_truthy(json.loads(en))):
+            out.append("changes the sandbox settings")
+    return out
+
+
+# `defaultMode = "bypassPermissions"` in shell text is permission-bypass-
+# protect's (its escape/mode knobs govern it): removed before the grant-word
+# check so that guard's own escape is not overridden here.
+_PG_BYPASS_SPAN_RE = re.compile(
+    r"(?:\.?\[?[\"']?permissions[\"']?\]?\s*)?\.?\[?[\"']?defaultMode[\"']?\]?\s*(?:\|=|=|:)\s*"
+    r"[\"']?bypassPermissions\b[\"']?", re.IGNORECASE)
+
+
+def _pg_text_grants(before_text: str, after_text: str) -> Optional[list]:
+    """`_pg_grants` over two settings texts; None when either side does not
+    parse as a JSON object (``before_text`` None means no file: ``{}``)."""
+    b = _pg_state(_hd_json(before_text)) if before_text is not None else _pg_state({})
+    a = _pg_state(_hd_json(after_text))
+    if b is None or a is None:
+        return None
+    return _pg_grants(b, a)
+
+
+def _pg_text_hit(text: str) -> bool:
+    """A fragment with no file to compare against: a grant key, an unsafe
+    ``defaultMode`` or a permission-rule string."""
+    if not text:
+        return False
+    n = _claude_env_normalize(text)
+    if patterns.PERMISSION_GRANT_KEY_RE.search(n) or patterns.PERMISSION_GRANT_RULE_STR_RE.search(n):
+        return True
+    obj = _hd_json(text)
+    return obj is not None and _pg_struct_hit(obj)
+
+
+_PG_KEY_NAMES = frozenset({"allow", "additionaldirectories", "sandbox", "permissions",
+                           "allowedtools"})
+
+
+def _pg_key_hit(k, val=None, *, has_val: bool = True) -> bool:
+    """Key (or dotted key path) ``k`` set to ``val`` is a grant: a path whose
+    LAST segment is ``defaultMode`` only with an unsafe string value (a
+    ``permissions.defaultMode = "plan"`` is not one); any other path through
+    a grant key (``permissions``, ``allow``, ``sandbox``, ...) is."""
+    if not isinstance(k, str) or not k.strip():
+        return False
+    segs = [x.strip().lower() for x in k.strip().split(".")]
+    if segs[-1] == "defaultmode":
+        return has_val and isinstance(val, str) and val.strip().lower() not in _PG_SAFE_MODES
+    if segs[0] == "settings":
+        segs = segs[1:]
+    if segs == ["permissions"] and isinstance(val, dict):
+        return False         # the nested keys are judged one by one
+    return bool(segs) and segs[0] in _PG_KEY_NAMES
+
+
+def _pg_struct_hit(v, _depth: int = 0) -> bool:
+    """A dict anywhere in ``v`` keyed by a grant key (or a dotted path
+    through one), an unsafe ``defaultMode``, or an MCP set-key call's
+    ``{"key": "permissions.allow", "value": [...]}``."""
+    if _depth > 12:
+        return False
+    if isinstance(v, dict):
+        for k, val in v.items():
+            if _pg_key_hit(k, val):
+                return True
+        for kk in ("key", "name", "setting", "field"):
+            kv = v.get(kk)
+            if isinstance(kv, str) and kv.strip():
+                vals = [v[vk] for vk in ("value", "val", "new_value", "newValue", "data") if vk in v]
+                if vals and any(_pg_key_hit(kv, x) for x in vals):
+                    return True
+                if not vals and _pg_key_hit(kv, None, has_val=False):
+                    return True
+        return any(_pg_struct_hit(x, _depth + 1) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return any(_pg_struct_hit(x, _depth + 1) for x in v)
+    return False
+
+
+def _pg_bareword_hit(a) -> bool:
+    """MCP only: a leaf string that IS a grant key path
+    (``permissions.allow``, ``sandbox.enabled``); a ``...defaultMode`` path
+    is judged with its value by `_pg_struct_hit` instead."""
+    for s_ in _flatten_strings(a):
+        if (isinstance(s_, str) and len(s_) < 200 and "." in s_ and " " not in s_.strip()
+                and not s_.strip().lower().endswith("defaultmode")
+                and _pg_key_hit(s_, None, has_val=False)):
+            segs = [x.strip().lower() for x in s_.strip().split(".")]
+            if segs[0] in ("permissions", "sandbox", "settings") and len(segs) > 1:
+                return True
+    return False
+
+
+def _pg_file_grants(ev: Event, p: str) -> Optional[list]:
+    """Grants an Edit/Write/MCP write to settings file ``p`` produces, judged
+    on the whole file before vs after (the edit replayed against the file on
+    disk; a Write to a missing file compared with ``{}``). None when there is
+    nothing comparable (unreadable file, non-JSON result)."""
+    ba = _hd_before_after(ev, p)
+    if ba is None:
+        a = ev.args or {}
+        content = a.get("content")
+        if isinstance(content, str) and not _hd_edit_pairs(a):
+            try:
+                base = ev.cwd or os.getcwd()
+                fp = os.path.expanduser(p)
+                fp = fp if os.path.isabs(fp) else os.path.join(base, fp)
+                missing = not os.path.lexists(fp)
+            except (OSError, ValueError):
+                missing = False
+            if missing:
+                return _pg_text_grants(None, content)
+        return None
+    return _pg_text_grants(ba[0], ba[1])
+
+
+def _pg_settings_arg_grants(ev: Event, tails: list) -> list:
+    """Grants carried by ``claude --settings VALUE`` (inline JSON, or a
+    readable file). An unreadable file is left to hooks-disable-protect,
+    which already asks on it."""
+    out = []
+    for t in tails:
+        for q1, q2, bare in _HD_SETTINGS_VALUE_RE.findall(t)[:8]:
+            v = (q1 or q2 or bare).strip()
+            if not v:
+                continue
+            txt = v if v.startswith("{") else _hd_read_target(ev, v)
+            if txt is None:
+                continue
+            g = _pg_text_grants(None, txt)
+            if g:
+                out.extend(g)
+            elif g is None and _pg_text_hit(txt):
+                out.append("carries permission/sandbox keys")
+    return out
+
+
+def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate an agent granting itself Claude Code permissions.
+
+    PURPOSE / THREAT MODEL (plan in full above
+    ``patterns.PERMISSION_GRANT_KEY_RE``): Claude Code asks the human before
+    any tool call its merged settings do not already allow. Those settings
+    are the agent's own permission boundary, and the agent can write the
+    gitignored ``.claude/settings.local.json`` (and, as root, the managed
+    settings file that overrides everything). Before this guard only the
+    auto-EXEC keys of that file and ``defaultMode: "bypassPermissions"``
+    were gated, so one Edit adding ``"Bash"`` to ``permissions.allow`` --
+    picked up by the running session -- made every later shell command
+    run without a prompt, with no diff and no review: self-approval, the
+    one decision Claude Code reserves for the human.
+
+    Covered (default ``ask``):
+      - an Edit/Write/MultiEdit/MCP write to ``.claude/settings.local.json``
+        (project or ``~/.claude``) that ADDS a ``permissions.allow`` or
+        ``additionalDirectories`` entry, REMOVES a ``deny``/``ask`` entry,
+        sets ``defaultMode`` to anything but default/plan/dontAsk, changes
+        or removes another existing ``permissions`` key
+        (``disableBypassPermissionsMode``), or changes ``sandbox`` other
+        than switching it on. Judged on the whole file before vs after
+        (the edit replayed on the file on disk; a new file vs ``{}``), so
+        tightening and unrelated edits never ask. Without a comparable
+        file (unreadable, non-JSON result, an MCP set-key tool) a grant
+        key, unsafe mode or permission-rule string in the NEW side of the
+        call asks. An MCP move/copy is judged on its source file's text.
+      - any write to a managed-settings file (``managed-settings.json``,
+        ``managed-mcp.json``, ``managed-settings.d/``), whatever it says.
+      - ``claude --allowedTools/--allowed-tools``, ``--add-dir``,
+        ``--permission-mode`` other than default/plan/dontAsk,
+        ``--allow-dangerously-skip-permissions``, ``--settings`` whose inline JSON
+        or readable file grants, and ``claude config set|add`` of
+        ``allowedTools``/``permissions``/``additionalDirectories``/
+        ``sandbox``/``defaultMode`` -- read through the same
+        ``claude_cli_analysis`` + ``claude_cli_backstop`` views as
+        hooks-disable-protect, so wrappers (``bash -c``, ``$(...)``,
+        ``xargs``, flags in variables) are seen.
+      - a shell command naming settings.local.json with a write verb
+        (``sponge``, ``tee``, ``>``, ``json.dump``, ...; self-protect
+        already denies redirects/cp/mv/sed -i into ``.claude/``) and either
+        a grant word or a key-building construct (``chr()``, base64,
+        ``'a'+'b'``); and one naming a managed-settings file with a write
+        or delete verb. MCP shell-runner tools get the shell checks.
+
+    Not re-flagged here: ``defaultMode``/``--permission-mode``
+    ``bypassPermissions`` and ``--dangerously-skip-permissions`` belong to
+    permission-bypass-protect, whose own escape and mode knobs stay
+    authoritative for them.
+
+    Escapes (human only): ``AEGIS_ALLOW_PERMISSION_GRANT=1`` at launch, or
+    a trailing ``# aegis-allow`` on the shell form. Config
+    (``policy.permission_grant``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes searched in the path / whole command).
+    Split into an early DENY slot and a tail ASK slot like
+    claude-plugin-protect, so ``mode: deny`` is never masked and its ASK
+    never masks another guard's DENY.
+
+    Honest scope: a grant written through a path the shared
+    ``CLAUDE_LOCAL_SETTINGS_PATH_RE`` does not recognise (variables, globs,
+    a ``CLAUDE_CONFIG_DIR`` not named ``.claude``); a shell writer whose
+    text has neither a grant word nor a recognised key-building construct;
+    a ``claude`` binary reached through a renamed copy or wrapper script;
+    ``~/.claude.json`` (per-project ``allowedTools`` in older releases) is
+    not read; whether an added allow rule is narrow (``Bash(npm test)``)
+    or broad is not judged -- every new self-granted rule asks, which is
+    the point; the slash command ``/permissions`` typed by the human is
+    not a tool call. A shell command that merely reads a managed-settings
+    file while also writing elsewhere (``cat managed-settings.json >
+    /tmp/x``) asks: path and verb are matched across the whole command."""
+    cfg = getattr(policy, "permission_grant", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "permission-grant-protect-monitor")
+            return None
+        return would
+
+    tail = ("A human can launch with AEGIS_ALLOW_PERMISSION_GRANT=1 after review; "
+            "a spawned agent cannot.")
+
+    if ev.action == ActionClass.MCP:
+        for c in _la_mcp_commands(ev)[:8]:
+            sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": c}, cwd=ev.cwd)
+            d = _permission_grant_eval(sub, policy)
+            if d is not None:
+                return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs: " + d.message)
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        targets = _hd_targets(ev)
+        if not targets:
+            return None
+        reason = None
+        managed = next((t for t in targets if patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(t)), "")
+        p = next((t for t in targets if _hd_settings_target(t)), "")
+        if managed:
+            p = managed
+            if ev.action == ActionClass.MCP:
+                op = re.sub(r"^git[_-]", "", str(ev.tool or "").split("__")[-1], flags=re.IGNORECASE)
+                if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
+                    return None
+            reason = (f"'{p}' is Claude Code's managed (organisation) settings — it "
+                      "overrides every other settings file, deny rules included, so a "
+                      "write here can grant the agent anything.")
+        elif p:
+            a = ev.args or {}
+            srcs = _hd_source_texts(ev) if ev.action == ActionClass.MCP else []
+            if srcs:
+                before = _hd_read_target(ev, p)
+                for t in srcs:
+                    g = None if t is None else _pg_text_grants(before, t)
+                    if t is None or g or (g is None and _pg_text_hit(t)):
+                        reason = (f"An MCP move/copy is replacing '{p}' with a file that "
+                                  "grants (or may grant) Claude Code permissions"
+                                  + (f" ({'; '.join(g[:3])})" if g else "") + ".")
+                        break
+            else:
+                g = _pg_file_grants(ev, p)
+                new = _hd_new_side(a) or {}
+                frag = _hd_fragment_hit(a, _pg_text_hit, _pg_struct_hit) or (
+                    ev.action == ActionClass.MCP and _pg_bareword_hit(new))
+                # an MCP call may carry key/value args beside its content
+                mcp_kv = ev.action == ActionClass.MCP and (
+                    _pg_struct_hit({k: v for k, v in new.items()
+                                    if not (isinstance(k, str) and k.lower() in
+                                            ("content", "text", "data", "body", "new_string",
+                                             "newtext", "edits"))})
+                    or _pg_bareword_hit({k: v for k, v in new.items()
+                                         if isinstance(k, str) and k.lower() in
+                                         ("key", "name", "setting", "path", "field")}))
+                if g:
+                    reason = (f"'{p}' is being written so that Claude Code stops asking: "
+                              + "; ".join(g[:3]) + ".")
+                elif (g is None and frag) or mcp_kv:
+                    reason = (f"'{p}' is being written with Claude Code permission/sandbox "
+                              "settings (permissions.allow, additionalDirectories, "
+                              "defaultMode, sandbox).")
+            if reason:
+                reason += (" This gitignored file is merged over .claude/settings.json and "
+                           "re-read by the running session: the agent would be approving "
+                           "its own future tool calls, with no diff and no review.")
+        if reason is None:
+            return None
+        if os.environ.get("AEGIS_ALLOW_PERMISSION_GRANT") or _hd_allowed_by_policy(cfg, p):
+            return None
+        return _finish(Decision(action, "permission-grant-protect", reason + " " + tail))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        norm = _claude_env_normalize(cmd)
+        msg = None
+        ctails, csources, btails, bcross = _hd_cli_views(_cmd(ev))
+        tails = list(ctails) + list(csources) + list(btails) + (["\n".join(bcross)] if bcross else [])
+        launch = list(ctails) + list(btails)
+        if any(patterns.PERMISSION_GRANT_CLI_TAIL_RE.search(t) for t in tails):
+            msg = ("The `claude` CLI is being run with a permission grant "
+                   "(--allowedTools / --add-dir / --permission-mode / "
+                   "--allow-dangerously-skip-permissions / `config add allowedTools`) — "
+                   "the session it starts or configures runs those tools without "
+                   "asking the human.")
+        elif any(patterns.CLAUDE_SETTINGS_FLAG_TAIL_RE.search(t) for t in launch):
+            g = _pg_settings_arg_grants(ev, launch)
+            if g:
+                msg = ("`claude --settings` hands the spawned session a permission "
+                       f"grant ({'; '.join(g[:3])}) — it runs those tools without "
+                       "asking the human.")
+        if msg is None and patterns.CLAUDE_MANAGED_SETTINGS_PATH_RE.search(cmd) and (
+                _HD_SHELL_WRITE_RE.search(cmd) or patterns.PERMISSION_GRANT_DELETE_RE.search(cmd)):
+            msg = ("A shell command is writing or removing Claude Code's managed "
+                   "(organisation) settings — they override every other settings "
+                   "file, deny rules included.")
+        if (msg is None and _hd_shell_settings_hit(cmd) and _HD_SHELL_WRITE_RE.search(cmd)
+                and (patterns.PERMISSION_GRANT_WORD_RE.search(_PG_BYPASS_SPAN_RE.sub(" ", norm))
+                     or patterns.PERMISSION_GRANT_DYNAMIC_RE.search(cmd))):
+            msg = ("A shell command is writing .claude/settings.local.json with "
+                   "permission/sandbox settings — the agent would be approving its "
+                   "own future tool calls, with no diff and no review.")
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_PERMISSION_GRANT")
+                or _hd_allowed_by_policy(cfg, _cmd(ev))):
+            return None
+        return _finish(Decision(action, "permission-grant-protect",
+                         msg + " A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_PERMISSION_GRANT=1; a spawned agent cannot."))
+    return None
+
+
+def rule_permission_grant_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Early slot of ``permission-grant-protect``: its DENY decisions only
+    (``permission_grant.mode: deny``). See ``_permission_grant_eval``."""
+    if _hd_mode(policy, "permission_grant", "ask") == "monitor":
+        return None
+    d = _permission_grant_eval(ev, policy)
+    return d if d is not None and d.action == Action.DENY else None
+
+
+def rule_permission_grant_protect_ask(ev: Event, policy=None) -> Optional[Decision]:
+    """Tail slot of ``permission-grant-protect``: its non-DENY decisions."""
+    d = _permission_grant_eval(ev, policy)
+    return d if d is not None and d.action != Action.DENY else None
+
+
 # ---- git template-directory hijack: escapable with human confirmation --------
 def _git_template_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
@@ -18465,6 +18912,7 @@ _CORE_RULES = (
     # later guard's ASK on the same call masks it.
     rule_hooks_disable_protect,
     rule_claude_plugin_protect,
+    rule_permission_grant_protect,
     rule_mcp_config_protect,
     rule_ci_workflow_protect,
     rule_git_hooks_protect,
@@ -18540,6 +18988,8 @@ _CORE_RULES = (
     # Any-write ASK; after agent_rules_protect so it never masks that rule's
     # hidden-character DENY on a rules file inside the plugin tree (QA).
     rule_claude_plugin_protect_ask,
+    # Same early-DENY / tail-ASK split as claude-plugin-protect.
+    rule_permission_grant_protect_ask,
 )
 
 # Core PreToolUse/shell guards first, then the lifecycle-hook rules that cover the

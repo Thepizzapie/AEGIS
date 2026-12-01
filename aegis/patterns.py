@@ -13309,6 +13309,95 @@ CLAUDE_NO_HOOKS_ENV_RE = re.compile(
     re.IGNORECASE)
 
 
+# ---- Claude Code permission-grant protection (permission-grant-protect) -----
+# PLAN / THREAT MODEL. Claude Code asks the human before a tool call unless a
+# rule in the merged settings already allows it. `.claude/settings.json` is
+# non-escapably self-protected, but `.claude/settings.local.json`
+# (gitignored, merged on top) is gated only for its auto-EXEC keys (hooks,
+# statusLine, env, credential helpers, MCP auto-approve, plugins,
+# disableAllHooks) and for `defaultMode: "bypassPermissions"`. Nothing read
+# the keys that decide what the agent may do WITHOUT asking:
+#   - `permissions.allow` -- one `"Bash"` / `"Bash(*)"` / `"Bash(curl:*)"` /
+#     `"mcp__server"` / `"WebFetch"` entry self-approves that whole tool
+#     class for this and every later session (settings are hot-reloaded);
+#   - `permissions.deny` / `permissions.ask` -- removing an entry lifts a
+#     human's explicit block;
+#   - `permissions.additionalDirectories` -- widens the workspace the agent
+#     may read/edit without asking (`/`, `~`, `~/.ssh`);
+#   - `permissions.defaultMode: "acceptEdits"` (any mode but default/plan/
+#     dontAsk; `bypassPermissions` stays permission-bypass-protect's) --
+#     every Edit/Write auto-approved;
+#   - `sandbox` -- `enabled: false`, `allowUnsandboxedCommands`,
+#     `excludedCommands`, `autoAllowBashIfSandboxed`, network/filesystem
+#     widening: the OS sandbox the human relies on, switched off or holed.
+# The same grants travel without any file: `claude --allowedTools Bash`,
+# `--add-dir /`, `--permission-mode acceptEdits`,
+# `--allow-dangerously-skip-permissions`, `--settings '{"permissions":...}'`
+# and `claude config add allowedTools ...` all start (or configure) a
+# session that never asks. And the org-level managed settings file
+# (`/etc/claude-code/managed-settings.json` and its macOS/Windows homes),
+# which overrides every other source, deny rules included, is writable by
+# an agent running as root (the common container case) -- no guard named it.
+# This is self-escalation: the agent approving its own future tool calls,
+# the one decision Claude Code reserves for the human.
+PERMISSION_GRANT_KEY_RE = re.compile(
+    r"[\"'](?:(?:permissions|settings)\.)?"
+    r"(?:allow|additionalDirectories|sandbox|allowedTools)[\"']\s*:"
+    r"|[\"'](?:(?:permissions|settings)\.)?defaultMode[\"']\s*:\s*[\"']"
+    r"(?!(?:default|plan|dontAsk|bypassPermissions)[\"'])",
+    re.IGNORECASE,
+)
+# A permission-rule string as Claude Code spells one (`"Bash(npm test:*)"`,
+# `"WebFetch(domain:x)"`, `"mcp__srv__tool"`): an Edit that inserts one into
+# an existing `allow` array carries no key at all.
+PERMISSION_GRANT_RULE_STR_RE = re.compile(
+    r"[\"'](?:Bash|Edit|Write|MultiEdit|NotebookEdit|Read|WebFetch|WebSearch|Glob|Grep|LS"
+    r"|Task|Agent|Skill|SlashCommand|KillShell|BashOutput|TodoWrite|ExitPlanMode|PowerShell)"
+    r"\s*(?:\([^\"'\n]{0,400}\))?[\"']"
+    r"|[\"']mcp__[^\"'\n]{0,200}[\"']",
+)
+# Shell form: a settings.local.json writer whose text names one of the keys.
+PERMISSION_GRANT_WORD_RE = re.compile(
+    r"\b(?:allow\w*|additionalDirectories|sandbox\w*|defaultMode|acceptEdits|permissions"
+    r"|deny|excludedCommands)\b",
+    re.IGNORECASE,
+)
+# Key names a script can build without spelling them (`'perm'+'issions'`,
+# `chr(...)`, base64): with a write to the settings file, asks too.
+PERMISSION_GRANT_DYNAMIC_RE = re.compile(
+    r"\bchr\s*\(|fromCharCode|\bbase64\b|b64decode|\batob\b|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}"
+    r"|\[::-1\]|\breverse\b|\bdecode\b|\beval\b|\bexec\b|\bjoin\b|[\"']\s*\+\s*[\"']",
+    re.IGNORECASE,
+)
+# `claude` launch flags that grant: matched on `claude_cli_analysis` /
+# `claude_cli_backstop` tails (text after the `claude` word, and flag
+# sources such as `x=--allowedTools; claude $x`). `--disallowedTools` is
+# not one (the `(?<![\w-])` boundary). `bypassPermissions` /
+# `--dangerously-skip-permissions` are left to PERMISSION_BYPASS_CLI_RE's
+# guard, whose escape and mode knobs govern them.
+PERMISSION_GRANT_CLI_TAIL_RE = re.compile(
+    r"(?<![\w-])--(?:allowed-?tools|add-dirs?|allow-dangerously-skip-permissions)(?![\w-])"
+    r"|(?<![\w-])--permission-mode(?:=|\s+)[\"']?"
+    r"(?!(?:default|plan|dontAsk|bypassPermissions)(?![\w-]))"
+    r"|^\s*(?:--?[\w-]+(?:=\S*)?\s+){0,8}config\s+(?:set|add)\b[^\n]*?"
+    r"\b(?:allowedTools|permissions|additionalDirectories|sandbox|defaultMode)\b",
+    re.IGNORECASE,
+)
+# Claude Code's managed (enterprise) settings: highest precedence, overrides
+# user/project/local deny rules. Any path component `managed-settings.json`,
+# `managed-mcp.json` or the `managed-settings.d/` drop-in directory.
+CLAUDE_MANAGED_SETTINGS_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])managed-(?:settings|mcp)" + _WIN_TRIM
+    + r"(?:\.json" + _CI_END + r"|\.d(?:[/\\]|" + _CI_END + r"))",
+    re.IGNORECASE,
+)
+# Shell verbs that can replace or remove the managed file (write verbs of
+# `_HD_SHELL_WRITE_RE` in rules.py plus deletion: removing it drops the
+# org's deny rules).
+PERMISSION_GRANT_DELETE_RE = re.compile(
+    r"\b(?:rm|unlink|truncate|shred|chmod|chown|remove-item|del|erase)\b", re.IGNORECASE)
+
+
 # Shell verbs that write/replace files under the plugin tree, matched per
 # simple command (never with a `\bgit\b[^|;&\n]*` prefix -- that restarts at
 # every `git` and went quadratic, QA). Redirects/cp/mv/sed -i into `.claude/`

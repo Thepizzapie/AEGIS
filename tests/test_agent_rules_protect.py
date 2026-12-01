@@ -605,7 +605,7 @@ def test_registered_after_the_hard_deny_shell_guards():
     # git_template_protect: ASK by default, content checks path-independent
     # (QA round 2 of that guard moved it here for this exact reason).
     ask_only_after = {"rule_hooks_disable_protect_ask", "rule_claude_plugin_protect_ask",
-                      "rule_git_template_protect"}
+                      "rule_git_template_protect", "rule_permission_grant_protect_ask"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

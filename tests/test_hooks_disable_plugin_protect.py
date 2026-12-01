@@ -617,7 +617,9 @@ def test_round2_design_false_positives(cmd):
 
 def test_permissions_entry_mentioning_aegis_var_allowed():
     d = evaluate(_write(LOCAL, '{"permissions": {"allow": ["Bash(echo $AEGIS_AGENT_NAME)"]}}'), EMPTY)
-    assert d.action == Action.ALLOW
+    # not denied as an env toggle; the new allow rule itself only asks
+    # (permission-grant-protect)
+    assert d.action != Action.DENY and d.rule != "hooks-disable-protect"
 
 
 def test_plugin_deny_mode_not_masked_by_agent_rules_ask():
