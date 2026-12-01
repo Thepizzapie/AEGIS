@@ -18442,29 +18442,73 @@ def _pg_managed_text(c: str) -> bool:
 _PG_TOKEN_SPLIT_RE = re.compile(r"[\s'\"<>|;&()=]+")
 
 
-def _pg_glob_hits(c: str, cwd: Optional[str]) -> bool:
-    """A glob token that expands, ON THIS HOST, to a managed-settings path
-    (`/etc/clau*`, `/e?c/claude-code`, `c[l]aude-code` -- QA round 6). Only
-    existing paths can be removed, so expanding against the real filesystem
-    is exact where a regex over the spelling never converged. Bounded: 16
-    tokens, 64 matches each."""
-    import glob as _glob
-    if not any(ch in c for ch in "*?["):
-        return False
-    toks = [t for t in _PG_TOKEN_SPLIT_RE.split(c)
-            if len(t) <= 512 and any(ch in t for ch in "*?[")]
-    for tok in toks[:16]:
-        t = os.path.expanduser(tok)
-        if not os.path.isabs(t):
-            t = os.path.join(cwd or os.getcwd(), t)
-        try:
-            for m in _glob.glob(t)[:64]:
-                for f in (m, os.path.realpath(m)):
-                    if _pg_managed_text(" " + f) or re.search(
-                            r"[/\\]etc[/\\]+claude-code(?:[/\\]|$)", f, re.IGNORECASE):
-                        return True
-        except (OSError, ValueError, RecursionError):
+_PG_BRACE_RE = re.compile(r"\{([^{}]{0,200},[^{}]{0,200})\}")
+
+
+def _pg_brace_expand(tok: str, limit: int = 64) -> list:
+    """Bash brace expansion of ``tok`` (``/e{tc,x}/claude-code``), innermost
+    group first, bounded to ``limit`` results (QA round 7)."""
+    out, work = [], [tok]
+    while work and len(out) + len(work) <= limit:
+        t = work.pop()
+        m = _PG_BRACE_RE.search(t)
+        if not m:
+            out.append(t)
             continue
+        for alt in m.group(1).split(",")[:limit]:
+            work.append(t[:m.start()] + alt + t[m.end():])
+    return out + work
+
+
+_PG_GLOB_BUDGET_S = 0.15
+_PG_GLOB_MAX_TOKENS = 16
+_PG_GLOB_MAX_WILD_PARTS = 3
+
+
+def _pg_glob_hits(c: str, cwd: Optional[str]) -> bool:
+    """A glob/brace token that expands, ON THIS HOST, to a managed-settings
+    path (`/etc/clau*`, `/e?c/claude-code`, `/e{tc,x}/claude-code` -- QA
+    rounds 6-7). Only existing paths can be removed, so expanding against
+    the real filesystem is exact where a regex over the spelling never
+    converged. Fail-closed budget (QA round 7: `/*/*/*/*/*/*/*` took 20 s,
+    a 17th token went unread): more than 16 such tokens, a token with more
+    than 3 wildcard path components, or 150 ms of globbing in total counts
+    as a hit -- this is only ever reached for a line that is not plainly
+    read-only, so the cost is an ask, never a silent allow."""
+    import glob as _glob
+    import itertools
+    import time as _time
+    if not any(ch in c for ch in "*?[{"):
+        return False
+    toks = [t for t in _PG_TOKEN_SPLIT_RE.split(c) if any(ch in t for ch in "*?[{")]
+    if len(toks) > _PG_GLOB_MAX_TOKENS or any(len(t) > 1024 for t in toks):
+        return True
+    deadline = _time.monotonic() + _PG_GLOB_BUDGET_S
+    for tok in toks:
+        for t in _pg_brace_expand(tok):
+            t = os.path.expanduser(t)
+            if _pg_managed_text(" " + t) or re.search(
+                    r"(?:^|[/\\])etc[/\\]+claude-code(?:[/\\]|$)", t, re.IGNORECASE):
+                return True
+            if not any(ch in t for ch in "*?["):
+                continue
+            if sum(1 for part in re.split(r"[/\\]+", t) if any(ch in part for ch in "*?[")) \
+                    > _PG_GLOB_MAX_WILD_PARTS:
+                return True
+            if not os.path.isabs(t):
+                t = os.path.join(cwd or os.getcwd(), t)
+            try:
+                for m in itertools.islice(_glob.iglob(t), 256):
+                    if _time.monotonic() > deadline:
+                        return True
+                    for f in (m, os.path.realpath(m)):
+                        if _pg_managed_text(" " + f) or re.search(
+                                r"[/\\]etc[/\\]+claude-code(?:[/\\]|$)", f, re.IGNORECASE):
+                            return True
+            except (OSError, ValueError, RecursionError):
+                return True
+            if _time.monotonic() > deadline:
+                return True
     return False
 
 
@@ -18479,8 +18523,10 @@ def _pg_managed_named(c: str, cwd: Optional[str] = None) -> bool:
 # readers, or redefine what a reader name means (QA rounds 3-5).
 _PG_LINE_UNSAFE_RE = re.compile(
     r"`|\$\(|>\(|\b(?:xargs|eval|source|exec|alias|function|trap|parallel|enable|hash)\b"
-    r"|[\w.\-\[\]]+\s*\(\s*\)"     # `f()` definitions (`. file` fails the reader check)
-    r"|(?:^|[\s;&|(])[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=",   # VAR=..., PATH=...:$PATH
+    # `f()` definitions; anchored at a token start and bounded so a long
+    # run of `[`/word characters stays linear (QA round 7: 5 s)
+    r"|(?<![\w.\-\[\]])[\w.\-\[\]]{1,200}\s*\(\s*\)"
+    r"|(?:^|[\s;&|(])[A-Za-z_]\w{0,200}(?:\[[^\]\s]{0,64}\])?\+?=",   # VAR=, PATH=...:$PATH
     re.IGNORECASE)
 
 
@@ -18495,7 +18541,7 @@ def _pg_managed_view_hit(c: str, cwd: Optional[str] = None) -> bool:
     leaked: archivers, ``sort -o``, ``renameSync``, Perl/Ruby calls without
     parentheses, reader-named functions)."""
     # cheap text match first; the read-only test before any filesystem glob
-    if not _pg_managed_text(c) and not any(ch in c for ch in "*?[") \
+    if not _pg_managed_text(c) and not any(ch in c for ch in "*?[{") \
             and not patterns.PERMISSION_GRANT_MANAGED_PARENT_CD_RE.search(c):
         return False
     if not _pg_not_read_only(c):
@@ -18809,6 +18855,12 @@ def _permission_grant_eval(ev: Event, policy=None) -> Optional[Decision]:
     ``rg``/``ag``/``bat``/``less``/``more`` left the reader set; globs
     (``/etc/clau*``, ``/e?c/claude-code``) are now expanded on the hook host
     (only existing paths can be removed); relative ``etc/claude-code``.
+    Round 7 (bypass hunter): eager deep globbing (``/*/*/*/*/*/*/*``, 20 s)
+    and a quadratic function-definition regex (5 s) -- globbing now runs
+    under a fail-closed budget (16 tokens, 3 wildcard components, 150 ms;
+    exceeding any asks), regexes bounded; a 17th glob token went unread
+    (now: more than 16 asks); brace lists on the parent
+    (``/e{tc,x}/claude-code``) are expanded before matching.
 
     Honest scope: any sandbox change other than switching it on asks, even
     a tightening one (removing ``excludedCommands``, adding a ``false``

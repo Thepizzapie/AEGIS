@@ -848,3 +848,39 @@ def test_r6_glob_not_matching_passes(tmp_path):
     (tmp_path / "etc").mkdir()
     (tmp_path / "etc" / "hosts").write_text("x")
     assert _passes(_shell("mv e?c/hos* /tmp/x", cwd=str(tmp_path)))
+
+
+# ---- QA round 7 regressions ---------------------------------------------------
+
+import time
+
+
+@pytest.mark.parametrize("cmd", [
+    "mv /*/*/*/*/*/*/* /tmp/x",
+    "mv /*/*/*/*/* /*/*/*/*/* /*/*/*/*/* /tmp",
+    "mv " + "[" * 200000,
+    "mv " + "a[ " * 60000,
+])
+def test_r7_glob_and_regex_budget(cmd):
+    t = time.time()
+    d = rules._permission_grant_eval(_shell(cmd), EMPTY)
+    assert time.time() - t < 0.5
+    assert d is not None and d.action == Action.ASK      # fail closed
+
+
+def test_r7_glob_token_padding(tmp_path):
+    (tmp_path / "etc" / "claude-code").mkdir(parents=True)
+    pad = " ".join(f"x{i}*" for i in range(16))
+    assert evaluate(_shell(f"mv {pad} etc/clau* /tmp/", cwd=str(tmp_path)), EMPTY).action \
+        != Action.ALLOW
+
+
+def test_r7_brace_expanded_parent():
+    assert evaluate(_shell("mv /e{tc,x}/claude-code /tmp/x"), EMPTY).action != Action.ALLOW
+
+
+def test_r7_benign_globs_pass(tmp_path):
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "a.o").write_text("x")
+    assert _passes(_shell("rm -rf build/* dist/*.whl", cwd=str(tmp_path)))
+    assert _passes(_shell("cp src/{a,b}.py /tmp/", cwd=str(tmp_path)))
