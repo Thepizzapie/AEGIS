@@ -14825,9 +14825,10 @@ def rustup_shell_hit(cmd: str) -> str:
             toks = rest.split()
         toks = [t for t in toks[:256]]
         i = 0
-        # global flags / `+toolchain`
+        # global flags / `+toolchain`; `--color` takes a separate value
+        # (`rustup --color always toolchain link ...`, QA round 1)
         while i < len(toks) and (toks[i].startswith("-") or toks[i].startswith("+")):
-            i += 1
+            i += 2 if toks[i].lower() == "--color" else 1
         if i >= len(toks):
             continue
         sub = toks[i].lower()

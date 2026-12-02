@@ -19494,6 +19494,9 @@ def _rust_toolchain_file_hit(ev: Event, p: str) -> bool:
                 return True
             if new.strip() and patterns.RUST_TOOLCHAIN_KEY_NAME_RE.search(old):
                 return True
+            # value-only swap to a path on a file we cannot read (QA round 1)
+            if old.strip() and patterns._rust_path_like(new.strip().strip(",")):
+                return True
         return False
     if wc is not None:
         return bool(_rust_toolchain_hits(wc, legacy))

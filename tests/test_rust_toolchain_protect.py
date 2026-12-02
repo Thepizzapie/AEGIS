@@ -133,6 +133,9 @@ def test_edit_unreadable_target():
     # value-only swap of a key we cannot see the rest of
     assert _hit(_edit("/nonexistent/rust-toolchain.toml", 'path = "a"', 'path = "b"'))
     assert _not_this_rule(_edit("/nonexistent/rust-toolchain.toml", "1.79", "1.80"))
+    # value-only swap to a path, key not in old_string (QA round 1)
+    assert _hit(_edit("/nonexistent/rust-toolchain.toml", "stable", "/tmp/tc"))
+    assert _hit(_edit("/nonexistent/rust-toolchain.toml", "stable", '"./tc"'))
 
 
 def test_multiedit_shape(tmp_path):
@@ -183,6 +186,10 @@ def test_rustup_home_reads_allowed():
     "cd /repo; rustup override add ../tc",
     "rustup.exe toolchain link x C:\\tc",
     "bash -c 'rustup toolchain link x /t'",
+    # QA round 1: `--color` takes a separate value token
+    "rustup --color always toolchain link evil /tmp/tc",
+    "rustup -q --color never override set /tmp/tc",
+    "rustup --COLOR auto default /tmp/tc",
 ])
 def test_rustup_redirect_commands_ask(cmd):
     assert _hit(_shell(cmd))
