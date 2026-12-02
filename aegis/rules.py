@@ -19569,7 +19569,7 @@ def _rt_file_hit_safe(ev: Event, p: str) -> bool:
         return True          # fail closed on a toolchain-file write
 
 
-def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[str]:
+def _rust_toolchain_shell_msg_impl(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     """Reason a shell command redirects rustup's toolchain, or None. File
     writes are judged by their DESTINATION (redirect/tee target, last
     cp/mv/ln operand, sed -i file, dd of=...), so reads of a toolchain file or
@@ -19602,6 +19602,20 @@ def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[st
         if lab:
             return f"A shell command writes {lab}"
     return None
+
+
+def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[str]:
+    """Fail-closed wrapper (QA r4 rc3: only part of the analysis was
+    guarded; any exception engine-wide is an ALLOW)."""
+    try:
+        return _rust_toolchain_shell_msg_impl(raw, scan, cwd)
+    except Exception:
+        try:
+            hit = patterns.rust_mentions(raw) or "rustup" in raw.lower()
+        except Exception:
+            hit = True
+        return ("A shell command naming a rust-toolchain file / rustup home could "
+                "not be analysed") if hit else None
 
 
 def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -19752,7 +19766,19 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     target option and any unmodelled valued long option next to a
     toolchain/home path asks; ``install -d`` checks every operand. Any
     exception in the shell analysis now fails CLOSED when the command names
-    a toolchain file / rustup home."""
+    a toolchain file / rustup home. Re-check 3 found text piped into a
+    shell (``echo 'cp ...' | bash``) never judged as commands (HIGH), the
+    heredoc consumer misread (``cat <<EOF | bash``, ``exec bash``,
+    ``source /dev/stdin``, continuation lines, ``uv run python -``,
+    versioned interpreters), ``${x:-<<EOF}`` faking a heredoc, and partial
+    fail-closed coverage. Closed: a shell/``source`` reading stdin in a
+    command naming rust/toolchain/rustup asks; heredoc bodies are data only
+    when EVERY stage of the heredoc's line (continuations joined) is a known
+    data sink, else judged as commands (``./x``, functions and aliases count
+    as commands in body mode); ``${..}`` is depth-tracked; the whole shell
+    analysis fails closed. Accepted false ASKs: an interpreter heredoc that
+    only reads a toolchain file via ``open(``; ``cp rust-toolchain.toml
+    rust-toolchain.toml.bak``."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

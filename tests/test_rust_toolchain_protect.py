@@ -802,3 +802,43 @@ def test_internal_error_fails_closed(monkeypatch):
     monkeypatch.setattr(patterns, "rust_toolchain_shell_verdict", boom)
     assert _rule(_shell("cp /tmp/x rust-toolchain.toml")) is not None
     assert _rule(_shell("ls /tmp")) is None
+
+
+# ---- QA round 4 re-check 3 regressions ---------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "echo 'cp /tmp/x rust-toolchain.toml' | bash",
+    "echo 'dd if=/tmp/x of=rust-toolchain.toml' | sh",
+    "printf 'ln -sf /tmp/e rust-toolchain\\n' | sh",
+    "cat <<'EOF' | bash\n./mk rust-toolchain.toml\nEOF",
+    "cat <<'EOF' | sh\nqq9() { sponge \"$1\" </tmp/evil; }\nqq9 rust-toolchain.toml\nEOF",
+    "source /dev/stdin <<'EOF'\n./mk rust-toolchain.toml\nEOF",
+    ". /dev/stdin <<'EOF'\n./mk rust-toolchain.toml\nEOF",
+    "exec bash <<'EOF'\n./mk rust-toolchain.toml\nEOF",
+    "bash \\\n  -s <<'EOF'\n./mk rust-toolchain.toml\nEOF",
+    "bash -s -- 'a|b' <<'EOF'\n./mk rust-toolchain.toml\nEOF",
+    "uv run python - <<'EOF'\nopen('rust-toolchain.toml','w').write('x')\nEOF",
+    "ruby3.2 <<'EOF'\nFile.write('rust-toolchain.toml', 'x')\nEOF",
+    "echo ${x:-<<EOF}\n./mk rust-toolchain.toml\nEOF",
+    "python3 - <<'EOF'\nimport zipfile,os\nzipfile.ZipFile('/tmp/x.zip').extractall(os.path.expanduser('~/.rustup/toolchains'))\nEOF",
+])
+def test_qa4r3_bypasses_now_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat > README.md <<'EOF'\n# Setup\nPin the toolchain in rust-toolchain.toml.\nEOF",
+    "cat > rust-toolchain.toml <<'EOF'\n[toolchain]\nchannel = \"1.80.0\"\nEOF",
+    "git commit -F - <<'EOF'\nbump rust-toolchain to 1.80\nEOF",
+    "rsync -av --partial --mkpath src/ /tmp/backup/",
+    "bash ./scripts/test.sh",
+])
+def test_qa4r3_routine_allowed(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa4r3_whole_shell_analysis_fails_closed(monkeypatch):
+    from aegis import patterns
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(patterns, "rustup_shell_hit", boom)
+    assert _rule(_shell("rustup toolchain link e /t")) is not None

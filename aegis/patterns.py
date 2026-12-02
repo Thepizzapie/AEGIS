@@ -14975,7 +14975,7 @@ def rustup_env_redirect(text: str, home: bool = True) -> str:
 # allowlist), a copy whose destination is elsewhere, a literal echo/printf/
 # heredoc write with clean content, or a `sed -i` whose substitutions are
 # simulated against the on-disk file and add no redirect.
-_RT_WRAPPERS = {"sudo", "doas", "command", "builtin", "env", "nohup", "time",
+_RT_WRAPPERS = {"sudo", "doas", "command", "builtin", "env", "nohup", "time", "exec",
                 "nice", "xargs", "busybox", "stdbuf", "timeout", "unbuffer"}
 _RT_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done",
                 "while", "until", "for", "case", "esac", "in", "select", "[[", "]]"}
@@ -14988,16 +14988,22 @@ _RT_COPY_NOVALUE_LONG = {
     "strip-trailing-slashes", "update", "verbose", "one-file-system",
     "no-target-directory", "backup", "no-clobber", "attributes-only", "debug",
     "copy-contents", "reflink", "relative", "logical", "physical", "compare",
-    "strip", "preserve-timestamps", "verbose", "times", "perms", "owner",
+    "strip", "preserve-timestamps", "times", "perms", "owner",
     "group", "devices", "specials", "links", "hard-links", "delete", "dry-run",
     "progress", "human-readable", "compress", "checksum", "existing",
-    "ignore-existing", "inplace", "append",
+    "ignore-existing", "inplace", "append", "partial", "mkpath", "stats",
+    "itemize-changes", "symbolic", "no-perms", "prune-empty-dirs", "numeric-ids",
+    "copy-links", "safe-links", "quiet", "no-owner", "no-group", "no-times",
 }
 _RT_TFLAG_VERBS = {"cp", "mv", "ln", "install", "gcp", "gmv", "ginstall"}
 _RT_COPY_VALUE_LETTERS = set("SmogB")      # cp/mv/ln/install short value options
 _RT_RSYNC_VALUE_LETTERS = set("eBTfM")     # rsync/scp letters taking the next arg
 _RT_COPY_VALUE_FLAGS = {"-m", "-o", "-g", "-S", "-e", "--mode", "--owner",
-                        "--group", "--suffix", "--rsh", "-B", "--backup-dir"}
+                        "--group", "--suffix", "--rsh", "-B", "--backup-dir",
+                        "--exclude", "--include", "--filter", "--exclude-from",
+                        "--include-from", "--chmod", "--chown", "--sparse",
+                        "--no-preserve", "--strip-program", "--context",
+                        "--temp-dir", "--partial-dir", "--log-file"}
 # Verbs that never write a file named in their arguments (a redirect on the
 # same simple command is judged separately).
 _RT_READ_VERBS = {
@@ -15016,7 +15022,7 @@ _RT_READ_VERBS = {
 # A loose hint that a NAME may be assembled at run time
 # (`$(printf rust-tool)chain.toml`): with it, any unresolved write target asks.
 _RT_LOOSE_RE = re.compile(r"rust-|chain|\.rus|rustup", re.IGNORECASE)
-_RT_INTERP_RE = re.compile(r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua)$")
+_RT_INTERP_RE = re.compile(r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|ruby[0-9.]*|perl[0-9.]*|php[0-9.]*|lua[0-9.]*|luajit|tclsh[0-9.]*|Rscript|julia|osascript|pwsh|powershell)$")
 _RT_REDIR_WORD_RE = re.compile(
     r"(?:^|[^<>&\d])(?:\d+|&)?>{1,2}[|&]?[ \t]*"
     r"((?:[^\s;&|<>()'\"\\]|\\.|'[^'\n]*'|\"(?:[^\"\\\n]|\\.)*\")+)")
@@ -15124,6 +15130,19 @@ def _rt_strip_heredocs(cmd: str, _with_consumers: bool = False):
                 continue
             elif ch in "'\"":
                 q = ch
+            elif line.startswith("${", i):
+                # parameter expansion: `${x:-<<EOF}` is not a heredoc (QA r4 rc3)
+                d_, e_ = 0, i + 1
+                while e_ < n:
+                    if line[e_] == "{":
+                        d_ += 1
+                    elif line[e_] == "}":
+                        d_ -= 1
+                        if d_ == 0:
+                            break
+                    e_ += 1
+                i = e_ + 1
+                continue
             elif line.startswith("((", i) or line.startswith("$((", i) or line.startswith("$[", i):
                 # arithmetic: `<<` inside is a shift. Depth-tracked (QA r4
                 # re-check 2: nested `((1))` and `$[..]` ended the skip early).
@@ -15147,7 +15166,11 @@ def _rt_strip_heredocs(cmd: str, _with_consumers: bool = False):
                 if m:
                     # the command consuming the body: last simple command
                     # before the `<<` on this line
-                    head_ = re.split(r"[;&|(]", line[:i])[-1]
+                    head_ = line            # whole line: any pipeline stage counts
+                    kk = len(out) - 2
+                    while kk >= 0 and out[kk].endswith("\\"):
+                        head_ = out[kk][:-1] + " " + head_
+                        kk -= 1
                     delims.append((m.group(1), m.group(3), head_))
                     i = m.end()
                     continue
@@ -15179,6 +15202,9 @@ def _rt_split_safe(seg: str) -> list:
         return seg.split()[:512]
 
 
+_RT_DATA_SINKS = {"cat", "tee", "git", "wc", "grep", "egrep", "fgrep", "rg",
+                  "head", "tail", "less", "more", "true", ":", "echo", "printf",
+                  "gh", "jq", "yq", "sort", "uniq", "base64", "md5sum", "sha256sum"}
 _RT_KNOWN_WRITERS = {
     "dd", "curl", "wget", "aria2c", "truncate", "patch", "install", "mkdir",
     "chmod", "chown", "ln", "cp", "mv", "rsync", "scp", "tee", "sed", "perl",
@@ -15400,20 +15426,38 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
     # body is ALSO judged as commands, where only known writers ask.
     if not _body:
         for b_, head_ in zip(bodies, consumers):
-            ctoks = _rt_split_safe(head_)
-            ci = _rt_cmd_start(ctoks)
-            cverb = _rt_base(ctoks[ci]) if ci < len(ctoks) else ""
-            if cverb in _RT_SHELL_RUNNERS:
-                # `bash <<EOF` runs the body (QA r4 re-check 2)
+            # Body mode (prose stays data) ONLY when every stage of the
+            # heredoc's line is a known data sink; anything else -- a shell,
+            # an interpreter, `uv run`, `exec`, `source /dev/stdin`, an
+            # unknown tool -- has its body judged as commands (QA r4 rc3).
+            sink = True
+            iverb = ""
+            for sg in _rt_segments(head_):
+                ctoks = _rt_strip_redirs(_rt_split_safe(sg))
+                ci = _rt_cmd_start(ctoks)
+                if ci >= len(ctoks):
+                    continue
+                v_ = _rt_base(ctoks[ci])
+                if _RT_INTERP_RE.match(v_):
+                    iverb = v_
+                if v_ not in _RT_DATA_SINKS:
+                    sink = False
+            if iverb and rust_mentions(b_):
+                r = _rt_judge(iverb, [b_], b_, cwd, file_hits, read_file)
+                if r:
+                    return r
+            if not sink:
                 r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file, _depth + 1)
-            elif _RT_INTERP_RE.match(cverb):
-                r = _rt_judge(cverb, [b_], b_, cwd, file_hits, read_file) if rust_mentions(b_) else ""
             else:
                 r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file,
                                                  _depth + 1, _body=True)
             if r:
                 return r
     segs = _rt_segments(body_free)
+    # names defined as shell functions / aliases in this text are commands
+    defined = {m_.group(1).lower() for m_ in re.finditer(
+        r"(?:^|[\s;&|{(])(?:function\s+)?([\w.+-]{1,64})\s*\(\s*\)|\balias\s+([\w.+-]{1,64})=", body_free)
+        if m_.group(1)}
     verbs = []
     cd_home = False
     for seg in segs:
@@ -15448,6 +15492,13 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         if verb in ("cd", "pushd") and args and (_rt_is_home(args[-1]) or _RT_HOME_MENTION_RE.search(_rt_norm(args[-1]))):
             cd_home = True
             continue
+        if (verb in _RT_SHELL_RUNNERS or verb in ("source", ".")) and "<<" not in seg \
+                and (rust_mentions(cmd) or loose):
+            ops_ = [a for a in args if not a.startswith("-") or a == "-"]
+            if not ops_ or ops_[0] in ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
+                if not any(a in ("-c", "-Command", "/c", "/C") for a in args):
+                    return (f"Text is fed into '{verb}' on stdin in a command naming "
+                            "rust/toolchain/rustup (judged as commands: not verifiable)")
         if (loose and verb in (_RT_COPY_VERBS | {"tee", "dd"})
                 and any(_RT_UNRESOLVED_RE.search(a) or a == "$" for a in args)):
             return (f"A shell command {verb}s to an unresolved (run-time built) "
@@ -15456,7 +15507,8 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
             continue
         r = _rt_judge(verb, args, seg, cwd, file_hits, read_file)
         if r and not (_body and r.startswith("'") and "not known to be read-only" in r
-                      and not _rt_real_command(verb)):
+                      and not _rt_real_command(verb) and "/" not in toks[i]
+                      and verb not in defined):
             return r
         if cd_home and verb not in _RT_READ_VERBS:
             return "A shell command writes after changing into rustup's home"
@@ -15654,7 +15706,7 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
         return ""
     if _RT_INTERP_RE.match(verb):
         code = " ".join(args)
-        if not re.search(r"write|open\s*\(|copy|rename|move|link|replace|>|system|exec|spawn|popen|subprocess", code, re.I):
+        if not re.search(r"write|open\s*\(|copy|rename|move|link|replace|>|system|exec|spawn|popen|subprocess|extract|unpack|mkdir|makedirs|symlink|unzip|untar", code, re.I):
             return ""
         return f"A {verb} one-liner may write a rust-toolchain file / rustup home"
     return (f"'{verb}' is not known to be read-only and names a rust-toolchain "
