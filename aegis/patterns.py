@@ -14809,6 +14809,10 @@ def _rt_segments(cmd: str, cap: int = 4096) -> list:
         elif ch in ";&|\n()`":
             segs.append("".join(cur))
             cur = []
+            if len(segs) >= cap - 1:
+                # never drop the tail (QA r4 sign-off): it is one last segment
+                cur = [cmd[k + 1:]]
+                break
         else:
             cur.append(ch)
         k += 1
@@ -14833,6 +14837,10 @@ def rustup_shell_hit(cmd: str) -> str:
         if not m:
             continue
         rest = seg[m.end():]
+        if len(rest) > 16384:
+            if re.search(r"toolchain|override|default", rest[:4096], re.I):
+                return "names a toolchain/override/default in an oversized rustup command"
+            continue
         try:
             toks = shlex.split(rest, posix=True)
         except ValueError:
@@ -15071,18 +15079,46 @@ def _rt_unquote(word: str) -> str:
 
 
 def _rt_strip_heredocs(cmd: str):
-    """(command text with heredoc bodies removed, list of bodies)."""
+    """(command text with heredoc bodies removed, list of bodies). A `<<`
+    counts only OUTSIDE quotes and comments (QA r4 sign-off: `echo '<<EOF'`
+    or `# <<EOF` hid the following command lines as a fake body). Quote
+    state carries across lines. Linear."""
     if "<<" not in cmd:
         return cmd, []
     lines = cmd.split("\n")
-    out, bodies, pending, k = [], [], [], 0
+    out, bodies, k, q = [], [], 0, None
     while k < len(lines):
         line = lines[k]
         out.append(line)
         k += 1
-        pending = [(m.group(1), m.group(3)) for m in _RT_HEREDOC_RE.finditer(line)
-                   if not line[max(0, m.start() - 1):m.start()].endswith("<")]
-        for dash, delim in pending:
+        delims = []
+        i, n = 0, len(line)
+        while i < n:
+            ch = line[i]
+            if q:
+                if ch == "\\" and q == '"':
+                    i += 2
+                    continue
+                if ch == q:
+                    q = None
+            elif ch == "\\":
+                i += 2
+                continue
+            elif ch in "'\"":
+                q = ch
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                break
+            elif line.startswith("<<", i) and not line.startswith("<<<", i) \
+                    and not (i > 0 and line[i - 1] == "<"):
+                m = _RT_HEREDOC_RE.match(line, i)
+                if m:
+                    delims.append((m.group(1), m.group(3)))
+                    i = m.end()
+                    continue
+            i += 1
+        if q is not None:
+            continue
+        for dash, delim in delims:
             body = []
             while k < len(lines):
                 ln_ = lines[k]
@@ -15132,31 +15168,72 @@ def _rt_strip_redirs(toks: list) -> list:
 
 
 def _rt_sed_parse(args: list):
-    """(inplace, scripts, files) for a sed argv; scripts None = from a file."""
-    inplace = any(a == "--in-place" or a.startswith("--in-place=")
-                  or re.match(r"^-[a-zA-Z]*i", a) for a in args)
+    """(inplace, scripts, files, extended) for a sed argv, parsing grouped
+    short options like GNU getopt (QA r4 sign-off: `-es/x/y/` glued the
+    script; `-ie` is -i with suffix "e"). scripts None = from a file or an
+    option this parser does not model (caller asks)."""
+    inplace = extended = False
     scripts, files, j, have_e = [], [], 0, False
     while j < len(args):
         a = args[j]
-        if a in ("-e", "--expression") and j + 1 < len(args):
-            scripts.append(args[j + 1])
-            have_e = True
-            j += 2
+        if a == "--":
+            files.extend(args[j + 1:])
+            break
+        if a.startswith("--"):
+            name, _, val = a[2:].partition("=")
+            if name == "in-place":
+                inplace = True
+            elif name == "expression":
+                if not _:
+                    j += 1
+                    val = args[j] if j < len(args) else ""
+                scripts.append(val)
+                have_e = True
+            elif name == "file":
+                return inplace, None, files, extended
+            elif name == "regexp-extended":
+                extended = True
+            elif name in ("line-length",) and not _:
+                j += 1
+            elif name not in ("quiet", "silent", "debug", "posix", "sandbox",
+                              "separate", "unbuffered", "null-data", "zero-terminated",
+                              "follow-symlinks", "binary", "line-length"):
+                return inplace, None, files, extended
+            j += 1
             continue
-        if a.startswith("--expression="):
-            scripts.append(a.split("=", 1)[1])
-            have_e = True
-        elif a in ("-f", "--file") or a.startswith("--file="):
-            return inplace, None, files
-        elif re.match(r"^-[a-zA-Z]*f$", a):
-            return inplace, None, files
-        elif a == "--" or not a.startswith("-") or a == "-":
-            if a != "--":
-                files.append(a)
+        if a.startswith("-") and len(a) > 1:
+            c = 1
+            while c < len(a):
+                ch = a[c]
+                if ch == "i":
+                    inplace = True
+                    break                      # rest is the backup suffix
+                if ch in "ef":
+                    rest = a[c + 1:]
+                    if not rest:
+                        j += 1
+                        rest = args[j] if j < len(args) else ""
+                    if ch == "f":
+                        return inplace, None, files, extended
+                    scripts.append(rest)
+                    have_e = True
+                    break
+                if ch == "l":
+                    if not a[c + 1:]:
+                        j += 1
+                    break
+                if ch in "Er":
+                    extended = True
+                elif ch not in "nsuzb":
+                    return inplace, None, files, extended
+                c += 1
+            j += 1
+            continue
+        files.append(a)
         j += 1
     if not have_e and files:
         scripts.append(files.pop(0))
-    return inplace, scripts, files
+    return inplace, scripts, files, extended
 
 
 def _rt_sed_commands(scripts: list):
@@ -15181,6 +15258,10 @@ def _rt_sed_commands(scripts: list):
                 return None          # w/W/e/m and friends
             if "\\" in pat or "\\" in rep or "&" in rep or not pat:
                 return None          # empty pattern = reuse last regex (QA r3)
+            if re.search(r"[*\[\]+?{}()|]", pat):
+                return None          # QA r4 sign-off: `a*a*a*b` ReDoS'd the hook;
+                                     # `[[:upper:]]` differs from Python. Literal,
+                                     # `.`, `^`, `$` only.
             out.append((pat, rep, flags.strip()))
     return out
 
@@ -15190,6 +15271,8 @@ def rust_sed_simulate(scripts: list, text: str):
     patterns, per line), or None when the script is not simulable."""
     cmds = _rt_sed_commands(scripts)
     if cmds is None:
+        return None
+    if len(text) > 65536:
         return None
     lines = text.split("\n")
     for pat, rep, flags in cmds:
@@ -15288,8 +15371,15 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
                 continue
             return (f"A shell command writes a rust-toolchain file from '{v}' output "
                     "(content not visible to review)")
-        rest = NULL_REDIRECT_RE.sub(" ", strip_comment_lines(body_free))
-        rest = RUST_TOOLCHAIN_FILE_TOKEN_RE.sub(" ", rest)
+        # blank only the DESTINATION words (QA r4 sign-off: `echo
+        # /tmp/evil/rust-toolchain > rust-toolchain` lost its path value)
+        rest = _RT_REDIR_WORD_RE.sub(
+            lambda m_: m_.group(0)[:m_.start(1) - m_.start(0)] + " "
+            if _rt_is_tc(_rt_unquote(m_.group(1))) else m_.group(0), body_free)
+        rest = re.sub(r"(\btee\b(?:[ \t]+-\S+)*[ \t]+)(\S+)",
+                      lambda m_: m_.group(1) + (" " if _rt_is_tc(_rt_unquote(m_.group(2)))
+                                                else m_.group(2)), rest)
+        rest = NULL_REDIRECT_RE.sub(" ", strip_comment_lines(rest))
         rest += "\n" + "\n".join(bodies)
         if RUST_TOOLCHAIN_SUSPECT_CONTENT_RE.search(rest):
             return ("A shell command writes a rust-toolchain file with a path, "
@@ -15341,9 +15431,10 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
             return ""
         return f"git {sub or '?'} may rewrite a rust-toolchain file / rustup home"
     if verb in ("sed", "gsed"):
-        inplace, scripts, files = _rt_sed_parse(args)
+        inplace, scripts, files, extended = _rt_sed_parse(args)
         if scripts is None:
-            return "A shell command runs a sed script file over a rust-toolchain file / rustup home"
+            return ("A shell command runs sed with a script file or unmodelled option "
+                    "over a rust-toolchain file / rustup home")
         cmds_ok = _rt_sed_commands(scripts)
         if not inplace:
             if cmds_ok is None and any(re.search(r"(?:^|[;\n}/])\s*[0-9$,/]*\s*[wWe]", s_) for s_ in scripts):
@@ -15356,8 +15447,7 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
                 if cmds_ok is None or _RT_UNRESOLVED_RE.search(f):
                     return ("A shell command edits a rust-toolchain file in place with a "
                             "non-simulable sed script")
-                if any(a in ("-E", "-r", "--regexp-extended") or re.match(r"^-[a-zA-Z]*[Er]", a)
-                       for a in args):
+                if extended:
                     return ("A shell command edits a rust-toolchain file in place with an "
                             "extended-regex sed script (not simulated)")
                 pre = read_file(f) if read_file else None
@@ -15382,6 +15472,15 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
                 continue
             if a.startswith("--target-directory="):
                 dest = a.split("=", 1)[1]
+            elif re.match(r"^-[a-zA-Z]*t", a) and not a.startswith("--"):
+                # glued/grouped `-tDIR`, `-vt DIR` (QA r4 sign-off)
+                tail = a[a.index("t") + 1:]
+                if tail:
+                    dest = tail
+                elif j + 1 < len(args):
+                    dest = args[j + 1]
+                    j += 2
+                    continue
             elif a == "--":
                 ops.extend(args[j + 1:])
                 break

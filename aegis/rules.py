@@ -19707,7 +19707,18 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     read list (``uniq IN OUT``, ``xxd -r``, ``tree -o``, ``less -o``,
     ``file -C``); printf formats with arguments assembling content; sed
     ``-E``/``-r`` groups mis-simulated as literals. All closed with
-    regression tests."""
+    regression tests. Round 4 sign-off (independent code review) found a
+    user-supplied sed pattern ReDoS-ing the hook through simulation
+    (``a*a*a*b``), ``echo '<<EOF'`` / ``# <<EOF`` hiding later lines as a
+    fake heredoc body, the content check blanking a path value that itself
+    ended in ``rust-toolchain``, glued ``-tDIR`` / ``-eSCRIPT`` options,
+    POSIX bracket classes mis-simulated, the segment cap dropping the tail,
+    and an uncapped shlex in the rustup parser. Closed: only literal/``.``/
+    anchor sed patterns are simulated (files <= 64KB), heredoc detection is
+    quote- and comment-aware, only destination words are blanked, sed and
+    copy options are parsed like GNU getopt (unmodelled options ask), the
+    tail past the cap is kept as one segment, and the rustup parser is
+    capped."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

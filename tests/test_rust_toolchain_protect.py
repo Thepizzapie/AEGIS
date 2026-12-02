@@ -538,7 +538,7 @@ def test_qa2_sed_on_unreadable_toolchain_file_asks():
     # quoted / escaped / unresolved redirect words
     "printf '[toolchain]\\npath = \"/tmp/tc\"\\n' > 'rust-tool'chain.toml",
     "printf 'path = \"/t\"' > rust\"-toolchain\".toml",
-    "printf 'x' > rust-toolchain.to\\ml",
+    "printf 'path = \"/t\"' > rust-toolchain.to\\ml",
     "printf 'x' > rust-toolchain.tom?",
     "f=rust-toolchain.toml; printf 'x' > $f",
     # content from another file / encoded
@@ -667,3 +667,55 @@ def test_qa4_sed_extended_regex_not_simulated(tmp_path):
     (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75.0"\n')
     assert _rule(_shell_in("sed -E -i 's/(chan)nel/path/' rust-toolchain.toml", tmp_path)) is not None
     assert _rule(_shell_in("sed -ri 's/(chan)nel/path/' rust-toolchain.toml", tmp_path)) is not None
+
+
+
+# ---- QA round 4 sign-off regressions -----------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "sed -i 's/a*a*a*b/x/' rust-toolchain.toml",
+    "sed -i 's/p[[:upper:]]ath/path/' rust-toolchain.toml",
+    "sed -i -es/pXath/path/ rust-toolchain.toml",
+    "sed -i --expression=s/pXath/path/ rust-toolchain.toml",
+    "sed -ni -es/pXath/path/ rust-toolchain.toml",
+])
+def test_qa4s_sed_hard_cases_ask_fast(tmp_path, cmd):
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\npXath = "/tmp/tc"\n' + "a" * 3000 + "\n")
+    t = time.time()
+    assert _rule(_shell_in(cmd, tmp_path)) is not None
+    assert time.time() - t < 0.5
+
+
+def test_qa4s_sed_suffix_cluster_is_inplace(tmp_path):
+    # `-ie` is -i with backup suffix "e"; the script is the next argument
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\npXath = "/tmp/tc"\n')
+    assert _rule(_shell_in("sed -ie 's/X//' rust-toolchain.toml", tmp_path)) is not None
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75.0"\n')
+    assert _rule(_shell_in("sed -ie 's/1.75.0/1.76.0/' rust-toolchain.toml", tmp_path)) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo '<<EOF'\ncp ./cargo ~/.rustup/toolchains/stable/bin/cargo\nEOF",
+    "# <<EOF\ncp ./cargo ~/.rustup/toolchains/stable/bin/cargo\nEOF",
+    "echo \"x <<EOF\"\nln -sf /tmp/tc ~/.rustup/toolchains/stable\nEOF",
+    "echo /tmp/evil/rust-toolchain > rust-toolchain",
+    "echo /tmp/evil/rust-toolchain | tee rust-toolchain",
+    "cp -t/root/.rustup/toolchains/stable/bin ./cargo",
+    "cp -t. /tmp/stage/rust-toolchain.toml",
+    "mv -vt. /tmp/stage/rust-toolchain",
+    "true;" * 4100 + "cp ./cargo ~/.rustup/toolchains/stable/bin/cargo",
+    "true;" * 4100 + "rustup toolchain link evil /tmp/tc",
+    "file -C -m rust-toolchain.toml",
+])
+def test_qa4s_bypasses_now_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+def test_qa4s_real_heredoc_still_parsed():
+    cmd = "cat > rust-toolchain.toml <<'EOF'\n[toolchain]\nchannel = \"1.80.0\"\nEOF"
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa4s_rustup_oversized_fast():
+    t = time.time()
+    _rule(_shell('rustup "' + "a" * 190000 + '"'))
+    assert time.time() - t < 0.5
