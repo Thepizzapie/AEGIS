@@ -14957,35 +14957,79 @@ def rustup_env_redirect(text: str, home: bool = True) -> str:
     return ""
 
 
-# ---- shell write destinations -------------------------------------------------
-_RT_WRAPPERS = {"sudo", "doas", "command", "builtin", "exec", "env", "nohup",
-                "time", "nice", "xargs", "busybox", "stdbuf", "timeout", "unbuffer"}
+# ---- shell commands that name a toolchain file / rustup home -----------------
+# QA round 2: judging only each write's DESTINATION re-opened bypasses
+# (trailing `2>/dev/null` taken as the destination, `{ }`/`if`/`!` hiding the
+# command word, `find -exec`, `git checkout x -- f`, brace expansion, quoted
+# redirect words, Windows paths, `sed 's/X//'` completing a staged key). The
+# shell branch now FAILS CLOSED: any simple command that names a rust-toolchain
+# file or rustup's home asks unless it is provably read-only (a small verb
+# allowlist), a copy whose destination is elsewhere, a literal echo/printf/
+# heredoc write with clean content, or a `sed -i` whose substitutions are
+# simulated against the on-disk file and add no redirect.
+_RT_WRAPPERS = {"sudo", "doas", "command", "builtin", "env", "nohup", "time",
+                "nice", "xargs", "busybox", "stdbuf", "timeout", "unbuffer"}
+_RT_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done",
+                "while", "until", "for", "case", "esac", "in", "select", "[[", "]]"}
 _RT_WRAPPER_VALUE_FLAGS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
                            "-n", "-I", "-P", "-d", "-L", "-s", "-E", "-o", "-k"}
-_RT_COPY_VERBS = {"cp", "copy", "copy-item", "cpi", "mv", "move", "move-item", "mi",
-                  "ln", "link", "install", "rsync", "scp", "ren", "rename",
-                  "rename-item", "ditto", "gcp", "gmv"}
+_RT_COPY_VERBS = {"cp", "mv", "ln", "install", "rsync", "scp", "ditto", "gcp", "gmv"}
 _RT_COPY_VALUE_FLAGS = {"-m", "-o", "-g", "-S", "-e", "--mode", "--owner",
-                        "--group", "--suffix", "--rsh", "-P", "-i", "-F"}
-_RT_FETCH_VERBS = {"curl", "wget", "aria2c", "http", "xh", "invoke-webrequest",
-                   "iwr", "tar", "bsdtar", "unzip", "7z", "7za", "gunzip", "zcat"}
+                        "--group", "--suffix", "--rsh", "-B", "--backup-dir"}
+# Verbs that never write a file named in their arguments (a redirect on the
+# same simple command is judged separately).
+_RT_READ_VERBS = {
+    "cat", "bat", "grep", "egrep", "fgrep", "rg", "ag", "ack", "head", "tail",
+    "less", "more", "ls", "ll", "la", "exa", "eza", "tree", "stat", "file", "wc",
+    "du", "df", "diff", "cmp", "md5sum", "sha1sum", "sha256sum", "b2sum",
+    "cksum", "readlink", "realpath", "dirname", "basename", "test", "[", "echo",
+    "printf", "true", "false", ":", "which", "type", "whereis", "cargo", "rustc",
+    "rustup", "rustfmt", "clippy-driver", "rust-analyzer", "rm", "rmdir",
+    "unlink", "touch", "jq", "yq", "tomlq", "nl", "od", "xxd", "hexdump",
+    "strings", "sort", "uniq", "cut", "awk", "column", "export", "unset",
+    "local", "declare", "set", "read", "source", ".",
+}
 _RT_INTERP_RE = re.compile(r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua)$")
-_RT_PS_WRITE = {"set-content", "out-file", "add-content", "sc", "new-item", "ni"}
-_RT_REDIR_RE = re.compile(
-    r"(?:^|[^<>&\d])(?:\d|&)?>{1,2}\|?[ \t]*(['\"]?)([^\s;&|<>'\"()]+)")
+_RT_REDIR_WORD_RE = re.compile(
+    r"(?:^|[^<>&\d])(?:\d+|&)?>{1,2}[|&]?[ \t]*"
+    r"((?:[^\s;&|<>()'\"\\]|\\.|'[^'\n]*'|\"(?:[^\"\\\n]|\\.)*\")+)")
+_RT_REDIR_TOKEN_RE = re.compile(r"^(?:\d+|&)?(?:[<>]{1,2}|<<<|>&|<&|>\||&>>?)")
+_RT_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([\w.-]+)\2")
 _RT_SED_S_RE = re.compile(r"^\s*(?:\d+|\$|/[^/\n]*/)?(?:,\s*(?:\d+|\$|/[^/\n]*/))?\s*s(.)")
-# Visible content of a redirect/tee/sed write to a toolchain file that can
-# put or hide a path: the key itself, a printf/echo hex/octal/unicode escape,
-# an expansion, a path character, or input from another file. Plain `\n`/`\t`
-# printf escapes are allowed (QA round 1).
+_RT_UNRESOLVED_RE = re.compile(r"[$`*?\[{]")
+# Bounded runs: an unbounded `rust[^\s/]*[*?\[]` was quadratic on a long
+# glued token (`RUSTUP_HOME=`x20000 took 55s).
+_RT_TC_MENTION_RE = re.compile(
+    r"toolchain|rust[^\s/*?\[]{0,40}[*?\[]|[*?\[][^\s/*?\[]{0,40}chain", re.IGNORECASE)
+_RT_HOME_MENTION_RE = re.compile(
+    r"\.rustup|rustup_home|(?:usr/local|opt)/rustup|\.rus[^\s/*?\[]{0,40}[*?\[]", re.IGNORECASE)
+# Literal content a visible write may carry: nothing that can put or hide a
+# path (the key, a hex/octal/unicode escape, an expansion, a path char, a
+# redirect from another file). Plain `\n`/`\t` printf escapes are fine.
 RUST_TOOLCHAIN_SUSPECT_CONTENT_RE = re.compile(
-    r"path|\\(?:[xuU0-7]|[^ntr\"'\\])|[$`/~]|(?<!<)<(?![<(])|<\(|\bcat\s+(?![<>|-])[^\s<>|;&]",
+    r"path|\\(?:[xuU0-7]|[^ntr\"'\\\n])|[$`/~]|(?<!<)<(?![<(])|<\(",
     re.IGNORECASE)
+_RT_SHLEX_CAP = 16384
+_RT_SHELL_RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "eval",
+                     "ssh", "su", "watch", "script", "flock", "parallel",
+                     "pwsh", "powershell", "cmd", "nix-shell", "devbox", "distrobox"}
 
 
 def _rt_base(tok: str) -> str:
     t = tok.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
     return t[:-4] if t.endswith(".exe") else t
+
+
+def _rt_norm(text: str) -> str:
+    """Mention view: quotes, backslashes, braces and commas removed (so
+    `'rust-tool'chain`, `rust-toolchain.to\\ml`, `rust-toolchain.{toml,x}`
+    and `C:\\proj\\rust-toolchain.toml` all still read as a mention)."""
+    return re.sub(r"['\"\\{},]", "", text).replace("\\", "/")
+
+
+def rust_mentions(text: str) -> bool:
+    n = _rt_norm(text)
+    return bool(_RT_TC_MENTION_RE.search(n) or _RT_HOME_MENTION_RE.search(n))
 
 
 def _rt_is_tc(tok: str) -> bool:
@@ -14998,8 +15042,11 @@ def _rt_is_home(tok: str) -> bool:
 
 def _rt_dirish(tok: str, cwd: str) -> bool:
     import os
+    import posixpath
     t = tok.strip("'\"")
-    if t in (".", "..", "~") or t.endswith(("/", "\\")):
+    if not t or t in (".", "..", "~") or t.endswith(("/", "\\", "/.", "/..")):
+        return True
+    if posixpath.normpath(t) in (".", ".."):
         return True
     try:
         pth = os.path.expanduser(t)
@@ -15007,190 +15054,344 @@ def _rt_dirish(tok: str, cwd: str) -> bool:
             pth = os.path.join(cwd or os.getcwd(), pth)
         return os.path.isdir(pth)
     except Exception:
-        return False
+        return True
 
 
-def _rt_split(seg: str) -> list:
+def _rt_unquote(word: str) -> str:
     import shlex
     try:
-        return shlex.split(seg, posix=True)[:512]
+        return "".join(shlex.split(word, posix=True)) if len(word) < _RT_SHLEX_CAP else word
     except ValueError:
-        return seg.split()[:512]
+        return word
+
+
+def _rt_strip_heredocs(cmd: str):
+    """(command text with heredoc bodies removed, list of bodies)."""
+    if "<<" not in cmd:
+        return cmd, []
+    lines = cmd.split("\n")
+    out, bodies, pending, k = [], [], [], 0
+    while k < len(lines):
+        line = lines[k]
+        out.append(line)
+        k += 1
+        pending = [(m.group(1), m.group(3)) for m in _RT_HEREDOC_RE.finditer(line)
+                   if not line[max(0, m.start() - 1):m.start()].endswith("<")]
+        for dash, delim in pending:
+            body = []
+            while k < len(lines):
+                ln_ = lines[k]
+                k += 1
+                if (ln_.lstrip("\t") if dash else ln_) == delim:
+                    break
+                body.append(ln_)
+            bodies.append("\n".join(body))
+    return "\n".join(out), bodies
 
 
 def _rt_cmd_start(toks: list) -> int:
-    """Index of the real command word, past env assignments and wrappers."""
+    """Index of the real command word, past env assignments, shell keywords
+    and grouping, and wrappers (with their value-taking flags)."""
     i = 0
     while i < len(toks):
         t = toks[i]
-        if re.match(r"^[A-Za-z_]\w*=", t):
+        b = _rt_base(t)
+        if re.match(r"^[A-Za-z_]\w*\+?=", t) or t in _RT_KEYWORDS or t.endswith("()"):
             i += 1
             continue
-        if _rt_base(t) in _RT_WRAPPERS:
+        if b in _RT_WRAPPERS:
             i += 1
             while i < len(toks) and toks[i].startswith("-"):
                 i += 2 if toks[i] in _RT_WRAPPER_VALUE_FLAGS else 1
             continue
-        if _rt_base(t) == "timeout" or (t.isdigit() and i > 0):
+        if b == "timeout" or (t[:1].isdigit() and i > 0 and _rt_base(toks[i - 1]) in _RT_WRAPPERS):
             i += 1
             continue
         break
     return i
 
 
-def rust_toolchain_shell_writes(cmd: str, cwd: str = "", _depth: int = 0) -> list:
-    """(kind, target) pairs for writes in ``cmd`` that land on a rust-toolchain
-    file or inside rustup's home. kind: 'visible' (redirect/tee/sed: the
-    content is in the command), 'sed' (sed -i; target carries the scripts),
-    'opaque' (copy/move/link/download/extract/interpreter: content unseen),
-    'home' (anything written under rustup's home)."""
-    out = []
-    if _depth > 3 or not cmd:
-        return out
-    low = cmd.lower()
-    if "rust" not in low and "rustup_home" not in low:
-        return out
-    for m in _RT_REDIR_RE.finditer(cmd):
-        tgt = m.group(2)
-        if _rt_is_home(tgt):
-            out.append(("home", tgt))
-        elif _rt_is_tc(tgt):
-            out.append(("visible", tgt))
-    for seg in _rt_segments(cmd):
-        if "rust" not in seg.lower():
+def _rt_strip_redirs(toks: list) -> list:
+    out, skip = [], False
+    for t in toks:
+        if skip:
+            skip = False
             continue
-        toks = _rt_split(seg)
-        for t in toks:
-            if (" " in t or "\n" in t or ";" in t) and "rust" in t.lower():
-                out.extend(rust_toolchain_shell_writes(t, cwd, _depth + 1))
+        m = _RT_REDIR_TOKEN_RE.match(t)
+        if m:
+            if m.end() == len(t):
+                skip = True        # `>` `file` as two tokens
+            continue
+        out.append(t)
+    return out
+
+
+def _rt_sed_parse(args: list):
+    """(inplace, scripts, files) for a sed argv; scripts None = from a file."""
+    inplace = any(a == "--in-place" or a.startswith("--in-place=")
+                  or re.match(r"^-[a-zA-Z]*i", a) for a in args)
+    scripts, files, j, have_e = [], [], 0, False
+    while j < len(args):
+        a = args[j]
+        if a in ("-e", "--expression") and j + 1 < len(args):
+            scripts.append(args[j + 1])
+            have_e = True
+            j += 2
+            continue
+        if a.startswith("--expression="):
+            scripts.append(a.split("=", 1)[1])
+            have_e = True
+        elif a in ("-f", "--file") or a.startswith("--file="):
+            return inplace, None, files
+        elif re.match(r"^-[a-zA-Z]*f$", a):
+            return inplace, None, files
+        elif a == "--" or not a.startswith("-") or a == "-":
+            if a != "--":
+                files.append(a)
+        j += 1
+    if not have_e and files:
+        scripts.append(files.pop(0))
+    return inplace, scripts, files
+
+
+def _rt_sed_commands(scripts: list):
+    """[(pattern, replacement, flags)] for scripts made ONLY of `s`
+    commands with a supported shape, else None (unsupported -> ask)."""
+    out = []
+    for script in scripts:
+        for c in re.split(r"[;\n]", script):
+            if not c.strip():
+                continue
+            m = _RT_SED_S_RE.match(c)
+            if not m:
+                return None
+            d = m.group(1)
+            if d in "\\\n " or ("\\" + d) in c:
+                return None
+            parts = c[m.end():].split(d)
+            if len(parts) != 3:
+                return None
+            pat, rep, flags = parts
+            if not re.fullmatch(r"[gIi0-9p]*\s*", flags):
+                return None          # w/W/e/m and friends
+            if "\\" in pat or "\\" in rep or "&" in rep:
+                return None
+            out.append((pat, rep, flags.strip()))
+    return out
+
+
+def rust_sed_simulate(scripts: list, text: str):
+    """``text`` after applying the sed `s` commands (BRE literal-ish
+    patterns, per line), or None when the script is not simulable."""
+    cmds = _rt_sed_commands(scripts)
+    if cmds is None:
+        return None
+    lines = text.split("\n")
+    for pat, rep, flags in cmds:
+        py = "".join("\\" + ch if ch in "+?|(){}" else ch for ch in pat)
+        try:
+            rx = re.compile(py, re.IGNORECASE if ("I" in flags or "i" in flags) else 0)
+        except re.error:
+            return None
+        cnt = 0 if "g" in flags else 1
+        lines = [rx.sub(lambda _m: rep, ln_, count=cnt) for ln_ in lines]
+    return "\n".join(lines)
+
+
+def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
+                                 read_file=None, _depth: int = 0) -> str:
+    """Reason (or '') a shell command may write a rust-toolchain file or into
+    rustup's home. ``file_hits(text, legacy)`` and ``read_file(path)`` let
+    the rule simulate a ``sed -i`` against the on-disk file."""
+    if _depth > 3 or not cmd or not rust_mentions(cmd):
+        return ""
+    body_free, bodies = _rt_strip_heredocs(cmd)
+    # 1) redirect targets anywhere (incl. `{ ...; } > f`, `exec 3> f`)
+    tc_redirect = False
+    for m in _RT_REDIR_WORD_RE.finditer(body_free):
+        word = m.group(1)
+        tgt = _rt_unquote(word)
+        if tgt in ("/dev/null", "/dev/stdout", "/dev/stderr") or re.fullmatch(r"&?\d+|&-", tgt):
+            continue
+        if _rt_is_home(tgt) or _RT_HOME_MENTION_RE.search(_rt_norm(word)):
+            return f"A shell command redirects output into rustup's home ('{tgt}')"
+        if _rt_is_tc(tgt) or _RT_TC_MENTION_RE.search(_rt_norm(word)):
+            if _RT_UNRESOLVED_RE.search(tgt):
+                return "A shell command redirects into an unresolved rust-toolchain name"
+            tc_redirect = True
+        elif _RT_UNRESOLVED_RE.search(tgt):
+            return ("A shell command naming a rust-toolchain file / rustup home "
+                    "redirects into an unresolved target")
+    segs = _rt_segments(body_free)
+    verbs = []
+    cd_home = False
+    for seg in segs:
+        if len(seg) > _RT_SHLEX_CAP:
+            if rust_mentions(seg):
+                return "An oversized shell command names a rust-toolchain file / rustup home"
+            continue
+        import shlex
+        try:
+            toks = shlex.split(seg, posix=True)[:512]
+        except ValueError:
+            if rust_mentions(seg):
+                return "An unparseable shell command names a rust-toolchain file / rustup home"
+            continue
+        toks = _rt_strip_redirs(toks)
         i = _rt_cmd_start(toks)
         if i >= len(toks):
             continue
         verb = _rt_base(toks[i])
         args = toks[i + 1:]
-        if verb in _RT_COPY_VERBS:
-            ops, dest = [], None
-            j = 0
-            while j < len(args):
-                a = args[j]
-                if a in ("-t", "--target-directory") and j + 1 < len(args):
-                    dest = args[j + 1]
-                    j += 2
-                    continue
-                if a.startswith("--target-directory="):
-                    dest = a.split("=", 1)[1]
-                elif a == "--":
-                    ops.extend(args[j + 1:])
-                    break
-                elif a.startswith("-") and len(a) > 1:
-                    if a in _RT_COPY_VALUE_FLAGS and verb in ("install", "rsync", "scp"):
-                        j += 1
-                else:
-                    ops.append(a)
-                j += 1
-            if dest is None:
-                if len(ops) >= 2:
-                    dest, srcs = ops[-1], ops[:-1]
-                elif len(ops) == 1 and verb == "ln":
-                    dest, srcs = ".", ops
-                else:
-                    continue
+        verbs.append((verb, args))
+        runner = verb in _RT_SHELL_RUNNERS
+        for k_, t in enumerate(toks):
+            # only a shell runner's command string is re-parsed as a command
+            # (a commit message or printf format is data -- QA round 2)
+            if not (runner or (k_ > 0 and toks[k_ - 1] in ("-c", "-Command", "/c", "/C"))):
+                continue
+            if (" " in t or "\n" in t or ";" in t) and rust_mentions(t):
+                r = rust_toolchain_shell_verdict(t, cwd, file_hits, read_file, _depth + 1)
+                if r:
+                    return r
+        if verb in ("cd", "pushd") and args and (_rt_is_home(args[-1]) or _RT_HOME_MENTION_RE.search(_rt_norm(args[-1]))):
+            cd_home = True
+            continue
+        if not rust_mentions(seg) and not cd_home:
+            continue
+        r = _rt_judge(verb, args, seg, cwd, file_hits, read_file)
+        if r:
+            return r
+        if cd_home and verb not in _RT_READ_VERBS:
+            return "A shell command writes after changing into rustup's home"
+    if tc_redirect or any(v == "tee" and any(_rt_is_tc(a) for a in a_) for v, a_ in verbs):
+        # visible content only: literal echo/printf/cat-heredoc producers
+        for v, a_ in verbs:
+            if v in ("echo", "printf", "tee", "true", ":"):
+                continue
+            if v == "cat" and all(x.startswith("-") or x == "-" for x in a_):
+                continue
+            return (f"A shell command writes a rust-toolchain file from '{v}' output "
+                    "(content not visible to review)")
+        rest = NULL_REDIRECT_RE.sub(" ", strip_comment_lines(body_free))
+        rest = RUST_TOOLCHAIN_FILE_TOKEN_RE.sub(" ", rest)
+        rest += "\n" + "\n".join(bodies)
+        if RUST_TOOLCHAIN_SUSPECT_CONTENT_RE.search(rest):
+            return ("A shell command writes a rust-toolchain file with a path, "
+                    "escape, expansion, or content from another file")
+    return ""
+
+
+def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
+    named = [a for a in args if rust_mentions(a)]
+    if verb == "tee":
+        for a in args:
+            if not a.startswith("-") and (_rt_is_home(a) or _RT_HOME_MENTION_RE.search(_rt_norm(a))):
+                return f"A shell command tees into rustup's home ('{a}')"
+            if not a.startswith("-") and not _rt_is_tc(a) and _RT_TC_MENTION_RE.search(_rt_norm(a)):
+                return "A shell command tees into an unresolved rust-toolchain name"
+        return ""
+    if verb in _RT_READ_VERBS:
+        if verb == "sort" and any(a.startswith(("-o", "--output")) for a in args):
+            return "A shell command sorts output into a rust-toolchain file / rustup home"
+        if verb in ("awk",) and any("inplace" in a for a in args):
+            return "A shell command edits a rust-toolchain file in place (awk)"
+        return ""
+    if verb == "find":
+        if any(a in ("-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
+               for a in args):
+            return "A shell command runs find -exec/-fprint over a rust-toolchain file / rustup home"
+        return ""
+    if verb == "git":
+        j = 0
+        while j < len(args) and args[j].startswith("-"):
+            j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+        sub = args[j].lower() if j < len(args) else ""
+        rest = args[j + 1:]
+        if sub in ("diff", "log", "status", "add", "commit", "blame", "grep", "ls-files",
+                   "show", "rm", "fetch", "push", "branch", "tag", "switch", "shortlog",
+                   "whatchanged", "cat-file", "rev-parse", "describe"):
+            return ""
+        if sub == "checkout" and any(a in ("-b", "-B") for a in rest) and "--" not in rest:
+            return ""
+        return f"git {sub or '?'} may rewrite a rust-toolchain file / rustup home"
+    if verb in ("sed", "gsed"):
+        inplace, scripts, files = _rt_sed_parse(args)
+        if scripts is None:
+            return "A shell command runs a sed script file over a rust-toolchain file / rustup home"
+        cmds_ok = _rt_sed_commands(scripts)
+        if not inplace:
+            if cmds_ok is None and any(re.search(r"(?:^|[;\n}/])\s*[0-9$,/]*\s*[wWe]", s_) for s_ in scripts):
+                return "A shell command's sed script writes a file (w/W/e)"
+            return ""
+        for f in files:
+            if _rt_is_home(f) or _RT_HOME_MENTION_RE.search(_rt_norm(f)):
+                return "A shell command edits a file in rustup's home in place (sed -i)"
+            if _rt_is_tc(f) or _RT_TC_MENTION_RE.search(_rt_norm(f)):
+                if cmds_ok is None or _RT_UNRESOLVED_RE.search(f):
+                    return ("A shell command edits a rust-toolchain file in place with a "
+                            "non-simulable sed script")
+                pre = read_file(f) if read_file else None
+                if pre is None:
+                    return "A shell command edits an unreadable rust-toolchain file in place (sed -i)"
+                post = rust_sed_simulate(scripts, pre)
+                legacy = not f.lower().endswith(".toml")
+                if post is None or (file_hits and (file_hits(post, legacy) - file_hits(pre, legacy))):
+                    return ("A shell command's sed -i edit points a rust-toolchain file at "
+                            "a custom toolchain path")
+        return ""
+    if verb in _RT_COPY_VERBS:
+        if any("{" in a and "," in a and rust_mentions(a) for a in args):
+            return f"A shell command {verb}s with a brace expansion naming a rust-toolchain file"
+        ops, dest = [], None
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if a in ("-t", "--target-directory") and j + 1 < len(args):
+                dest = args[j + 1]
+                j += 2
+                continue
+            if a.startswith("--target-directory="):
+                dest = a.split("=", 1)[1]
+            elif a == "--":
+                ops.extend(args[j + 1:])
+                break
+            elif a.startswith("-") and len(a) > 1:
+                if a in _RT_COPY_VALUE_FLAGS and verb in ("install", "rsync", "scp", "cp", "mv"):
+                    j += 1
             else:
-                srcs = ops
-            if _rt_is_home(dest):
-                out.append(("home", dest))
-            elif _rt_is_tc(dest) or (_rt_dirish(dest, cwd) and any(_rt_is_tc(s) for s in srcs)):
-                out.append(("opaque", dest))
-        elif verb == "dd":
-            for a in args:
-                if a.startswith("of="):
-                    d = a[3:]
-                    if _rt_is_home(d):
-                        out.append(("home", d))
-                    elif _rt_is_tc(d):
-                        out.append(("opaque", d))
-        elif verb == "tee":
-            for a in args:
-                if not a.startswith("-"):
-                    if _rt_is_home(a):
-                        out.append(("home", a))
-                    elif _rt_is_tc(a):
-                        out.append(("visible", a))
-        elif verb in ("sed", "gsed"):
-            inplace = any(a == "--in-place" or a.startswith("--in-place=")
-                          or re.match(r"^-[a-zA-Z]*i", a) for a in args)
-            if not inplace:
-                continue
-            scripts, files, j, have_e = [], [], 0, False
-            while j < len(args):
-                a = args[j]
-                if a in ("-e", "--expression") and j + 1 < len(args):
-                    scripts.append(args[j + 1])
-                    have_e = True
-                    j += 2
-                    continue
-                if a.startswith("--expression="):
-                    scripts.append(a.split("=", 1)[1])
-                    have_e = True
-                elif a in ("-f", "--file") or a.startswith("--file="):
-                    scripts.append("\x00file")
-                    have_e = True
-                    j += 1 if a.startswith("--file=") else 2
-                    continue
-                elif not a.startswith("-") or a == "-":
-                    files.append(a)
-                j += 1
-            if not have_e and files:
-                scripts.append(files.pop(0))
-            for f in files:
-                if _rt_is_home(f):
-                    out.append(("home", f))
-                elif _rt_is_tc(f):
-                    out.append(("sed", "\x01".join(scripts)))
-        elif verb in ("perl", "ruby") and any(re.match(r"^-[a-zA-Z]*i", a) for a in args):
-            for a in args:
-                if _rt_is_home(a):
-                    out.append(("home", a))
-                elif _rt_is_tc(a):
-                    out.append(("opaque", a))
-        elif verb in ("awk", "gawk") and "inplace" in seg:
-            for a in args:
-                if _rt_is_tc(a):
-                    out.append(("opaque", a))
-        elif verb in _RT_FETCH_VERBS or verb in _RT_PS_WRITE:
-            for a in args:
-                if _rt_is_home(a):
-                    out.append(("home", a))
-                elif RUST_TOOLCHAIN_FILE_TOKEN_RE.search(a):
-                    out.append(("opaque", a))
-        elif _RT_INTERP_RE.match(verb):
-            code = " ".join(args)
-            if (RUST_TOOLCHAIN_FILE_TOKEN_RE.search(code) or RUSTUP_HOME_PATH_RE.search(code)) \
-                    and re.search(r"write|open\s*\(|copy|rename|move|link|replace|>", code, re.I):
-                out.append(("opaque", "interpreter"))
-    return out
-
-
-def rust_sed_scripts_suspect(scripts: str) -> bool:
-    """True unless every sed command is an `s` substitution whose
-    replacement carries nothing path-like (QA round 1: `sed -i
-    's/1.75.0/1.76.0/' rust-toolchain.toml` must not ask)."""
-    for script in scripts.split("\x01"):
-        if script == "\x00file":
-            return True
-        for cmd in re.split(r"[;\n]", script):
-            if not cmd.strip():
-                continue
-            m = _RT_SED_S_RE.match(cmd)
-            if not m:
-                return True
-            d = m.group(1)
-            if d in "\\\n" or ("\\" + d) in cmd:
-                return True
-            parts = cmd[m.end():].split(d)
-            if len(parts) < 3:
-                return True
-            repl = parts[1]
-            if RUST_TOOLCHAIN_SUSPECT_CONTENT_RE.search(repl) or "e" in parts[2]:
-                return True
-    return False
+                ops.append(a)
+            j += 1
+        if dest is None:
+            if len(ops) >= 2:
+                dest, srcs = ops[-1], ops[:-1]
+            elif len(ops) == 1 and verb == "ln":
+                dest, srcs = ".", ops
+            else:
+                return ""
+        else:
+            srcs = ops
+        nd = _rt_norm(dest)
+        if _rt_is_home(dest) or _RT_HOME_MENTION_RE.search(nd):
+            return f"A shell command {verb}s into rustup's home ('{dest}')"
+        if _rt_is_tc(dest) or _RT_TC_MENTION_RE.search(nd):
+            return (f"A shell command {verb}s onto a rust-toolchain file "
+                    "(its content is not visible to review)")
+        if _RT_UNRESOLVED_RE.search(dest) or (
+                _rt_dirish(dest, cwd) and any(rust_mentions(x) for x in srcs)):
+            return (f"A shell command {verb}s a rust-toolchain file / rustup-home path "
+                    "into a directory")
+        return ""
+    if verb in ("tar", "bsdtar"):
+        first = args[0] if args else ""
+        if (any(a in ("-x", "--extract", "--get") for a in args)
+                or (first and not first.startswith("--") and "x" in first.lstrip("-"))):
+            return "A shell command extracts an archive over a rust-toolchain file / rustup home"
+        return ""
+    if _RT_INTERP_RE.match(verb):
+        code = " ".join(args)
+        if not re.search(r"write|open\s*\(|copy|rename|move|link|replace|>|system|exec|spawn|popen|subprocess", code, re.I):
+            return ""
+        return f"A {verb} one-liner may write a rust-toolchain file / rustup home"
+    return (f"'{verb}' is not known to be read-only and names a rust-toolchain "
+            "file / rustup home")

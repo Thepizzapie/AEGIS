@@ -423,9 +423,6 @@ def test_qa1_no_quadratic_paths(blob):
 
 
 @pytest.mark.parametrize("cmd", [
-    "sed -i 's/1.75.0/1.76.0/' rust-toolchain.toml",
-    "sed -i 's/channel = \"1.75.0\"/channel = \"1.76.0\"/' rust-toolchain.toml",
-    "sed -i.bak -e 's/nightly-2024-01-01/nightly-2024-05-01/' rust-toolchain",
     "printf '[toolchain]\\nchannel = \"1.76.0\"\\n' > rust-toolchain.toml",
     "grep channel rust-toolchain.toml > /tmp/chan.txt",
     "git diff HEAD~1 -- rust-toolchain.toml > /tmp/d.patch",
@@ -481,3 +478,127 @@ def test_qa1_allow_bare_string_is_one_regex():
     assert _hit(_shell("rustup toolchain link evil /tmp/tc"), pol)
     pol2 = Policy(rust_toolchain={"allow": 5})
     assert _hit(_shell("rustup toolchain link evil /tmp/tc"), pol2)
+
+
+# ---- QA round 2 regressions --------------------------------------------------
+def _shell_in(cmd, cwd):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": cmd}, cwd=str(cwd))
+
+
+def _rule(ev):
+    return rules.rule_rust_toolchain_protect(ev, EMPTY)
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i 's/1.75.0/1.76.0/' rust-toolchain.toml",
+    "sed -i 's/channel = \"1.75.0\"/channel = \"1.76.0\"/' rust-toolchain.toml",
+    "sed -i.bak -e 's/1.75.0/1.76.0/g' rust-toolchain.toml",
+])
+def test_qa2_sed_version_bump_simulated_allowed(tmp_path, cmd):
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75.0"\n')
+    assert _rule(_shell_in(cmd, tmp_path)) is None
+
+
+@pytest.mark.parametrize("staged,cmd", [
+    ('[toolchain]\npXath = "/abs/tc"\n', "sed -i 's/X//' rust-toolchain.toml"),
+    ('[toolchain]\n# path = "/abs/tc"\n', "sed -i 's/^# //' rust-toolchain.toml"),
+    ('[toolchain]\nchannel = "1.75.0"\n', "sed -i 's/channel/path/' rust-toolchain.toml"),
+])
+def test_qa2_sed_completing_a_staged_key_asks(tmp_path, staged, cmd):
+    (tmp_path / "rust-toolchain.toml").write_text(staged)
+    assert _rule(_shell_in(cmd, tmp_path)) is not None
+
+
+def test_qa2_sed_on_unreadable_toolchain_file_asks():
+    assert _rule(_shell("sed -i 's/1.75.0/1.76.0/' /nonexistent/rust-toolchain.toml")) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    # trailing redirects are not the copy destination
+    "cp /tmp/x rust-toolchain.toml 2>/dev/null",
+    "cp /tmp/x rust-toolchain.toml >/dev/null",
+    "cp /tmp/x rust-toolchain.toml 2>&1",
+    "mv /tmp/x rust-toolchain.toml 2> err.log",
+    # keywords / grouping / functions
+    "{ cp /tmp/x rust-toolchain.toml; }",
+    "if true; then cp /tmp/x rust-toolchain.toml; fi",
+    "for i in 1; do cp /tmp/x rust-toolchain.toml; done",
+    "! cp /tmp/x rust-toolchain.toml",
+    "f() { cp \"$1\" rust-toolchain.toml; }; f /tmp/x",
+    # find -exec, git restore forms, brace expansion, other editors
+    "find /tmp/x -exec cp {} rust-toolchain.toml ';'",
+    "git checkout evil -- rust-toolchain.toml",
+    "git restore -s evil rust-toolchain.toml",
+    "git mv x rust-toolchain.toml",
+    "cp {/tmp/x,rust-toolchain.toml}",
+    "sponge rust-toolchain.toml < /tmp/x",
+    "ed rust-toolchain.toml < /tmp/script",
+    "vim -es -c 'normal ipath' -c wq rust-toolchain.toml",
+    "xcopy C:\\x C:\\proj\\rust-toolchain.toml",
+    # quoted / escaped / unresolved redirect words
+    "printf '[toolchain]\\npath = \"/tmp/tc\"\\n' > 'rust-tool'chain.toml",
+    "printf 'path = \"/t\"' > rust\"-toolchain\".toml",
+    "printf 'x' > rust-toolchain.to\\ml",
+    "printf 'x' > rust-toolchain.tom?",
+    "f=rust-toolchain.toml; printf 'x' > $f",
+    # content from another file / encoded
+    "git show evil:x > rust-toolchain.toml",
+    "head x > rust-toolchain.toml",
+    "sort x > rust-toolchain.toml",
+    "base64 -d x.b64 > rust-toolchain.toml",
+    "echo 5b74 | xxd -r -p > rust-toolchain.toml",
+    "tr a-z n-za-m <<< 'cngu' > rust-toolchain.toml",
+    "exec 3> rust-toolchain.toml; echo x >&3",
+    # Windows / PowerShell
+    "Copy-Item C:\\x C:\\proj\\rust-toolchain.toml",
+    "copy C:\\x C:\\Users\\me\\.rustup\\settings.toml",
+    "Copy-Item C:\\x $env:USERPROFILE\\.rustup\\settings.toml",
+    # cd into rustup home, $PWD destinations
+    "cd ~/.rustup && cp /tmp/s settings.toml",
+    "pushd ~/.rustup/toolchains; ln -s /tmp/tc stable-x86_64-unknown-linux-gnu",
+    "cp /tmp/evil/rust-toolchain.toml \"$PWD\"",
+    "cp /tmp/evil/rust-toolchain.toml ./src/..",
+    # sed w
+    "sed -n 'w rust-toolchain.toml' /tmp/x",
+    "sed -n 's/^//w rust-toolchain.toml' /tmp/x",
+    "sed 's/a/b/w ~/.rustup/settings.toml' /tmp/x",
+    "tar xzf evil.tgz rust-toolchain.toml",
+])
+def test_qa2_bypasses_now_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "tar czf rust.tgz src rust-toolchain.toml",
+    "find . -name rust-toolchain.toml",
+    "git commit -m 'merge rust-toolchain.toml update' rust-toolchain.toml",
+    "printf '[toolchain]\\nchannel = \"1.76.0\"\\n' > rust-toolchain.toml",
+    "rm rust-toolchain.toml",
+    "du -sh ~/.rustup 2>/dev/null",
+    "cat rust-toolchain.toml | grep channel",
+    "echo 'bump rust-toolchain' && cargo build 2>&1 | tail -5",
+])
+def test_qa2_routine_allowed(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("content", [
+    'toolchain = { x = """\n#""", path = "/abs/tc" }\n',
+    "toolchain = { x = '''\n#''', path = '/abs/tc' }\n",
+    '[toolchain]\nchannel = "stable"\n[toolchain.extra]\npath = "/abs/tc"\n',
+])
+def test_qa2_toml_multiline_string_cannot_hide_path(content):
+    assert _hit(_write("/repo/rust-toolchain.toml", content))
+
+
+@pytest.mark.parametrize("blob", [
+    "rustup \"rust \\\"rust 'rust " + "a" * 195000 + "'\\\"\"",
+    "rustup x 'rust " + "a" * 195000 + "'",
+    "rustup toolchain '" + "a " * 95000 + "'",
+    "RUSTUP_HOME=" * 20000,
+    "cp " + "rust-toolchain.toml " * 10000 + "/tmp/x",
+])
+def test_qa2_no_slow_paths(blob):
+    t = time.time()
+    _rule(_shell(blob))
+    assert time.time() - t < 1.0

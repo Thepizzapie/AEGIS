@@ -19428,31 +19428,29 @@ _RT_OPAQUE_MCP_WORDS = frozenset((
 _RT_COMMENT_LINE_RE = re.compile(r"^[ \t]*#[^\n]*$", re.MULTILINE)
 
 
-def _rt_strip_toml_comments(text: str) -> str:
-    """Drop TOML `#` comments outside strings (QA round 1: `channel =
-    "1.76.0" # path = docs` asked). Strings never span lines here except
-    multi-line ones, which are kept whole (over-match only)."""
-    out = []
-    for line in text.split("\n"):
-        q = None
-        cut = len(line)
-        k = 0
-        while k < len(line):
-            ch = line[k]
-            if q:
-                if ch == "\\" and q == '"':
-                    k += 2
-                    continue
-                if ch == q:
-                    q = None
-            elif ch in "\"'":
-                q = ch
-            elif ch == "#":
-                cut = k
-                break
-            k += 1
-        out.append(line[:cut])
-    return "\n".join(out)
+try:
+    import tomllib as _rt_tomllib
+except Exception:            # Python 3.10
+    _rt_tomllib = None
+
+
+def _rt_toml_walk(v, out: set, depth: int) -> None:
+    """Hits in parsed TOML: any `path` key (any table), a path-shaped
+    `channel`, and -- for tolerance of rustup versions -- any string that
+    names an absolute/home path under a `toolchain` table."""
+    if depth > 16 or not isinstance(v, dict):
+        return
+    for k, x in v.items():
+        kl = str(k).lower()
+        if kl == "path":
+            out.add(f"path={x!r}")
+        elif kl == "channel" and isinstance(x, str) and patterns._rust_path_like(x):
+            out.add(f"channel={x!r}")
+        if isinstance(x, dict):
+            _rt_toml_walk(x, out, depth + 1)
+        elif isinstance(x, list):
+            for y in x[:256]:
+                _rt_toml_walk(y, out, depth + 1)
 
 
 def _rust_toolchain_hits(text: str, legacy: bool, fragment: bool = False) -> set:
@@ -19462,13 +19460,23 @@ def _rust_toolchain_hits(text: str, legacy: bool, fragment: bool = False) -> set
     and is scanned as-is."""
     if not text:
         return set()
+    if not fragment and _rt_tomllib is not None:
+        # QA round 2: a line-based comment stripper was fooled by `#` inside
+        # a multi-line string hiding a real `path =`. Parse like rustup does;
+        # on a parse error fall back to the UNSTRIPPED regex scan below.
+        try:
+            data = _rt_tomllib.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            out = set()
+            _rt_toml_walk(data, out, 0)
+            return out
     views = [text]
     if "\\u" in text.lower():
         views.append(patterns.decode_toml_u_escapes(text))
     out = set()
     for v in views:
-        if not fragment:
-            v = _rt_strip_toml_comments(v)
         for rx in (patterns.RUST_TOOLCHAIN_PATH_KEY_RE,
                    patterns.RUST_TOOLCHAIN_CHANNEL_PATH_RE):
             for m in rx.finditer(v):
@@ -19565,33 +19573,17 @@ def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[st
         lab = patterns.rustup_env_redirect(c, home=False)
         if lab and ("SERVER" in lab or "UPDATE_ROOT" in lab):
             return f"A shell command sets {lab}"
-    writes = patterns.rust_toolchain_shell_writes(raw, cwd)
-    if not writes:
-        if patterns.WRITE_REDIRECT_RE.search(patterns.NULL_REDIRECT_RE.sub(" ", raw)):
-            lab = patterns.rustup_env_redirect(raw, home=True)
-            if lab:
-                return f"A shell command writes {lab}"
-        return None
-    for kind, tgt in writes:
-        if kind == "home":
-            return (f"A shell command writes into rustup's home ('{tgt}': installed "
-                    "toolchains / settings.toml)")
-    for kind, tgt in writes:
-        if kind == "opaque":
-            return ("A shell command copies/moves/downloads/scripts a rust-toolchain "
-                    "file (its content is not visible to review)")
-        if kind == "sed" and patterns.rust_sed_scripts_suspect(tgt):
-            return ("A shell command edits a rust-toolchain file in place with a "
-                    "non-trivial or path-bearing sed script")
-    if any(k == "visible" for k, _ in writes):
-        rest = patterns.NULL_REDIRECT_RE.sub(" ", patterns.strip_comment_lines(raw))
-        rest = patterns.RUST_TOOLCHAIN_FILE_TOKEN_RE.sub(" ", rest)
-        if patterns.RUST_TOOLCHAIN_SUSPECT_CONTENT_RE.search(rest):
-            return ("A shell command writes a rust-toolchain file with a path, "
-                    "escape, expansion, or content from another file")
-    lab = patterns.rustup_env_redirect(raw, home=True)
-    if lab:
-        return f"A shell command writes {lab}"
+    def _read(f: str) -> Optional[str]:
+        return _bte_read_target(Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                           args={}, cwd=cwd or None), f)
+
+    r = patterns.rust_toolchain_shell_verdict(raw, cwd, _rust_toolchain_hits, _read)
+    if r:
+        return r
+    if patterns.WRITE_REDIRECT_RE.search(patterns.NULL_REDIRECT_RE.sub(" ", raw)):
+        lab = patterns.rustup_env_redirect(raw, home=True)
+        if lab:
+            return f"A shell command writes {lab}"
     return None
 
 
@@ -19630,16 +19622,19 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     form above evaluated to ALLOW before this guard.
 
     APPROACH: Edit/Write/MCP to a toolchain file is content-gated (a
-    ``channel``/``components``/``targets`` bump stays allowed): the write is
-    simulated against the on-disk file and only a NEW ``path`` key / path-
-    shaped ``channel`` / legacy path line gates (``\\u`` escapes decoded).
-    Writes under rustup's home are path-only. ``RUSTUP_TOOLCHAIN`` (path
-    value) / ``RUSTUP_HOME`` (non-stock value) in any written content gate,
-    path-independent. Shell: ``rustup`` argv is tokenized per simple command;
-    a toolchain-file write with a copy/move/download/git-restore verb gates
-    (content unseen), and a redirect/tee/sed/heredoc write gates when the
-    command carries ``path``, a ``/``, an escape, an expansion, or input from
-    another file.
+    ``channel``/``components``/``targets`` bump stays allowed): the file is
+    parsed with ``tomllib`` (unstripped regex scan on a parse error), the
+    write is simulated against the on-disk file, and only a NEW ``path`` key
+    / path-shaped ``channel`` / legacy path line gates. Writes under rustup's
+    home are path-only. ``RUSTUP_TOOLCHAIN`` (path) / ``RUSTUP_DIST_SERVER``
+    / ``RUSTUP_UPDATE_ROOT`` (non-official) in written content gate
+    path-independently; ``RUSTUP_HOME`` (non-stock) on env surfaces. Shell
+    FAILS CLOSED: rustup argv is tokenized per simple command; any other
+    simple command that names a toolchain file or rustup's home (quotes,
+    backslashes and braces ignored for that test) asks unless it is a
+    known read-only verb, a copy whose destination is elsewhere, a literal
+    echo/printf/cat-heredoc write with clean content, or a ``sed -i`` whose
+    ``s`` commands are simulated against the on-disk file and add no hit.
 
     Config (``policy.rust_toolchain``): ``mode`` (deny|ask|monitor|off,
     default ask), ``allow`` (regexes on the PATH for file writes and the
@@ -19677,7 +19672,22 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     the Kubernetes ``name:/value:`` env form, ``.cargo/config`` ``[env]``
     RUSTUP_* entries, a bare-string ``allow`` matching per character, and
     a threat model that overstated relative paths -- all closed with
-    regression tests."""
+    regression tests. Round 2 (fresh adversarial reviewer, real rustup
+    1.28.2) found the destination-only shell judging re-opened bypasses
+    (trailing ``2>/dev/null`` read as the copy destination, ``{ }``/``if``/
+    ``!``/functions hiding the command word, ``find -exec``, ``git checkout
+    x -- f``, brace expansion, quoted/escaped redirect words, Windows paths,
+    ``cd ~/.rustup &&``, sed ``w``), a staged ``pXath`` completed by a
+    benign-looking ``sed 's/X//'`` (confirmed end to end), a ``#`` inside a
+    TOML multi-line string hiding a real ``path`` from the comment stripper
+    (confirmed end to end), non-literal redirect producers (``git show``,
+    ``base64 -d``, ``xxd -r``), quadratic shlex on huge quoted tokens, and a
+    ``tar c`` false ASK. Closed by the fail-closed shell design, sed
+    simulation, ``tomllib`` parsing, a 16KB shlex cap (oversize mentions
+    ask), and bounded mention regexes -- all with regression tests.
+    Accepted false ASKs: unknown tools that merely name a toolchain file
+    (``taplo fmt``, an editor), interpreter one-liners with a write-ish
+    word."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
