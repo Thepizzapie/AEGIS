@@ -14721,3 +14721,133 @@ def git_template_flag_hit(cmd: str) -> bool:
         if e >= 0 and _GIT_TPL_FLAG_RE.search(seg, e):
             return True
     return False
+
+
+# ---- rustup toolchain redirect (rust-toolchain.toml `path`, toolchain link) ----
+# rustup's `cargo`/`rustc`/`rustdoc`/... in ~/.cargo/bin are PROXIES: on every
+# invocation they resolve the active toolchain and exec that toolchain's
+# binary. The active toolchain comes from (in order) `+tc`, RUSTUP_TOOLCHAIN,
+# a `rust-toolchain(.toml)` file in the cwd or ANY ancestor directory, a
+# directory override in `$RUSTUP_HOME/settings.toml`, then the default.
+# `rust-toolchain.toml`'s `[toolchain] path = "..."` (and a legacy
+# `rust-toolchain` file holding a path) names a directory whose `bin/cargo`
+# is exec'd as-is -- no download, no checksum, no prompt. A committed
+# `rust-toolchain.toml` + `.tools/tc/bin/cargo` runs attacker code on every
+# `cargo build/test/check`, by this agent, a developer, rust-analyzer in an
+# IDE, or CI. `rustup toolchain link` / a path toolchain in `override set` /
+# `default` / settings.toml does the same machine-wide. See
+# rules.rule_rust_toolchain_protect.
+RUST_TOOLCHAIN_FILE_RE = re.compile(
+    r"(?:^|[/\\])rust-toolchain(?:\.toml)?[\s'\"]*$", re.IGNORECASE)
+# A toolchain-file NAME inside a shell command (any path prefix).
+RUST_TOOLCHAIN_FILE_TOKEN_RE = re.compile(
+    r"[^\s'\"<>|;&()`]*rust-toolchain(?:\.toml)?(?![\w.-])", re.IGNORECASE)
+# rustup's home: installed toolchains (their bin/ is what the proxies exec)
+# and settings.toml (default toolchain + per-directory overrides). Writing
+# here by hand -- rather than via `rustup` itself -- swaps a binary or a
+# resolution entry under every future cargo/rustc call. `.rustup/` under any
+# prefix, plus the Docker-convention `/usr/local/rustup` / `/opt/rustup`.
+RUSTUP_HOME_PATH_RE = re.compile(
+    r"(?:^|[/\\'\"\s=])\.rustup(?:[/\\]|[\s'\"]*$)"
+    r"|(?:^|[/\\])(?:usr[/\\]local|opt)[/\\]rustup(?:[/\\]|[\s'\"]*$)",
+    re.IGNORECASE)
+# A `path` key in TOML: bare, quoted, dotted (`toolchain.path`), or in an
+# inline table (`toolchain = { path = ... }`). Over-matches (ASK) rather than
+# parse TOML; callers decode `\u` escapes first.
+RUST_TOOLCHAIN_PATH_KEY_RE = re.compile(
+    r"""(?:^|[\s{,.\[])["']?path["']?\s*=""", re.IGNORECASE | re.MULTILINE)
+# A `channel` whose value is path-shaped (rustup treats a path toolchain as
+# custom; refuse to guess which versions accept it).
+RUST_TOOLCHAIN_CHANNEL_PATH_RE = re.compile(
+    r"""\bchannel["']?\s*=\s*["']\s*(?:[~.]|[^"'\n]*[/\\])""", re.IGNORECASE)
+# Either key named in an Edit's old_string: a non-empty replacement of it may
+# turn a benign value into a path (value-only swap on an unreadable target).
+RUST_TOOLCHAIN_KEY_NAME_RE = re.compile(r"\b(?:path|channel)\b", re.IGNORECASE)
+# TOML basic-string `\uXXXX` / `\UXXXXXXXX` escapes (a quoted key
+# `"path"` IS `path` to the parser).
+_RUST_TOML_U_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
+
+
+def decode_toml_u_escapes(text: str) -> str:
+    def _sub(m):
+        try:
+            return chr(int(m.group(1) or m.group(2), 16))
+        except (ValueError, OverflowError):
+            return m.group(0)
+    return _RUST_TOML_U_ESCAPE_RE.sub(_sub, text)
+
+
+# RUSTUP_TOOLCHAIN set to a path-shaped value, or RUSTUP_HOME set to anything
+# but a stock location, inside written content (a `.claude/settings*.json`
+# `env` block, a `.env`/YAML/Dockerfile/shell line). Path-independent.
+RUSTUP_ENV_CONTENT_RE = re.compile(
+    r"""\bRUSTUP_TOOLCHAIN\b["']?\s*(?:[:=]|\s(?=\s*["']?[~./\\]))\s*["']?\s*(?:[~.]|[^\s"',}\]]*[/\\])"""
+    r"""|\bRUSTUP_HOME\b["']?\s*(?:[:=]|\s(?=\s*["']?[~./\\$]))\s*["']?\s*"""
+    r"""(?!(?:(?:~|\$HOME|\$\{HOME\}|/root|/home/[\w.-]+|/Users/[\w.-]+)/\.rustup"""
+    r"""|(?:/usr/local|/opt)/rustup)/?(?=["'\s,}\]]|$))"""
+    r"""[^\s"',}\]]""",
+    re.IGNORECASE | re.MULTILINE)
+# Shell verbs whose written content is NOT visible in the command text.
+RUST_TOOLCHAIN_OPAQUE_WRITE_RE = re.compile(
+    r"\b(?:cp|copy|copy-item|cpi|dd|install|ln|link|mv|move|move-item|mi|ren"
+    r"|rename|rename-item|rsync|scp|curl|wget|tar|unzip|7z|patch)\b"
+    r"|\bgit\b[^\n;|&]*\b(?:checkout|restore|apply|am|cherry-pick|merge|pull|stash)\b",
+    re.IGNORECASE)
+# In a visible-content write (redirect/tee/sed -i/heredoc), anything that can
+# put a path or hide one: the key itself, an escape, an expansion, a path
+# separator, input from another file.
+RUST_TOOLCHAIN_SUSPECT_CONTENT_RE = re.compile(
+    r"path|[\\$`/]|(?<!<)<(?![<(])|<\(|\bcat\s+(?![<>|-])[^\s<>|;&]", re.IGNORECASE)
+_RUST_SEG_SPLIT_RE = re.compile(r"[;&|\n]+|\$\(|`")
+_RUSTUP_WORD_RE = re.compile(r"(?:^|[\s/\\'\"(])rustup(?:\.exe)?['\"]?(?=\s|$)", re.IGNORECASE)
+
+
+def _rust_path_like(tok: str) -> bool:
+    t = tok.strip("'\"")
+    return bool(t) and ("/" in t or "\\" in t or t[0] in "~." or (len(t) > 1 and t[1] == ":"))
+
+
+def rustup_shell_hit(cmd: str) -> str:
+    """Label for a rustup command in ``cmd`` that registers or selects a
+    custom (path) toolchain -- ``rustup toolchain link``, or ``override set``/
+    ``default`` with a path-shaped toolchain -- else ''."""
+    import shlex
+    if "rustup" not in cmd.lower():
+        return ""
+    for seg in _RUST_SEG_SPLIT_RE.split(cmd)[:4096]:
+        m = _RUSTUP_WORD_RE.search(seg)
+        if not m:
+            continue
+        rest = seg[m.end():]
+        try:
+            toks = shlex.split(rest, posix=True)
+        except ValueError:
+            toks = rest.split()
+        toks = [t for t in toks[:256]]
+        i = 0
+        # global flags / `+toolchain`
+        while i < len(toks) and (toks[i].startswith("-") or toks[i].startswith("+")):
+            i += 1
+        if i >= len(toks):
+            continue
+        sub = toks[i].lower()
+        args = toks[i + 1:]
+        if sub == "toolchain" and args and args[0].lower() == "link":
+            return "registers a custom toolchain directory (rustup toolchain link)"
+        if sub == "override" and args and args[0].lower() in ("set", "add"):
+            args = args[1:]
+        elif sub != "default":
+            continue
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if a in ("--path",):
+                j += 2
+                continue
+            if a.startswith("-"):
+                j += 1
+                continue
+            if _rust_path_like(a):
+                return f"selects a path toolchain (rustup {sub} {a})"
+            break
+    return ""

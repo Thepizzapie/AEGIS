@@ -497,6 +497,13 @@ class Policy:
     # init.templateDir, GIT_TEMPLATE_DIR, `git clone|init --template`, and
     # writes into a template dir. See rules.rule_git_template_protect.
     git_template: dict = field(default_factory=dict)
+    # rustup toolchain redirect: {mode: deny|ask|monitor|off, allow: [regex on
+    # path / whole command]}. Empty -> defaults (mode=ask). Covers a
+    # rust-toolchain(.toml) `path` key / legacy path line, `rustup toolchain
+    # link`, `rustup override set|default <path>`, writes under ~/.rustup, and
+    # RUSTUP_TOOLCHAIN/RUSTUP_HOME redirects in written files.
+    # See rules.rule_rust_toolchain_protect.
+    rust_toolchain: dict = field(default_factory=dict)
     # Claude Code plugin surface: {mode: deny|ask|monitor|off, allow: [regex]}.
     # Empty -> defaults (mode=ask). Covers enabledPlugins /
     # extraKnownMarketplaces in .claude/settings.local.json, writes into

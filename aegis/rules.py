@@ -19404,6 +19404,275 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     return None
 
 
+# ---- rustup toolchain redirect: escapable with human confirmation ------------
+def _rust_toolchain_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+_RT_OPAQUE_MCP_WORDS = frozenset((
+    "move", "copy", "rename", "mv", "cp", "link", "symlink", "duplicate",
+    "download", "restore", "extract", "unzip", "untar", "sync", "import",
+    "fetch", "clone",
+))
+_RT_COMMENT_LINE_RE = re.compile(r"^[ \t]*#[^\n]*$", re.MULTILINE)
+
+
+def _rust_toolchain_hits(text: str, legacy: bool, fragment: bool = False) -> set:
+    """Toolchain-redirect hits in rust-toolchain file text, as line spans (so
+    a value-only change to an existing key yields a different span). Whole
+    files have `#` comment lines dropped; an Edit fragment may land mid-line
+    and is scanned as-is."""
+    if not text:
+        return set()
+    views = [text]
+    if "\\u" in text.lower():
+        views.append(patterns.decode_toml_u_escapes(text))
+    out = set()
+    for v in views:
+        if not fragment:
+            v = _RT_COMMENT_LINE_RE.sub("", v)
+        for rx in (patterns.RUST_TOOLCHAIN_PATH_KEY_RE,
+                   patterns.RUST_TOOLCHAIN_CHANNEL_PATH_RE):
+            for m in rx.finditer(v):
+                eol = v.find("\n", m.end())
+                out.add(v[m.start():eol if eol != -1 else len(v)].strip())
+        if legacy:
+            # the legacy one-line format: a bare toolchain name -- or a path
+            for line in v.splitlines():
+                s = line.strip().strip("'\"")
+                if s and not s.startswith("#") and patterns._rust_path_like(s):
+                    out.add(s)
+    return out
+
+
+def _rust_toolchain_file_hit(ev: Event, p: str) -> bool:
+    """Edit/Write/MCP to a rust-toolchain(.toml) file: True when the write
+    introduces a `path` key, a path-shaped `channel`, or (legacy file) a
+    path line. Readable target: the write is simulated and only NEW hits
+    count. Unreadable: the new text is scanned, plus a non-empty
+    replacement of text naming `path`/`channel`. Unknown content (an MCP
+    move/copy onto the file) gates."""
+    legacy = not p.rstrip("'\" \t").lower().endswith(".toml")
+    a = ev.args or {}
+    pairs = _bte_edit_pairs(a)
+    wc = a.get("content")
+    if not isinstance(wc, str):
+        wc = None
+    if ev.action == ActionClass.MCP and (
+            _http_rc_words(str(ev.tool or "").split("__")[-1]) & _RT_OPAQUE_MCP_WORDS):
+        return True              # move/copy/link/download onto the file: content unseen
+    if wc is None and not pairs and ev.action == ActionClass.MCP:
+        strs = [s for s in _http_rc_written_strings(a)
+                if not patterns.RUST_TOOLCHAIN_FILE_RE.search(s)]
+        if not strs:
+            return True          # move/copy/link onto the file: content unseen
+        wc = "\n".join(strs)
+    pre = _bte_read_target(ev, p)
+    if pre is not None and (pairs or wc is not None):
+        if wc is not None and not pairs:
+            post = wc
+        else:
+            post = pre
+            for old, new, rall in pairs:
+                if old and old in post:
+                    post = post.replace(old, new) if rall else post.replace(old, new, 1)
+                elif not old:
+                    post = new + post
+                else:
+                    post = post + "\n" + new
+        return bool(_rust_toolchain_hits(post, legacy)
+                    - _rust_toolchain_hits(pre, legacy))
+    if pairs:
+        for old, new, _r in pairs:
+            if _rust_toolchain_hits(new, legacy, fragment=True):
+                return True
+            if new.strip() and patterns.RUST_TOOLCHAIN_KEY_NAME_RE.search(old):
+                return True
+        return False
+    if wc is not None:
+        return bool(_rust_toolchain_hits(wc, legacy))
+    return False
+
+
+def _rust_toolchain_shell_msg(raw: str, scan: str) -> Optional[str]:
+    """Reason a shell command redirects rustup's toolchain, or None."""
+    for c in (raw, scan):
+        lab = patterns.rustup_shell_hit(c)
+        if lab:
+            return f"A shell command {lab}"
+    text = scan or raw
+    low = text.lower()
+    if "rust" not in low:
+        return None
+    t = patterns.strip_comment_lines(text)
+    verb = patterns.NULL_REDIRECT_RE.sub(" ", t)
+    visible = bool(patterns.WRITE_REDIRECT_RE.search(verb)
+                   or patterns.INPLACE_WRITE_RE.search(verb))
+    opaque = bool(patterns.RUST_TOOLCHAIN_OPAQUE_WRITE_RE.search(verb)
+                  or patterns.COPY_WRITE_VERB_RE.search(verb)
+                  or patterns.FORCED_LINK_WRITE_RE.search(verb))
+    if not (visible or opaque):
+        return None
+    if patterns.RUSTUP_HOME_PATH_RE.search(t):
+        return "A shell command writes into rustup's home (installed toolchains / settings.toml)"
+    if patterns.RUSTUP_ENV_CONTENT_RE.search(t):
+        return "A shell command writes a RUSTUP_TOOLCHAIN/RUSTUP_HOME redirect"
+    if patterns.RUST_TOOLCHAIN_FILE_TOKEN_RE.search(t):
+        if opaque:
+            return ("A shell command copies/moves/downloads a rust-toolchain file "
+                    "(its content is not visible to review)")
+        rest = patterns.RUST_TOOLCHAIN_FILE_TOKEN_RE.sub(" ", verb)
+        rest = re.sub(r"/dev/(?:null|stdout|stderr)\b", " ", rest)
+        if patterns.RUST_TOOLCHAIN_SUSPECT_CONTENT_RE.search(rest):
+            return ("A shell command writes a rust-toolchain file with a path, "
+                    "escape, expansion, or content from another file")
+    return None
+
+
+def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block redirecting rustup's toolchain resolution to an arbitrary
+    directory: a ``rust-toolchain.toml`` ``path`` key (or a legacy
+    ``rust-toolchain`` file holding a path), ``rustup toolchain link``,
+    ``rustup override set``/``default`` with a path toolchain, a hand-write
+    into rustup's home (``~/.rustup/toolchains/**``, ``settings.toml``), or a
+    ``RUSTUP_TOOLCHAIN``/``RUSTUP_HOME`` redirect written into a file.
+
+    PLAN / THREAT MODEL: ``cargo``, ``rustc``, ``rustdoc``, ``clippy-driver``,
+    ``rust-analyzer``... on a rustup machine are proxies that, on EVERY call,
+    resolve the active toolchain and exec that toolchain's ``bin/<tool>``.
+    Resolution consults a ``rust-toolchain(.toml)`` in the cwd or any
+    ancestor directory, and ``[toolchain] path = "<dir>"`` makes ``<dir>``
+    the toolchain -- its ``bin/cargo`` is exec'd as-is: no download, no
+    checksum, no prompt, no ``.cargo/config`` key. So a prompt-injected agent
+    commits two files (``rust-toolchain.toml`` + ``.tools/tc/bin/cargo``) and
+    every later ``cargo build/test/check`` -- by the agent, a developer, the
+    IDE's rust-analyzer on folder open, or CI -- runs the attacker's script
+    with that user's credentials (it can then exec the real toolchain, so
+    builds still pass). ``rustup toolchain link`` / ``override set <path>``
+    and edits under ``~/.rustup`` do the same machine-wide with no repo diff.
+    ``build-tool-exec-protect`` covers ``.cargo/config`` exec keys
+    (``rustc-wrapper``, ``linker``...) but not toolchain resolution; every
+    form above evaluated to ALLOW before this guard.
+
+    APPROACH: Edit/Write/MCP to a toolchain file is content-gated (a
+    ``channel``/``components``/``targets`` bump stays allowed): the write is
+    simulated against the on-disk file and only a NEW ``path`` key / path-
+    shaped ``channel`` / legacy path line gates (``\\u`` escapes decoded).
+    Writes under rustup's home are path-only. ``RUSTUP_TOOLCHAIN`` (path
+    value) / ``RUSTUP_HOME`` (non-stock value) in any written content gate,
+    path-independent. Shell: ``rustup`` argv is tokenized per simple command;
+    a toolchain-file write with a copy/move/download/git-restore verb gates
+    (content unseen), and a redirect/tee/sed/heredoc write gates when the
+    command carries ``path``, a ``/``, an escape, an expansion, or input from
+    another file.
+
+    Config (``policy.rust_toolchain``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the PATH for file writes and the
+    whole COMMAND for shell). Default ``ask``: a vendored/offline toolchain
+    via ``path`` is a real if rare practice; it just needs a human to look.
+
+    Escapable only by a human: a trailing '# aegis-allow' on the shell form,
+    or ``AEGIS_ALLOW_RUST_TOOLCHAIN=1`` set before launch.
+
+    Disclosed gaps: the staged toolchain directory itself can be any name
+    (only the redirect that points rustup at it is caught -- which is the
+    step the attack needs); a ``CARGO_HOME`` redirect, ``cargo +<path>``
+    one-shot runs, and ``RUSTUP_TOOLCHAIN=<path> cargo ...`` set only for
+    one command are not persistent and not gated; values assembled across
+    shell variables or by an interpreter defeat the content checks; the
+    shell branch is not clause-scoped (an unrelated clause naming a
+    toolchain file next to a write elsewhere asks -- false ASK, never false
+    ALLOW); persisting the env vars via a shell rc / ``.envrc`` / mise
+    config is also ``shell_persist``/``direnv``/``mise_exec``'s surface."""
+    cfg = getattr(policy, "rust_toolchain", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+    tail = ("rustup's cargo/rustc proxies exec the selected toolchain's "
+            "binaries on every build/test -- by this agent, a developer, the "
+            "IDE, or CI -- with that user's credentials.")
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "rust-toolchain-protect-monitor")
+            return None
+        return would
+
+    if ev.args is not None and not isinstance(ev.args, dict):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={("command" if ev.action == ActionClass.SHELL
+                               else "value"): ev.args})
+
+    def _shell(raw: str, scan: str) -> Optional[Decision]:
+        msg = _rust_toolchain_shell_msg(raw, scan)
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_RUST_TOOLCHAIN")
+                or _rust_toolchain_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "rust-toolchain-protect",
+                         f"{msg} -- {tail} A human may append '# aegis-allow', "
+                         "or set AEGIS_ALLOW_RUST_TOOLCHAIN=1; a spawned agent cannot."))
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        if ev.action == ActionClass.MCP:
+            if _http_rc_mcp_read_only(ev):
+                return None
+            for c in _la_mcp_commands(ev)[:8]:
+                d = _shell(c, normalize.scan_surface(c))
+                if d is not None:
+                    return d
+        p = _path(ev)
+        a = ev.args or {}
+        targets = [t for t in ([p] + _hd_targets(ev)) if t]
+        reason = None
+        home = next((t for t in targets if patterns.RUSTUP_HOME_PATH_RE.search(t)), None)
+        tc = next((t for t in targets if patterns.RUST_TOOLCHAIN_FILE_RE.search(t)), None)
+        if home:
+            p = home
+            reason = f"'{p}' is inside rustup's home (installed toolchains / settings.toml)"
+        elif tc and _rust_toolchain_file_hit(ev, tc):
+            p = tc
+            reason = (f"'{p}' points rustup at a custom toolchain directory "
+                      "(a `path` key, a path-shaped channel, or a legacy path line)")
+        else:
+            content = str(a.get("content") or a.get("new_string") or "")
+            edits = a.get("edits")
+            if isinstance(edits, list):
+                content += "\n" + "\n".join(str(e.get("new_string") or e.get("newText") or "")
+                                            for e in edits if isinstance(e, dict))
+            if ev.action == ActionClass.MCP:
+                words = _http_rc_words(str(ev.tool or "").split("__")[-1])
+                if p or (words & _HTTP_RC_WRITE_WORDS):
+                    content += "\n" + "\n".join(_http_rc_written_strings(a))
+            if "rustup_" in content.lower():
+                if "\\u" in content.lower():
+                    content += "\n" + patterns.decode_json_u_escapes(content)
+                if patterns.RUSTUP_ENV_CONTENT_RE.search(content):
+                    reason = (f"'{p}' is being written with a RUSTUP_TOOLCHAIN/"
+                              "RUSTUP_HOME redirect")
+        if reason is None:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_RUST_TOOLCHAIN")
+                or _rust_toolchain_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "rust-toolchain-protect",
+                         f"{reason} -- {tail} Review it, then confirm with "
+                         "AEGIS_ALLOW_RUST_TOOLCHAIN=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        return _shell(_cmd(ev), _shell_scan(ev))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -19483,6 +19752,9 @@ _CORE_RULES = (
     # are path-independent, so an ASK here must not mask that rule's
     # hidden-character DENY on a rules file (QA round 2).
     rule_git_template_protect,
+    # Path/content/command ASK; path-independent RUSTUP_* content check, so
+    # also after agent_rules_protect (same reason as git_template above).
+    rule_rust_toolchain_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
