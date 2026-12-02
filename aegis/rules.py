@@ -19479,13 +19479,18 @@ def _rust_toolchain_hits(text: str, legacy: bool, fragment: bool = False) -> set
     for v in views:
         for rx in (patterns.RUST_TOOLCHAIN_PATH_KEY_RE,
                    patterns.RUST_TOOLCHAIN_CHANNEL_PATH_RE):
-            for m in rx.finditer(v):
-                eol = v.find("\n", m.end())
-                out.add(v[m.start():eol if eol != -1 else len(v)].strip())
+            for n_, m in enumerate(rx.finditer(v)):
+                if n_ >= 256:
+                    # bounded: a long single line was quadratic (QA r4); an
+                    # overflow marker keyed on size so the diff still asks
+                    out.add(f"<overflow:{len(v)}>")
+                    break
+                eol = v.find("\n", m.end(), m.end() + 256)
+                out.add(v[m.start():eol if eol != -1 else min(len(v), m.end() + 256)].strip())
         if legacy:
             # the legacy one-line format: a bare toolchain name -- or a path
-            for line in v.splitlines():
-                s = line.strip().strip("'\"")
+            for line in v.splitlines()[:4096]:
+                s = line.strip().strip("'\"")[:512]
                 if (s and not s.startswith("#") and "=" not in s and "[" not in s
                         and patterns._rust_path_like(s)):
                     out.add(s)
@@ -19695,7 +19700,14 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     (reuses the last regex) simulated as matching nothing. Closed: those
     verbs removed or judged by argument, any ``--output``/``-o`` on git
     asks, any unresolved write target near a rust/toolchain/rustup word
-    asks, empty sed patterns are not simulated."""
+    asks, empty sed patterns are not simulated. Round 4 (sign-off reviewer,
+    gap hunt cut short; gaps probed in-session): quadratic span slicing on
+    the TOML regex-fallback path (1.85s at 199KB; spans now bounded, with a
+    size-keyed overflow marker so the diff still asks); writers still in the
+    read list (``uniq IN OUT``, ``xxd -r``, ``tree -o``, ``less -o``,
+    ``file -C``); printf formats with arguments assembling content; sed
+    ``-E``/``-r`` groups mis-simulated as literals. All closed with
+    regression tests."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

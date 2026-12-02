@@ -637,3 +637,33 @@ def test_qa3_routine_allowed(cmd):
 def test_qa3_sed_empty_pattern_not_simulated(tmp_path):
     (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75.0"\n')
     assert _rule(_shell_in("sed -i 's//x/' rust-toolchain.toml", tmp_path)) is not None
+
+
+# ---- QA round 4 regressions (+ in-session allowlist probe) -------------------
+@pytest.mark.parametrize("path,content", [
+    ("/r/rust-toolchain.toml", "path = " * 28400),
+    ("/r/rust-toolchain", "path = " * 28400),
+    ("/r/rust-toolchain.toml", "channel = '/'" * 14000),
+])
+def test_qa4_regex_fallback_is_linear(path, content):
+    for ev in (_write(path, content), _edit(path, "a", content)):
+        t = time.time()
+        assert _rule(ev) is not None
+        assert time.time() - t < 0.5
+
+
+@pytest.mark.parametrize("cmd", [
+    "uniq /tmp/x rust-toolchain.toml",
+    "xxd -r /tmp/x rust-toolchain.toml",
+    "tree -o rust-toolchain.toml",
+    "less -o rust-toolchain.toml /tmp/x",
+    "printf '%s = \"%s\"\\n' pa th > rust-toolchain.toml",
+])
+def test_qa4_writers_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+def test_qa4_sed_extended_regex_not_simulated(tmp_path):
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75.0"\n')
+    assert _rule(_shell_in("sed -E -i 's/(chan)nel/path/' rust-toolchain.toml", tmp_path)) is not None
+    assert _rule(_shell_in("sed -ri 's/(chan)nel/path/' rust-toolchain.toml", tmp_path)) is not None

@@ -14980,13 +14980,13 @@ _RT_COPY_VALUE_FLAGS = {"-m", "-o", "-g", "-S", "-e", "--mode", "--owner",
 # same simple command is judged separately).
 _RT_READ_VERBS = {
     "cat", "bat", "grep", "egrep", "fgrep", "rg", "ag", "ack", "head", "tail",
-    "less", "more", "ls", "ll", "la", "exa", "eza", "tree", "stat", "file", "wc",
+    "more", "ls", "ll", "la", "exa", "eza", "stat", "wc",
     "du", "df", "diff", "cmp", "md5sum", "sha1sum", "sha256sum", "b2sum",
     "cksum", "readlink", "realpath", "dirname", "basename", "test", "[", "echo",
     "printf", "true", "false", ":", "which", "type", "whereis", "cargo", "rustc",
     "rustup", "rustfmt", "clippy-driver", "rust-analyzer", "rm", "rmdir",
-    "unlink", "nl", "od", "xxd", "hexdump",
-    "strings", "uniq", "cut", "column", "unset",
+    "unlink", "nl", "od", "hexdump",
+    "strings", "cut", "column", "unset",
 }
 # QA round 3: `yq -i`/`tomlq -i`/`jq` edits, `source`/`.` (runs a script),
 # `touch -r`, `sort -uo F`, `awk 'print > F'` were in the read list. Removed;
@@ -15279,6 +15279,9 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
     if tc_redirect or any(v == "tee" and any(_rt_is_tc(a) for a in a_) for v, a_ in verbs):
         # visible content only: literal echo/printf/cat-heredoc producers
         for v, a_ in verbs:
+            if v == "printf" and any(re.search(r"%(?!%)", x) for x in a_[:1]) and len(a_) > 1:
+                return ("A shell command writes a rust-toolchain file from a printf "
+                        "format with arguments (content assembled at run time)")
             if v in ("echo", "printf", "tee", "true", ":"):
                 continue
             if v == "cat" and all(x.startswith("-") or x == "-" for x in a_):
@@ -15353,6 +15356,10 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
                 if cmds_ok is None or _RT_UNRESOLVED_RE.search(f):
                     return ("A shell command edits a rust-toolchain file in place with a "
                             "non-simulable sed script")
+                if any(a in ("-E", "-r", "--regexp-extended") or re.match(r"^-[a-zA-Z]*[Er]", a)
+                       for a in args):
+                    return ("A shell command edits a rust-toolchain file in place with an "
+                            "extended-regex sed script (not simulated)")
                 pre = read_file(f) if read_file else None
                 if pre is None:
                     return "A shell command edits an unreadable rust-toolchain file in place (sed -i)"
