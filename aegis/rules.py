@@ -19404,6 +19404,494 @@ def _git_template_shell_msg(raw: str) -> Optional[str]:
     return None
 
 
+# ---- rustup toolchain redirect: escapable with human confirmation ------------
+def _rust_toolchain_allowed_by_policy(cfg: dict, text: str) -> bool:
+    pats = cfg.get("allow") or []
+    if isinstance(pats, str):
+        pats = [pats]          # a bare string is one regex, not a list of chars (QA r1)
+    elif not isinstance(pats, (list, tuple)):
+        return False
+    for pat in pats:
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+_RT_OPAQUE_MCP_WORDS = frozenset((
+    "move", "copy", "rename", "mv", "cp", "link", "symlink", "duplicate",
+    "download", "restore", "extract", "unzip", "untar", "sync", "import",
+    "fetch", "clone",
+))
+_RT_COMMENT_LINE_RE = re.compile(r"^[ \t]*#[^\n]*$", re.MULTILINE)
+
+
+try:
+    import tomllib as _rt_tomllib
+except Exception:            # Python 3.10
+    _rt_tomllib = None
+
+
+def _rt_toml_walk(v, out: set, depth: int) -> None:
+    """Hits in parsed TOML: any `path` key (any table), a path-shaped
+    `channel`, and -- for tolerance of rustup versions -- any string that
+    names an absolute/home path under a `toolchain` table."""
+    if depth > 16 or not isinstance(v, dict):
+        return
+    for k, x in v.items():
+        kl = str(k).lower()
+        if kl == "path":
+            out.add(f"path={x!r}")
+        elif kl == "channel" and isinstance(x, str) and patterns._rust_path_like(x):
+            out.add(f"channel={x!r}")
+        if isinstance(x, dict):
+            _rt_toml_walk(x, out, depth + 1)
+        elif isinstance(x, list):
+            for y in x[:256]:
+                _rt_toml_walk(y, out, depth + 1)
+
+
+def _rust_toolchain_hits(text: str, legacy: bool, fragment: bool = False) -> set:
+    """Toolchain-redirect hits in rust-toolchain file text, as line spans (so
+    a value-only change to an existing key yields a different span). Whole
+    files have `#` comment lines dropped; an Edit fragment may land mid-line
+    and is scanned as-is."""
+    if not text:
+        return set()
+    if not fragment and _rt_tomllib is not None:
+        # QA round 2: a line-based comment stripper was fooled by `#` inside
+        # a multi-line string hiding a real `path =`. Parse like rustup does;
+        # on a parse error fall back to the UNSTRIPPED regex scan below.
+        try:
+            data = _rt_tomllib.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            out = set()
+            _rt_toml_walk(data, out, 0)
+            return out
+    views = [text]
+    if "\\u" in text.lower():
+        views.append(patterns.decode_toml_u_escapes(text))
+    out = set()
+    for v in views:
+        for rx in (patterns.RUST_TOOLCHAIN_PATH_KEY_RE,
+                   patterns.RUST_TOOLCHAIN_CHANNEL_PATH_RE):
+            for n_, m in enumerate(rx.finditer(v)):
+                if n_ >= 256:
+                    # bounded: a long single line was quadratic (QA r4); an
+                    # overflow marker keyed on size so the diff still asks
+                    out.add(f"<overflow:{len(v)}>")
+                    break
+                eol = v.find("\n", m.end(), m.end() + 256)
+                out.add(v[m.start():eol if eol != -1 else min(len(v), m.end() + 256)].strip())
+        if legacy:
+            # the legacy one-line format: a bare toolchain name -- or a path
+            for line in v.splitlines()[:4096]:
+                s = line.strip().strip("'\"")[:512]
+                if (s and not s.startswith("#") and "=" not in s and "[" not in s
+                        and patterns._rust_path_like(s)):
+                    out.add(s)
+    return out
+
+
+# Documentation is not an env surface (QA round 1: README prose asked).
+_RT_DOC_PATH_RE = re.compile(r"\.(?:md|markdown|mdx|rst|txt|adoc|asciidoc|html?|org)$", re.I)
+_RT_CARGO_CONFIG_RE = re.compile(r"(?:^|[/\\])\.cargo[/\\]config(?:\.toml)?$", re.I)
+# Files whose env applies to the agent / IDE / every shell: settings env
+# blocks, dotenv files, cargo config, VS Code settings, shell rc files.
+_RT_ENV_SURFACE_RE = re.compile(
+    r"(?:^|[/\\])\.claude[/\\]|(?:^|[/\\])\.env(?:\.[\w.-]+)?$"
+    r"|(?:^|[/\\])\.cargo[/\\]config|(?:^|[/\\])\.vscode[/\\]|\.code-workspace$"
+    r"|(?:^|[/\\])\.(?:bash|zsh|ksh|fish|tcsh|csh)?(?:rc|_profile|profile|env|login)$"
+    r"|(?:^|[/\\])\.envrc$|(?:^|[/\\])(?:mise|\.mise)\.toml$|config\.fish$"
+    r"|(?:^|[/\\])environment$|\.claude\.json$", re.I)
+
+
+def _rust_toolchain_file_hit(ev: Event, p: str) -> bool:
+    """Edit/Write/MCP to a rust-toolchain(.toml) file: True when the write
+    introduces a `path` key, a path-shaped `channel`, or (legacy file) a
+    path line. Readable target: the write is simulated and only NEW hits
+    count. Unreadable: the new text is scanned, plus a non-empty
+    replacement of text naming `path`/`channel`. Unknown content (an MCP
+    move/copy onto the file) gates."""
+    legacy = not p.rstrip("'\" \t").lower().endswith(".toml")
+    a = ev.args or {}
+    pairs = _bte_edit_pairs(a)
+    wc = a.get("content")
+    if not isinstance(wc, str):
+        wc = None
+    if ev.action == ActionClass.MCP and (
+            _http_rc_words(str(ev.tool or "").split("__")[-1]) & _RT_OPAQUE_MCP_WORDS):
+        return True              # move/copy/link/download onto the file: content unseen
+    if wc is None and not pairs and ev.action == ActionClass.MCP:
+        strs = [s for s in _http_rc_written_strings(a)
+                if not patterns.RUST_TOOLCHAIN_FILE_RE.search(s)]
+        if not strs:
+            return True          # move/copy/link onto the file: content unseen
+        wc = "\n".join(strs)
+    pre = _bte_read_target(ev, p)
+    if pre is not None and (pairs or wc is not None):
+        if wc is not None and not pairs:
+            post = wc
+        else:
+            post = pre
+            for old, new, rall in pairs:
+                if old and old in post:
+                    post = post.replace(old, new) if rall else post.replace(old, new, 1)
+                elif not old:
+                    post = new + post
+                else:
+                    post = post + "\n" + new
+        return bool(_rust_toolchain_hits(post, legacy)
+                    - _rust_toolchain_hits(pre, legacy))
+    if pairs:
+        for old, new, _r in pairs:
+            if _rust_toolchain_hits(new, legacy, fragment=True):
+                return True
+            if new.strip() and patterns.RUST_TOOLCHAIN_KEY_NAME_RE.search(old):
+                return True
+            # value-only swap to a path on a file we cannot read (QA round 1)
+            if old.strip() and patterns._rust_path_like(new.strip().strip(",")):
+                return True
+        return False
+    if wc is not None:
+        return bool(_rust_toolchain_hits(wc, legacy))
+    return False
+
+
+def _rt_file_hit_safe(ev: Event, p: str) -> bool:
+    try:
+        return _rust_toolchain_file_hit(ev, p)
+    except Exception:
+        return True          # fail closed on a toolchain-file write
+
+
+def _rust_toolchain_shell_msg_impl(raw: str, scan: str, cwd: str = "") -> Optional[str]:
+    """Reason a shell command redirects rustup's toolchain, or None. File
+    writes are judged by their DESTINATION (redirect/tee target, last
+    cp/mv/ln operand, sed -i file, dd of=...), so reads of a toolchain file or
+    of ~/.rustup, and writes elsewhere that merely name one, are not gated
+    (QA round 1)."""
+    for c in (raw, scan):
+        lab = patterns.rustup_shell_hit(c)
+        if lab:
+            return f"A shell command {lab}"
+    # a non-official download server, even for one command: it installs a
+    # toolchain persistently under a trusted name (`stable`) -- QA round 1
+    for c in (raw, scan):
+        lab = patterns.rustup_env_redirect(c, home=False)
+        if lab and ("SERVER" in lab or "UPDATE_ROOT" in lab):
+            return f"A shell command sets {lab}"
+    def _read(f: str) -> Optional[str]:
+        return _bte_read_target(Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                           args={}, cwd=cwd or None), f)
+
+    try:
+        r = patterns.rust_toolchain_shell_verdict(raw, cwd, _rust_toolchain_hits, _read)
+    except Exception:
+        # an analysis bug must not fail open (an exception = ALLOW engine-wide)
+        r = ("A shell command naming a rust-toolchain file / rustup home could not "
+             "be analysed") if patterns.rust_mentions(raw) else ""
+    if r:
+        return r
+    if patterns.WRITE_REDIRECT_RE.search(patterns.NULL_REDIRECT_RE.sub(" ", raw)):
+        lab = patterns.rustup_env_redirect(raw, home=True)
+        if lab:
+            return f"A shell command writes {lab}"
+    return None
+
+
+def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[str]:
+    """Fail-closed wrapper (QA r4 rc3: only part of the analysis was
+    guarded; any exception engine-wide is an ALLOW)."""
+    try:
+        return _rust_toolchain_shell_msg_impl(raw, scan, cwd)
+    except Exception:
+        try:
+            hit = patterns.rust_mentions(raw) or "rustup" in raw.lower()
+        except Exception:
+            hit = True
+        return ("A shell command naming a rust-toolchain file / rustup home could "
+                "not be analysed") if hit else None
+
+
+def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block redirecting rustup's toolchain resolution to an arbitrary
+    directory: a ``rust-toolchain.toml`` ``path`` key (or a legacy
+    ``rust-toolchain`` file holding a path), ``rustup toolchain link``,
+    ``rustup override set``/``default`` with a path toolchain, a hand-write
+    into rustup's home (``~/.rustup/toolchains/**``, ``settings.toml``), or a
+    ``RUSTUP_TOOLCHAIN``/``RUSTUP_HOME`` redirect written into a file.
+
+    PLAN / THREAT MODEL: ``cargo``, ``rustc``, ``rustdoc``, ``clippy-driver``,
+    ``rust-analyzer``... on a rustup machine are proxies that, on EVERY call,
+    resolve the active toolchain and exec that toolchain's ``bin/<tool>``.
+    Resolution consults a ``rust-toolchain(.toml)`` in the cwd or any
+    ancestor directory, and ``[toolchain] path = "<abs dir>"`` makes that
+    directory the toolchain -- its ``bin/cargo`` is exec'd as-is: no
+    download, no checksum, no prompt, no ``.cargo/config`` key. So a
+    prompt-injected agent stages ``/tmp/tc/bin/cargo`` (or a file at a
+    predictable CI-workspace path) and commits a two-line
+    ``rust-toolchain.toml``; every later ``cargo build/test/check`` in that
+    tree -- by the agent, a developer, the IDE's rust-analyzer on folder
+    open, or CI -- runs the attacker's script with that user's credentials
+    (it can exec the real toolchain after, so builds still pass).
+    ``rustup toolchain link`` and hand-edits under ``~/.rustup`` do the same
+    machine-wide with no repo diff, and a non-official
+    ``RUSTUP_DIST_SERVER``/``RUSTUP_UPDATE_ROOT`` installs an attacker
+    toolchain under a trusted name (``stable``) whose checksums come from
+    the same server. Verified against rustup 1.28.2 (QA round 1): absolute
+    ``path``, a legacy file holding an absolute path, ``toolchain link``,
+    and ``RUSTUP_TOOLCHAIN=<abs>`` work; a RELATIVE ``path``, a path in
+    ``override set``/``default``, and a path-shaped ``channel`` are rejected
+    by that version and are gated as defense-in-depth for other versions.
+    ``build-tool-exec-protect`` covers ``.cargo/config`` exec keys
+    (``rustc-wrapper``, ``linker``...) but not toolchain resolution; every
+    form above evaluated to ALLOW before this guard.
+
+    APPROACH: Edit/Write/MCP to a toolchain file is content-gated (a
+    ``channel``/``components``/``targets`` bump stays allowed): the file is
+    parsed with ``tomllib`` (unstripped regex scan on a parse error), the
+    write is simulated against the on-disk file, and only a NEW ``path`` key
+    / path-shaped ``channel`` / legacy path line gates. Writes under rustup's
+    home are path-only. ``RUSTUP_TOOLCHAIN`` (path) / ``RUSTUP_DIST_SERVER``
+    / ``RUSTUP_UPDATE_ROOT`` (non-official) in written content gate
+    path-independently; ``RUSTUP_HOME`` (non-stock) on env surfaces. Shell
+    FAILS CLOSED: rustup argv is tokenized per simple command; when the
+    command names a toolchain file or rustup's home anywhere (quotes,
+    backslashes and braces ignored for that test), EVERY simple command in
+    it must be a known read-only verb, a copy whose destination is
+    elsewhere, a literal echo/printf/cat-heredoc write with clean content,
+    or a ``sed -i`` whose ``s`` commands are simulated against the on-disk
+    file and add no hit; heredoc bodies count only as data for data-sink
+    consumers.
+
+    Config (``policy.rust_toolchain``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the PATH for file writes and the
+    whole COMMAND for shell). Default ``ask``: a vendored/offline toolchain
+    via ``path`` is a real if rare practice; it just needs a human to look.
+
+    Escapable only by a human: a trailing '# aegis-allow' on the shell form,
+    or ``AEGIS_ALLOW_RUST_TOOLCHAIN=1`` set before launch.
+
+    Disclosed gaps: the staged toolchain directory itself can be any name
+    (only the redirect that points rustup at it is caught -- which is the
+    step the attack needs); a ``CARGO_HOME`` redirect, ``cargo +<path>``
+    one-shot runs, and ``RUSTUP_TOOLCHAIN=<path> cargo ...`` set only for
+    one command are not persistent and not gated; values assembled across
+    shell variables or by an interpreter defeat the content checks; the
+    shell branch is not clause-scoped (an unrelated clause naming a
+    toolchain file next to a write elsewhere asks -- false ASK, never false
+    ALLOW); persisting the env vars via a shell rc / ``.envrc`` / mise
+    config is also ``shell_persist``/``direnv``/``mise_exec``'s surface;
+    ``RUSTUP_HOME`` is only checked on runtime env surfaces (``.claude/``,
+    dotenv, cargo config, VS Code settings, shell rc), not in Dockerfiles,
+    CI YAML, scripts, or docs; a patch applied with ``git apply``/``am``
+    that never names the file; archive extraction that creates one.
+
+    QA history: round 1 (two independent reviewers, parallel). Bypass hunt
+    found ``rustup --color <WHEN>`` hiding the subcommand (HIGH) and an
+    unreadable-target value-only swap to a path -- both closed. Code review
+    found a quadratic env regex failing open via hook timeout (HIGH;
+    replaced by a bounded linear parser), a quadratic unanchored token regex,
+    false ASKs on reads / writes elsewhere / ``sed`` channel bumps /
+    ``printf \\n`` / README prose / Dockerfile RUSTUP_HOME / inline TOML
+    comments (the shell branch now judges each write's DESTINATION and
+    parses sed ``s`` replacements; segment split is quote-aware), the
+    ``RUSTUP_DIST_SERVER``/``UPDATE_ROOT`` gap, ``$RUSTUP_HOME`` literals,
+    the Kubernetes ``name:/value:`` env form, ``.cargo/config`` ``[env]``
+    RUSTUP_* entries, a bare-string ``allow`` matching per character, and
+    a threat model that overstated relative paths -- all closed with
+    regression tests. Round 2 (fresh adversarial reviewer, real rustup
+    1.28.2) found the destination-only shell judging re-opened bypasses
+    (trailing ``2>/dev/null`` read as the copy destination, ``{ }``/``if``/
+    ``!``/functions hiding the command word, ``find -exec``, ``git checkout
+    x -- f``, brace expansion, quoted/escaped redirect words, Windows paths,
+    ``cd ~/.rustup &&``, sed ``w``), a staged ``pXath`` completed by a
+    benign-looking ``sed 's/X//'`` (confirmed end to end), a ``#`` inside a
+    TOML multi-line string hiding a real ``path`` from the comment stripper
+    (confirmed end to end), non-literal redirect producers (``git show``,
+    ``base64 -d``, ``xxd -r``), quadratic shlex on huge quoted tokens, and a
+    ``tar c`` false ASK. Closed by the fail-closed shell design, sed
+    simulation, ``tomllib`` parsing, a 16KB shlex cap (oversize mentions
+    ask), and bounded mention regexes -- all with regression tests.
+    Accepted false ASKs: unknown tools that merely name a toolchain file
+    (``taplo fmt``, an editor), interpreter one-liners with a write-ish
+    word. Round 3 (reviewer stopped early; its leads verified in-session):
+    the read-verb allowlist held writers (``yq -i``/``tomlq -i``/``jq``,
+    ``source``/``.``, ``touch -r``, ``sort -uo F``, ``awk 'print > F'``),
+    ``git diff|show --output=F``, a redirect/copy target assembled at run
+    time (``$(printf rust-tool)chain.toml``), and an empty sed pattern
+    (reuses the last regex) simulated as matching nothing. Closed: those
+    verbs removed or judged by argument, any ``--output``/``-o`` on git
+    asks, any unresolved write target near a rust/toolchain/rustup word
+    asks, empty sed patterns are not simulated. Round 4 (sign-off reviewer,
+    gap hunt cut short; gaps probed in-session): quadratic span slicing on
+    the TOML regex-fallback path (1.85s at 199KB; spans now bounded, with a
+    size-keyed overflow marker so the diff still asks); writers still in the
+    read list (``uniq IN OUT``, ``xxd -r``, ``tree -o``, ``less -o``,
+    ``file -C``); printf formats with arguments assembling content; sed
+    ``-E``/``-r`` groups mis-simulated as literals. All closed with
+    regression tests. Round 4 sign-off (independent code review) found a
+    user-supplied sed pattern ReDoS-ing the hook through simulation
+    (``a*a*a*b``), ``echo '<<EOF'`` / ``# <<EOF`` hiding later lines as a
+    fake heredoc body, the content check blanking a path value that itself
+    ended in ``rust-toolchain``, glued ``-tDIR`` / ``-eSCRIPT`` options,
+    POSIX bracket classes mis-simulated, the segment cap dropping the tail,
+    and an uncapped shlex in the rustup parser. Closed: only literal/``.``/
+    anchor sed patterns are simulated (files <= 64KB), heredoc detection is
+    quote- and comment-aware, only destination words are blanked, sed and
+    copy options are parsed like GNU getopt (unmodelled options ask), the
+    tail past the cap is kept as one segment, and the rustup parser is
+    capped. Re-check of that commit found the new ``-t`` parsing taking
+    rsync's ``-t`` (preserve times) and cp's ``-Sbt`` (suffix "bt") as a
+    target directory (a regression), more fake-heredoc variants (``$'\\''``
+    ANSI-C quotes, ``)#`` comments, ``$((1<<2))`` shifts), and sed
+    simulation ignoring addresses, Nth-occurrence flags and mid-pattern
+    ``^``/``$``. Closed: a GNU-getopt walk of short-option groups with ``t``
+    as target only for cp/mv/ln/install; the scanner models those forms AND
+    every heredoc body is also judged as commands (known writers ask), so a
+    mis-detected heredoc can no longer hide a write; addressed / numbered /
+    mid-anchor sed commands are not simulated (ask). Re-check 2 found
+    unknown writers (``dd``/``curl``/``truncate``) allowed in body mode
+    behind ``$[1<<EOF]`` / nested ``$(( ((1)) <<EOF))`` fake heredocs,
+    heredocs fed to ``bash``/``sh``/``python3`` judged as data, GNU
+    long-option prefixes (``--target-dir``) and value options after the
+    operands (``--sparse always``), ``install -d`` into rustup's home.
+    Closed: depth-tracked arithmetic incl. ``$[..]``; in body mode a line
+    whose verb is a real command (known writer or on PATH) is judged fully,
+    prose stays data; a heredoc consumed by a shell runner is judged as
+    commands and by an interpreter as code; ``--t...`` prefixes are the
+    target option and any unmodelled valued long option next to a
+    toolchain/home path asks; ``install -d`` checks every operand. Any
+    exception in the shell analysis now fails CLOSED when the command names
+    a toolchain file / rustup home. Re-check 3 found text piped into a
+    shell (``echo 'cp ...' | bash``) never judged as commands (HIGH), the
+    heredoc consumer misread (``cat <<EOF | bash``, ``exec bash``,
+    ``source /dev/stdin``, continuation lines, ``uv run python -``,
+    versioned interpreters), ``${x:-<<EOF}`` faking a heredoc, and partial
+    fail-closed coverage. Closed: a shell/``source`` reading stdin in a
+    command naming rust/toolchain/rustup asks; heredoc bodies are data only
+    when EVERY stage of the heredoc's line (continuations joined) is a known
+    data sink, else judged as commands (``./x``, functions and aliases count
+    as commands in body mode); ``${..}`` is depth-tracked; the whole shell
+    analysis fails closed. Accepted false ASKs: an interpreter heredoc that
+    only reads a toolchain file via ``open(``; ``cp rust-toolchain.toml
+    rust-toolchain.toml.bak``. Re-check 4 found stdin shells with valued
+    options (``bash -euo pipefail``), ``sudo -s``, more shells, interpreters
+    and ``git -c alias``/``sed e``/``awk system`` reading piped code, data
+    sinks executing a body (``git -c alias.x='!sh' x <<EOF``), ``$c`` verbs,
+    ``git apply``/``am`` of a toolchain patch, prose false ASKs, and a
+    quadratic many-heredoc line. REDESIGN (instead of more shell-shape
+    patches): when a command names a toolchain file / rustup home ANYWHERE,
+    EVERY simple command in it must be provably safe (read-only allowlist,
+    copy elsewhere, clean literal write, simulated sed); shells without
+    ``-c``, ``source``/``eval``, interpreters without inline code, ``git
+    -c``, and unknown verbs ask. Heredoc bodies are never parsed as
+    commands: they are data when every stage of their line is a data sink
+    (``cat``/``tee``/``git commit -F -``...), and otherwise ask. Sink status
+    is computed once per line; >64 heredocs ask. Accepted false ASKs: any
+    unknown tool in the same command as a toolchain-file mention
+    (``cat rust-toolchain.toml; npm test``). Redesign review (no HIGH):
+    ``cargo``/``rustup`` output paths into rustup's home (``cargo install
+    --root ~/.rustup/toolchains/x`` staging a toolchain-shaped dir) and
+    ``rg --pre`` -- closed. Remaining LOW, accepted: interactive escapes of
+    ``more``; names built entirely at run time with no rust/toolchain/
+    rustup hint; multi-call staging (a script written in one call and run
+    in a later one)."""
+    cfg = getattr(policy, "rust_toolchain", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+    tail = ("rustup's cargo/rustc proxies exec the selected toolchain's "
+            "binaries on every build/test -- by this agent, a developer, the "
+            "IDE, or CI -- with that user's credentials.")
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "rust-toolchain-protect-monitor")
+            return None
+        return would
+
+    if ev.args is not None and not isinstance(ev.args, dict):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={("command" if ev.action == ActionClass.SHELL
+                               else "value"): ev.args})
+
+    def _shell(raw: str, scan: str) -> Optional[Decision]:
+        msg = _rust_toolchain_shell_msg(raw, scan, ev.cwd or "")
+        if msg is None:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_RUST_TOOLCHAIN")
+                or _rust_toolchain_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "rust-toolchain-protect",
+                         f"{msg} -- {tail} A human may append '# aegis-allow', "
+                         "or set AEGIS_ALLOW_RUST_TOOLCHAIN=1; a spawned agent cannot."))
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        if ev.action == ActionClass.MCP:
+            if _http_rc_mcp_read_only(ev):
+                return None
+            for c in _la_mcp_commands(ev)[:8]:
+                d = _shell(c, normalize.scan_surface(c))
+                if d is not None:
+                    return d
+        p = _path(ev)
+        a = ev.args or {}
+        targets = [t for t in ([p] + _hd_targets(ev)) if t]
+        reason = None
+        home = next((t for t in targets if patterns.RUSTUP_HOME_PATH_RE.search(t)), None)
+        tc = next((t for t in targets if patterns.RUST_TOOLCHAIN_FILE_RE.search(t)), None)
+        if home:
+            p = home
+            reason = f"'{p}' is inside rustup's home (installed toolchains / settings.toml)"
+        elif tc and _rt_file_hit_safe(ev, tc):
+            p = tc
+            reason = (f"'{p}' points rustup at a custom toolchain directory "
+                      "(a `path` key, a path-shaped channel, or a legacy path line)")
+        else:
+            content = str(a.get("content") or a.get("new_string") or "")
+            edits = a.get("edits")
+            if isinstance(edits, list):
+                content += "\n" + "\n".join(str(e.get("new_string") or e.get("newText") or "")
+                                            for e in edits if isinstance(e, dict))
+            if ev.action == ActionClass.MCP:
+                words = _http_rc_words(str(ev.tool or "").split("__")[-1])
+                if p or (words & _HTTP_RC_WRITE_WORDS):
+                    content += "\n" + "\n".join(_http_rc_written_strings(a))
+            if "\\u" in content.lower():
+                content += "\n" + patterns.decode_json_u_escapes(content)
+            if "rustup_" in content.lower() and not _RT_DOC_PATH_RE.search(p or ""):
+                if p and _RT_CARGO_CONFIG_RE.search(p) and re.search(
+                        r"RUSTUP_(?:TOOLCHAIN|HOME|DIST_SERVER|UPDATE_ROOT)", content, re.I):
+                    lab = "a RUSTUP_* entry in cargo's [env] table"
+                else:
+                    # RUSTUP_HOME only on runtime env surfaces: a Dockerfile/CI
+                    # install layout or a script default is routine (QA r1)
+                    lab = patterns.rustup_env_redirect(
+                        content, home=bool(p and _RT_ENV_SURFACE_RE.search(p)))
+                if lab:
+                    reason = f"'{p}' is being written with {lab}"
+        if reason is None:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_RUST_TOOLCHAIN")
+                or _rust_toolchain_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "rust-toolchain-protect",
+                         f"{reason} -- {tail} Review it, then confirm with "
+                         "AEGIS_ALLOW_RUST_TOOLCHAIN=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        return _shell(_cmd(ev), _shell_scan(ev))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -19483,6 +19971,9 @@ _CORE_RULES = (
     # are path-independent, so an ASK here must not mask that rule's
     # hidden-character DENY on a rules file (QA round 2).
     rule_git_template_protect,
+    # Path/content/command ASK; path-independent RUSTUP_* content check, so
+    # also after agent_rules_protect (same reason as git_template above).
+    rule_rust_toolchain_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

@@ -135,6 +135,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['init\.templateDir /opt/company-git-templates$']
 
+# rustup toolchain redirect (optional tuning). Built in and ON by default
+# (mode: ask): a rust-toolchain(.toml) `path` key / legacy path line,
+# `rustup toolchain link`, `rustup override set|default <path>`, writes under
+# ~/.rustup, and RUSTUP_TOOLCHAIN/RUSTUP_HOME redirects in written files --
+# rustup then execs that directory's bin/cargo on every build. Human
+# escapes: AEGIS_ALLOW_RUST_TOOLCHAIN=1 or a trailing '# aegis-allow'.
+#   rust_toolchain:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/srv/offline-build/rust-toolchain\.toml$']
+
 default_action: allow
 on_error: allow
 
