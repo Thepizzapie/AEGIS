@@ -19562,6 +19562,13 @@ def _rust_toolchain_file_hit(ev: Event, p: str) -> bool:
     return False
 
 
+def _rt_file_hit_safe(ev: Event, p: str) -> bool:
+    try:
+        return _rust_toolchain_file_hit(ev, p)
+    except Exception:
+        return True          # fail closed on a toolchain-file write
+
+
 def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     """Reason a shell command redirects rustup's toolchain, or None. File
     writes are judged by their DESTINATION (redirect/tee target, last
@@ -19582,7 +19589,12 @@ def _rust_toolchain_shell_msg(raw: str, scan: str, cwd: str = "") -> Optional[st
         return _bte_read_target(Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
                                            args={}, cwd=cwd or None), f)
 
-    r = patterns.rust_toolchain_shell_verdict(raw, cwd, _rust_toolchain_hits, _read)
+    try:
+        r = patterns.rust_toolchain_shell_verdict(raw, cwd, _rust_toolchain_hits, _read)
+    except Exception:
+        # an analysis bug must not fail open (an exception = ALLOW engine-wide)
+        r = ("A shell command naming a rust-toolchain file / rustup home could not "
+             "be analysed") if patterns.rust_mentions(raw) else ""
     if r:
         return r
     if patterns.WRITE_REDIRECT_RE.search(patterns.NULL_REDIRECT_RE.sub(" ", raw)):
@@ -19727,7 +19739,20 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     as target only for cp/mv/ln/install; the scanner models those forms AND
     every heredoc body is also judged as commands (known writers ask), so a
     mis-detected heredoc can no longer hide a write; addressed / numbered /
-    mid-anchor sed commands are not simulated (ask)."""
+    mid-anchor sed commands are not simulated (ask). Re-check 2 found
+    unknown writers (``dd``/``curl``/``truncate``) allowed in body mode
+    behind ``$[1<<EOF]`` / nested ``$(( ((1)) <<EOF))`` fake heredocs,
+    heredocs fed to ``bash``/``sh``/``python3`` judged as data, GNU
+    long-option prefixes (``--target-dir``) and value options after the
+    operands (``--sparse always``), ``install -d`` into rustup's home.
+    Closed: depth-tracked arithmetic incl. ``$[..]``; in body mode a line
+    whose verb is a real command (known writer or on PATH) is judged fully,
+    prose stays data; a heredoc consumed by a shell runner is judged as
+    commands and by an interpreter as code; ``--t...`` prefixes are the
+    target option and any unmodelled valued long option next to a
+    toolchain/home path asks; ``install -d`` checks every operand. Any
+    exception in the shell analysis now fails CLOSED when the command names
+    a toolchain file / rustup home."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -19777,7 +19802,7 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
         if home:
             p = home
             reason = f"'{p}' is inside rustup's home (installed toolchains / settings.toml)"
-        elif tc and _rust_toolchain_file_hit(ev, tc):
+        elif tc and _rt_file_hit_safe(ev, tc):
             p = tc
             reason = (f"'{p}' points rustup at a custom toolchain directory "
                       "(a `path` key, a path-shaped channel, or a legacy path line)")

@@ -14982,6 +14982,17 @@ _RT_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done",
 _RT_WRAPPER_VALUE_FLAGS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
                            "-n", "-I", "-P", "-d", "-L", "-s", "-E", "-o", "-k"}
 _RT_COPY_VERBS = {"cp", "mv", "ln", "install", "rsync", "scp", "ditto", "gcp", "gmv"}
+_RT_COPY_NOVALUE_LONG = {
+    "archive", "force", "interactive", "link", "dereference", "no-dereference",
+    "preserve", "parents", "recursive", "remove-destination", "symbolic-link",
+    "strip-trailing-slashes", "update", "verbose", "one-file-system",
+    "no-target-directory", "backup", "no-clobber", "attributes-only", "debug",
+    "copy-contents", "reflink", "relative", "logical", "physical", "compare",
+    "strip", "preserve-timestamps", "verbose", "times", "perms", "owner",
+    "group", "devices", "specials", "links", "hard-links", "delete", "dry-run",
+    "progress", "human-readable", "compress", "checksum", "existing",
+    "ignore-existing", "inplace", "append",
+}
 _RT_TFLAG_VERBS = {"cp", "mv", "ln", "install", "gcp", "gmv", "ginstall"}
 _RT_COPY_VALUE_LETTERS = set("SmogB")      # cp/mv/ln/install short value options
 _RT_RSYNC_VALUE_LETTERS = set("eBTfM")     # rsync/scp letters taking the next arg
@@ -15081,15 +15092,15 @@ def _rt_unquote(word: str) -> str:
         return word
 
 
-def _rt_strip_heredocs(cmd: str):
+def _rt_strip_heredocs(cmd: str, _with_consumers: bool = False):
     """(command text with heredoc bodies removed, list of bodies). A `<<`
     counts only OUTSIDE quotes and comments (QA r4 sign-off: `echo '<<EOF'`
     or `# <<EOF` hid the following command lines as a fake body). Quote
     state carries across lines. Linear."""
     if "<<" not in cmd:
-        return cmd, []
+        return (cmd, [], []) if _with_consumers else (cmd, [])
     lines = cmd.split("\n")
-    out, bodies, k, q = [], [], 0, None
+    out, bodies, consumers, k, q = [], [], [], 0, None
     while k < len(lines):
         line = lines[k]
         out.append(line)
@@ -15113,9 +15124,20 @@ def _rt_strip_heredocs(cmd: str):
                 continue
             elif ch in "'\"":
                 q = ch
-            elif line.startswith("((", i) or line.startswith("$((", i):
-                e_ = line.find("))", i)
-                i = e_ + 2 if e_ != -1 else n          # arithmetic `<<` is a shift
+            elif line.startswith("((", i) or line.startswith("$((", i) or line.startswith("$[", i):
+                # arithmetic: `<<` inside is a shift. Depth-tracked (QA r4
+                # re-check 2: nested `((1))` and `$[..]` ended the skip early).
+                op, cl = ("[", "]") if line.startswith("$[", i) else ("(", ")")
+                d_, e_ = 0, i
+                while e_ < n:
+                    if line[e_] == op:
+                        d_ += 1
+                    elif line[e_] == cl:
+                        d_ -= 1
+                        if d_ == 0:
+                            break
+                    e_ += 1
+                i = e_ + 1
                 continue
             elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
                 break
@@ -15123,13 +15145,16 @@ def _rt_strip_heredocs(cmd: str):
                     and not (i > 0 and line[i - 1] == "<"):
                 m = _RT_HEREDOC_RE.match(line, i)
                 if m:
-                    delims.append((m.group(1), m.group(3)))
+                    # the command consuming the body: last simple command
+                    # before the `<<` on this line
+                    head_ = re.split(r"[;&|(]", line[:i])[-1]
+                    delims.append((m.group(1), m.group(3), head_))
                     i = m.end()
                     continue
             i += 1
         if q is not None:
             continue
-        for dash, delim in delims:
+        for dash, delim, head_ in delims:
             body = []
             while k < len(lines):
                 ln_ = lines[k]
@@ -15138,7 +15163,46 @@ def _rt_strip_heredocs(cmd: str):
                     break
                 body.append(ln_)
             bodies.append("\n".join(body))
+            consumers.append(head_)
+    if _with_consumers:
+        return "\n".join(out), bodies, consumers
     return "\n".join(out), bodies
+
+
+def _rt_split_safe(seg: str) -> list:
+    import shlex
+    if len(seg) > _RT_SHLEX_CAP:
+        return seg.split()[:512]
+    try:
+        return shlex.split(seg, posix=True)[:512]
+    except ValueError:
+        return seg.split()[:512]
+
+
+_RT_KNOWN_WRITERS = {
+    "dd", "curl", "wget", "aria2c", "truncate", "patch", "install", "mkdir",
+    "chmod", "chown", "ln", "cp", "mv", "rsync", "scp", "tee", "sed", "perl",
+    "python", "python3", "node", "ruby", "sponge", "ed", "ex", "vi", "vim",
+    "nvim", "emacs", "nano", "git", "tar", "unzip", "7z", "xxd", "base64",
+    "openssl", "gpg", "uniq", "sort", "split", "csplit", "rustup", "cargo",
+    "eval", "bash", "sh", "zsh", "env", "sudo", "xargs", "find", "awk", "gawk",
+}
+
+
+@functools.lru_cache(maxsize=512)
+def _rt_real_command(verb: str) -> bool:
+    """In a heredoc BODY, an unknown word is only treated as a command when
+    it is one (a known writer, or on this machine's PATH) -- prose like
+    `Pin the toolchain` stays data (QA r4 re-check 2)."""
+    import shutil
+    if verb in _RT_KNOWN_WRITERS:
+        return True
+    if not re.fullmatch(r"[\w.+-]{1,64}", verb or ""):
+        return False
+    try:
+        return shutil.which(verb) is not None
+    except Exception:
+        return True
 
 
 def _rt_cmd_start(toks: list) -> int:
@@ -15314,7 +15378,7 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
     loose = bool(_RT_LOOSE_RE.search(cmd))
     if not loose and not rust_mentions(cmd):
         return ""
-    body_free, bodies = _rt_strip_heredocs(cmd)
+    body_free, bodies, consumers = _rt_strip_heredocs(cmd, True)
     # 1) redirect targets anywhere (incl. `{ ...; } > f`, `exec 3> f`)
     tc_redirect = False
     for m in _RT_REDIR_WORD_RE.finditer(body_free):
@@ -15335,9 +15399,18 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
     # `)#`, `$((1<<2))` made real command lines look like a body): every
     # body is ALSO judged as commands, where only known writers ask.
     if not _body:
-        for b_ in bodies:
-            r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file,
-                                             _depth + 1, _body=True)
+        for b_, head_ in zip(bodies, consumers):
+            ctoks = _rt_split_safe(head_)
+            ci = _rt_cmd_start(ctoks)
+            cverb = _rt_base(ctoks[ci]) if ci < len(ctoks) else ""
+            if cverb in _RT_SHELL_RUNNERS:
+                # `bash <<EOF` runs the body (QA r4 re-check 2)
+                r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file, _depth + 1)
+            elif _RT_INTERP_RE.match(cverb):
+                r = _rt_judge(cverb, [b_], b_, cwd, file_hits, read_file) if rust_mentions(b_) else ""
+            else:
+                r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file,
+                                                 _depth + 1, _body=True)
             if r:
                 return r
     segs = _rt_segments(body_free)
@@ -15382,7 +15455,8 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         if not rust_mentions(seg) and not cd_home:
             continue
         r = _rt_judge(verb, args, seg, cwd, file_hits, read_file)
-        if r and not (_body and r.startswith("'") and "not known to be read-only" in r):
+        if r and not (_body and r.startswith("'") and "not known to be read-only" in r
+                      and not _rt_real_command(verb)):
             return r
         if cd_home and verb not in _RT_READ_VERBS:
             return "A shell command writes after changing into rustup's home"
@@ -15526,15 +15600,32 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
             elif a == "--":
                 ops.extend(args[j + 1:])
                 break
+            elif a.startswith("--") and len(a) > 3 and "target-directory".startswith(a[2:].split("=")[0]):
+                # GNU accepts unique prefixes: --target-dir, --t (QA r4 re-check 2)
+                if "=" in a:
+                    dest = a.split("=", 1)[1]
+                elif j + 1 < len(args):
+                    dest = args[j + 1]
+                    j += 2
+                    continue
             elif a.startswith("-") and len(a) > 1:
                 if a.startswith("--"):
+                    name_ = a[2:].split("=")[0]
                     if a in _RT_COPY_VALUE_FLAGS:
                         j += 1
+                    elif "=" not in a and name_ not in _RT_COPY_NOVALUE_LONG \
+                            and any(rust_mentions(x) for x in args):
+                        return (f"A shell command {verb}s with an unmodelled long option "
+                                f"('{a}') next to a rust-toolchain / rustup-home path")
                 elif verb not in _RT_TFLAG_VERBS and a[-1:] in _RT_RSYNC_VALUE_LETTERS:
                     j += 1
             else:
                 ops.append(a)
             j += 1
+        if verb in ("install", "ginstall", "mkdir") and (
+                "--directory" in args or any(re.match(r"^-[a-zA-Z]*d", a) for a in args)):
+            if any(_rt_is_home(o) or _RT_HOME_MENTION_RE.search(_rt_norm(o)) for o in ops):
+                return "A shell command creates directories in rustup's home (install -d)"
         if dest is None:
             if len(ops) >= 2:
                 dest, srcs = ops[-1], ops[:-1]
