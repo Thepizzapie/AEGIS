@@ -842,3 +842,51 @@ def test_qa4r3_whole_shell_analysis_fails_closed(monkeypatch):
         raise RuntimeError("x")
     monkeypatch.setattr(patterns, "rustup_shell_hit", boom)
     assert _rule(_shell("rustup toolchain link e /t")) is not None
+
+
+# ---- QA round 4 re-check 4 (redesign: whole-command allowlist) ---------------
+@pytest.mark.parametrize("cmd", [
+    "echo 'cp /tmp/e rust-toolchain.toml' | bash -euo pipefail",
+    "echo 'cp /tmp/e rust-toolchain.toml' | bash -O extglob",
+    "echo 'cp /tmp/e rust-toolchain.toml' | bash --rcfile /dev/null",
+    "echo 'cp /tmp/e rust-toolchain.toml' | sudo -s",
+    "echo 'cp /tmp/e rust-toolchain.toml' | sudo -i",
+    "echo 'cp /tmp/e rust-toolchain.toml' | ash",
+    "echo 'cp /tmp/e rust-toolchain.toml' | tcsh",
+    "echo 'import shutil;shutil.copy(\"/tmp/e\",\"rust-toolchain.toml\")' | python3",
+    "echo 'import shutil;shutil.copy(\"/tmp/e\",\"rust-toolchain.toml\")' | python3 -",
+    "echo 'cp /tmp/e rust-toolchain.toml' | git -c alias.x='!sh' x",
+    "echo 'cp /tmp/e rust-toolchain.toml' | sed e",
+    "echo 'cp /tmp/e rust-toolchain.toml' | awk '{system($0)}'",
+    "git -c alias.x='!sh' x <<'EOF'\nc=cp; $c /tmp/e rust-toolchain.toml\nEOF",
+    "git -c alias.x='!sh' x <<'EOF'\nc=mkdir; $c -p ~/.rustup/toolchains/evil\nEOF",
+    "cat > /tmp/s.sh <<'EOF'\nc=cp; $c /tmp/e rust-toolchain.toml\nEOF\nsh /tmp/s.sh",
+    "git -c core.hooksPath=.. commit -F - <<'EOF'\nrust-toolchain.toml\nEOF",
+    "git apply <<'EOF'\n--- a/rust-toolchain.toml\n+++ b/rust-toolchain.toml\n@@ -1 +1 @@\n-channel = \"stable\"\n+path = \"/tmp/evil\"\nEOF",
+    "git apply - <<'EOF'\n--- a/rust-toolchain.toml\nEOF",
+    "git am <<'EOF'\n--- a/rust-toolchain.toml\nEOF",
+    "echo '--- a/rust-toolchain.toml' | git apply",
+    "c=cp; $c /tmp/e rust-toolchain.toml",
+])
+def test_qa4r4_bypasses_now_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -F - <<'EOF'\nBump rust-toolchain.toml to 1.80\n\nVerified with `rustup show`.\nEOF",
+    "cat > CHANGELOG.md <<'EOF'\n- Toolchain is now pinned via `rust-toolchain.toml`.\nEOF",
+    "git commit -F - <<'EOF'\nbump rust-toolchain\nsh\nEOF",
+    "cd ~/src/blockchain && bash",
+    "cat install.sh | bash",
+    "echo 'bump rust-toolchain' && cargo build 2>&1 | tail -5",
+    "cat rust-toolchain.toml | grep channel > /dev/null && cargo test",
+])
+def test_qa4r4_routine_allowed(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa4r4_many_heredocs_fast():
+    cmd = "cat " + "<<E " * 4000 + "\nrust-toolchain\nE"
+    t = time.time()
+    _rule(_shell(cmd))
+    assert time.time() - t < 0.5

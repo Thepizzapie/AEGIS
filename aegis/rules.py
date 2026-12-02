@@ -19660,12 +19660,14 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     home are path-only. ``RUSTUP_TOOLCHAIN`` (path) / ``RUSTUP_DIST_SERVER``
     / ``RUSTUP_UPDATE_ROOT`` (non-official) in written content gate
     path-independently; ``RUSTUP_HOME`` (non-stock) on env surfaces. Shell
-    FAILS CLOSED: rustup argv is tokenized per simple command; any other
-    simple command that names a toolchain file or rustup's home (quotes,
-    backslashes and braces ignored for that test) asks unless it is a
-    known read-only verb, a copy whose destination is elsewhere, a literal
-    echo/printf/cat-heredoc write with clean content, or a ``sed -i`` whose
-    ``s`` commands are simulated against the on-disk file and add no hit.
+    FAILS CLOSED: rustup argv is tokenized per simple command; when the
+    command names a toolchain file or rustup's home anywhere (quotes,
+    backslashes and braces ignored for that test), EVERY simple command in
+    it must be a known read-only verb, a copy whose destination is
+    elsewhere, a literal echo/printf/cat-heredoc write with clean content,
+    or a ``sed -i`` whose ``s`` commands are simulated against the on-disk
+    file and add no hit; heredoc bodies count only as data for data-sink
+    consumers.
 
     Config (``policy.rust_toolchain``): ``mode`` (deny|ask|monitor|off,
     default ask), ``allow`` (regexes on the PATH for file writes and the
@@ -19778,7 +19780,22 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     as commands in body mode); ``${..}`` is depth-tracked; the whole shell
     analysis fails closed. Accepted false ASKs: an interpreter heredoc that
     only reads a toolchain file via ``open(``; ``cp rust-toolchain.toml
-    rust-toolchain.toml.bak``."""
+    rust-toolchain.toml.bak``. Re-check 4 found stdin shells with valued
+    options (``bash -euo pipefail``), ``sudo -s``, more shells, interpreters
+    and ``git -c alias``/``sed e``/``awk system`` reading piped code, data
+    sinks executing a body (``git -c alias.x='!sh' x <<EOF``), ``$c`` verbs,
+    ``git apply``/``am`` of a toolchain patch, prose false ASKs, and a
+    quadratic many-heredoc line. REDESIGN (instead of more shell-shape
+    patches): when a command names a toolchain file / rustup home ANYWHERE,
+    EVERY simple command in it must be provably safe (read-only allowlist,
+    copy elsewhere, clean literal write, simulated sed); shells without
+    ``-c``, ``source``/``eval``, interpreters without inline code, ``git
+    -c``, and unknown verbs ask. Heredoc bodies are never parsed as
+    commands: they are data when every stage of their line is a data sink
+    (``cat``/``tee``/``git commit -F -``...), and otherwise ask. Sink status
+    is computed once per line; >64 heredocs ask. Accepted false ASKs: any
+    unknown tool in the same command as a toolchain-file mention
+    (``cat rust-toolchain.toml; npm test``)."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

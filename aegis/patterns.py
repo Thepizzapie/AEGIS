@@ -14806,6 +14806,10 @@ def _rt_segments(cmd: str, cap: int = 4096) -> list:
         elif ch in "'\"":
             q = ch
             cur.append(ch)
+        elif ch == "&" and ((k > 0 and cmd[k - 1] in "<>") or cmd[k + 1:k + 2] == ">"):
+            cur.append(ch)               # `2>&1`, `&>f`, `>&2` are redirects
+        elif ch == "|" and k > 0 and cmd[k - 1] == ">":
+            cur.append(ch)               # `>|` clobber redirect
         elif ch in ";&|\n()`":
             segs.append("".join(cur))
             cur = []
@@ -15044,6 +15048,7 @@ RUST_TOOLCHAIN_SUSPECT_CONTENT_RE = re.compile(
     re.IGNORECASE)
 _RT_SHLEX_CAP = 16384
 _RT_SHELL_RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "eval",
+                     "ash", "yash", "csh", "tcsh", "nu", "elvish", "xonsh", "busybox",
                      "ssh", "su", "watch", "script", "flock", "parallel",
                      "pwsh", "powershell", "cmd", "nix-shell", "devbox", "distrobox"}
 
@@ -15202,9 +15207,9 @@ def _rt_split_safe(seg: str) -> list:
         return seg.split()[:512]
 
 
-_RT_DATA_SINKS = {"cat", "tee", "git", "wc", "grep", "egrep", "fgrep", "rg",
-                  "head", "tail", "less", "more", "true", ":", "echo", "printf",
-                  "gh", "jq", "yq", "sort", "uniq", "base64", "md5sum", "sha256sum"}
+_RT_DATA_SINKS = {"cat", "tee", "wc", "grep", "egrep", "fgrep", "rg", "head",
+                  "tail", "more", "true", ":", "echo", "printf", "gh", "column",
+                  "md5sum", "sha256sum", "pbcopy", "xclip", "wl-copy"}
 _RT_KNOWN_WRITERS = {
     "dd", "curl", "wget", "aria2c", "truncate", "patch", "install", "mkdir",
     "chmod", "chown", "ln", "cp", "mv", "rsync", "scp", "tee", "sed", "perl",
@@ -15393,9 +15398,32 @@ def rust_sed_simulate(scripts: list, text: str):
     return "\n".join(lines)
 
 
+def _rt_line_sink(line: str):
+    """(True, '') if every stage of a heredoc's line only consumes data,
+    else (False, offending verb)."""
+    for sg in _rt_segments(line):
+        toks = _rt_strip_redirs(_rt_split_safe(sg))
+        ci = _rt_cmd_start(toks)
+        if ci >= len(toks):
+            if any(_rt_base(t) in ("sudo", "doas", "su", "exec") for t in toks):
+                return False, "sudo/exec"
+            continue
+        v = _rt_base(toks[ci])
+        rest = toks[ci + 1:]
+        if v == "git":
+            if any(t in ("-c", "--config-env") or t.startswith("--config-env") for t in rest):
+                return False, "git -c"
+            sub = next((t for t in rest if not t.startswith("-")), "")
+            if sub not in ("commit", "tag", "notes", "hash-object", "log", "diff", "show"):
+                return False, f"git {sub}"
+            continue
+        if v not in _RT_DATA_SINKS:
+            return False, v
+    return True, ""
+
+
 def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
-                                 read_file=None, _depth: int = 0,
-                                 _body: bool = False) -> str:
+                                 read_file=None, _depth: int = 0) -> str:
     """Reason (or '') a shell command may write a rust-toolchain file or into
     rustup's home. ``file_hits(text, legacy)`` and ``read_file(path)`` let
     the rule simulate a ``sed -i`` against the on-disk file."""
@@ -15421,43 +15449,25 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         elif _RT_UNRESOLVED_RE.search(tgt) or tgt in ("", "$"):
             return ("A shell command naming rust/toolchain/rustup redirects into "
                     "an unresolved (run-time built) target")
-    # Fail-safe for any heredoc mis-detection (QA r4 re-check: `$'\\''`,
-    # `)#`, `$((1<<2))` made real command lines look like a body): every
-    # body is ALSO judged as commands, where only known writers ask.
-    if not _body:
+    mention = rust_mentions(cmd)
+    # Heredoc bodies (QA r4 rc4 redesign): a body is DATA only when every
+    # stage of its line is a known data sink (`cat > f`, `tee`, `git commit
+    # -F -`...). Fed to anything else -- a shell, an interpreter, `git -c
+    # alias`, `git apply`, an unknown tool -- in a command that names a
+    # toolchain file / rustup home anywhere, it asks. No body is parsed as
+    # commands, so prose can't false-ASK and shell tricks can't hide in it.
+    if mention and bodies:
+        if len(bodies) > 64:
+            return "A shell command with many heredocs names a rust-toolchain file / rustup home"
+        seen = {}
         for b_, head_ in zip(bodies, consumers):
-            # Body mode (prose stays data) ONLY when every stage of the
-            # heredoc's line is a known data sink; anything else -- a shell,
-            # an interpreter, `uv run`, `exec`, `source /dev/stdin`, an
-            # unknown tool -- has its body judged as commands (QA r4 rc3).
-            sink = True
-            iverb = ""
-            for sg in _rt_segments(head_):
-                ctoks = _rt_strip_redirs(_rt_split_safe(sg))
-                ci = _rt_cmd_start(ctoks)
-                if ci >= len(ctoks):
-                    continue
-                v_ = _rt_base(ctoks[ci])
-                if _RT_INTERP_RE.match(v_):
-                    iverb = v_
-                if v_ not in _RT_DATA_SINKS:
-                    sink = False
-            if iverb and rust_mentions(b_):
-                r = _rt_judge(iverb, [b_], b_, cwd, file_hits, read_file)
-                if r:
-                    return r
-            if not sink:
-                r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file, _depth + 1)
-            else:
-                r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file,
-                                                 _depth + 1, _body=True)
-            if r:
-                return r
+            if head_ not in seen:
+                seen[head_] = _rt_line_sink(head_)
+            ok, label = seen[head_]
+            if not ok:
+                return (f"A heredoc is fed to '{label}' in a command naming a "
+                        "rust-toolchain file / rustup home")
     segs = _rt_segments(body_free)
-    # names defined as shell functions / aliases in this text are commands
-    defined = {m_.group(1).lower() for m_ in re.finditer(
-        r"(?:^|[\s;&|{(])(?:function\s+)?([\w.+-]{1,64})\s*\(\s*\)|\balias\s+([\w.+-]{1,64})=", body_free)
-        if m_.group(1)}
     verbs = []
     cd_home = False
     for seg in segs:
@@ -15475,45 +15485,41 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         toks = _rt_strip_redirs(toks)
         i = _rt_cmd_start(toks)
         if i >= len(toks):
+            if mention and any(_rt_base(t) in ("sudo", "doas", "su", "exec") for t in toks):
+                return "A bare sudo/su/exec shell in a command naming a rust-toolchain file / rustup home"
             continue
         verb = _rt_base(toks[i])
         args = toks[i + 1:]
         verbs.append((verb, args))
-        runner = verb in _RT_SHELL_RUNNERS
-        for k_, t in enumerate(toks):
-            # only a shell runner's command string is re-parsed as a command
-            # (a commit message or printf format is data -- QA round 2)
-            if not (runner or (k_ > 0 and toks[k_ - 1] in ("-c", "-Command", "/c", "/C"))):
-                continue
-            if (" " in t or "\n" in t or ";" in t) and rust_mentions(t):
-                r = rust_toolchain_shell_verdict(t, cwd, file_hits, read_file, _depth + 1)
-                if r:
-                    return r
+        has_c = any(t in ("-c", "-Command", "/c", "/C", "-e", "-Code") for t in toks[i + 1:])
+        if has_c:
+            # an inline command string is re-parsed as a command
+            for k_, t in enumerate(toks):
+                if k_ > 0 and toks[k_ - 1] in ("-c", "-Command", "/c", "/C") and rust_mentions(t):
+                    r = rust_toolchain_shell_verdict(t, cwd, file_hits, read_file, _depth + 1)
+                    if r:
+                        return r
         if verb in ("cd", "pushd") and args and (_rt_is_home(args[-1]) or _RT_HOME_MENTION_RE.search(_rt_norm(args[-1]))):
             cd_home = True
             continue
-        if (verb in _RT_SHELL_RUNNERS or verb in ("source", ".")) and "<<" not in seg \
-                and (rust_mentions(cmd) or loose):
-            ops_ = [a for a in args if not a.startswith("-") or a == "-"]
-            if not ops_ or ops_[0] in ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
-                if not any(a in ("-c", "-Command", "/c", "/C") for a in args):
-                    return (f"Text is fed into '{verb}' on stdin in a command naming "
-                            "rust/toolchain/rustup (judged as commands: not verifiable)")
         if (loose and verb in (_RT_COPY_VERBS | {"tee", "dd"})
                 and any(_RT_UNRESOLVED_RE.search(a) or a == "$" for a in args)):
             return (f"A shell command {verb}s to an unresolved (run-time built) "
                     "target near a rust/toolchain/rustup name")
-        if not rust_mentions(seg) and not cd_home:
+        if not mention and not cd_home:
             continue
+        # The command names a toolchain file / rustup home somewhere: EVERY
+        # simple command in it must be provably safe (QA r4 rc4 redesign).
+        if verb in _RT_SHELL_RUNNERS or verb in ("source", ".", "eval"):
+            if verb in _RT_SHELL_RUNNERS and has_c:
+                continue                 # its -c string was judged above
+            return (f"'{verb}' runs code (a script or stdin) in a command naming a "
+                    "rust-toolchain file / rustup home")
         r = _rt_judge(verb, args, seg, cwd, file_hits, read_file)
-        if r and not (_body and r.startswith("'") and "not known to be read-only" in r
-                      and not _rt_real_command(verb) and "/" not in toks[i]
-                      and verb not in defined):
+        if r:
             return r
         if cd_home and verb not in _RT_READ_VERBS:
             return "A shell command writes after changing into rustup's home"
-    if tc_redirect and _body:
-        return "A heredoc body redirects into a rust-toolchain file"
     if tc_redirect or any(v == "tee" and any(_rt_is_tc(a) for a in a_) for v, a_ in verbs):
         # visible content only: literal echo/printf/cat-heredoc producers
         for v, a_ in verbs:
@@ -15571,6 +15577,8 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
             return "A shell command runs find -exec/-fprint over a rust-toolchain file / rustup home"
         return ""
     if verb == "git":
+        if any(a in ("-c", "--config-env") or a.startswith("--config-env=") for a in args):
+            return "git -c / --config-env can run aliases or hooks near a rust-toolchain / rustup name"
         j = 0
         while j < len(args) and args[j].startswith("-"):
             j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree") else 1
@@ -15705,6 +15713,9 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
             return "A shell command extracts an archive over a rust-toolchain file / rustup home"
         return ""
     if _RT_INTERP_RE.match(verb):
+        if not any(a in ("-c", "-e", "--eval", "-E", "-p", "--print", "-r") for a in args):
+            return (f"'{verb}' runs a script or stdin in a command naming a "
+                    "rust-toolchain file / rustup home")
         code = " ".join(args)
         if not re.search(r"write|open\s*\(|copy|rename|move|link|replace|>|system|exec|spawn|popen|subprocess|extract|unpack|mkdir|makedirs|symlink|unzip|untar", code, re.I):
             return ""
