@@ -602,3 +602,38 @@ def test_qa2_no_slow_paths(blob):
     t = time.time()
     _rule(_shell(blob))
     assert time.time() - t < 1.0
+
+
+# ---- QA round 3 regressions --------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "yq -i '.toolchain.path = \"/t\"' rust-toolchain.toml",
+    "tomlq -i -t '.toolchain.path=\"/t\"' rust-toolchain.toml",
+    "source ./setup-rust-toolchain.sh",
+    ". ./setup-rust-toolchain.sh",
+    "sort -uo rust-toolchain.toml /tmp/x",
+    "sort --output=rust-toolchain.toml /tmp/x",
+    "awk 'BEGIN{print \"x\" > \"rust-toolchain.toml\"}'",
+    "git diff --output=rust-toolchain.toml HEAD",
+    "git show --output=rust-toolchain.toml evil:x",
+    "echo 'path = \"/t\"' > $(printf rust-tool)chain.toml",
+    "echo 'path = \"/t\"' > `printf rust-tool`chain.toml",
+    "cp x $(printf rust-tool)chain.toml",
+    "touch -r x rust-toolchain.toml",
+])
+def test_qa3_bypasses_now_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "awk '/channel/' rust-toolchain.toml",
+    "sort rust-toolchain.toml",
+    "touch rust-toolchain.toml",
+    "rustc main.rs -o $OUT",
+])
+def test_qa3_routine_allowed(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa3_sed_empty_pattern_not_simulated(tmp_path):
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.75.0"\n')
+    assert _rule(_shell_in("sed -i 's//x/' rust-toolchain.toml", tmp_path)) is not None

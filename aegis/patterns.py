@@ -14985,10 +14985,15 @@ _RT_READ_VERBS = {
     "cksum", "readlink", "realpath", "dirname", "basename", "test", "[", "echo",
     "printf", "true", "false", ":", "which", "type", "whereis", "cargo", "rustc",
     "rustup", "rustfmt", "clippy-driver", "rust-analyzer", "rm", "rmdir",
-    "unlink", "touch", "jq", "yq", "tomlq", "nl", "od", "xxd", "hexdump",
-    "strings", "sort", "uniq", "cut", "awk", "column", "export", "unset",
-    "local", "declare", "set", "read", "source", ".",
+    "unlink", "nl", "od", "xxd", "hexdump",
+    "strings", "uniq", "cut", "column", "unset",
 }
+# QA round 3: `yq -i`/`tomlq -i`/`jq` edits, `source`/`.` (runs a script),
+# `touch -r`, `sort -uo F`, `awk 'print > F'` were in the read list. Removed;
+# sort/awk/touch are judged by their arguments below, the rest fail closed.
+# A loose hint that a NAME may be assembled at run time
+# (`$(printf rust-tool)chain.toml`): with it, any unresolved write target asks.
+_RT_LOOSE_RE = re.compile(r"rust-|chain|\.rus|rustup", re.IGNORECASE)
 _RT_INTERP_RE = re.compile(r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua)$")
 _RT_REDIR_WORD_RE = re.compile(
     r"(?:^|[^<>&\d])(?:\d+|&)?>{1,2}[|&]?[ \t]*"
@@ -15174,8 +15179,8 @@ def _rt_sed_commands(scripts: list):
             pat, rep, flags = parts
             if not re.fullmatch(r"[gIi0-9p]*\s*", flags):
                 return None          # w/W/e/m and friends
-            if "\\" in pat or "\\" in rep or "&" in rep:
-                return None
+            if "\\" in pat or "\\" in rep or "&" in rep or not pat:
+                return None          # empty pattern = reuse last regex (QA r3)
             out.append((pat, rep, flags.strip()))
     return out
 
@@ -15203,7 +15208,10 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
     """Reason (or '') a shell command may write a rust-toolchain file or into
     rustup's home. ``file_hits(text, legacy)`` and ``read_file(path)`` let
     the rule simulate a ``sed -i`` against the on-disk file."""
-    if _depth > 3 or not cmd or not rust_mentions(cmd):
+    if _depth > 3 or not cmd:
+        return ""
+    loose = bool(_RT_LOOSE_RE.search(cmd))
+    if not loose and not rust_mentions(cmd):
         return ""
     body_free, bodies = _rt_strip_heredocs(cmd)
     # 1) redirect targets anywhere (incl. `{ ...; } > f`, `exec 3> f`)
@@ -15219,9 +15227,9 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
             if _RT_UNRESOLVED_RE.search(tgt):
                 return "A shell command redirects into an unresolved rust-toolchain name"
             tc_redirect = True
-        elif _RT_UNRESOLVED_RE.search(tgt):
-            return ("A shell command naming a rust-toolchain file / rustup home "
-                    "redirects into an unresolved target")
+        elif _RT_UNRESOLVED_RE.search(tgt) or tgt in ("", "$"):
+            return ("A shell command naming rust/toolchain/rustup redirects into "
+                    "an unresolved (run-time built) target")
     segs = _rt_segments(body_free)
     verbs = []
     cd_home = False
@@ -15257,6 +15265,10 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         if verb in ("cd", "pushd") and args and (_rt_is_home(args[-1]) or _RT_HOME_MENTION_RE.search(_rt_norm(args[-1]))):
             cd_home = True
             continue
+        if (loose and verb in (_RT_COPY_VERBS | {"tee", "dd"})
+                and any(_RT_UNRESOLVED_RE.search(a) or a == "$" for a in args)):
+            return (f"A shell command {verb}s to an unresolved (run-time built) "
+                    "target near a rust/toolchain/rustup name")
         if not rust_mentions(seg) and not cd_home:
             continue
         r = _rt_judge(verb, args, seg, cwd, file_hits, read_file)
@@ -15292,10 +15304,18 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
                 return "A shell command tees into an unresolved rust-toolchain name"
         return ""
     if verb in _RT_READ_VERBS:
-        if verb == "sort" and any(a.startswith(("-o", "--output")) for a in args):
+        return ""
+    if verb == "sort":
+        if any(a.startswith("--output") or re.match(r"^-[a-zA-Z]*o", a) for a in args):
             return "A shell command sorts output into a rust-toolchain file / rustup home"
-        if verb in ("awk",) and any("inplace" in a for a in args):
-            return "A shell command edits a rust-toolchain file in place (awk)"
+        return ""
+    if verb in ("awk", "gawk", "mawk", "nawk"):
+        if any(re.search(r">|\||system|inplace|getline|fflush|close\s*\(", a) for a in args):
+            return "An awk program that may write a file names a rust-toolchain file / rustup home"
+        return ""
+    if verb == "touch":
+        if any(a in ("-r", "--reference") or a.startswith("--reference") for a in args):
+            return "A shell command touches a rust-toolchain file from a reference"
         return ""
     if verb == "find":
         if any(a in ("-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
@@ -15308,6 +15328,8 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
             j += 2 if args[j] in ("-C", "-c", "--git-dir", "--work-tree") else 1
         sub = args[j].lower() if j < len(args) else ""
         rest = args[j + 1:]
+        if any(a.startswith(("--output", "-o")) for a in rest):
+            return f"git {sub} --output writes a file near a rust-toolchain / rustup name"
         if sub in ("diff", "log", "status", "add", "commit", "blame", "grep", "ls-files",
                    "show", "rm", "fetch", "push", "branch", "tag", "switch", "shortlog",
                    "whatchanged", "cat-file", "rev-parse", "describe"):

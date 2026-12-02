@@ -19687,7 +19687,15 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     ask), and bounded mention regexes -- all with regression tests.
     Accepted false ASKs: unknown tools that merely name a toolchain file
     (``taplo fmt``, an editor), interpreter one-liners with a write-ish
-    word."""
+    word. Round 3 (reviewer stopped early; its leads verified in-session):
+    the read-verb allowlist held writers (``yq -i``/``tomlq -i``/``jq``,
+    ``source``/``.``, ``touch -r``, ``sort -uo F``, ``awk 'print > F'``),
+    ``git diff|show --output=F``, a redirect/copy target assembled at run
+    time (``$(printf rust-tool)chain.toml``), and an empty sed pattern
+    (reuses the last regex) simulated as matching nothing. Closed: those
+    verbs removed or judged by argument, any ``--output``/``-o`` on git
+    asks, any unresolved write target near a rust/toolchain/rustup word
+    asks, empty sed patterns are not simulated."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
