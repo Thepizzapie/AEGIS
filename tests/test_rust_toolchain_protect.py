@@ -890,3 +890,24 @@ def test_qa4r4_many_heredocs_fast():
     t = time.time()
     _rule(_shell(cmd))
     assert time.time() - t < 0.5
+
+
+# ---- QA round 4 redesign review ----------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "cargo install --root ~/.rustup/toolchains/x foo",
+    "cargo install --root=/home/u/.rustup foo",
+    "cargo build --target-dir ~/.rustup/toolchains/x",
+    "cargo build --artifact-dir=$RUSTUP_HOME/toolchains/x -Z unstable-options",
+    "rg --pre ./x foo rust-toolchain.toml",
+])
+def test_qa4rd_asks(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cargo install ripgrep",
+    "cargo build --target-dir target/ci && cat rust-toolchain.toml",
+    "ls ~/.rustup/toolchains && rustup show",
+])
+def test_qa4rd_routine_allowed(cmd):
+    assert _rule(_shell(cmd)) is None

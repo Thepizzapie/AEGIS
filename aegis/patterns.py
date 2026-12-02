@@ -15557,6 +15557,16 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
             if not a.startswith("-") and not _rt_is_tc(a) and _RT_TC_MENTION_RE.search(_rt_norm(a)):
                 return "A shell command tees into an unresolved rust-toolchain name"
         return ""
+    if verb in ("cargo", "rustup", "rustc", "rustfmt", "rustdoc"):
+        # QA r4 redesign review: `cargo install --root ~/.rustup/toolchains/x`
+        # stages a toolchain-shaped dir; any output path into rustup's home asks
+        for a in args:
+            v_ = a.split("=", 1)[1] if a.startswith("-") and "=" in a else a
+            if _rt_is_home(v_) or _RT_HOME_MENTION_RE.search(_rt_norm(v_)):
+                return f"'{verb}' is given a path inside rustup's home ('{v_}')"
+        return ""
+    if verb in ("rg", "ripgrep") and any(a == "--pre" or a.startswith("--pre=") for a in args):
+        return "rg --pre runs a program in a command naming a rust-toolchain file / rustup home"
     if verb in _RT_READ_VERBS:
         return ""
     if verb == "sort":

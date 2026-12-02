@@ -19795,7 +19795,13 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``cat``/``tee``/``git commit -F -``...), and otherwise ask. Sink status
     is computed once per line; >64 heredocs ask. Accepted false ASKs: any
     unknown tool in the same command as a toolchain-file mention
-    (``cat rust-toolchain.toml; npm test``)."""
+    (``cat rust-toolchain.toml; npm test``). Redesign review (no HIGH):
+    ``cargo``/``rustup`` output paths into rustup's home (``cargo install
+    --root ~/.rustup/toolchains/x`` staging a toolchain-shaped dir) and
+    ``rg --pre`` -- closed. Remaining LOW, accepted: interactive escapes of
+    ``more``; names built entirely at run time with no rust/toolchain/
+    rustup hint; multi-call staging (a script written in one call and run
+    in a later one)."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
