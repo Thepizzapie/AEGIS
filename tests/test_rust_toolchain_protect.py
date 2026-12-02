@@ -719,3 +719,43 @@ def test_qa4s_rustup_oversized_fast():
     t = time.time()
     _rule(_shell('rustup "' + "a" * 190000 + '"'))
     assert time.time() - t < 0.5
+
+
+# ---- QA round 4 re-check regressions -----------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "rsync -rt /tmp/evil.toml rust-toolchain.toml",
+    "rsync -t /tmp/evil.toml rust-toolchain.toml",
+    "cp -Sbt /tmp/evil.toml rust-toolchain.toml",
+    "mv -Sxt /tmp/evil.toml rust-toolchain.toml",
+    "rsync -rt /tmp/evil ~/.rustup/toolchains/x/bin/cargo",
+    "echo $'\\' <<EOF '\\'\ncp /tmp/evil.toml rust-toolchain.toml",
+    "(true)# <<EOF\ncp /tmp/evil.toml rust-toolchain.toml",
+    "(true)# <<EOF\ncp /tmp/x ~/.rustup/settings.toml",
+    "echo $((1<<2))\ncp /tmp/evil.toml rust-toolchain.toml",
+    "x=$((1 << n))\ncp /tmp/evil.toml rust-toolchain.toml",
+    "cat <<EOF\nhi\nEOF\ncp /tmp/evil.toml rust-toolchain.toml",
+])
+def test_qa4r_bypasses_now_ask(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+@pytest.mark.parametrize("staged,cmd", [
+    ('[toolchain]\npa^th = "evil"\n', "sed -i 's/a^t/at/' rust-toolchain.toml"),
+    ('[toolchain]\npa$th = "evil"\n', "sed -i 's/a$t/at/' rust-toolchain.toml"),
+    ('toolchain = { channel = "q", pqth = "evil" }\n', "sed -i 's/q/a/2' rust-toolchain.toml"),
+    ('[toolchain]\npqth = "evil"\n', "sed -i '/zzz/s/pqth/nope/;s/q/a/' rust-toolchain.toml"),
+    ('[toolchain]\npqth = "evil"\n', "sed -i '5s/pqth/nope/;s/q/a/' rust-toolchain.toml"),
+])
+def test_qa4r_sed_unmodelled_asks(tmp_path, staged, cmd):
+    (tmp_path / "rust-toolchain.toml").write_text(staged)
+    assert _rule(_shell_in(cmd, tmp_path)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp -t /tmp/out a.txt",
+    "rsync -av src/ /tmp/backup/",
+    "cat > rust-toolchain.toml <<'EOF'\n[toolchain]\nchannel = \"1.80.0\"\ncomponents = [\"clippy\", \"rustfmt\"]\nEOF",
+    "cat > rust-toolchain <<EOF\nstable\nEOF",
+])
+def test_qa4r_routine_allowed(cmd):
+    assert _rule(_shell(cmd)) is None

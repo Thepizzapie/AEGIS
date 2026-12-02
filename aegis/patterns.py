@@ -14982,6 +14982,9 @@ _RT_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done",
 _RT_WRAPPER_VALUE_FLAGS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U",
                            "-n", "-I", "-P", "-d", "-L", "-s", "-E", "-o", "-k"}
 _RT_COPY_VERBS = {"cp", "mv", "ln", "install", "rsync", "scp", "ditto", "gcp", "gmv"}
+_RT_TFLAG_VERBS = {"cp", "mv", "ln", "install", "gcp", "gmv", "ginstall"}
+_RT_COPY_VALUE_LETTERS = set("SmogB")      # cp/mv/ln/install short value options
+_RT_RSYNC_VALUE_LETTERS = set("eBTfM")     # rsync/scp letters taking the next arg
 _RT_COPY_VALUE_FLAGS = {"-m", "-o", "-g", "-S", "-e", "--mode", "--owner",
                         "--group", "--suffix", "--rsh", "-B", "--backup-dir"}
 # Verbs that never write a file named in their arguments (a redirect on the
@@ -15096,17 +15099,25 @@ def _rt_strip_heredocs(cmd: str):
         while i < n:
             ch = line[i]
             if q:
-                if ch == "\\" and q == '"':
+                if ch == "\\" and q in ('"', "$'"):
                     i += 2
                     continue
-                if ch == q:
+                if ch == q[-1]:
                     q = None
             elif ch == "\\":
                 i += 2
                 continue
+            elif ch == "$" and line.startswith("$'", i):
+                q = "$'"
+                i += 2
+                continue
             elif ch in "'\"":
                 q = ch
-            elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            elif line.startswith("((", i) or line.startswith("$((", i):
+                e_ = line.find("))", i)
+                i = e_ + 2 if e_ != -1 else n          # arithmetic `<<` is a shift
+                continue
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
                 break
             elif line.startswith("<<", i) and not line.startswith("<<<", i) \
                     and not (i > 0 and line[i - 1] == "<"):
@@ -15254,6 +15265,12 @@ def _rt_sed_commands(scripts: list):
             if len(parts) != 3:
                 return None
             pat, rep, flags = parts
+            if c[:m.start(1) - 1].strip():
+                return None          # addressed command (QA r4 re-check)
+            if re.search(r"[0-9]", flags):
+                return None          # Nth-occurrence flag not modelled
+            if "^" in pat[1:] or "$" in pat[:-1]:
+                return None          # mid-pattern ^/$ are literals in BRE
             if not re.fullmatch(r"[gIi0-9p]*\s*", flags):
                 return None          # w/W/e/m and friends
             if "\\" in pat or "\\" in rep or "&" in rep or not pat:
@@ -15287,7 +15304,8 @@ def rust_sed_simulate(scripts: list, text: str):
 
 
 def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
-                                 read_file=None, _depth: int = 0) -> str:
+                                 read_file=None, _depth: int = 0,
+                                 _body: bool = False) -> str:
     """Reason (or '') a shell command may write a rust-toolchain file or into
     rustup's home. ``file_hits(text, legacy)`` and ``read_file(path)`` let
     the rule simulate a ``sed -i`` against the on-disk file."""
@@ -15313,6 +15331,15 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         elif _RT_UNRESOLVED_RE.search(tgt) or tgt in ("", "$"):
             return ("A shell command naming rust/toolchain/rustup redirects into "
                     "an unresolved (run-time built) target")
+    # Fail-safe for any heredoc mis-detection (QA r4 re-check: `$'\\''`,
+    # `)#`, `$((1<<2))` made real command lines look like a body): every
+    # body is ALSO judged as commands, where only known writers ask.
+    if not _body:
+        for b_ in bodies:
+            r = rust_toolchain_shell_verdict(b_, cwd, file_hits, read_file,
+                                             _depth + 1, _body=True)
+            if r:
+                return r
     segs = _rt_segments(body_free)
     verbs = []
     cd_home = False
@@ -15355,10 +15382,12 @@ def rust_toolchain_shell_verdict(cmd: str, cwd: str = "", file_hits=None,
         if not rust_mentions(seg) and not cd_home:
             continue
         r = _rt_judge(verb, args, seg, cwd, file_hits, read_file)
-        if r:
+        if r and not (_body and r.startswith("'") and "not known to be read-only" in r):
             return r
         if cd_home and verb not in _RT_READ_VERBS:
             return "A shell command writes after changing into rustup's home"
+    if tc_redirect and _body:
+        return "A heredoc body redirects into a rust-toolchain file"
     if tc_redirect or any(v == "tee" and any(_rt_is_tc(a) for a in a_) for v, a_ in verbs):
         # visible content only: literal echo/printf/cat-heredoc producers
         for v, a_ in verbs:
@@ -15466,26 +15495,42 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
         j = 0
         while j < len(args):
             a = args[j]
-            if a in ("-t", "--target-directory") and j + 1 < len(args):
+            if (a == "--target-directory" or (a == "-t" and verb in _RT_TFLAG_VERBS)) \
+                    and j + 1 < len(args):
                 dest = args[j + 1]
                 j += 2
                 continue
             if a.startswith("--target-directory="):
                 dest = a.split("=", 1)[1]
-            elif re.match(r"^-[a-zA-Z]*t", a) and not a.startswith("--"):
-                # glued/grouped `-tDIR`, `-vt DIR` (QA r4 sign-off)
-                tail = a[a.index("t") + 1:]
-                if tail:
-                    dest = tail
-                elif j + 1 < len(args):
-                    dest = args[j + 1]
+            elif (a.startswith("-") and not a.startswith("--") and len(a) > 1
+                  and verb in _RT_TFLAG_VERBS):
+                # GNU getopt walk of a short-option group (QA r4 re-check):
+                # a value letter consumes the rest/next arg; `t` is the
+                # target directory only for cp/mv/ln/install.
+                c_ = 1
+                consumed_next = False
+                while c_ < len(a):
+                    ch_ = a[c_]
+                    if ch_ in _RT_COPY_VALUE_LETTERS or ch_ == "t":
+                        val_ = a[c_ + 1:]
+                        if not val_ and j + 1 < len(args):
+                            val_ = args[j + 1]
+                            consumed_next = True
+                        if ch_ == "t":
+                            dest = val_
+                        break
+                    c_ += 1
+                if consumed_next:
                     j += 2
                     continue
             elif a == "--":
                 ops.extend(args[j + 1:])
                 break
             elif a.startswith("-") and len(a) > 1:
-                if a in _RT_COPY_VALUE_FLAGS and verb in ("install", "rsync", "scp", "cp", "mv"):
+                if a.startswith("--"):
+                    if a in _RT_COPY_VALUE_FLAGS:
+                        j += 1
+                elif verb not in _RT_TFLAG_VERBS and a[-1:] in _RT_RSYNC_VALUE_LETTERS:
                     j += 1
             else:
                 ops.append(a)

@@ -19718,7 +19718,16 @@ def rule_rust_toolchain_protect(ev: Event, policy=None) -> Optional[Decision]:
     quote- and comment-aware, only destination words are blanked, sed and
     copy options are parsed like GNU getopt (unmodelled options ask), the
     tail past the cap is kept as one segment, and the rustup parser is
-    capped."""
+    capped. Re-check of that commit found the new ``-t`` parsing taking
+    rsync's ``-t`` (preserve times) and cp's ``-Sbt`` (suffix "bt") as a
+    target directory (a regression), more fake-heredoc variants (``$'\\''``
+    ANSI-C quotes, ``)#`` comments, ``$((1<<2))`` shifts), and sed
+    simulation ignoring addresses, Nth-occurrence flags and mid-pattern
+    ``^``/``$``. Closed: a GNU-getopt walk of short-option groups with ``t``
+    as target only for cp/mv/ln/install; the scanner models those forms AND
+    every heredoc body is also judged as commands (known writers ask), so a
+    mis-detected heredoc can no longer hide a write; addressed / numbered /
+    mid-anchor sed commands are not simulated (ask)."""
     cfg = getattr(policy, "rust_toolchain", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
