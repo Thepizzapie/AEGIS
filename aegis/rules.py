@@ -20011,6 +20011,30 @@ def _gh_cli_new_unsafe(ev: Event, p: str, kind: str) -> list:
     return patterns.gh_cli_config_unsafe("\n".join(body), kind)
 
 
+def _gh_cli_mcp_structured(a: dict, kind: str) -> list:
+    """An MCP write whose content is STRUCTURED rather than YAML text --
+    `{data: {pager: ...}}` or `{key: pager, value: ...}` -- has its keys
+    flattened away by the text path; judge it as the mapping it writes
+    (QA round 2)."""
+    import yaml
+    found = []
+    for k, v in a.items():
+        if isinstance(v, dict) and str(k) not in _HTTP_RC_NON_CONTENT_KEYS:
+            try:
+                found += patterns.gh_cli_config_unsafe(yaml.safe_dump(v), kind)
+            except Exception:
+                found.append("<structured content>")
+    lower = {str(k).lower(): v for k, v in a.items()}
+    for kk, vk in (("key", "value"), ("name", "value"), ("setting", "value"), ("option", "value")):
+        if isinstance(lower.get(kk), str) and kk in lower and vk in lower:
+            try:
+                found += patterns.gh_cli_config_unsafe(
+                    yaml.safe_dump({lower[kk]: lower[vk]}), kind)
+            except Exception:
+                found.append("<structured content>")
+    return found
+
+
 def _gh_cli_shell_msg(raw: str, scan: str) -> Optional[str]:
     # The scan surface joins decoded layers (`bash -c "..."`, base64 | sh)
     # with spaces; split on a record separator so each layer is parsed as
@@ -20119,7 +20143,29 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     words count), a 2MB YAML cap (now 256KB), and per-segment shlex work on
     huge commands (segments without config/alias are skipped). Accepted:
     ``+cmd`` / ``-+F`` and Windows backslash editor paths ask; copies out
-    of the file and ``chmod`` ask (containment denies them first anyway)."""
+    of the file and ``chmod`` ask (containment denies them first anyway).
+    Round 2 (fresh reviewer, FAIL): duplicate keys -- gh's yaml.v3 takes
+    the FIRST value, PyYAML the last, so ``pager: <evil>`` followed by
+    ``pager: less`` passed (also via Edit replay); ``config set`` keys and
+    alias values expanded by the shell (``{pager,'sh -c x'}``, ``p?ger``,
+    ``xargs -I{}``, ``{\\!x,}``, ``$(printf ...)``); ``glab auth login
+    --api-host``/``--api-protocol``; editor/browser ``--opt=value`` that
+    loads code (``code --install-extension=``, chromium ``--gpu-launcher=``);
+    ``eval``/``find -exec`` wrappers; structured MCP writes (``{data:
+    {pager: ...}}``, ``{key, value}``); ``::$DATA`` paths; slow YAML parsing.
+    Closed: the walk now runs on the COMPOSED node tree (every pair judged,
+    tags judged on their text, merges inlined); keys must be plain names and
+    expansion-shaped alias values ask; glab auth login is parsed; long
+    options with a value are accepted only for pagers and only for a named
+    allowlist (``--paging``/``--tabs``/``--syntax-theme``...; ``--log-file``/
+    ``--config-file`` ask); ``open -a`` only for known browsers; eval/
+    parallel/watch/find -exec are unwrapped; structured MCP args are judged
+    as the mapping they write; the cap is 64KB with a linear flow-depth
+    pre-check (>64 asks). Accepted false ASKs: any write to a repo path
+    ending ``gh/config.yml`` (``sed``/``docker -f``/redirect), ``gh api``
+    paths naming ``.config/gh/config.yml``, absolute macOS app-bundle
+    browser paths, ``emacsclient -a ""``, interpreter one-liners that print
+    a ``gh config set`` string."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -20174,6 +20220,8 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
         kind = patterns.gh_cli_config_kind(p) or "gh"
         try:
             found = _gh_cli_new_unsafe(ev, p, kind)
+            if ev.action == ActionClass.MCP and not found:
+                found = _gh_cli_mcp_structured(ev.args or {}, kind)
         except Exception:
             found = ["<content could not be analysed>"]
         if not found:
