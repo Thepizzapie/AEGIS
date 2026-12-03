@@ -20165,7 +20165,21 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     ending ``gh/config.yml`` (``sed``/``docker -f``/redirect), ``gh api``
     paths naming ``.config/gh/config.yml``, absolute macOS app-bundle
     browser paths, ``emacsclient -a ""``, interpreter one-liners that print
-    a ``gh config set`` string."""
+    a ``gh config set`` string. Round 3 (sign-off reviewer, FAIL): ``bash
+    -lc '<gh config set ...>'`` (and ``-ec``/``--login -c``/``-o x -c``,
+    ``script -qc``, ``su -c``) hid the command because only a bare ``-c`` is
+    decoded (HIGH); wrapper options the shared parser doesn't model
+    (``sudo -E``, ``timeout -s KILL``, ``ionice -c3``, ``flock f``); copying
+    INTO the config directory (``rsync x/ ~/.config/glab-cli/``, ``cp -r
+    /tmp/gh ~/.config/``); a ``!!null`` tag with real text; glab's top-level
+    ``host``; firefox ``--marionette``/``--start-debugger-server``; nested
+    ``eval``. Closed: quoted command strings of shell-like verbs are judged
+    as command lines; any non-data verb is rescanned for a later gh/glab
+    word followed by config/alias/auth; the config DIRECTORY named anywhere
+    counts as the config (read-only verbs still pass); null is decided by
+    text; ``host`` other than gitlab.com asks; the YAML cap is 24KB without
+    libyaml. Accepted LOW: ~100ms on ~60KB commands made of thousands of
+    ``gh alias set`` segments."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

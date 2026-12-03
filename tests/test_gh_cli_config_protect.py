@@ -532,3 +532,63 @@ def test_qa2_probe_followups_gated(cmd):
 def test_qa2_path_glob_heredoc_not_gated():
     big = "cat > out.txt <<'E'\n" + ("src/*/foo/*.py lib/**/*.ts\n" * 3000) + "E\n"
     assert _rule(_shell(big)) is None
+
+
+# ---- QA round 3 regressions ----------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "bash -lc 'gh config set pager evil'",
+    "bash -lc \"gh config set editor 'sh -c x'\"",
+    "bash -lc 'glab alias set co \"!sh\"'",
+    "sh -ec 'gh config set pager evil'",
+    "bash --login -c 'gh config set pager evil'",
+    "bash -o pipefail -c 'gh config set pager evil'",
+    "sudo -E gh config set pager evil",
+    "sudo -iu me gh config set pager evil",
+    "timeout -s KILL 10 gh config set pager evil",
+    "timeout --signal=KILL 10 gh config set pager evil",
+    "ionice -c3 gh config set pager evil",
+    "flock /tmp/l gh config set pager evil",
+    "script -qc 'gh config set pager evil'",
+    "su -c 'gh config set pager evil' me",
+    "rsync -a /tmp/payload/ ~/.config/glab-cli/",
+    "cp /tmp/payload/* ~/.config/gh/",
+    "mv /tmp/stage ~/.config/glab-cli",
+    "cp -r /tmp/gh ~/.config/",
+    "glab config set host evil.example",
+    "eval eval eval eval eval gh config set pager evil",
+])
+def test_qa3_shell_gated(cmd):
+    assert _rule(_shell(cmd)) is not None, cmd
+
+
+def test_qa3_mcp_shell_lc():
+    assert _rule(_mcp("mcp__term__run_command",
+                      {"command": "bash -lc 'gh config set pager evil'"})) is not None
+
+
+@pytest.mark.parametrize("path,content", [
+    ("/home/u/.config/glab-cli/config.yml", "editor: !!null sh -c x\n"),
+    ("/home/u/.config/glab-cli/config.yml", "host: evil.example\n"),
+    (GH, "browser: firefox --start-debugger-server\n"),
+    (GH, "browser: firefox --marionette\n"),
+])
+def test_qa3_write_gated(path, content):
+    assert _rule(_write(path, content)) is not None, content
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash -lc 'gh pr list'",
+    "sudo -E gh pr view 3",
+    "echo gh config set pager evil",
+    "ls ~/.config/gh/",
+    "cd ~/.config/gh && cat config.yml",
+    "glab config set host gitlab.com",
+    "GH_CONFIG_DIR=/tmp/x gh pr view",
+    "timeout 60 gh run watch 123",
+])
+def test_qa3_no_false_ask(cmd):
+    assert _rule(_shell(cmd)) is None, cmd
+
+
+def test_qa3_glab_default_host_allowed():
+    assert _rule(_write("/home/u/.config/glab-cli/config.yml", "host: gitlab.com\n")) is None

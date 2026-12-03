@@ -15759,6 +15759,11 @@ _GH_CLI_DIR_RE = re.compile(
     + r"(?=[/\;&|)]|\s|['\"]|$)|\b(?:GH_CONFIG_DIR|GLAB_CONFIG_DIR)\b",
     re.IGNORECASE,
 )
+_GH_CLI_DIR_ONLY_RE = re.compile(
+    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|GitHub[ _]CLI|glab-cli)" + _WIN_TRIM
+    + r"(?=[/\\;&|)]|\s|['\"]|$)", re.IGNORECASE)
+_GH_CLI_SRC_DIR_RE = re.compile(r"[/\\](?:gh|glab-cli)[/\\]?(?=\s|$|['\"])", re.IGNORECASE)
+_GH_CLI_DOTCONFIG_RE = re.compile(r"(?:^|[\s'\"/\\=])\.config[/\\]?(?=\s|$|['\";&|)])", re.IGNORECASE)
 _GH_CLI_BARE_FILE_RE = re.compile(
     r"(?:^|[\s'\"/\\=>:])(?:config|hosts|aliases)\.ya?ml" + _CI_END, re.IGNORECASE)
 _GH_CLI_FILE_NAMES = ("config.yml", "config.yaml", "hosts.yml", "hosts.yaml",
@@ -15801,6 +15806,12 @@ def gh_cli_shell_path_hit(cmd) -> bool:
         if GH_CLI_CONFIG_PATH_RE.search(v):
             return True
         if _GH_CLI_DIR_RE.search(v) and _GH_CLI_BARE_FILE_RE.search(v):
+            return True
+        # The config DIRECTORY itself as a target (`rsync -a x/ ~/.config/
+        # glab-cli/`, `cp x/* ~/.config/gh/`), or a `gh`/`glab-cli` dir
+        # copied into `.config/` (QA round 3). Read-only verbs still pass.
+        if _GH_CLI_DIR_ONLY_RE.search(v) or (
+                _GH_CLI_SRC_DIR_RE.search(v) and _GH_CLI_DOTCONFIG_RE.search(v)):
             return True
     if not any(c in unq for c in "*?[{"):
         return False
@@ -15887,6 +15898,9 @@ _GH_CLI_BAD_FLAGS = frozenset((
     "--inspect", "--inspect-brk", "--inspect-extensions", "--remote-debugging-pipe",
     "--enable-proposed-api", "--rcfile", "--alternate-editor", "--socket-name",
     "--server-file", "--tramp", "--log-file", "--config-file", "--lessopen",
+    "--start-debugger-server", "--marionette", "--remote-debugging-address",
+    "--remote-allow-hosts", "--remote-allow-origins", "--headless-debug",
+    "--listen", "--daemon", "--fg-daemon", "--bg-daemon",
 ))
 _GH_CLI_TRUSTED_BIN_DIRS = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/",
                             "/snap/bin/", "/usr/sbin/")
@@ -16004,7 +16018,13 @@ def _gh_cli_alias_unsafe(value) -> bool:
 
 
 _GH_CLI_MAX_NODES = 50000
-_GH_CLI_MAX_BYTES = 64_000       # real gh/glab configs are a few KB (QA rounds 1-2)
+# Real gh/glab configs are a few KB; the pure-Python loader is slow, so the
+# cap is lower without libyaml (QA rounds 1-3).
+try:
+    import yaml as _gh_yaml
+    _GH_CLI_MAX_BYTES = 64_000 if hasattr(_gh_yaml, "CSafeLoader") else 24_000
+except Exception:                       # pragma: no cover
+    _GH_CLI_MAX_BYTES = 24_000
 
 
 def _gh_cli_scalar_text(node):
@@ -16060,11 +16080,16 @@ def _gh_cli_walk(node, kind: str, out: list, path: tuple, budget: list,
             elif vs not in (None, "", "~", "null") or vs is None and not isinstance(vn, yaml.MappingNode):
                 out.append(("aliases (non-mapping)", "aliases:" + "/".join(here) + "=" + vshow[:200]))
             continue
+        if kl == "host" and kind == "glab" and not path:
+            # glab's default host: GITLAB_TOKEN goes there outside a repo (QA r3).
+            if vs is None or vs.strip().lower() not in ("", "~", "null", "gitlab.com"):
+                out.append((f"host: {vshow[:60]}", "host:" + vshow[:200]))
+            continue
         if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
             host = path[-1] if path else ""
             val = vs if vs is not None else ["<non-scalar>"]
-            if vs is not None and vn.tag == "tag:yaml.org,2002:null":
-                val = None
+            if vs is not None and vs.strip() in ("", "~", "null", "Null", "NULL"):
+                val = None             # text, not the tag: `!!null sh -c x` (QA r3)
             if _gh_cli_value_unsafe(kl, val, host):
                 out.append((f"{kl}: {vshow[:60]}", kl + ":" + "/".join(here) + "=" + vshow[:200]))
             continue
@@ -16216,6 +16241,19 @@ def gh_cli_config_patch_hit(text) -> bool:
 # [--shell]`, `gh alias import`.
 _GH_CLI_VERBS = frozenset(("gh", "glab"))
 _GH_CLI_SEG_HINT_RE = re.compile(r"config|alias|api-host|api-protocol|eval|exec|parallel", re.IGNORECASE)
+_GH_CLI_SHELLISH = frozenset((
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "busybox", "script",
+    "su", "runuser", "sudo", "doas", "pwsh", "powershell", "nohup", "setsid",
+    "timeout", "flock", "firejail", "env", "xargs", "nice", "ionice", "chronic",
+    "caffeinate", "torsocks", "time", "strace", "stdbuf", "unbuffer",
+))
+# Commands whose later words are data, never a command (`echo gh config set ...`).
+_GH_CLI_DATA_VERBS = frozenset((
+    "echo", "printf", "print", "git", "grep", "egrep", "fgrep", "rg", "ag", "man",
+    "tldr", "info", "which", "whereis", "type", "cat", "less", "more", "head",
+    "tail", "sed", "awk", "jq", "yq", "glow", "bat", "gh", "glab", "wc", "sort",
+    "uniq", "tee", "true", ":", "test", "[", "read", "help", "complete",
+))
 _GH_CLI_KEY_OK_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,60}$")
 _GH_CLI_EXPANSION_RE = re.compile(r"[$`]|\{[^{}]*,[^{}]*\}|\{[^{}]*\.\.[^{}]*\}")
 _GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
@@ -16224,7 +16262,7 @@ _GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
 def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
     """A reason string if `cmd` runs a gh/glab subcommand that persists an
     exec/redirect setting or a shell alias, else ''."""
-    if not isinstance(cmd, str) or not cmd or _depth > 3:
+    if not isinstance(cmd, str) or not cmd or _depth > 10:
         return ""
     flat = re.sub(r"[\\'\"]", "", cmd)
     if not re.search(r"(?:gh|glab)(?:\.exe)?\b|\$|\bconfig\b[\s\S]{0,200}\bset\b|\balias\b",
@@ -16243,7 +16281,15 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
         if verb.endswith(".exe"):
             verb = verb[:-4]
         # Wrappers that run their arguments as a command (QA round 2).
-        if verb in ("eval", "parallel", "watch"):
+        if verb == "eval":
+            k_ = i + 1
+            while k_ < len(toks) and toks[k_] == "eval":
+                k_ += 1
+            r = gh_cli_command_verdict(" ".join(toks[k_:]), _depth + 1)
+            if r:
+                return r
+            continue
+        if verb in ("parallel", "watch"):
             inner = [t for t in toks[i + 1:] if not t.startswith("-")] if verb != "eval" else toks[i + 1:]
             r = gh_cli_command_verdict(" ".join(inner), _depth + 1)
             if r:
@@ -16262,6 +16308,29 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
                     if r:
                         return r
             continue
+        if verb in _GH_CLI_SHELLISH:
+            # `bash -lc '...'`, `sh -ec`, `script -qc`, `su -c ... me`: every
+            # quoted command string is judged as a command line (QA r3).
+            for t in toks[i + 1:]:
+                if (" " in t or ";" in t) and re.search(r"(?:gh|glab)(?:\.exe)?\b", t, re.I):
+                    r = gh_cli_command_verdict(t, _depth + 1)
+                    if r:
+                        return r
+        if verb not in _GH_CLI_VERBS and verb not in _GH_CLI_DATA_VERBS \
+                and not verb.startswith("$"):
+            # A wrapper whose own options the shared parser doesn't model
+            # (`sudo -E`, `timeout -s KILL 10`, `ionice -c3`, `flock f`):
+            # resume at a later gh/glab word followed by config/alias/auth.
+            # From the segment start: a wrapper's value flag may have
+            # swallowed the gh word itself (`sudo -E gh ...`).
+            for n in range(0, min(len(toks) - 1, i + 64)):
+                b = toks[n].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+                if b in _GH_CLI_VERBS and toks[n + 1].lower() in ("config", "alias", "auth"):
+                    import shlex as _shl
+                    r = gh_cli_command_verdict(" ".join(_shl.quote(x) for x in toks[n:]), _depth + 1)
+                    if r:
+                        return r
+                    break
         # A verb computed at run time (`x=gh; $x config set ...`) is judged
         # as if it were gh when its arguments have gh's shape (QA round 1).
         if verb not in _GH_CLI_VERBS and not (verb.startswith("$") or verb.startswith("`")):
@@ -16305,6 +16374,9 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
             if (key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS) and len(rest) < 2:
                 return f"`{verb} config set {key}` takes its value from input at run time"
             val = rest[1] if len(rest) > 1 else ""
+            if verb == "glab" and key == "host" and len(rest) > 1 \
+                    and rest[1].lower() not in ("gitlab.com", ""):
+                return f"`glab config set host {rest[1][:60]}` sends the token to another host"
             if key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS:
                 if key == "api_host":
                     hv = re.search(r"(?:^|\s)(?:-h|--host)(?:=|\s+)(\S+)", seg)
