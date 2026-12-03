@@ -15755,12 +15755,12 @@ GH_CLI_CONFIG_PATH_RE = re.compile(
 # also names a bare `config.yml`/`hosts.yml`/`aliases.yml` (`cd ~/.config/gh
 # && echo ... >> config.yml`), or the env vars that relocate it.
 _GH_CLI_DIR_RE = re.compile(
-    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|GitHub[ _]CLI|glab-cli)" + _WIN_TRIM
+    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|AppData" + _SEP + r"(?:Roaming" + _SEP + r")?GitHub[ _]CLI|(?:\.config|\.git)" + _SEP + r"glab-cli)" + _WIN_TRIM
     + r"(?=[/\;&|)]|\s|['\"]|$)|\b(?:GH_CONFIG_DIR|GLAB_CONFIG_DIR)\b",
     re.IGNORECASE,
 )
 _GH_CLI_DIR_ONLY_RE = re.compile(
-    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|GitHub[ _]CLI|glab-cli)" + _WIN_TRIM
+    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|AppData" + _SEP + r"(?:Roaming" + _SEP + r")?GitHub[ _]CLI|(?:\.config|\.git)" + _SEP + r"glab-cli)" + _WIN_TRIM
     + r"(?=[/\\;&|)]|\s|['\"]|$)", re.IGNORECASE)
 _GH_CLI_SRC_DIR_RE = re.compile(r"[/\\](?:gh|glab-cli)[/\\]?(?=\s|$|['\"])", re.IGNORECASE)
 _GH_CLI_DOTCONFIG_RE = re.compile(r"(?:^|[\s'\"/\\=])\.config[/\\]?(?=\s|$|['\";&|)])", re.IGNORECASE)
@@ -16259,11 +16259,66 @@ _GH_CLI_EXPANSION_RE = re.compile(r"[$`]|\{[^{}]*,[^{}]*\}|\{[^{}]*\.\.[^{}]*\}"
 _GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
 
 
-def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
+_GH_CLI_SHELL_WORD_RE = re.compile(
+    r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|mksh|ash|fish|source|eval)(?=\s|$|[;&|)])|(?:^|[\s|;&(])\.\s")
+_GH_CLI_CAT_SUBST_RE = re.compile(
+    r"\$\(\s*cat\s+<<-?\s*(['\"]?)([A-Za-z_][\w.-]{0,40})\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*\n?\s*\)",
+    re.DOTALL)
+_GH_CLI_PIPE_SHELL_RE = re.compile(
+    r"(?:^|[;&(\n]|&&|\|\|)\s*(?:echo|printf)\s+(?P<arg>[^|\n]{1,4000}?)\s*\|\s*"
+    r"(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:bash|sh|zsh|dash|ksh|mksh|ash)(?:\s+-[A-Za-z]+)*\s*(?:$|[;&|)\n])")
+
+
+def _gh_cli_prepare(cmd: str):
+    """(command text to judge, [shell-fed heredoc bodies]). Heredoc bodies
+    are DATA unless a shell/source/eval consumes them (QA round 4: a commit
+    message heredoc mentioning `gh alias set --shell` asked); a `$(cat <<X
+    ... X)` substitution's body is data unless that line runs it via eval /
+    `-c`."""
+    def _cat(m):
+        line_start = cmd.rfind("\n", 0, m.start()) + 1
+        head = cmd[line_start:m.start()]
+        if re.search(r"\beval\b|\s-[A-Za-z]*c\b", head):
+            return m.group(0)
+        return "$(cat)"
+    if "<<" in cmd:
+        cmd = _GH_CLI_CAT_SUBST_RE.sub(_cat, cmd)
+    try:
+        text, bodies, consumers = _rt_strip_heredocs(cmd, True)
+    except Exception:
+        return cmd, []
+    fed = [b for b, c in zip(bodies, consumers) if _GH_CLI_SHELL_WORD_RE.search(c)]
+    return text, fed
+
+
+def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> str:
     """A reason string if `cmd` runs a gh/glab subcommand that persists an
-    exec/redirect setting or a shell alias, else ''."""
+    exec/redirect setting or a shell alias, else ''. `rescan` enables the
+    wrapper/shell-string re-judging; it is off for the normalizer's
+    quote-stripped pieces, where quoted DATA would look like a command
+    (QA round 4)."""
     if not isinstance(cmd, str) or not cmd or _depth > 10:
         return ""
+    if _depth == 0:
+        text, fed = _gh_cli_prepare(cmd)
+        for b in fed[:16]:
+            r = gh_cli_command_verdict(b, 1, True)
+            if r:
+                return r
+        # `echo 'gh config set ...' | bash` (QA round 4).
+        if rescan and "|" in text:
+            import shlex as _shl
+            for m in list(_GH_CLI_PIPE_SHELL_RE.finditer(text))[:16]:
+                try:
+                    parts = _shl.split(m.group("arg"))
+                except ValueError:
+                    parts = m.group("arg").split()
+                parts = [x for x in parts if not re.fullmatch(r"-[neE]{1,3}", x)]
+                body = " ".join(parts).replace("\\n", "\n")
+                r = gh_cli_command_verdict(body, 1, True)
+                if r:
+                    return r
+        cmd = text
     flat = re.sub(r"[\\'\"]", "", cmd)
     if not re.search(r"(?:gh|glab)(?:\.exe)?\b|\$|\bconfig\b[\s\S]{0,200}\bset\b|\balias\b",
                      flat, re.IGNORECASE):
@@ -16308,7 +16363,7 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
                     if r:
                         return r
             continue
-        if verb in _GH_CLI_SHELLISH:
+        if rescan and verb in _GH_CLI_SHELLISH:
             # `bash -lc '...'`, `sh -ec`, `script -qc`, `su -c ... me`: every
             # quoted command string is judged as a command line (QA r3).
             for t in toks[i + 1:]:
@@ -16316,7 +16371,7 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0) -> str:
                     r = gh_cli_command_verdict(t, _depth + 1)
                     if r:
                         return r
-        if verb not in _GH_CLI_VERBS and verb not in _GH_CLI_DATA_VERBS \
+        if rescan and verb not in _GH_CLI_VERBS and verb not in _GH_CLI_DATA_VERBS \
                 and not verb.startswith("$"):
             # A wrapper whose own options the shared parser doesn't model
             # (`sudo -E`, `timeout -s KILL 10`, `ionice -c3`, `flock f`):

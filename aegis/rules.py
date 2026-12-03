@@ -20041,14 +20041,15 @@ def _gh_cli_shell_msg(raw: str, scan: str) -> Optional[str]:
     # its own command line.
     pieces = [raw] + [x for x in dict.fromkeys(
         normalize.scan_surface(raw, sep="\x1e").split("\x1e")) if x and x != raw][:64]
-    for c in pieces:
-        r = patterns.gh_cli_command_verdict(c)
+    for n, c in enumerate(pieces):
+        r = patterns.gh_cli_command_verdict(c, rescan=(n == 0))
         if r:
             return r
     if patterns.gh_cli_shell_path_hit(raw) or patterns.gh_cli_shell_path_hit(scan):
         if not (patterns.http_client_rc_shell_only_reads(raw)
                 and patterns.http_client_rc_shell_only_reads(scan)):
-            return "A gh/glab CLI config file (config.yml/hosts.yml/aliases.yml) is being written from a shell"
+            return ("A gh/glab CLI config file or directory (config.yml/hosts.yml/"
+                    "aliases.yml) is being written from a shell")
     return None
 
 
@@ -20179,7 +20180,17 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     counts as the config (read-only verbs still pass); null is decided by
     text; ``host`` other than gitlab.com asks; the YAML cap is 24KB without
     libyaml. Accepted LOW: ~100ms on ~60KB commands made of thousands of
-    ``gh alias set`` segments."""
+    ``gh alias set`` segments. Round 4 (sign-off reviewer, FAIL): the
+    round-3 directory check matched the bare phrases "GitHub CLI"/
+    "glab-cli" in commit messages and PR titles (regression); ``echo '<gh
+    config set ...>' | bash`` was missed; the round-3 rescan judged quoted
+    data and heredoc bodies (``pytest -k "gh config set pager"``, a commit
+    message heredoc) as commands. Closed: directory matches are path-shaped
+    only (``.config/gh``, ``AppData/[Roaming/]GitHub CLI``, ``.config|.git/
+    glab-cli``); echo/printf piped into a shell is judged as a command line;
+    the rescan runs on the raw command only; heredoc bodies (and ``$(cat
+    <<X ... X)`` substitutions) are data unless a shell/source/eval
+    consumes them."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

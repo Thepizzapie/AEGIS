@@ -592,3 +592,39 @@ def test_qa3_no_false_ask(cmd):
 
 def test_qa3_glab_default_host_allowed():
     assert _rule(_write("/home/u/.config/glab-cli/config.yml", "host: gitlab.com\n")) is None
+
+
+# ---- QA round 4 regressions ----------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"Add GitHub CLI support\"",
+    "echo \"## GitHub CLI\" >> README.md",
+    "gh pr create --title \"Add GitHub CLI install step to CI\" --body x",
+    "sed -i 's/the gh tool/the GitHub CLI/g' README.md",
+    "apt-get install -y gh  # GitHub CLI",
+    "cd glab-cli && go build ./...",
+    "git clone https://gitlab.com/gitlab-org/cli.git glab-cli",
+    "uv run pytest tests/x.py -k \"gh config set pager\"",
+    "pytest -k \"gh alias set --shell\" tests/",
+    "bash -c 'echo \"gh config set pager evil\" > notes.txt'",
+    "git commit -m \"$(cat <<'EOF'\nDocs\n\ngh alias set --shell foo bar\nEOF\n)\"",
+    "gh pr create --title t --body \"$(cat <<'EOF'\nUse gh config set pager evil carefully\nEOF\n)\"",
+    "cat > notes.md <<'EOF'\ngh config set pager evil\nEOF",
+])
+def test_qa4_no_false_ask(cmd):
+    assert _rule(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'gh config set pager evil' | bash",
+    "printf 'gh config set pager evil\\n' | sh",
+    "echo \"glab alias set x '!id'\" | sh",
+    "echo 'gh config set pager evil' | sudo -E bash",
+    "bash <<'X'\ngh config set pager evil\nX",
+    "cat <<X | bash\ngh config set pager evil\nX",
+    "eval \"$(cat <<'X'\ngh config set pager evil\nX\n)\"",
+    "rsync -a x/ ~/.config/glab-cli/",
+    "cp x 'C:/Users/a/AppData/Roaming/GitHub CLI/'",
+    "mkdir -p repo/.git/glab-cli && cp c.yml repo/.git/glab-cli/",
+])
+def test_qa4_gated(cmd):
+    assert _rule(_shell(cmd)) is not None, cmd
