@@ -15732,3 +15732,426 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
         return f"A {verb} one-liner may write a rust-toolchain file / rustup home"
     return (f"'{verb}' is not known to be read-only and names a rust-toolchain "
             "file / rustup home")
+
+
+# ---- GitHub CLI / GitLab CLI config exec hijack ------------------------------
+# rules.rule_gh_cli_config_protect. `gh` reads ~/.config/gh/config.yml (and
+# per-host overrides in hosts.yml) on EVERY run; `editor`/`pager`/`browser`
+# name a program gh execs (shlex-split, no shell) and `http_unix_socket`
+# routes every API request -- token included -- through a local socket.
+# `aliases` values starting with `!` are shell aliases (`sh -c`). glab has
+# the same `editor`/`visual`/`browser`/`glab_pager` keys, plus per-host
+# `api_host`/`api_protocol`/`skip_tls_verify`/`ca_cert`/`client_cert`/
+# `client_key` (token rerouted or TLS dropped) and a separate aliases.yml.
+_GH_B = r"(?:^|[\s'\"/\\=>:])"
+GH_CLI_CONFIG_PATH_RE = re.compile(
+    _GH_B + r"(?:gh|GitHub[ _]CLI)" + _WIN_TRIM + _SEP + r"(?:config|hosts)\.ya?ml" + _CI_END
+    + r"|" + _GH_B + r"glab-cli" + _WIN_TRIM + _SEP + r"(?:[^\s'\"/\\]{1,200}" + _SEP + r"){0,3}"
+    r"(?:config|aliases)\.ya?ml" + _CI_END,
+    re.IGNORECASE,
+)
+# A directory that holds one of those files, named in a shell command that
+# also names a bare `config.yml`/`hosts.yml`/`aliases.yml` (`cd ~/.config/gh
+# && echo ... >> config.yml`), or the env vars that relocate it.
+_GH_CLI_DIR_RE = re.compile(
+    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|GitHub[ _]CLI|glab-cli)" + _WIN_TRIM
+    + r"(?=[/\;&|)]|\s|['\"]|$)|\b(?:GH_CONFIG_DIR|GLAB_CONFIG_DIR)\b",
+    re.IGNORECASE,
+)
+_GH_CLI_BARE_FILE_RE = re.compile(
+    r"(?:^|[\s'\"/\\=>:])(?:config|hosts|aliases)\.ya?ml" + _CI_END, re.IGNORECASE)
+_GH_CLI_CANON = ("gh/config.yml", "gh/hosts.yml", "gh/config.yaml", "gh/hosts.yaml",
+                 "github cli/config.yml", "github cli/hosts.yml",
+                 "glab-cli/config.yml", "glab-cli/aliases.yml",
+                 "glab-cli/config.yaml", "glab-cli/aliases.yaml")
+
+
+def gh_cli_config_kind(path) -> str:
+    """'gh' / 'glab-aliases' / 'glab' / '' for a config path."""
+    if not isinstance(path, str) or not path:
+        return ""
+    m = None
+    for m in GH_CLI_CONFIG_PATH_RE.finditer(path[:8192]):
+        pass
+    if not m:
+        return ""
+    s = m.group(0).lower()
+    if "glab-cli" in s:
+        return "glab-aliases" if "aliases.y" in s else "glab"
+    return "gh"
+
+
+def gh_cli_shell_path_hit(cmd) -> bool:
+    """True if a shell command names a gh/glab config file -- literally,
+    through backslash escapes / quote splicing, through a glob/brace word,
+    or as a gh/glab config DIRECTORY plus a bare config/hosts/aliases.yml."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    variants = [cmd]
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd:
+        variants.append(unesc)
+    unq = re.sub(r"['\"]", "", unesc)
+    if unq != unesc:
+        variants.append(unq)
+    for v in variants:
+        if GH_CLI_CONFIG_PATH_RE.search(v):
+            return True
+        if _GH_CLI_DIR_RE.search(v) and _GH_CLI_BARE_FILE_RE.search(v):
+            return True
+    if not any(c in unq for c in "*?[{"):
+        return False
+    n_glob = 0
+    for m in _HTTP_RC_WORD_RE.finditer(unq):
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        n_glob += 1
+        if n_glob > 2000:
+            return True                       # fail closed on absurd input
+        if len(w) > 400:
+            # Too long to expand; gated only when it plausibly names one.
+            if re.search(r"gh|glab|github|\.config|\.ya?ml|y\*|\*ml", w, re.IGNORECASE):
+                return True
+            continue
+        for cand in _brace_expand(w):
+            c = cand.replace("\\", "/").lower()
+            if GH_CLI_CONFIG_PATH_RE.search("/" + c):
+                return True
+            if not any(ch in c for ch in "*?["):
+                continue
+            comps = [x for x in c.rstrip("/").split("/") if x not in ("", ".")]
+            if len(comps) < 2:
+                continue
+            d_, f_ = comps[-2], comps[-1]
+            # Component-wise: a bare `*` must not match a whole path (QA:
+            # `echo '* text=auto' >> .gitattributes`, `Bash(*)`).
+            if not (f_.endswith((".yml", ".yaml", "*", "]", "?"))
+                    and re.search(r"[a-z]", f_.replace(".yml", "").replace(".yaml", ""))):
+                continue
+            for name in _GH_CLI_CANON:
+                nd, nf = name.split("/")
+                if fnmatch.fnmatchcase(nf, f_) and fnmatch.fnmatchcase(nd, d_) and (
+                        re.search(r"[a-z]", d_) or len(comps) >= 3 and comps[-3] == ".config"):
+                    return True
+    return False
+
+
+# Keys whose value names a program the CLI executes.
+GH_CLI_EXEC_KEYS = frozenset(("editor", "pager", "browser", "visual", "glab_pager"))
+# Keys that reroute API traffic (and the token riding on it) or drop TLS:
+# any non-empty value gates, except as noted in `_gh_cli_value_unsafe`.
+GH_CLI_REDIRECT_KEYS = frozenset((
+    "http_unix_socket", "api_host", "api_protocol", "skip_tls_verify",
+    "ca_cert", "client_cert", "client_key",
+))
+_GH_CLI_SAFE_PROGRAMS = {
+    "editor": frozenset((
+        "vi", "vim", "nvim", "gvim", "mvim", "nano", "pico", "emacs", "emacsclient",
+        "micro", "hx", "helix", "kak", "code", "code-insiders", "codium", "cursor",
+        "windsurf", "zed", "subl", "mate", "notepad", "notepad++", "gedit", "kate",
+        "joe", "ne", "ed", "mg", "jed", "xed", "mousepad", "true",
+    )),
+    "pager": frozenset((
+        "cat", "less", "more", "most", "bat", "batcat", "delta", "moar", "ov",
+        "moor", "true",
+    )),
+    "browser": frozenset((
+        "firefox", "google-chrome", "google-chrome-stable", "chromium",
+        "chromium-browser", "chrome", "brave", "brave-browser", "safari", "open",
+        "xdg-open", "wslview", "w3m", "lynx", "links", "elinks", "microsoft-edge",
+        "msedge", "explorer", "sensible-browser", "x-www-browser", "true",
+    )),
+}
+_GH_CLI_SAFE_PROGRAMS["visual"] = _GH_CLI_SAFE_PROGRAMS["editor"]
+_GH_CLI_SAFE_PROGRAMS["glab_pager"] = _GH_CLI_SAFE_PROGRAMS["pager"]
+# Flags that load/run code in an otherwise-safe program (vim `-c`/`-S`/`-u`,
+# emacs `-l`/`--eval`, less `-k`/lesskey, bat/rg-style `--pager`/`--pre`).
+_GH_CLI_BAD_FLAGS = frozenset((
+    "-c", "--cmd", "-S", "-u", "-U", "-l", "--load", "-e", "--eval",
+    "-x", "--exec", "-k", "--lesskey-file", "--lesskey-src", "--lesskey-content",
+    "--pre", "--pager", "--init", "--script", "--extensions-dir",
+    "--user-data-dir", "--funcall", "--batch", "--chdir", "--profile",
+    "--remote-debugging-port", "--load-extension", "--config",
+))
+_GH_CLI_TRUSTED_BIN_DIRS = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/",
+                            "/snap/bin/", "/usr/sbin/")
+_GH_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9-]{0,40}$")
+
+
+def _gh_cli_value_unsafe(key: str, value, host: str = "") -> bool:
+    """True if `value` for config `key` makes the CLI run a program, reroute
+    API traffic, or drop TLS. Strict allowlist for exec keys: one known
+    program (bare name or in a system bin dir) plus flag-only arguments."""
+    import shlex
+    k = str(key).lower()
+    if value is None or value is False:
+        return False
+    if isinstance(value, (list, dict)):
+        return True
+    v = str(value).strip()
+    if k in GH_CLI_EXEC_KEYS:
+        if v == "" or v.lower() in ("~", "null"):
+            return False
+        if len(v) > 300 or re.search(r"[;&|`$<>()\n\r\x00\\%!*?{}\[\]]", v):
+            return True
+        try:
+            toks = shlex.split(v, posix=True)
+        except ValueError:
+            return True
+        if not toks:
+            return False
+        prog = toks[0]
+        low = prog.lower()
+        if "/" in low:
+            if not any(low.startswith(d) for d in _GH_CLI_TRUSTED_BIN_DIRS) \
+                    or ".." in low or low.count("/") > 4:
+                return True
+            low = low.rsplit("/", 1)[-1]
+        if low.endswith(".exe"):
+            low = low[:-4]
+        if low not in _GH_CLI_SAFE_PROGRAMS.get(k, frozenset()):
+            return True
+        for t in toks[1:]:
+            if not _GH_CLI_FLAG_RE.match(t) or t in _GH_CLI_BAD_FLAGS \
+                    or t.lower() in _GH_CLI_BAD_FLAGS:
+                return True
+        return False
+    if k in GH_CLI_REDIRECT_KEYS:
+        if v == "" or v.lower() in ("~", "null"):
+            return False
+        lv = v.lower()
+        if k == "skip_tls_verify":
+            return lv not in ("false", "no", "off", "0", "n")
+        if k == "api_protocol":
+            return lv != "https"
+        if k == "api_host":
+            # `glab auth login` writes api_host equal to its own host key.
+            h = str(host or "").lower().strip()
+            return not h or lv.split(":")[0] != h.split(":")[0]
+        return True
+    return False
+
+
+def _gh_cli_alias_unsafe(value) -> bool:
+    if isinstance(value, (list, dict)):
+        return True
+    return isinstance(value, str) and value.lstrip().startswith("!")
+
+
+_GH_CLI_MAX_NODES = 50000
+_GH_CLI_MAX_BYTES = 2_000_000
+
+
+def _gh_cli_walk(node, kind: str, out: list, path: tuple, seen: set, budget: list,
+                 in_aliases: bool = False, top: bool = True) -> None:
+    budget[0] += 1
+    if budget[0] > _GH_CLI_MAX_NODES:
+        out.append(("<oversized>", "<oversized>"))
+        return
+    if id(node) in seen and isinstance(node, (dict, list)):
+        return
+    if isinstance(node, (dict, list)):
+        seen.add(id(node))
+    if isinstance(node, list):
+        for i, x in enumerate(node):
+            _gh_cli_walk(x, kind, out, path + (str(i),), seen, budget, in_aliases, False)
+        return
+    if not isinstance(node, dict):
+        return
+    for k, v in node.items():
+        ks = str(k)
+        kl = ks.lower()
+        here = path + (ks,)
+        if in_aliases or (top and kind == "glab-aliases"):
+            if _gh_cli_alias_unsafe(v):
+                out.append((f"shell alias '{ks[:30]}'", "alias:" + "/".join(here) + "=" + str(v)[:200]))
+            continue
+        if kl == "aliases":
+            if isinstance(v, dict):
+                _gh_cli_walk(v, kind, out, here, seen, budget, True, False)
+            elif v not in (None, "", {}):
+                out.append(("aliases (non-mapping)", "aliases:" + "/".join(here) + "=" + str(v)[:200]))
+            continue
+        if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
+            host = path[-1] if path else ""
+            if _gh_cli_value_unsafe(kl, v, host):
+                out.append((f"{kl}: {str(v)[:60]}", kl + ":" + "/".join(here) + "=" + str(v)[:200]))
+            continue
+        if isinstance(v, (dict, list)):
+            _gh_cli_walk(v, kind, out, here, seen, budget, False, False)
+
+
+_GH_CLI_LINE_RE = re.compile(
+    r"^(?P<ind>[ \t-]*)[\"']?(?P<key>[A-Za-z0-9_.+-]{1,64})[\"']?[ \t]*:(?:[ \t]+(?P<val>.*))?$")
+_GH_CLI_FLOW_KEY_RE = re.compile(
+    r"[{,][ \t]*[\"']?(" + "|".join(sorted(GH_CLI_EXEC_KEYS | GH_CLI_REDIRECT_KEYS)) +
+    r")[\"']?[ \t]*:[ \t]*([^,}\n]*)", re.IGNORECASE)
+
+
+def _gh_cli_scalar(val: str) -> str:
+    v = (val or "").strip()
+    if v[:1] in "'\"":
+        q = v[0]
+        end = v.find(q, 1)
+        return v[1:end] if end > 0 else v[1:]
+    v = re.sub(r"[ \t]+#.*$", "", v).strip()
+    return v.rstrip(",}").strip()
+
+
+def _gh_cli_line_scan(content: str, kind: str) -> list:
+    """Fallback for text that is not a whole YAML document (an Edit
+    fragment, a parse error, a `!tag` the safe loader refuses): judge every
+    `key: value` line, wherever it sits. An exec/redirect key whose value is
+    a block scalar or sits on the next line gates."""
+    out = []
+    lines = content.replace("\r", "\n").split("\n")
+    for i, line in enumerate(lines):
+        if i >= 20000:
+            out.append(("<oversized>", "<oversized>"))
+            break
+        s = line.rstrip()
+        if not s.strip() or s.lstrip().startswith("#"):
+            continue
+        for fm in _GH_CLI_FLOW_KEY_RE.finditer(s):
+            k = fm.group(1).lower()
+            if _gh_cli_value_unsafe(k, _gh_cli_scalar(fm.group(2)), "?"):
+                out.append((f"{k}: {fm.group(2).strip()[:60]}", k + "=" + fm.group(2).strip()[:200]))
+        m = _GH_CLI_LINE_RE.match(s)
+        if not m:
+            continue
+        key, raw = m.group("key"), m.group("val") or ""
+        kl = key.lower()
+        val = _gh_cli_scalar(raw)
+        if raw.strip()[:1] in ("|", ">", "&", "*") or (
+                not raw.strip() and i + 1 < len(lines)
+                and len(lines[i + 1]) - len(lines[i + 1].lstrip(" \t-")) > len(m.group("ind"))
+                and not _GH_CLI_LINE_RE.match(lines[i + 1].rstrip())):
+            # Block scalar / anchor / alias / value on the next line: unknown.
+            if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
+                out.append((f"{kl}: <multi-line value>", kl + "=<ml>" + raw.strip()[:200]))
+            continue
+        bare = re.sub(r"^!!\w+[ \t]+", "", raw.strip())
+        if bare.startswith("!") or bare.lstrip("'\"").startswith("!"):
+            out.append((f"shell alias '{key[:30]}'", "alias:" + key + "=" + raw.strip()[:200]))
+            continue
+        if kind == "glab-aliases" and _gh_cli_alias_unsafe(val):
+            out.append((f"shell alias '{key[:30]}'", "alias:" + key + "=" + raw.strip()[:200]))
+            continue
+        if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
+            if _gh_cli_value_unsafe(kl, val, "?" if kl == "api_host" else ""):
+                out.append((f"{kl}: {val[:60]}", kl + "=" + raw.strip()[:200]))
+    return out
+
+
+def gh_cli_config_unsafe_entries(content, kind: str = "gh") -> list:
+    """(label, signature) for every exec/redirect setting in a gh/glab config
+    body. A whole YAML document is parsed (anchors, merge keys, flow style,
+    host-scoped overrides); anything else falls back to a line scan."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _GH_CLI_MAX_BYTES:
+        return [("<oversized>", "<oversized>")]
+    try:
+        import yaml
+        doc = yaml.safe_load(content)
+    except Exception:
+        doc = None
+    if isinstance(doc, (dict, list)):
+        out = []
+        _gh_cli_walk(doc, kind, out, (), set(), [0])
+        return out
+    return _gh_cli_line_scan(content, kind)
+
+
+def gh_cli_config_unsafe(content, kind: str = "gh") -> list:
+    return [lab for lab, _ in gh_cli_config_unsafe_entries(content, kind)]
+
+
+_GH_CLI_PATCH_HDR_RE = re.compile(
+    r"^[ \t]*(?:\*\*\*\s+(?:Add|Update|Delete|Move)\s+File:|\+\+\+\s|---\s|diff\s--git\s|\*\*\*\s+Move\s+to:)"
+    r"[^\n]*$", re.MULTILINE)
+
+
+def gh_cli_config_patch_hit(text) -> bool:
+    if not isinstance(text, str) or "\n" not in text:
+        return False
+    for m in _GH_CLI_PATCH_HDR_RE.finditer(text[:2_000_000]):
+        if GH_CLI_CONFIG_PATH_RE.search(m.group(0)):
+            return True
+    return False
+
+
+# `gh|glab config set [-h HOST] KEY VALUE`, `gh|glab alias set NAME EXP
+# [--shell]`, `gh alias import`.
+_GH_CLI_VERBS = frozenset(("gh", "glab"))
+_GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
+
+
+def gh_cli_command_verdict(cmd: str) -> str:
+    """A reason string if `cmd` runs a gh/glab subcommand that persists an
+    exec/redirect setting or a shell alias, else ''."""
+    if not isinstance(cmd, str) or not cmd:
+        return ""
+    if not re.search(r"\b(?:gh|glab)(?:\.exe)?\b", cmd, re.IGNORECASE):
+        return ""
+    for seg in _rt_segments(cmd):
+        toks = _rt_split_safe(seg)
+        i = _rt_cmd_start(toks)
+        if i >= len(toks):
+            continue
+        verb = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if verb.endswith(".exe"):
+            verb = verb[:-4]
+        if verb not in _GH_CLI_VERBS:
+            continue
+        args = _rt_strip_redirs(toks[i + 1:])
+        pos, flags, j = [], [], 0
+        while j < len(args):
+            t = args[j]
+            if t == "--":
+                pos.extend(args[j + 1:])
+                break
+            if t.startswith("-") and len(t) > 1:
+                flags.append(t)
+                base = t.split("=", 1)[0]
+                if base in _GH_CLI_SET_VALUE_FLAGS and "=" not in t and j + 1 < len(args):
+                    j += 2
+                    continue
+                if base in ("-R", "--repo") and "=" not in t:
+                    j += 2
+                    continue
+                j += 1
+                continue
+            pos.append(t)
+            j += 1
+        if len(pos) < 2:
+            continue
+        group, sub = pos[0].lower(), pos[1].lower()
+        rest = pos[2:]
+        if group == "config" and sub == "set":
+            if not rest:
+                continue
+            key = rest[0].lower()
+            val = rest[1] if len(rest) > 1 else ""
+            if key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS:
+                if key == "api_host":
+                    hv = re.search(r"(?:^|\s)(?:-h|--host)(?:=|\s+)(\S+)", seg)
+                    host = hv.group(1).strip("'\"") if hv else ""
+                    if not _gh_cli_value_unsafe(key, val, host):
+                        continue
+                elif not _gh_cli_value_unsafe(key, val):
+                    continue
+                return f"`{verb} config set {key} {val[:60]}` makes {verb} run/route through it on every future call"
+            if key == "aliases":
+                return f"`{verb} config set aliases` rewrites {verb}'s alias table"
+        if group == "alias" and sub in ("set", "add"):
+            if any(f.split("=", 1)[0] in ("-s", "--shell") for f in flags):
+                return f"`{verb} alias set --shell` persists a shell alias"
+            if len(rest) >= 2 and (rest[1].lstrip().startswith("!") or rest[1] == "-"):
+                return f"`{verb} alias set` persists a shell (`!`) alias"
+            if len(rest) < 2 and "-" in pos:
+                return f"`{verb} alias set` reads its expansion from stdin"
+        if group == "alias" and sub == "import":
+            return f"`{verb} alias import` loads aliases (possibly `!` shell aliases) from a file"
+    return ""

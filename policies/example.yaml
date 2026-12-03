@@ -145,6 +145,17 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/srv/offline-build/rust-toolchain\.toml$']
 
+# GitHub/GitLab CLI config exec hijack (optional tuning). Built in and ON by
+# default (mode: ask): gh's config.yml/hosts.yml and glab-cli's config.yml/
+# aliases.yml `editor`/`pager`/`browser`/`http_unix_socket`/`api_host`/
+# `skip_tls_verify`/`ca_cert` and `!` shell aliases, plus `gh|glab config set`
+# of those keys, `alias set --shell`, `alias import` -- gh execs the pager/
+# editor on every future call with the user's token in its environment.
+# Human escapes: AEGIS_ALLOW_GH_CLI_CONFIG=1 or a trailing '# aegis-allow'.
+#   gh_cli_config:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/dotfiles/gh/config\.yml$']
+
 default_action: allow
 on_error: allow
 

@@ -504,6 +504,14 @@ class Policy:
     # RUSTUP_TOOLCHAIN/RUSTUP_HOME redirects in written files.
     # See rules.rule_rust_toolchain_protect.
     rust_toolchain: dict = field(default_factory=dict)
+    # GitHub CLI / GitLab CLI config exec-hijack protection: {mode:
+    # deny|ask|monitor|off, allow: [regex on path / whole command]}. Empty ->
+    # defaults (mode=ask). Covers gh's config.yml/hosts.yml and glab's
+    # config.yml/aliases.yml `editor`/`pager`/`browser`/`http_unix_socket`/
+    # `api_host`/`skip_tls_verify`... and `!` shell aliases, plus `gh|glab
+    # config set` / `alias set --shell` / `alias import`. See
+    # rules.rule_gh_cli_config_protect.
+    gh_cli_config: dict = field(default_factory=dict)
     # Claude Code plugin surface: {mode: deny|ask|monitor|off, allow: [regex]}.
     # Empty -> defaults (mode=ask). Covers enabledPlugins /
     # extraKnownMarketplaces in .claude/settings.local.json, writes into
