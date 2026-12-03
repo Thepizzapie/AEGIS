@@ -19997,7 +19997,8 @@ def _gh_cli_new_unsafe(ev: Event, p: str, kind: str) -> list:
                 else:
                     added.append(lab)
             return added
-        found = patterns.gh_cli_config_unsafe("\n".join(n for _, n, _ in edits), kind)
+        found = patterns.gh_cli_config_unsafe("\n".join(n for _, n, _ in edits), kind,
+                                              whole=False)
         if found:
             return found
         if any(o for o, _, _ in edits):
@@ -20014,8 +20015,8 @@ def _gh_cli_shell_msg(raw: str, scan: str) -> Optional[str]:
     # The scan surface joins decoded layers (`bash -c "..."`, base64 | sh)
     # with spaces; split on a record separator so each layer is parsed as
     # its own command line.
-    pieces = [raw] + list(dict.fromkeys(
-        normalize.scan_surface(raw, sep="\x1e").split("\x1e")))[:64]
+    pieces = [raw] + [x for x in dict.fromkeys(
+        normalize.scan_surface(raw, sep="\x1e").split("\x1e")) if x and x != raw][:64]
     for c in pieces:
         r = patterns.gh_cli_command_verdict(c)
         if r:
@@ -20103,7 +20104,22 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``g\\h config set``), a variable verb (``$x config set``) and a key/
     value fed by ``xargs`` -- closed: the prefilter runs on unescaped text,
     a ``$``-verb with gh's argument shape is judged as gh, and ``config
-    set`` with its key or exec value missing (or a computed key) asks."""
+    set`` with its key or exec value missing (or a computed key) asks.
+    The design/false-positive reviewer found two HIGH bypasses: a crafted
+    parse failure (flow nesting past Python's recursion limit, which Go's
+    yaml.v3 still accepts) dropped to a line scan that missed an escaped
+    ``"pa\\x67er"`` key -- a whole document the safe loader cannot parse
+    now asks; and glued short options (``vim -cmake``, ``less -kFILE``,
+    ``emacs -lFILE``) passed the whole-token bad-flag check -- short options
+    are now judged per program family and per bundle letter. Also closed: a
+    YAML anchor shared by two hosts was walked only once (anchors are now
+    re-walked under a node budget and depth cap), false ASKs on
+    ``--flag=value``/``open -a App``/``~/.local/bin``/JetBrains IDEs, big
+    glob-dense heredocs tripping the glob-word cap (only path-bearing glob
+    words count), a 2MB YAML cap (now 256KB), and per-segment shlex work on
+    huge commands (segments without config/alias are skipped). Accepted:
+    ``+cmd`` / ``-+F`` and Windows backslash editor paths ask; copies out
+    of the file and ``chmod`` ask (containment denies them first anyway)."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

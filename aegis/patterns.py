@@ -15804,8 +15804,8 @@ def gh_cli_shell_path_hit(cmd) -> bool:
     n_glob = 0
     for m in _HTTP_RC_WORD_RE.finditer(unq):
         w = m.group(0)
-        if not any(c in w for c in "*?[{"):
-            continue
+        if not any(c in w for c in "*?[{") or not any(c in w for c in "/\\"):
+            continue                          # needs a dir + file component
         n_glob += 1
         if n_glob > 2000:
             return True                       # fail closed on absurd input
@@ -15849,6 +15849,8 @@ _GH_CLI_SAFE_PROGRAMS = {
     "editor": frozenset((
         "vi", "vim", "nvim", "gvim", "mvim", "nano", "pico", "emacs", "emacsclient",
         "micro", "hx", "helix", "kak", "code", "code-insiders", "codium", "cursor",
+        "idea", "pycharm", "webstorm", "goland", "clion", "rubymine", "phpstorm",
+        "rider", "fleet", "studio",
         "windsurf", "zed", "subl", "mate", "notepad", "notepad++", "gedit", "kate",
         "joe", "ne", "ed", "mg", "jed", "xed", "mousepad", "true",
     )),
@@ -15877,6 +15879,23 @@ _GH_CLI_BAD_FLAGS = frozenset((
 _GH_CLI_TRUSTED_BIN_DIRS = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/",
                             "/snap/bin/", "/usr/sbin/")
 _GH_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9-]{0,40}$")
+_GH_CLI_LONG_VALUE_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9-]{0,40}=[A-Za-z0-9_.,:+-]{1,80}$")
+# Short-option letters that load or run code, per program family, matched
+# anywhere in a bundle and with the argument glued on (`vim -cmake`, `less
+# -Fkevil`, `emacs -levil` -- QA round 1).
+_GH_CLI_BAD_SHORT = {
+    "vim": frozenset("cSuUsTt"), "less": frozenset("kop"), "emacs": frozenset("lefLtx"),
+    "nano": frozenset("fY"), "kak": frozenset("ecs"), "micro": frozenset("cp"),
+    "hx": frozenset("c"), "bat": frozenset("p"), "delta": frozenset(), "other": frozenset("ce"),
+}
+_GH_CLI_FAMILY = {
+    "vi": "vim", "vim": "vim", "nvim": "vim", "gvim": "vim", "mvim": "vim",
+    "less": "less", "more": "less", "most": "less",
+    "emacs": "emacs", "emacsclient": "emacs", "nano": "nano", "pico": "nano",
+    "kak": "kak", "micro": "micro", "hx": "hx", "helix": "hx",
+    "bat": "bat", "batcat": "bat", "delta": "delta",
+}
+_GH_CLI_USER_BIN_RE = re.compile(r"^~/(?:\.local/)?bin/[^/]+$")
 
 
 def _gh_cli_value_unsafe(key: str, value, host: str = "") -> bool:
@@ -15904,7 +15923,8 @@ def _gh_cli_value_unsafe(key: str, value, host: str = "") -> bool:
         prog = toks[0]
         low = prog.lower()
         if "/" in low:
-            if not any(low.startswith(d) for d in _GH_CLI_TRUSTED_BIN_DIRS) \
+            if not (any(low.startswith(d) for d in _GH_CLI_TRUSTED_BIN_DIRS)
+                    or _GH_CLI_USER_BIN_RE.match(low)) \
                     or ".." in low or low.count("/") > 4:
                 return True
             low = low.rsplit("/", 1)[-1]
@@ -15912,9 +15932,20 @@ def _gh_cli_value_unsafe(key: str, value, host: str = "") -> bool:
             low = low[:-4]
         if low not in _GH_CLI_SAFE_PROGRAMS.get(k, frozenset()):
             return True
-        for t in toks[1:]:
-            if not _GH_CLI_FLAG_RE.match(t) or t in _GH_CLI_BAD_FLAGS \
-                    or t.lower() in _GH_CLI_BAD_FLAGS:
+        bad_short = _GH_CLI_BAD_SHORT[_GH_CLI_FAMILY.get(low, "other")]
+        args = toks[1:]
+        if low == "open" and len(args) == 2 and args[0] == "-a" \
+                and re.fullmatch(r"[A-Za-z0-9 ._-]{1,60}", args[1]):
+            return False                       # macOS `open -a Firefox`
+        for t in args:
+            base = t.split("=", 1)[0]
+            if base in _GH_CLI_BAD_FLAGS or base.lower() in _GH_CLI_BAD_FLAGS:
+                return True
+            if t.startswith("--"):
+                if not (_GH_CLI_FLAG_RE.match(t) or _GH_CLI_LONG_VALUE_RE.match(t)):
+                    return True
+                continue
+            if not _GH_CLI_FLAG_RE.match(t) or any(c in bad_short for c in t[1:]):
                 return True
         return False
     if k in GH_CLI_REDIRECT_KEYS:
@@ -15940,19 +15971,20 @@ def _gh_cli_alias_unsafe(value) -> bool:
 
 
 _GH_CLI_MAX_NODES = 50000
-_GH_CLI_MAX_BYTES = 2_000_000
+_GH_CLI_MAX_BYTES = 256_000      # real gh/glab configs are a few KB (QA round 1)
 
 
 def _gh_cli_walk(node, kind: str, out: list, path: tuple, seen: set, budget: list,
                  in_aliases: bool = False, top: bool = True) -> None:
+    # Shared anchors are re-walked under every key that references them (QA
+    # round 1: one host mapping aliased under a second host); the node budget
+    # and a depth cap bound alias bombs and self-reference.
     budget[0] += 1
-    if budget[0] > _GH_CLI_MAX_NODES:
-        out.append(("<oversized>", "<oversized>"))
+    if budget[0] > _GH_CLI_MAX_NODES or len(path) > 64:
+        if not budget[1]:
+            out.append(("<oversized/too deeply nested>", "<oversized>"))
+            budget[1] = True
         return
-    if id(node) in seen and isinstance(node, (dict, list)):
-        return
-    if isinstance(node, (dict, list)):
-        seen.add(id(node))
     if isinstance(node, list):
         for i, x in enumerate(node):
             _gh_cli_walk(x, kind, out, path + (str(i),), seen, budget, in_aliases, False)
@@ -16044,28 +16076,37 @@ def _gh_cli_line_scan(content: str, kind: str) -> list:
     return out
 
 
-def gh_cli_config_unsafe_entries(content, kind: str = "gh") -> list:
+def gh_cli_config_unsafe_entries(content, kind: str = "gh", whole: bool = True) -> list:
     """(label, signature) for every exec/redirect setting in a gh/glab config
     body. A whole YAML document is parsed (anchors, merge keys, flow style,
-    host-scoped overrides); anything else falls back to a line scan."""
+    host-scoped overrides). A whole document the safe loader cannot parse is
+    gated: Go's yaml.v3 (gh/glab) accepts nesting and constructs Python's
+    loader refuses, so a crafted parse failure must not fall back to a line
+    scan that misses an escaped key (QA round 1). Only Edit FRAGMENTS that
+    cannot be replayed are line-scanned."""
     if not isinstance(content, str) or not content.strip():
         return []
     if len(content) > _GH_CLI_MAX_BYTES:
         return [("<oversized>", "<oversized>")]
+    if not whole:
+        return _gh_cli_line_scan(content, kind)
     try:
         import yaml
-        doc = yaml.safe_load(content)
-    except Exception:
-        doc = None
-    if isinstance(doc, (dict, list)):
-        out = []
-        _gh_cli_walk(doc, kind, out, (), set(), [0])
-        return out
-    return _gh_cli_line_scan(content, kind)
+        docs = list(yaml.safe_load_all(content))
+    except BaseException as exc:                 # RecursionError included
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        out = _gh_cli_line_scan(content, kind)
+        return out or [("<YAML the hook cannot parse>", "<unparsable>")]
+    out = []
+    for doc in docs[:64]:
+        if isinstance(doc, (dict, list)):
+            _gh_cli_walk(doc, kind, out, (), set(), [0, False])
+    return out
 
 
-def gh_cli_config_unsafe(content, kind: str = "gh") -> list:
-    return [lab for lab, _ in gh_cli_config_unsafe_entries(content, kind)]
+def gh_cli_config_unsafe(content, kind: str = "gh", whole: bool = True) -> list:
+    return [lab for lab, _ in gh_cli_config_unsafe_entries(content, kind, whole)]
 
 
 _GH_CLI_PATCH_HDR_RE = re.compile(
@@ -16085,6 +16126,7 @@ def gh_cli_config_patch_hit(text) -> bool:
 # `gh|glab config set [-h HOST] KEY VALUE`, `gh|glab alias set NAME EXP
 # [--shell]`, `gh alias import`.
 _GH_CLI_VERBS = frozenset(("gh", "glab"))
+_GH_CLI_SEG_HINT_RE = re.compile(r"config|alias", re.IGNORECASE)
 _GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
 
 
@@ -16098,6 +16140,10 @@ def gh_cli_command_verdict(cmd: str) -> str:
                      flat, re.IGNORECASE):
         return ""
     for seg in _rt_segments(cmd):
+        # Only a segment mentioning config/alias can persist anything here;
+        # skip the shlex split otherwise (QA round 1 perf: 8000 `gh pr list;`).
+        if not _GH_CLI_SEG_HINT_RE.search(seg.replace("\\", "").replace("'", "").replace('"', "")):
+            continue
         toks = _rt_split_safe(seg)
         i = _rt_cmd_start(toks)
         if i >= len(toks):

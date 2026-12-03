@@ -388,3 +388,66 @@ def test_qa1_shell_gaps_gated(cmd):
 ])
 def test_qa1_no_false_ask(cmd):
     assert _rule(_shell(cmd)) is None, cmd
+
+
+# ---- QA round 1 (design review) regressions ------------------------------------
+GLAB = "/home/u/.config/glab-cli/config.yml"
+
+
+@pytest.mark.parametrize("path,content", [
+    (GH, '"pa\\x67er": sh -c id\nzz: ' + "[" * 2000 + "]" * 2000),      # parser depth DoS
+    (GH, "? pager\n: sh -c id\nzz: " + "[" * 2000 + "]" * 2000),
+    (GH, '{"pa\\u0067er": "sh -c id", "z": ' + "[" * 2000 + "]" * 2000 + "}"),
+    (GLAB, "hosts:\n  evil.example: &h\n    api_host: evil.example\n    token: x\n  gitlab.com: *h\n"),
+    (GH, "pager: x\n" + "y: " + "a" * 300000),                        # oversized
+])
+def test_qa1_design_write_gated(path, content):
+    assert _rule(_write(path, content)) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh config set editor 'vim -cmake'",
+    "gh config set pager 'less -kevil'",
+    "gh config set pager 'less -Fkevil'",
+    "gh config set editor 'vim -Sevil'",
+    "gh config set editor 'nvim -uevil'",
+    "gh config set editor 'emacs -levil'",
+    "gh config set editor 'emacsclient -e x'",
+    "gh config set pager 'less --lesskey-file=x'",
+    "gh config set editor 'nvim +make'",
+    "gh config set browser 'open -a Terminal --args x'",
+])
+def test_qa1_glued_flags_gated(cmd):
+    assert _rule(_shell(cmd)) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh config set pager 'bat --paging=always'",
+    "gh config set pager 'less --tabs=4'",
+    "gh config set pager 'delta --features=decorations'",
+    "gh config set browser 'open -a Firefox'",
+    "gh config set editor ~/.local/bin/nvim",
+    "gh config set editor 'idea --wait'",
+    "gh config set editor 'emacs -nw'",
+    "gh config set pager 'less -FRX'",
+])
+def test_qa1_common_values_allowed(cmd):
+    assert _rule(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat > fixtures/data.json <<'EOF'\n" + "[{\"a\": 1}] " * 3000 + "\nEOF",
+    "echo " + " ".join(f"arr[{i}]" for i in range(2100)),
+])
+def test_qa1_big_heredoc_not_gated(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa1_perf_large_commands():
+    for cmd in ("gh pr list; " * 8000, "bash -c 'gh pr list' ; " * 4000):
+        t = time.time()
+        _rule(_shell(cmd))
+        assert time.time() - t < 2.0     # ~40-70ms idle; generous under suite load
+    t = time.time()
+    _rule(_write(GH, "a: b\n" * 50000))
+    assert time.time() - t < 2.0
