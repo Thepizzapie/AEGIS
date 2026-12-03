@@ -20085,7 +20085,25 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     invoked by its own name, and cannot shadow a core command); non-shell
     aliases (expand to gh arguments only); values assembled across shell
     variables or by interpreter code; a ``git apply`` / archive extraction
-    that never names the file."""
+    that never names the file.
+
+    Overlap with ``rule_containment``: gh's absolute ``~/.config/gh/`` path
+    is already in ``CRED_RE`` (it holds the OAuth token), so a native
+    Read/Edit/Write there is denied earlier, non-escapably. This guard adds
+    the surfaces that check never sees: the ``gh|glab config set`` / ``alias``
+    CLI forms (no path in the command at all -- the realistic plant), glab's
+    config and aliases, Windows ``GitHub CLI`` paths, relative paths, and
+    MCP writes.
+
+    QA history: round 1 (two independent reviewers in parallel). The
+    bypass reviewer stopped before reproducing anything, so its probes were
+    run in-session: every YAML trick (multi-doc, BOM, CRLF, key case, quoted
+    and complex keys, tags, merge keys, flow style, host-scoped keys) and
+    path spelling held; the shell side let through an escaped verb
+    (``g\\h config set``), a variable verb (``$x config set``) and a key/
+    value fed by ``xargs`` -- closed: the prefilter runs on unescaped text,
+    a ``$``-verb with gh's argument shape is judged as gh, and ``config
+    set`` with its key or exec value missing (or a computed key) asks."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

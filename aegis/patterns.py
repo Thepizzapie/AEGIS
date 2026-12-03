@@ -16093,7 +16093,9 @@ def gh_cli_command_verdict(cmd: str) -> str:
     exec/redirect setting or a shell alias, else ''."""
     if not isinstance(cmd, str) or not cmd:
         return ""
-    if not re.search(r"\b(?:gh|glab)(?:\.exe)?\b", cmd, re.IGNORECASE):
+    flat = re.sub(r"[\\'\"]", "", cmd)
+    if not re.search(r"(?:gh|glab)(?:\.exe)?\b|\$|\bconfig\b[\s\S]{0,200}\bset\b|\balias\b",
+                     flat, re.IGNORECASE):
         return ""
     for seg in _rt_segments(cmd):
         toks = _rt_split_safe(seg)
@@ -16103,8 +16105,12 @@ def gh_cli_command_verdict(cmd: str) -> str:
         verb = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb.endswith(".exe"):
             verb = verb[:-4]
-        if verb not in _GH_CLI_VERBS:
+        # A verb computed at run time (`x=gh; $x config set ...`) is judged
+        # as if it were gh when its arguments have gh's shape (QA round 1).
+        if verb not in _GH_CLI_VERBS and not (verb.startswith("$") or verb.startswith("`")):
             continue
+        if verb not in _GH_CLI_VERBS:
+            verb = "gh"
         args = _rt_strip_redirs(toks[i + 1:])
         pos, flags, j = [], [], 0
         while j < len(args):
@@ -16131,8 +16137,14 @@ def gh_cli_command_verdict(cmd: str) -> str:
         rest = pos[2:]
         if group == "config" and sub == "set":
             if not rest:
-                continue
+                # Key and value supplied at run time (`... | xargs gh config
+                # set`) -- otherwise a usage error (QA round 1).
+                return f"`{verb} config set` takes its key/value from input at run time"
             key = rest[0].lower()
+            if "=" in key or "$" in key or "`" in key:
+                return f"`{verb} config set` with a computed key ({rest[0][:40]})"
+            if (key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS) and len(rest) < 2:
+                return f"`{verb} config set {key}` takes its value from input at run time"
             val = rest[1] if len(rest) > 1 else ""
             if key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS:
                 if key == "api_host":

@@ -367,3 +367,24 @@ def test_no_catastrophic_backtracking(blob):
     evaluate(_write(GH, blob), EMPTY)
     evaluate(_write("/r/notes.md", blob), EMPTY)
     assert time.time() - t < 5.0
+
+
+# ---- QA round 1 regressions ----------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "g\\h config set pager sh",
+    "x=gh; $x config set pager sh",
+    "echo pager sh | xargs gh config set",
+    "echo sh | xargs gh config set pager",
+    "gh config set pager=sh",
+])
+def test_qa1_shell_gaps_gated(cmd):
+    assert _rule(_shell(cmd)) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "$GIT config set core.pager less",
+    "git config set user.name me",
+    "gh config set prompt enabled",
+])
+def test_qa1_no_false_ask(cmd):
+    assert _rule(_shell(cmd)) is None, cmd
