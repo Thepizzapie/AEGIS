@@ -16269,6 +16269,113 @@ _GH_CLI_PIPE_SHELL_RE = re.compile(
     r"(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:bash|sh|zsh|dash|ksh|mksh|ash)(?:\s+-[A-Za-z]+)*\s*(?:$|[;&|)\n])")
 
 
+_GH_CLI_STDIN_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish",
+                                  "source", "."))
+
+
+def _gh_cli_split_top(cmd: str, seps: str):
+    """Split on single-char separators in `seps` (and `&&`/`||` when `&`/`|`
+    are listed... handled by the caller) OUTSIDE quotes, `$(..)`, `<(..)`.
+    Linear."""
+    out, cur, q, depth, k, n = [], [], None, 0, 0, len(cmd)
+    while k < n:
+        ch = cmd[k]
+        if q:
+            cur.append(ch)
+            if ch == "\\" and q == '"' and k + 1 < n:
+                cur.append(cmd[k + 1])
+                k += 2
+                continue
+            if ch == q:
+                q = None
+            k += 1
+            continue
+        if ch == "\\" and k + 1 < n:
+            cur.append(cmd[k:k + 2])
+            k += 2
+            continue
+        if ch in "'\"":
+            q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        elif depth == 0 and ch in seps:
+            if ch == "|" and k + 1 < n and cmd[k + 1] == "|":
+                out.append("".join(cur))
+                cur = []
+                k += 2
+                continue
+            if ch == "|" and k > 0 and cmd[k - 1] == "|":
+                k += 1
+                continue
+            out.append("".join(cur))
+            cur = []
+            k += 1
+            continue
+        cur.append(ch)
+        k += 1
+    out.append("".join(cur))
+    return out
+
+
+def _gh_cli_echo_payload(stage: str) :
+    toks = _rt_split_safe(stage)
+    i = _rt_cmd_start(toks)
+    if i >= len(toks) or _rt_base(toks[i]) not in ("echo", "printf"):
+        return None
+    parts = [x for x in toks[i + 1:] if not re.fullmatch(r"-[neE]{1,3}", x)]
+    parts = _rt_strip_redirs(parts)
+    return " ".join(parts).replace("\\n", "\n")
+
+
+def _gh_cli_stdin_shell_payloads(text: str) -> list:
+    out = []
+    for stmt in _gh_cli_split_top(text[:200000], ";&\n")[:256]:
+        if "|" in stmt:
+            stages = _gh_cli_split_top(stmt, "|")
+            last = _rt_split_safe(stages[-1])
+            i = _rt_cmd_start(last)
+            # A wrapper's option may swallow the shell word (`sudo -E bash`):
+            # take the first shell word if everything before it is a wrapper
+            # or an option.
+            for j_, t_ in enumerate(last[:12]):
+                if _rt_base(t_) in _GH_CLI_STDIN_SHELLS:
+                    if all(x.startswith("-") or _rt_base(x) in _GH_CLI_SHELLISH
+                           or re.match(r"^[A-Za-z_]\w*=", x) or x.isdigit() for x in last[:j_]):
+                        i = j_
+                    break
+            if len(stages) > 1 and i < len(last) and _rt_base(last[i]) in _GH_CLI_STDIN_SHELLS:
+                rest = [t for t in _rt_strip_redirs(last[i + 1:]) if t != "-"]
+                # No script operand: options only (`-s`, `-e`, `-x`...).
+                if all(t.startswith("-") for t in rest) or _rt_base(last[i]) in ("source", "."):
+                    for st in stages[:-1]:
+                        b = _gh_cli_echo_payload(st)
+                        if b:
+                            out.append(b)
+        if "<(" in stmt:
+            toks = _rt_split_safe(stmt)
+            i = _rt_cmd_start(toks)
+            if i < len(toks) and _rt_base(toks[i]) in _GH_CLI_STDIN_SHELLS:
+                for m in re.finditer(r"<\(", stmt):
+                    inner_end, d = None, 1
+                    for j in range(m.end(), min(len(stmt), m.end() + 20000)):
+                        if stmt[j] == "(":
+                            d += 1
+                        elif stmt[j] == ")":
+                            d -= 1
+                            if d == 0:
+                                inner_end = j
+                                break
+                    if inner_end is not None:
+                        inner = stmt[m.end():inner_end]
+                        for st in _gh_cli_split_top(inner, ";&|\n"):
+                            b = _gh_cli_echo_payload(st)
+                            if b:
+                                out.append(b)
+    return out
+
+
 def _gh_cli_prepare(cmd: str):
     """(command text to judge, [shell-fed heredoc bodies]). Heredoc bodies
     are DATA unless a shell/source/eval consumes them (QA round 4: a commit
@@ -16305,16 +16412,10 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
             r = gh_cli_command_verdict(b, 1, True)
             if r:
                 return r
-        # `echo 'gh config set ...' | bash` (QA round 4).
-        if rescan and "|" in text:
-            import shlex as _shl
-            for m in list(_GH_CLI_PIPE_SHELL_RE.finditer(text))[:16]:
-                try:
-                    parts = _shl.split(m.group("arg"))
-                except ValueError:
-                    parts = m.group("arg").split()
-                parts = [x for x in parts if not re.fullmatch(r"-[neE]{1,3}", x)]
-                body = " ".join(parts).replace("\\n", "\n")
+        # Literal text fed to a shell on stdin: `echo '...' | [tee x |] bash
+        # [-]`, `bash < <(echo ...)`, `source <(printf ...)` (QA rounds 4-5).
+        if rescan and ("|" in text or "<(" in text):
+            for body in _gh_cli_stdin_shell_payloads(text)[:16]:
                 r = gh_cli_command_verdict(body, 1, True)
                 if r:
                     return r
@@ -16366,11 +16467,22 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
         if rescan and verb in _GH_CLI_SHELLISH:
             # `bash -lc '...'`, `sh -ec`, `script -qc`, `su -c ... me`: every
             # quoted command string is judged as a command line (QA r3).
-            for t in toks[i + 1:]:
-                if (" " in t or ";" in t) and re.search(r"(?:gh|glab)(?:\.exe)?\b", t, re.I):
-                    r = gh_cli_command_verdict(t, _depth + 1)
+            # Only the operand of a `-c`-bearing option bundle (`-c`, `-lc`,
+            # `-ec`, `--login -c`, `script -qc`, `su -c`/`--command`) is a
+            # command string; a script's own arguments are data (QA r5).
+            cmd_toks = toks[i + 1:]
+            for n_, t in enumerate(cmd_toks):
+                if (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t) or t == "--command") \
+                        and n_ + 1 < len(cmd_toks):
+                    r = gh_cli_command_verdict(cmd_toks[n_ + 1], _depth + 1)
                     if r:
                         return r
+                    break
+                if t.startswith("--command="):
+                    r = gh_cli_command_verdict(t.split("=", 1)[1], _depth + 1)
+                    if r:
+                        return r
+                    break
         if rescan and verb not in _GH_CLI_VERBS and verb not in _GH_CLI_DATA_VERBS \
                 and not verb.startswith("$"):
             # A wrapper whose own options the shared parser doesn't model

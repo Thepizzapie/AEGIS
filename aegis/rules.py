@@ -20190,7 +20190,18 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     glab-cli``); echo/printf piped into a shell is judged as a command line;
     the rescan runs on the raw command only; heredoc bodies (and ``$(cat
     <<X ... X)`` substitutions) are data unless a shell/source/eval
-    consumes them."""
+    consumes them. Round 5 (sign-off reviewer, FAIL on one MEDIUM): the
+    round-4 ``echo ... | sh`` regex stopped at the first ``|`` inside the
+    payload and missed ``| bash -``, a ``tee`` stage, ``bash < <(echo ...)``
+    and ``source <(...)``; a script's own quoted arguments (``bash
+    test.sh 'gh config set pager'``) were re-judged as commands. Closed: a
+    quote-aware pipeline split judges echo/printf stages feeding a shell/
+    source with no script operand, and process substitutions feeding one;
+    only the operand of a ``-c``-bearing option bundle (``-lc``, ``script
+    -qc``, ``su -c``/``--command=``) is re-judged. Accepted LOW: commit
+    messages / PR titles naming a ``gh/config.yml`` path ask; a script
+    written in one step and run in a later one (``echo '...' > s.sh &&
+    bash s.sh``) is the disclosed multi-step/interpreter gap."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
