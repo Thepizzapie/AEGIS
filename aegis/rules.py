@@ -20221,8 +20221,15 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     Also closed (LOW): two-character short options are judged only per
     program family and case-sensitively (``less -S``/``-X`` no longer ask),
     ``gh config set pager ''`` (reset) passes, an MCP ``{path: dir, name}``
-    target is joined. Accepted LOW: ``eval "$(echo '...')"``, ``bash
-    /dev/stdin <<<``, ``xargs -I% sh -c %``."""
+    target is joined; ``bash -s -- a <<<`` and ``/dev/stdin`` operands are
+    stdin. Accepted LOW: ``eval "$(echo '...')"``, ``xargs -I% sh -c %``,
+    ``bash -c'...'`` (glued quoting). Round 8 (sign-off reviewer, ~330
+    probes): PASS -- no HIGH/MEDIUM. Its LOW notes were closed: gh's own
+    ``$1`` alias placeholders no longer ask, ``trap '...'``/``nix-shell
+    --run '...'`` operands are judged, ``bat -p`` passes, ``nano -s<prog>``
+    asks. Remaining accepted false ASKs: ``mkdir -p ~/.config/gh`` and
+    ``docker -v ~/.config/gh:...`` (containment denies these first),
+    ``firefox -P <profile>``, ``nvim -u NONE``."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

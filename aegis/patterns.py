@@ -15911,8 +15911,8 @@ _GH_CLI_LONG_VALUE_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9-]{0,40}=[A-Za-z0-9
 # -Fkevil`, `emacs -levil` -- QA round 1).
 _GH_CLI_BAD_SHORT = {
     "vim": frozenset("cSuUsTt"), "less": frozenset("kop"), "emacs": frozenset("lefLtx"),
-    "nano": frozenset("fY"), "kak": frozenset("ecs"), "micro": frozenset("cp"),
-    "hx": frozenset("c"), "bat": frozenset("p"), "delta": frozenset(), "other": frozenset("ce"),
+    "nano": frozenset("fYs"), "kak": frozenset("ecs"), "micro": frozenset("cp"),
+    "hx": frozenset("c"), "bat": frozenset(), "delta": frozenset(), "other": frozenset("ce"),
     "emacsclient": frozenset("eafsTl"),
 }
 _GH_CLI_FAMILY = {
@@ -16260,7 +16260,7 @@ _GH_CLI_DATA_VERBS = frozenset((
     "uniq", "tee", "true", ":", "test", "[", "read", "help", "complete",
 ))
 _GH_CLI_KEY_OK_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,60}$")
-_GH_CLI_EXPANSION_RE = re.compile(r"[$`]|\{[^{}]*,[^{}]*\}|\{[^{}]*\.\.[^{}]*\}")
+_GH_CLI_EXPANSION_RE = re.compile(r"\$(?![0-9@*#])|`|\{[^{}]*,[^{}]*\}|\{[^{}]*\.\.[^{}]*\}")
 _GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
 
 
@@ -16558,6 +16558,15 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
                     if r:
                         return r
             continue
+        if rescan and verb in ("trap", "nix-shell", "nix", "devbox", "flox"):
+            # `trap '<cmd>' EXIT`, `nix-shell -p gh --run '<cmd>'` (QA r8).
+            ops = toks[i + 1:i + 2] if verb == "trap" else [
+                toks[n_ + 1] for n_ in range(i + 1, len(toks) - 1)
+                if toks[n_] in ("--run", "--command", "-c")]
+            for op in ops[:4]:
+                r = gh_cli_command_verdict(op, _depth + 1)
+                if r:
+                    return r
         if rescan and verb in _GH_CLI_SHELLISH:
             # `bash -lc '...'`, `sh -ec`, `script -qc`, `su -c ... me`: every
             # quoted command string is judged as a command line (QA r3).

