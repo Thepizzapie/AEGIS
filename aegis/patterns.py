@@ -15732,3 +15732,962 @@ def _rt_judge(verb, args, seg, cwd, file_hits, read_file) -> str:
         return f"A {verb} one-liner may write a rust-toolchain file / rustup home"
     return (f"'{verb}' is not known to be read-only and names a rust-toolchain "
             "file / rustup home")
+
+
+# ---- GitHub CLI / GitLab CLI config exec hijack ------------------------------
+# rules.rule_gh_cli_config_protect. `gh` reads ~/.config/gh/config.yml (and
+# per-host overrides in hosts.yml) on EVERY run; `editor`/`pager`/`browser`
+# name a program gh execs (shlex-split, no shell) and `http_unix_socket`
+# routes every API request -- token included -- through a local socket.
+# `aliases` values starting with `!` are shell aliases (`sh -c`). glab has
+# the same `editor`/`visual`/`browser`/`glab_pager` keys, plus per-host
+# `api_host`/`api_protocol`/`skip_tls_verify`/`ca_cert`/`client_cert`/
+# `client_key` (token rerouted or TLS dropped) and a separate aliases.yml.
+_GH_B = r"(?:^|[\s'\"/\\=>:])"
+_GH_END = _WIN_TRIM + r"(?=[/\\;&|):]|\s|['\"]|$)"   # `:` -- NTFS `::$DATA` (QA r2)
+GH_CLI_CONFIG_PATH_RE = re.compile(
+    _GH_B + r"(?:gh|GitHub[ _]CLI)" + _WIN_TRIM + _SEP + r"(?:config|hosts)\.ya?ml" + _GH_END
+    + r"|" + _GH_B + r"glab-cli" + _WIN_TRIM + _SEP + r"(?:[^\s'\"/\\]{1,200}" + _SEP + r"){0,3}"
+    r"(?:config|aliases)\.ya?ml" + _GH_END,
+    re.IGNORECASE,
+)
+# A directory that holds one of those files, named in a shell command that
+# also names a bare `config.yml`/`hosts.yml`/`aliases.yml` (`cd ~/.config/gh
+# && echo ... >> config.yml`), or the env vars that relocate it.
+_GH_CLI_DIR_RE = re.compile(
+    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|AppData" + _SEP + r"(?:Roaming" + _SEP + r")?GitHub[ _]CLI|(?:\.config|\.git)" + _SEP + r"glab-cli)" + _WIN_TRIM
+    + r"(?=[/\;&|)]|\s|['\"]|$)|\b(?:GH_CONFIG_DIR|GLAB_CONFIG_DIR)\b",
+    re.IGNORECASE,
+)
+_GH_CLI_DIR_ONLY_RE = re.compile(
+    r"(?:^|[\s'\"/\\=>:])(?:\.config" + _SEP + r"gh|AppData" + _SEP + r"(?:Roaming" + _SEP + r")?GitHub[ _]CLI|(?:\.config|\.git)" + _SEP + r"glab-cli)" + _WIN_TRIM
+    + r"(?=[/\\;&|)]|\s|['\"]|$)", re.IGNORECASE)
+_GH_CLI_SRC_DIR_RE = re.compile(r"[/\\](?:gh|glab-cli)[/\\]?(?=\s|$|['\"])", re.IGNORECASE)
+_GH_CLI_DOTCONFIG_RE = re.compile(r"(?:^|[\s'\"/\\=])\.config[/\\]?(?=\s|$|['\";&|)])", re.IGNORECASE)
+_GH_CLI_BARE_FILE_RE = re.compile(
+    r"(?:^|[\s'\"/\\=>:])(?:config|hosts|aliases)\.ya?ml" + _CI_END, re.IGNORECASE)
+_GH_CLI_FILE_NAMES = ("config.yml", "config.yaml", "hosts.yml", "hosts.yaml",
+                      "aliases.yml", "aliases.yaml")
+_GH_CLI_CANON = ("gh/config.yml", "gh/hosts.yml", "gh/config.yaml", "gh/hosts.yaml",
+                 "github cli/config.yml", "github cli/hosts.yml",
+                 "glab-cli/config.yml", "glab-cli/aliases.yml",
+                 "glab-cli/config.yaml", "glab-cli/aliases.yaml")
+
+
+def gh_cli_config_kind(path) -> str:
+    """'gh' / 'glab-aliases' / 'glab' / '' for a config path."""
+    if not isinstance(path, str) or not path:
+        return ""
+    m = None
+    for m in GH_CLI_CONFIG_PATH_RE.finditer(path[:8192]):
+        pass
+    if not m:
+        return ""
+    s = m.group(0).lower()
+    if "glab-cli" in s:
+        return "glab-aliases" if "aliases.y" in s else "glab"
+    return "gh"
+
+
+def gh_cli_shell_path_hit(cmd) -> bool:
+    """True if a shell command names a gh/glab config file -- literally,
+    through backslash escapes / quote splicing, through a glob/brace word,
+    or as a gh/glab config DIRECTORY plus a bare config/hosts/aliases.yml."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    variants = [cmd]
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd:
+        variants.append(unesc)
+    unq = re.sub(r"['\"]", "", unesc)
+    if unq != unesc:
+        variants.append(unq)
+    for v in variants:
+        if GH_CLI_CONFIG_PATH_RE.search(v):
+            return True
+        if _GH_CLI_DIR_RE.search(v) and _GH_CLI_BARE_FILE_RE.search(v):
+            return True
+        # The config DIRECTORY itself as a target (`rsync -a x/ ~/.config/
+        # glab-cli/`, `cp x/* ~/.config/gh/`), or a `gh`/`glab-cli` dir
+        # copied into `.config/` (QA round 3). Read-only verbs still pass.
+        if _GH_CLI_DIR_ONLY_RE.search(v) or (
+                _GH_CLI_SRC_DIR_RE.search(v) and _GH_CLI_DOTCONFIG_RE.search(v)):
+            return True
+    if not any(c in unq for c in "*?[{"):
+        return False
+    n_glob = 0
+    for m in _HTTP_RC_WORD_RE.finditer(unq):
+        w = m.group(0)
+        if not any(c in w for c in "*?[{") or not any(c in w for c in "/\\"):
+            continue                          # needs a dir + file component
+        last = w.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+        if "{" not in last and not any(fnmatch.fnmatchcase(n, last) for n in _GH_CLI_FILE_NAMES):
+            continue                          # `src/*/x.py` can't name one (QA r2)
+        n_glob += 1
+        if n_glob > 2000:
+            return True                       # fail closed on absurd input
+        if len(w) > 400:
+            # Too long to expand; gated only when it plausibly names one.
+            if re.search(r"gh|glab|github|\.config|\.ya?ml|y\*|\*ml", w, re.IGNORECASE):
+                return True
+            continue
+        for cand in _brace_expand(w):
+            c = cand.replace("\\", "/").lower()
+            if GH_CLI_CONFIG_PATH_RE.search("/" + c):
+                return True
+            if not any(ch in c for ch in "*?["):
+                continue
+            comps = [x for x in c.rstrip("/").split("/") if x not in ("", ".")]
+            if len(comps) < 2:
+                continue
+            d_, f_ = comps[-2], comps[-1]
+            # Component-wise: a bare `*` must not match a whole path (QA:
+            # `echo '* text=auto' >> .gitattributes`, `Bash(*)`).
+            if not (f_.endswith((".yml", ".yaml", "*", "]", "?"))
+                    and re.search(r"[a-z]", f_.replace(".yml", "").replace(".yaml", ""))):
+                continue
+            for name in _GH_CLI_CANON:
+                nd, nf = name.split("/")
+                if fnmatch.fnmatchcase(nf, f_) and fnmatch.fnmatchcase(nd, d_) and (
+                        re.search(r"[a-z]", d_) or len(comps) >= 3 and comps[-3] == ".config"):
+                    return True
+    return False
+
+
+# Keys whose value names a program the CLI executes.
+GH_CLI_EXEC_KEYS = frozenset(("editor", "pager", "browser", "visual", "glab_pager"))
+# Keys that reroute API traffic (and the token riding on it) or drop TLS:
+# any non-empty value gates, except as noted in `_gh_cli_value_unsafe`.
+GH_CLI_REDIRECT_KEYS = frozenset((
+    "http_unix_socket", "api_host", "api_protocol", "skip_tls_verify",
+    "ca_cert", "client_cert", "client_key",
+))
+_GH_CLI_SAFE_PROGRAMS = {
+    "editor": frozenset((
+        "vi", "vim", "nvim", "gvim", "mvim", "nano", "pico", "emacs", "emacsclient",
+        "micro", "hx", "helix", "kak", "code", "code-insiders", "codium", "cursor",
+        "idea", "pycharm", "webstorm", "goland", "clion", "rubymine", "phpstorm",
+        "rider", "fleet", "studio",
+        "windsurf", "zed", "subl", "mate", "notepad", "notepad++", "gedit", "kate",
+        "joe", "ne", "ed", "mg", "jed", "xed", "mousepad", "true",
+    )),
+    "pager": frozenset((
+        "cat", "less", "more", "most", "bat", "batcat", "delta", "moar", "ov",
+        "moor", "true",
+    )),
+    "browser": frozenset((
+        "firefox", "google-chrome", "google-chrome-stable", "chromium",
+        "chromium-browser", "chrome", "brave", "brave-browser", "safari", "open",
+        "xdg-open", "wslview", "w3m", "lynx", "links", "elinks", "microsoft-edge",
+        "msedge", "explorer", "sensible-browser", "x-www-browser", "true",
+    )),
+}
+_GH_CLI_SAFE_PROGRAMS["visual"] = _GH_CLI_SAFE_PROGRAMS["editor"]
+_GH_CLI_SAFE_PROGRAMS["glab_pager"] = _GH_CLI_SAFE_PROGRAMS["pager"]
+# Flags that load/run code in an otherwise-safe program (vim `-c`/`-S`/`-u`,
+# emacs `-l`/`--eval`, less `-k`/lesskey, bat/rg-style `--pager`/`--pre`).
+_GH_CLI_BAD_FLAGS = frozenset((
+    "-c", "--cmd", "-S", "-u", "-U", "-l", "--load", "-e", "--eval",
+    "-x", "--exec", "-k", "--lesskey-file", "--lesskey-src", "--lesskey-content",
+    "--pre", "--pager", "--init", "--script", "--extensions-dir",
+    "--user-data-dir", "--funcall", "--batch", "--chdir", "--profile",
+    "--remote-debugging-port", "--load-extension", "--config",
+    "--install-extension", "--extensiondevelopmentpath", "--extensions-dir",
+    "--renderer-cmd-prefix", "--gpu-launcher", "--browser-subprocess-path",
+    "--utility-cmd-prefix", "--ppapi-plugin-launcher", "--js-flags",
+    "--inspect", "--inspect-brk", "--inspect-extensions", "--remote-debugging-pipe",
+    "--enable-proposed-api", "--rcfile", "--alternate-editor", "--socket-name",
+    "--server-file", "--tramp", "--log-file", "--config-file", "--lessopen",
+    "--start-debugger-server", "--marionette", "--remote-debugging-address",
+    "--remote-allow-hosts", "--remote-allow-origins", "--headless-debug",
+    "--listen", "--daemon", "--fg-daemon", "--bg-daemon",
+))
+_GH_CLI_TRUSTED_BIN_DIRS = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/",
+                            "/snap/bin/", "/usr/sbin/")
+_GH_CLI_FLAG_RE = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9-]{0,40}$")
+_GH_CLI_LONG_VALUE_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9-]{0,40}=[A-Za-z0-9_.,:+ -]{1,80}$")
+# Short-option letters that load or run code, per program family, matched
+# anywhere in a bundle and with the argument glued on (`vim -cmake`, `less
+# -Fkevil`, `emacs -levil` -- QA round 1).
+_GH_CLI_BAD_SHORT = {
+    "vim": frozenset("cSuUsTt"), "less": frozenset("kop"), "emacs": frozenset("lefLtx"),
+    "nano": frozenset("fYs"), "kak": frozenset("ecs"), "micro": frozenset("cp"),
+    "hx": frozenset("c"), "bat": frozenset(), "delta": frozenset(), "other": frozenset("ce"),
+    "emacsclient": frozenset("eafsTl"),
+}
+_GH_CLI_FAMILY = {
+    "vi": "vim", "vim": "vim", "nvim": "vim", "gvim": "vim", "mvim": "vim",
+    "less": "less", "more": "less", "most": "less",
+    "emacs": "emacs", "emacsclient": "emacsclient", "nano": "nano", "pico": "nano",
+    "kak": "kak", "micro": "micro", "hx": "hx", "helix": "hx",
+    "bat": "bat", "batcat": "bat", "delta": "delta",
+}
+_GH_CLI_MAC_BROWSERS = frozenset((
+    "firefox", "safari", "google chrome", "chromium", "brave browser",
+    "microsoft edge", "arc", "opera", "vivaldi", "firefox developer edition",
+))
+# `--name=value` is accepted only for these pager options (QA round 2:
+# `less --log-file=`, `bat --config-file=`, `delta --features=` load or write
+# files).
+_GH_CLI_PAGER_VALUE_OPTS = frozenset((
+    "paging", "tabs", "theme", "syntax-theme", "style", "color", "colour",
+    "mouse", "wrap", "width", "line-numbers", "side-by-side", "navigate",
+    "decorations", "dark", "light", "language", "true-color", "italic-text",
+    # delta features name [delta "x"] gitconfig sections; delta has no exec
+    # option of its own there, and gitconfig writes are git_config_exec's.
+    "features",
+))
+_GH_CLI_USER_BIN_RE = re.compile(r"^~/(?:\.local/)?bin/[^/]+$")
+
+
+def _gh_cli_value_unsafe(key: str, value, host: str = "") -> bool:
+    """True if `value` for config `key` makes the CLI run a program, reroute
+    API traffic, or drop TLS. Strict allowlist for exec keys: one known
+    program (bare name or in a system bin dir) plus flag-only arguments."""
+    import shlex
+    k = str(key).lower()
+    if value is None or value is False:
+        return False
+    if isinstance(value, (list, dict)):
+        return True
+    v = str(value).strip()
+    if k in GH_CLI_EXEC_KEYS:
+        if v == "" or v.lower() in ("~", "null"):
+            return False
+        if len(v) > 300 or re.search(r"[;&|`$<>()\n\r\x00\\%!*?{}\[\]]", v):
+            return True
+        try:
+            toks = shlex.split(v, posix=True)
+        except ValueError:
+            return True
+        if not toks:
+            return False
+        prog = toks[0]
+        low = prog.lower()
+        if "/" in low:
+            if not (any(low.startswith(d) for d in _GH_CLI_TRUSTED_BIN_DIRS)
+                    or _GH_CLI_USER_BIN_RE.match(low)) \
+                    or ".." in low or low.count("/") > 4:
+                return True
+            low = low.rsplit("/", 1)[-1]
+        if low.endswith(".exe"):
+            low = low[:-4]
+        if low not in _GH_CLI_SAFE_PROGRAMS.get(k, frozenset()):
+            return True
+        bad_short = _GH_CLI_BAD_SHORT[_GH_CLI_FAMILY.get(low, "other")]
+        args = toks[1:]
+        if low == "open" and len(args) == 2 and args[0] == "-a" \
+                and args[1].lower().removesuffix(".app") in _GH_CLI_MAC_BROWSERS:
+            return False                       # macOS `open -a Firefox`
+        for t in args:
+            base = t.split("=", 1)[0]
+            if t.startswith("--"):
+                if base.lower() in _GH_CLI_BAD_FLAGS:
+                    return True
+            elif len(base) > 2 and base in _GH_CLI_BAD_FLAGS:
+                return True            # single-dash WORD options (`-profile`)
+            # Two-character short options are judged per program family
+            # below, case-sensitively (QA r7: `less -S`/`-X` asked).
+            if t.startswith("--"):
+                # `--flag=value` only for pagers: an editor/browser long
+                # option with a value is how they load code (`code
+                # --install-extension=`, chromium `--gpu-launcher=` -- QA r2).
+                if not (_GH_CLI_FLAG_RE.match(t) or (
+                        k in ("pager", "glab_pager") and _GH_CLI_LONG_VALUE_RE.match(t)
+                        and t[2:].split("=", 1)[0].lower() in _GH_CLI_PAGER_VALUE_OPTS)):
+                    return True
+                continue
+            if not _GH_CLI_FLAG_RE.match(t) or any(c in bad_short for c in t[1:]):
+                return True
+        return False
+    if k in GH_CLI_REDIRECT_KEYS:
+        if v == "" or v.lower() in ("~", "null"):
+            return False
+        lv = v.lower()
+        if k == "skip_tls_verify":
+            return lv not in ("false", "no", "off", "0", "n")
+        if k == "api_protocol":
+            return lv != "https"
+        if k == "api_host":
+            # `glab auth login` writes api_host equal to its own host key.
+            h = str(host or "").lower().strip()
+            return not h or lv.split(":")[0] != h.split(":")[0]
+        return True
+    return False
+
+
+def _gh_cli_alias_unsafe(value) -> bool:
+    if isinstance(value, (list, dict)):
+        return True
+    return isinstance(value, str) and value.lstrip().startswith("!")
+
+
+_GH_CLI_MAX_NODES = 50000
+# Real gh/glab configs are a few KB; the pure-Python loader is slow, so the
+# cap is lower without libyaml (QA rounds 1-3).
+try:
+    import yaml as _gh_yaml
+    _GH_CLI_MAX_BYTES = 64_000 if hasattr(_gh_yaml, "CSafeLoader") else 24_000
+except Exception:                       # pragma: no cover
+    _GH_CLI_MAX_BYTES = 24_000
+
+
+def _gh_cli_scalar_text(node):
+    import yaml
+    if isinstance(node, yaml.ScalarNode):
+        return str(node.value)
+    return None
+
+
+def _gh_cli_walk(node, kind: str, out: list, path: tuple, budget: list,
+                 in_aliases: bool = False, top: bool = True) -> None:
+    """Walk the COMPOSED node tree, not constructed Python objects: every
+    key/value pair is judged, so a duplicate key cannot hide behind a later
+    one (yaml.v3 -- gh/glab -- takes the FIRST match, PyYAML's constructor
+    the last: QA round 2); unknown tags are judged on their scalar text;
+    `<<` merge values are walked as part of the same mapping; shared anchors
+    are re-walked under every referencing key, bounded by a node budget and
+    a depth cap (QA round 1)."""
+    import yaml
+    budget[0] += 1
+    if budget[0] > _GH_CLI_MAX_NODES or len(path) > 64:
+        if not budget[1]:
+            out.append(("<oversized/too deeply nested>", "<oversized>"))
+            budget[1] = True
+        return
+    if isinstance(node, yaml.SequenceNode):
+        for i, x in enumerate(node.value):
+            _gh_cli_walk(x, kind, out, path + (str(i),), budget, in_aliases, False)
+        return
+    if not isinstance(node, yaml.MappingNode):
+        return
+    for kn, vn in node.value:
+        ks = _gh_cli_scalar_text(kn)
+        if ks is None:
+            # Complex key: judge both sides.
+            _gh_cli_walk(kn, kind, out, path + ("?",), budget, in_aliases, False)
+            _gh_cli_walk(vn, kind, out, path + ("?",), budget, in_aliases, False)
+            continue
+        if ks == "<<" and kn.tag == "tag:yaml.org,2002:merge":
+            _gh_cli_walk(vn, kind, out, path, budget, in_aliases, top)
+            continue
+        kl = ks.lower()
+        here = path + (ks,)
+        vs = _gh_cli_scalar_text(vn)
+        vshow = vs if vs is not None else "<" + type(vn).__name__ + ">"
+        if in_aliases or (top and kind == "glab-aliases"):
+            if vs is None or _gh_cli_alias_unsafe(vs) or (vn.tag and not vn.tag.startswith("tag:yaml.org")):
+                out.append((f"shell alias '{ks[:30]}'", "alias:" + "/".join(here) + "=" + vshow[:200]))
+            continue
+        if kl == "aliases":
+            if isinstance(vn, yaml.MappingNode):
+                _gh_cli_walk(vn, kind, out, here, budget, True, False)
+            elif vs not in (None, "", "~", "null") or vs is None and not isinstance(vn, yaml.MappingNode):
+                out.append(("aliases (non-mapping)", "aliases:" + "/".join(here) + "=" + vshow[:200]))
+            continue
+        if kl == "host" and kind == "glab" and not path:
+            # glab's default host: GITLAB_TOKEN goes there outside a repo (QA r3).
+            if vs is None or vs.strip().lower() not in ("", "~", "null", "gitlab.com"):
+                out.append((f"host: {vshow[:60]}", "host:" + vshow[:200]))
+            continue
+        if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
+            host = path[-1] if path else ""
+            val = vs if vs is not None else ["<non-scalar>"]
+            if vs is not None and vs.strip() in ("", "~", "null", "Null", "NULL"):
+                val = None             # text, not the tag: `!!null sh -c x` (QA r3)
+            if _gh_cli_value_unsafe(kl, val, host):
+                out.append((f"{kl}: {vshow[:60]}", kl + ":" + "/".join(here) + "=" + vshow[:200]))
+            continue
+        if isinstance(vn, (yaml.MappingNode, yaml.SequenceNode)):
+            _gh_cli_walk(vn, kind, out, here, budget, False, False)
+
+
+_GH_CLI_LINE_RE = re.compile(
+    r"^(?P<ind>[ \t-]*)[\"']?(?P<key>[A-Za-z0-9_.+-]{1,64})[\"']?[ \t]*:(?:[ \t]+(?P<val>.*))?$")
+_GH_CLI_FLOW_KEY_RE = re.compile(
+    r"[{,][ \t]*[\"']?(" + "|".join(sorted(GH_CLI_EXEC_KEYS | GH_CLI_REDIRECT_KEYS)) +
+    r")[\"']?[ \t]*:[ \t]*([^,}\n]*)", re.IGNORECASE)
+
+
+def _gh_cli_scalar(val: str) -> str:
+    v = (val or "").strip()
+    if v[:1] in "'\"":
+        q = v[0]
+        end = v.find(q, 1)
+        return v[1:end] if end > 0 else v[1:]
+    v = re.sub(r"[ \t]+#.*$", "", v).strip()
+    return v.rstrip(",}").strip()
+
+
+def _gh_cli_line_scan(content: str, kind: str) -> list:
+    """Fallback for text that is not a whole YAML document (an Edit
+    fragment, a parse error, a `!tag` the safe loader refuses): judge every
+    `key: value` line, wherever it sits. An exec/redirect key whose value is
+    a block scalar or sits on the next line gates."""
+    out = []
+    lines = content.replace("\r", "\n").split("\n")
+    for i, line in enumerate(lines):
+        if i >= 20000:
+            out.append(("<oversized>", "<oversized>"))
+            break
+        s = line.rstrip()
+        if not s.strip() or s.lstrip().startswith("#"):
+            continue
+        for fm in _GH_CLI_FLOW_KEY_RE.finditer(s):
+            k = fm.group(1).lower()
+            if _gh_cli_value_unsafe(k, _gh_cli_scalar(fm.group(2)), "?"):
+                out.append((f"{k}: {fm.group(2).strip()[:60]}", k + "=" + fm.group(2).strip()[:200]))
+        m = _GH_CLI_LINE_RE.match(s)
+        if not m:
+            continue
+        key, raw = m.group("key"), m.group("val") or ""
+        kl = key.lower()
+        val = _gh_cli_scalar(raw)
+        if raw.strip()[:1] in ("|", ">", "&", "*") or (
+                not raw.strip() and i + 1 < len(lines)
+                and len(lines[i + 1]) - len(lines[i + 1].lstrip(" \t-")) > len(m.group("ind"))
+                and not _GH_CLI_LINE_RE.match(lines[i + 1].rstrip())):
+            # Block scalar / anchor / alias / value on the next line: unknown.
+            if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
+                out.append((f"{kl}: <multi-line value>", kl + "=<ml>" + raw.strip()[:200]))
+            continue
+        bare = re.sub(r"^!!\w+[ \t]+", "", raw.strip())
+        if bare.startswith("!") or bare.lstrip("'\"").startswith("!"):
+            out.append((f"shell alias '{key[:30]}'", "alias:" + key + "=" + raw.strip()[:200]))
+            continue
+        if kind == "glab-aliases" and _gh_cli_alias_unsafe(val):
+            out.append((f"shell alias '{key[:30]}'", "alias:" + key + "=" + raw.strip()[:200]))
+            continue
+        if kl in GH_CLI_EXEC_KEYS or kl in GH_CLI_REDIRECT_KEYS:
+            if _gh_cli_value_unsafe(kl, val, "?" if kl == "api_host" else ""):
+                out.append((f"{kl}: {val[:60]}", kl + "=" + raw.strip()[:200]))
+    return out
+
+
+def gh_cli_config_unsafe_entries(content, kind: str = "gh", whole: bool = True) -> list:
+    """(label, signature) for every exec/redirect setting in a gh/glab config
+    body. A whole YAML document is parsed (anchors, merge keys, flow style,
+    host-scoped overrides). A whole document the safe loader cannot parse is
+    gated: Go's yaml.v3 (gh/glab) accepts nesting and constructs Python's
+    loader refuses, so a crafted parse failure must not fall back to a line
+    scan that misses an escaped key (QA round 1). Only Edit FRAGMENTS that
+    cannot be replayed are line-scanned."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _GH_CLI_MAX_BYTES:
+        return [("<oversized>", "<oversized>")]
+    if not whole:
+        return _gh_cli_line_scan(content, kind)
+    if _gh_cli_flow_depth(content) > 64:
+        # Pre-check: parsing deep flow nesting is slow and Python's parser
+        # gives up where Go's yaml.v3 does not (QA rounds 1-2).
+        return [("<YAML too deeply nested>", "<deep>")]
+    try:
+        import yaml
+        docs = list(yaml.compose_all(content, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)))
+    except BaseException as exc:                 # RecursionError included
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        out = _gh_cli_line_scan(content, kind)
+        return out or [("<YAML the hook cannot parse>", "<unparsable>")]
+    out = []
+    budget = [0, False]
+    for doc in docs[:64]:
+        if doc is not None:
+            _gh_cli_walk(doc, kind, out, (), budget)
+    return out
+
+
+def _gh_cli_flow_depth(text: str) -> int:
+    """Max [ / { nesting, ignoring quoted runs and comments (linear)."""
+    d = mx = 0
+    q = None
+    for line in text.split("\n"):
+        q = None
+        for ch in line:
+            if q:
+                if ch == q:
+                    q = None
+                continue
+            if ch in "'\"":
+                q = ch
+            elif ch == "#":
+                break
+            elif ch in "[{":
+                d += 1
+                if d > mx:
+                    mx = d
+                    if mx > 64:
+                        return mx
+            elif ch in "]}" and d:
+                d -= 1
+    return mx
+
+
+def gh_cli_config_unsafe(content, kind: str = "gh", whole: bool = True) -> list:
+    return [lab for lab, _ in gh_cli_config_unsafe_entries(content, kind, whole)]
+
+
+_GH_CLI_PATCH_HDR_RE = re.compile(
+    r"^[ \t]*(?:\*\*\*\s+(?:Add|Update|Delete|Move)\s+File:|\+\+\+\s|---\s|diff\s--git\s|\*\*\*\s+Move\s+to:)"
+    r"[^\n]*$", re.MULTILINE)
+
+
+def gh_cli_config_patch_hit(text) -> bool:
+    if not isinstance(text, str) or "\n" not in text:
+        return False
+    for m in _GH_CLI_PATCH_HDR_RE.finditer(text[:2_000_000]):
+        if GH_CLI_CONFIG_PATH_RE.search(m.group(0)):
+            return True
+    return False
+
+
+# `gh|glab config set [-h HOST] KEY VALUE`, `gh|glab alias set NAME EXP
+# [--shell]`, `gh alias import`.
+_GH_CLI_VERBS = frozenset(("gh", "glab"))
+_GH_CLI_SEG_HINT_RE = re.compile(r"config|alias|api-host|api-protocol|eval|exec|parallel", re.IGNORECASE)
+_GH_CLI_SHELLISH = frozenset((
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "busybox", "script",
+    "su", "runuser", "sudo", "doas", "pwsh", "powershell", "nohup", "setsid",
+    "timeout", "flock", "firejail", "env", "xargs", "nice", "ionice", "chronic",
+    "caffeinate", "torsocks", "time", "strace", "stdbuf", "unbuffer",
+))
+# Commands whose later words are data, never a command (`echo gh config set ...`).
+_GH_CLI_DATA_VERBS = frozenset((
+    "echo", "printf", "print", "git", "grep", "egrep", "fgrep", "rg", "ag", "man",
+    "tldr", "info", "which", "whereis", "type", "cat", "less", "more", "head",
+    "tail", "sed", "awk", "jq", "yq", "glow", "bat", "gh", "glab", "wc", "sort",
+    "uniq", "tee", "true", ":", "test", "[", "read", "help", "complete",
+))
+_GH_CLI_KEY_OK_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,60}$")
+_GH_CLI_EXPANSION_RE = re.compile(r"\$(?![0-9@*#])|`|\{[^{}]*,[^{}]*\}|\{[^{}]*\.\.[^{}]*\}")
+_GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
+
+
+_GH_CLI_SHELL_WORD_RE = re.compile(
+    r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|mksh|ash|fish|source|eval)(?=\s|$|[;&|)<])|(?:^|[\s|;&(])\.\s")
+_GH_CLI_CAT_SUBST_RE = re.compile(
+    r"\$\(\s*cat\s+<<-?\s*(['\"]?)([A-Za-z_][\w.-]{0,40})\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*\n?\s*\)",
+    re.DOTALL)
+_GH_CLI_PIPE_SHELL_RE = re.compile(
+    r"(?:^|[;&(\n]|&&|\|\|)\s*(?:echo|printf)\s+(?P<arg>[^|\n]{1,4000}?)\s*\|\s*"
+    r"(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:bash|sh|zsh|dash|ksh|mksh|ash)(?:\s+-[A-Za-z]+)*\s*(?:$|[;&|)\n])")
+
+
+_GH_CLI_STDIN_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish",
+                                  "source", "."))
+
+
+def _gh_cli_split_top(cmd: str, seps: str):
+    """Split on single-char separators in `seps` (and `&&`/`||` when `&`/`|`
+    are listed... handled by the caller) OUTSIDE quotes, `$(..)`, `<(..)`.
+    Linear."""
+    out, cur, q, depth, k, n = [], [], None, 0, 0, len(cmd)
+    while k < n:
+        ch = cmd[k]
+        if q:
+            cur.append(ch)
+            if ch == "\\" and q == '"' and k + 1 < n:
+                cur.append(cmd[k + 1])
+                k += 2
+                continue
+            if ch == q:
+                q = None
+            k += 1
+            continue
+        if ch == "\\" and k + 1 < n:
+            cur.append(cmd[k:k + 2])
+            k += 2
+            continue
+        prev = cmd[k - 1] if k else ""
+        if ch in "'\"":
+            q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        elif ch == "{" and (k + 1 < n and cmd[k + 1] in " \t\n") and prev in ("", " ", "\t", "\n", ";", "&", "|", "("):
+            depth += 1                        # `{ ...; }` group (QA r6)
+        elif ch == "}" and depth and prev in (" ", "\t", "\n", ";"):
+            depth -= 1
+        elif ch == "&" and ((prev and prev in "|<>") or (k + 1 < n and cmd[k + 1] == ">")):
+            pass                              # `|&`, `2>&1`, `&>` are not separators
+        elif depth == 0 and ch in seps:
+            if ch == "|" and k + 1 < n and cmd[k + 1] in "|&":
+                out.append("".join(cur))      # `||`, and `|&` (QA r6)
+                cur = []
+                k += 2
+                continue
+            if ch == "|" and k > 0 and cmd[k - 1] == "|":
+                k += 1
+                continue
+            out.append("".join(cur))
+            cur = []
+            k += 1
+            continue
+        cur.append(ch)
+        k += 1
+    out.append("".join(cur))
+    return out
+
+
+def _gh_cli_echo_payload(stage: str, _depth: int = 0):
+    st = stage.strip()
+    if _depth < 3 and st[:1] in "{(" and st[-1:] in "})":
+        # `{ echo ...; } | bash`, `(echo ...) | sh` (QA round 6).
+        inner = st[1:-1].strip().rstrip(";").strip()
+        bodies = [b for b in (_gh_cli_echo_payload(x, _depth + 1)
+                              for x in _gh_cli_split_top(inner, ";&\n")) if b]
+        return "\n".join(bodies) or None
+    hs = _gh_cli_herestring(stage)
+    if hs is not None:
+        toks = _rt_split_safe(stage)
+        i = _rt_cmd_start(toks)
+        if i < len(toks) and _rt_base(toks[i]) == "cat":
+            return hs                           # `cat <<< "..." | bash`
+    toks = _rt_split_safe(stage)
+    i = _rt_cmd_start(toks)
+    if i >= len(toks) or _rt_base(toks[i]) not in ("echo", "printf"):
+        return None
+    parts = [x for x in toks[i + 1:] if not re.fullmatch(r"-[neE]{1,3}", x)]
+    parts = _rt_strip_redirs(parts)
+    return " ".join(parts).replace("\\n", "\n")
+
+
+def _gh_cli_herestring(stmt: str):
+    """The (unquoted) word after a `<<<` here-string operator, else None."""
+    m = re.search(r"(?<!<)\d*<<<\s*", stmt)
+    if not m:
+        return None
+    rest = _rt_split_safe(stmt[m.end():m.end() + 20000])
+    return rest[0].replace("\\n", "\n") if rest else ""
+
+
+def _gh_cli_shell_word(toks: list) -> int:
+    """Index of the stdin shell word in a stage, past wrappers whose options
+    may take values (`sudo -u me -E bash`); len(toks) if none."""
+    i = _rt_cmd_start(toks)
+    if i < len(toks) and _rt_base(toks[i]) in _GH_CLI_STDIN_SHELLS:
+        return i
+    if toks and _rt_base(toks[0]) in _GH_CLI_SHELLISH:
+        for j_, t_ in enumerate(toks[:16]):
+            if j_ and _rt_base(t_) in _GH_CLI_STDIN_SHELLS:
+                return j_
+    return len(toks)
+
+
+def _gh_cli_no_script_operand(args: list) -> bool:
+    rest, skip = [], False
+    for t in args:
+        if skip:
+            skip = False
+            continue
+        if re.match(r"^\d*(?:<<<|<<|<|>>|>|&>)", t):
+            if re.fullmatch(r"\d*(?:<<<|<<|<|>>|>|&>)", t):
+                skip = True
+            continue
+        if t == "--":
+            break                      # `bash -s -- a b`: positional args (QA r7)
+        if t not in ("-", "/dev/stdin", "/proc/self/fd/0", "/dev/fd/0"):
+            rest.append(t)
+    return all(t.startswith("-") for t in rest)
+
+
+def _gh_cli_stdin_shell_payloads(text: str) -> list:
+    out = []
+    for stmt in _gh_cli_split_top(text[:200000], ";&\n")[:256]:
+        if "<<<" in stmt and len(_gh_cli_split_top(stmt, "|")) == 1:
+            # `bash <<< "..."`, `sh -s <<< ...`, `bash 0<<< ...` (QA round 6).
+            toks = _rt_split_safe(stmt)
+            i = _gh_cli_shell_word(toks)
+            if i < len(toks) and _gh_cli_no_script_operand(toks[i + 1:]):
+                hs = _gh_cli_herestring(stmt)
+                if hs:
+                    out.append(hs)
+        if "|" in stmt:
+            stages = _gh_cli_split_top(stmt, "|")
+            last = _rt_split_safe(stages[-1])
+            i = _gh_cli_shell_word(last)
+            if len(stages) > 1 and i < len(last):
+                # No script operand: options only (`-s`, `-e`, `-x`...).
+                if _gh_cli_no_script_operand(last[i + 1:]) or _rt_base(last[i]) in ("source", "."):
+                    for st in stages[:-1]:
+                        b = _gh_cli_echo_payload(st)
+                        if b:
+                            out.append(b)
+        if "<(" in stmt:
+            toks = _rt_split_safe(stmt)
+            i = _rt_cmd_start(toks)
+            if i < len(toks) and _rt_base(toks[i]) in _GH_CLI_STDIN_SHELLS:
+                for m in list(re.finditer(r"<\(", stmt))[:32]:   # bounded (QA r6)
+                    inner_end, d = None, 1
+                    for j in range(m.end(), min(len(stmt), m.end() + 4000)):
+                        if stmt[j] == "(":
+                            d += 1
+                        elif stmt[j] == ")":
+                            d -= 1
+                            if d == 0:
+                                inner_end = j
+                                break
+                    if inner_end is not None:
+                        inner = stmt[m.end():inner_end]
+                        for st in _gh_cli_split_top(inner, ";&|\n"):
+                            b = _gh_cli_echo_payload(st)
+                            if b:
+                                out.append(b)
+    return out
+
+
+def _gh_cli_unglue_heredoc_ops(cmd: str) -> str:
+    """`bash<<<'x'` / `bash<<EOF` -> `bash <<<'x'` / `bash <<EOF`, outside
+    quotes, so the shell word tokenizes on its own (QA round 7). Linear."""
+    out, q, k, n = [], None, 0, len(cmd)
+    while k < n:
+        ch = cmd[k]
+        if q:
+            out.append(ch)
+            if ch == "\\" and q == '"' and k + 1 < n:
+                out.append(cmd[k + 1])
+                k += 2
+                continue
+            if ch == q:
+                q = None
+            k += 1
+            continue
+        if ch == "\\" and k + 1 < n:
+            out.append(cmd[k:k + 2])
+            k += 2
+            continue
+        if ch in "'\"":
+            q = ch
+        elif ch == "<" and cmd.startswith("<<", k) and k and (cmd[k - 1].isalnum() or cmd[k - 1] in "_-.") \
+                and not cmd[k - 1].isdigit():
+            out.append(" ")
+        out.append(ch)
+        k += 1
+    return "".join(out)
+
+
+def _gh_cli_prepare(cmd: str):
+    """(command text to judge, [shell-fed heredoc bodies]). Heredoc bodies
+    are DATA unless a shell/source/eval consumes them (QA round 4: a commit
+    message heredoc mentioning `gh alias set --shell` asked); a `$(cat <<X
+    ... X)` substitution's body is data unless that line runs it via eval /
+    `-c`."""
+    def _cat(m):
+        line_start = cmd.rfind("\n", 0, m.start()) + 1
+        head = cmd[line_start:m.start()]
+        if re.search(r"\beval\b|\s-[A-Za-z]*c\b", head):
+            return m.group(0)
+        return "$(cat)"
+    if "<<" in cmd:
+        cmd = _GH_CLI_CAT_SUBST_RE.sub(_cat, cmd)
+    try:
+        text, bodies, consumers = _rt_strip_heredocs(cmd, True)
+    except Exception:
+        return cmd, []
+    fed = [b for b, c in zip(bodies, consumers) if _GH_CLI_SHELL_WORD_RE.search(c)]
+    return text, fed
+
+
+def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> str:
+    """A reason string if `cmd` runs a gh/glab subcommand that persists an
+    exec/redirect setting or a shell alias, else ''. `rescan` enables the
+    wrapper/shell-string re-judging; it is off for the normalizer's
+    quote-stripped pieces, where quoted DATA would look like a command
+    (QA round 4)."""
+    if not isinstance(cmd, str) or not cmd or _depth > 10:
+        return ""
+    if _depth == 0:
+        if "<<" in cmd:
+            cmd = _gh_cli_unglue_heredoc_ops(cmd)
+        text, fed = _gh_cli_prepare(cmd)
+        for b in fed[:16]:
+            r = gh_cli_command_verdict(b, 1, True)
+            if r:
+                return r
+        # Literal text fed to a shell on stdin: `echo '...' | [tee x |] bash
+        # [-]`, `bash < <(echo ...)`, `source <(printf ...)` (QA rounds 4-5).
+        if rescan and ("|" in text or "<(" in text or "<<<" in text):
+            for body in _gh_cli_stdin_shell_payloads(text)[:16]:
+                r = gh_cli_command_verdict(body, 1, True)
+                if r:
+                    return r
+        cmd = text
+    flat = re.sub(r"[\\'\"]", "", cmd)
+    if not re.search(r"(?:gh|glab)(?:\.exe)?\b|\$|\bconfig\b[\s\S]{0,200}\bset\b|\balias\b",
+                     flat, re.IGNORECASE):
+        return ""
+    for seg in _rt_segments(cmd):
+        # Only a segment mentioning config/alias can persist anything here;
+        # skip the shlex split otherwise (QA round 1 perf: 8000 `gh pr list;`).
+        if not _GH_CLI_SEG_HINT_RE.search(seg.replace("\\", "").replace("'", "").replace('"', "")):
+            continue
+        toks = _rt_split_safe(seg)
+        i = _rt_cmd_start(toks)
+        if i >= len(toks):
+            continue
+        verb = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if verb.endswith(".exe"):
+            verb = verb[:-4]
+        # Wrappers that run their arguments as a command (QA round 2).
+        if verb == "eval":
+            k_ = i + 1
+            while k_ < len(toks) and toks[k_] == "eval":
+                k_ += 1
+            r = gh_cli_command_verdict(" ".join(toks[k_:]), _depth + 1)
+            if r:
+                return r
+            continue
+        if verb in ("parallel", "watch"):
+            inner = [t for t in toks[i + 1:] if not t.startswith("-")] if verb != "eval" else toks[i + 1:]
+            r = gh_cli_command_verdict(" ".join(inner), _depth + 1)
+            if r:
+                return r
+            continue
+        if verb in ("find", "fd", "fdfind"):
+            for n, t in enumerate(toks):
+                if t in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X", "--exec-batch"):
+                    inner = []
+                    for u in toks[n + 1:]:
+                        if u in (";", "+", "\\;"):
+                            break
+                        inner.append(u)
+                    import shlex as _shl
+                    r = gh_cli_command_verdict(" ".join(_shl.quote(x) for x in inner), _depth + 1)
+                    if r:
+                        return r
+            continue
+        if rescan and verb in ("trap", "nix-shell", "nix", "devbox", "flox"):
+            # `trap '<cmd>' EXIT`, `nix-shell -p gh --run '<cmd>'` (QA r8).
+            ops = toks[i + 1:i + 2] if verb == "trap" else [
+                toks[n_ + 1] for n_ in range(i + 1, len(toks) - 1)
+                if toks[n_] in ("--run", "--command", "-c")]
+            for op in ops[:4]:
+                r = gh_cli_command_verdict(op, _depth + 1)
+                if r:
+                    return r
+        if rescan and verb in _GH_CLI_SHELLISH:
+            # `bash -lc '...'`, `sh -ec`, `script -qc`, `su -c ... me`: every
+            # quoted command string is judged as a command line (QA r3).
+            # Only the operand of a `-c`-bearing option bundle (`-c`, `-lc`,
+            # `-ec`, `--login -c`, `script -qc`, `su -c`/`--command`) is a
+            # command string; a script's own arguments are data (QA r5).
+            cmd_toks = toks[i + 1:]
+            for n_, t in enumerate(cmd_toks):
+                if (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t) or t == "--command") \
+                        and n_ + 1 < len(cmd_toks):
+                    # The first non-option word after it (`-c -- "..."`,
+                    # `-c -e "..."` -- QA round 6).
+                    op = next((x for x in cmd_toks[n_ + 1:] if x == "-" or not x.startswith("-")), "")
+                    r = gh_cli_command_verdict(op, _depth + 1)
+                    if r:
+                        return r
+                    break
+                if t.startswith("--command="):
+                    r = gh_cli_command_verdict(t.split("=", 1)[1], _depth + 1)
+                    if r:
+                        return r
+                    break
+        if rescan and verb not in _GH_CLI_VERBS and verb not in _GH_CLI_DATA_VERBS \
+                and not verb.startswith("$"):
+            # A wrapper whose own options the shared parser doesn't model
+            # (`sudo -E`, `timeout -s KILL 10`, `ionice -c3`, `flock f`):
+            # resume at a later gh/glab word followed by config/alias/auth.
+            # From the segment start: a wrapper's value flag may have
+            # swallowed the gh word itself (`sudo -E gh ...`).
+            for n in range(0, min(len(toks) - 1, i + 64)):
+                b = toks[n].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+                if b in _GH_CLI_VERBS and toks[n + 1].lower() in ("config", "alias", "auth"):
+                    import shlex as _shl
+                    r = gh_cli_command_verdict(" ".join(_shl.quote(x) for x in toks[n:]), _depth + 1)
+                    if r:
+                        return r
+                    break
+        # A verb computed at run time (`x=gh; $x config set ...`) is judged
+        # as if it were gh when its arguments have gh's shape (QA round 1).
+        if verb not in _GH_CLI_VERBS and not (verb.startswith("$") or verb.startswith("`")):
+            continue
+        if verb not in _GH_CLI_VERBS:
+            verb = "gh"
+        args = _rt_strip_redirs(toks[i + 1:])
+        pos, flags, j = [], [], 0
+        while j < len(args):
+            t = args[j]
+            if t == "--":
+                pos.extend(args[j + 1:])
+                break
+            if t.startswith("-") and len(t) > 1:
+                flags.append(t)
+                base = t.split("=", 1)[0]
+                if base in _GH_CLI_SET_VALUE_FLAGS and "=" not in t and j + 1 < len(args):
+                    j += 2
+                    continue
+                if base in ("-R", "--repo") and "=" not in t:
+                    j += 2
+                    continue
+                j += 1
+                continue
+            pos.append(t)
+            j += 1
+        if len(pos) < 2:
+            continue
+        group, sub = pos[0].lower(), pos[1].lower()
+        rest = pos[2:]
+        if group == "config" and sub == "set":
+            if not rest:
+                if not rescan:
+                    continue           # quote-stripped piece: `''` vanished
+                # Key and value supplied at run time (`... | xargs gh config
+                # set`) -- otherwise a usage error (QA round 1).
+                return f"`{verb} config set` takes its key/value from input at run time"
+            key = rest[0].lower()
+            if not _GH_CLI_KEY_OK_RE.match(rest[0]):
+                # Brace/glob/xargs-placeholder/variable keys expand at run
+                # time (`{pager,'sh -c x'}`, `p?ger`, `-I{} ... {}` -- QA r2).
+                return f"`{verb} config set` with a computed key ({rest[0][:40]})"
+            if len(rest) < 2 and re.search(r"(?:''|\"\")\s*(?:$|[;&|#])", seg):
+                rest = rest + [""]      # `gh config set pager ''` resets (QA r7)
+            if (key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS) and len(rest) < 2:
+                if not rescan:
+                    continue
+                return f"`{verb} config set {key}` takes its value from input at run time"
+            val = rest[1] if len(rest) > 1 else ""
+            if verb == "glab" and key == "host" and len(rest) > 1 \
+                    and rest[1].lower() not in ("gitlab.com", ""):
+                return f"`glab config set host {rest[1][:60]}` sends the token to another host"
+            if key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS:
+                if key == "api_host":
+                    hv = re.search(r"(?:^|\s)(?:-h|--host)(?:=|\s+)(\S+)", seg)
+                    host = hv.group(1).strip("'\"") if hv else ""
+                    if not _gh_cli_value_unsafe(key, val, host):
+                        continue
+                elif not _gh_cli_value_unsafe(key, val):
+                    continue
+                return f"`{verb} config set {key} {val[:60]}` makes {verb} run/route through it on every future call"
+            if key == "aliases":
+                return f"`{verb} config set aliases` rewrites {verb}'s alias table"
+        if group == "alias" and sub in ("set", "add"):
+            if any(f.split("=", 1)[0] in ("-s", "--shell") for f in flags):
+                return f"`{verb} alias set --shell` persists a shell alias"
+            if len(rest) >= 2 and (rest[1].lstrip().startswith("!") or rest[1] == "-"):
+                return f"`{verb} alias set` persists a shell (`!`) alias"
+            if len(rest) >= 1 and any(_GH_CLI_EXPANSION_RE.search(x) or x.lstrip()[:1] in ("{", "\\")
+                                      for x in rest[:2]):
+                return f"`{verb} alias set` with a value computed at run time"
+            if len(rest) < 2 and "-" in pos:
+                return f"`{verb} alias set` reads its expansion from stdin"
+        if verb == "glab" and group == "auth" and sub == "login":
+            # Persists api_host / api_protocol for the host (QA round 2).
+            joined = " ".join(args)
+            ah = re.search(r"--api-host(?:=|\s+)(\S+)", joined)
+            hn = re.search(r"(?:--hostname|-h)(?:=|\s+)(\S+)", joined)
+            host = (hn.group(1) if hn else "gitlab.com").lower().split(":")[0]
+            if ah and ah.group(1).lower().split(":")[0] != host:
+                return "`glab auth login --api-host` points the token at another API host"
+            ap = re.search(r"--api-protocol(?:=|\s+)(\S+)", joined)
+            if ap and ap.group(1).lower() != "https":
+                return "`glab auth login --api-protocol` downgrades API traffic from https"
+        if group == "alias" and sub == "import":
+            return f"`{verb} alias import` loads aliases (possibly `!` shell aliases) from a file"
+    return ""
