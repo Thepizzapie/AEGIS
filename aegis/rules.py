@@ -20201,7 +20201,16 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     -qc``, ``su -c``/``--command=``) is re-judged. Accepted LOW: commit
     messages / PR titles naming a ``gh/config.yml`` path ask; a script
     written in one step and run in a later one (``echo '...' > s.sh &&
-    bash s.sh``) is the disclosed multi-step/interpreter gap."""
+    bash s.sh``) is the disclosed multi-step/interpreter gap. Round 6
+    (sign-off reviewer, FAIL on one MEDIUM): a here-string into a shell
+    (``bash <<< "..."``, ``sh -s <<<``, ``cat <<< ... | bash``); LOW:
+    ``{ echo ...; } | bash`` groups, ``|&``, ``bash -c -- "..."``, ``sudo -u
+    me -E bash``, a quadratic ``<(`` scan. Closed: here-strings feeding a
+    shell with no script operand are judged as command lines, brace/paren
+    groups are split, ``|&`` pipes and ``&``-redirections are recognised,
+    the first non-option word after ``-c`` is the operand, a wrapper's
+    valued options no longer hide the shell word, and process-substitution
+    scanning is bounded (32 per statement, 4KB look-ahead)."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

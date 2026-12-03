@@ -16294,15 +16294,22 @@ def _gh_cli_split_top(cmd: str, seps: str):
             cur.append(cmd[k:k + 2])
             k += 2
             continue
+        prev = cmd[k - 1] if k else ""
         if ch in "'\"":
             q = ch
         elif ch == "(":
             depth += 1
         elif ch == ")" and depth:
             depth -= 1
+        elif ch == "{" and (k + 1 < n and cmd[k + 1] in " \t\n") and prev in ("", " ", "\t", "\n", ";", "&", "|", "("):
+            depth += 1                        # `{ ...; }` group (QA r6)
+        elif ch == "}" and depth and prev in (" ", "\t", "\n", ";"):
+            depth -= 1
+        elif ch == "&" and ((prev and prev in "|<>") or (k + 1 < n and cmd[k + 1] == ">")):
+            pass                              # `|&`, `2>&1`, `&>` are not separators
         elif depth == 0 and ch in seps:
-            if ch == "|" and k + 1 < n and cmd[k + 1] == "|":
-                out.append("".join(cur))
+            if ch == "|" and k + 1 < n and cmd[k + 1] in "|&":
+                out.append("".join(cur))      # `||`, and `|&` (QA r6)
                 cur = []
                 k += 2
                 continue
@@ -16319,7 +16326,20 @@ def _gh_cli_split_top(cmd: str, seps: str):
     return out
 
 
-def _gh_cli_echo_payload(stage: str) :
+def _gh_cli_echo_payload(stage: str, _depth: int = 0):
+    st = stage.strip()
+    if _depth < 3 and st[:1] in "{(" and st[-1:] in "})":
+        # `{ echo ...; } | bash`, `(echo ...) | sh` (QA round 6).
+        inner = st[1:-1].strip().rstrip(";").strip()
+        bodies = [b for b in (_gh_cli_echo_payload(x, _depth + 1)
+                              for x in _gh_cli_split_top(inner, ";&\n")) if b]
+        return "\n".join(bodies) or None
+    hs = _gh_cli_herestring(stage)
+    if hs is not None:
+        toks = _rt_split_safe(stage)
+        i = _rt_cmd_start(toks)
+        if i < len(toks) and _rt_base(toks[i]) == "cat":
+            return hs                           # `cat <<< "..." | bash`
     toks = _rt_split_safe(stage)
     i = _rt_cmd_start(toks)
     if i >= len(toks) or _rt_base(toks[i]) not in ("echo", "printf"):
@@ -16329,26 +16349,61 @@ def _gh_cli_echo_payload(stage: str) :
     return " ".join(parts).replace("\\n", "\n")
 
 
+def _gh_cli_herestring(stmt: str):
+    """The (unquoted) word after a `<<<` here-string operator, else None."""
+    m = re.search(r"(?<!<)\d*<<<\s*", stmt)
+    if not m:
+        return None
+    rest = _rt_split_safe(stmt[m.end():m.end() + 20000])
+    return rest[0].replace("\\n", "\n") if rest else ""
+
+
+def _gh_cli_shell_word(toks: list) -> int:
+    """Index of the stdin shell word in a stage, past wrappers whose options
+    may take values (`sudo -u me -E bash`); len(toks) if none."""
+    i = _rt_cmd_start(toks)
+    if i < len(toks) and _rt_base(toks[i]) in _GH_CLI_STDIN_SHELLS:
+        return i
+    if toks and _rt_base(toks[0]) in _GH_CLI_SHELLISH:
+        for j_, t_ in enumerate(toks[:16]):
+            if j_ and _rt_base(t_) in _GH_CLI_STDIN_SHELLS:
+                return j_
+    return len(toks)
+
+
+def _gh_cli_no_script_operand(args: list) -> bool:
+    rest, skip = [], False
+    for t in args:
+        if skip:
+            skip = False
+            continue
+        if re.match(r"^\d*(?:<<<|<<|<|>>|>|&>)", t):
+            if re.fullmatch(r"\d*(?:<<<|<<|<|>>|>|&>)", t):
+                skip = True
+            continue
+        if t != "-":
+            rest.append(t)
+    return all(t.startswith("-") for t in rest)
+
+
 def _gh_cli_stdin_shell_payloads(text: str) -> list:
     out = []
     for stmt in _gh_cli_split_top(text[:200000], ";&\n")[:256]:
+        if "<<<" in stmt and len(_gh_cli_split_top(stmt, "|")) == 1:
+            # `bash <<< "..."`, `sh -s <<< ...`, `bash 0<<< ...` (QA round 6).
+            toks = _rt_split_safe(stmt)
+            i = _gh_cli_shell_word(toks)
+            if i < len(toks) and _gh_cli_no_script_operand(toks[i + 1:]):
+                hs = _gh_cli_herestring(stmt)
+                if hs:
+                    out.append(hs)
         if "|" in stmt:
             stages = _gh_cli_split_top(stmt, "|")
             last = _rt_split_safe(stages[-1])
-            i = _rt_cmd_start(last)
-            # A wrapper's option may swallow the shell word (`sudo -E bash`):
-            # take the first shell word if everything before it is a wrapper
-            # or an option.
-            for j_, t_ in enumerate(last[:12]):
-                if _rt_base(t_) in _GH_CLI_STDIN_SHELLS:
-                    if all(x.startswith("-") or _rt_base(x) in _GH_CLI_SHELLISH
-                           or re.match(r"^[A-Za-z_]\w*=", x) or x.isdigit() for x in last[:j_]):
-                        i = j_
-                    break
-            if len(stages) > 1 and i < len(last) and _rt_base(last[i]) in _GH_CLI_STDIN_SHELLS:
-                rest = [t for t in _rt_strip_redirs(last[i + 1:]) if t != "-"]
+            i = _gh_cli_shell_word(last)
+            if len(stages) > 1 and i < len(last):
                 # No script operand: options only (`-s`, `-e`, `-x`...).
-                if all(t.startswith("-") for t in rest) or _rt_base(last[i]) in ("source", "."):
+                if _gh_cli_no_script_operand(last[i + 1:]) or _rt_base(last[i]) in ("source", "."):
                     for st in stages[:-1]:
                         b = _gh_cli_echo_payload(st)
                         if b:
@@ -16357,9 +16412,9 @@ def _gh_cli_stdin_shell_payloads(text: str) -> list:
             toks = _rt_split_safe(stmt)
             i = _rt_cmd_start(toks)
             if i < len(toks) and _rt_base(toks[i]) in _GH_CLI_STDIN_SHELLS:
-                for m in re.finditer(r"<\(", stmt):
+                for m in list(re.finditer(r"<\(", stmt))[:32]:   # bounded (QA r6)
                     inner_end, d = None, 1
-                    for j in range(m.end(), min(len(stmt), m.end() + 20000)):
+                    for j in range(m.end(), min(len(stmt), m.end() + 4000)):
                         if stmt[j] == "(":
                             d += 1
                         elif stmt[j] == ")":
@@ -16414,7 +16469,7 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
                 return r
         # Literal text fed to a shell on stdin: `echo '...' | [tee x |] bash
         # [-]`, `bash < <(echo ...)`, `source <(printf ...)` (QA rounds 4-5).
-        if rescan and ("|" in text or "<(" in text):
+        if rescan and ("|" in text or "<(" in text or "<<<" in text):
             for body in _gh_cli_stdin_shell_payloads(text)[:16]:
                 r = gh_cli_command_verdict(body, 1, True)
                 if r:
@@ -16474,7 +16529,10 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
             for n_, t in enumerate(cmd_toks):
                 if (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t) or t == "--command") \
                         and n_ + 1 < len(cmd_toks):
-                    r = gh_cli_command_verdict(cmd_toks[n_ + 1], _depth + 1)
+                    # The first non-option word after it (`-c -- "..."`,
+                    # `-c -e "..."` -- QA round 6).
+                    op = next((x for x in cmd_toks[n_ + 1:] if x == "-" or not x.startswith("-")), "")
+                    r = gh_cli_command_verdict(op, _depth + 1)
                     if r:
                         return r
                     break
