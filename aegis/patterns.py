@@ -15981,8 +15981,13 @@ def _gh_cli_value_unsafe(key: str, value, host: str = "") -> bool:
             return False                       # macOS `open -a Firefox`
         for t in args:
             base = t.split("=", 1)[0]
-            if base in _GH_CLI_BAD_FLAGS or base.lower() in _GH_CLI_BAD_FLAGS:
-                return True
+            if t.startswith("--"):
+                if base.lower() in _GH_CLI_BAD_FLAGS:
+                    return True
+            elif len(base) > 2 and base in _GH_CLI_BAD_FLAGS:
+                return True            # single-dash WORD options (`-profile`)
+            # Two-character short options are judged per program family
+            # below, case-sensitively (QA r7: `less -S`/`-X` asked).
             if t.startswith("--"):
                 # `--flag=value` only for pagers: an editor/browser long
                 # option with a value is how they load code (`code
@@ -16260,7 +16265,7 @@ _GH_CLI_SET_VALUE_FLAGS = frozenset(("-h", "--host"))
 
 
 _GH_CLI_SHELL_WORD_RE = re.compile(
-    r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|mksh|ash|fish|source|eval)(?=\s|$|[;&|)])|(?:^|[\s|;&(])\.\s")
+    r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|mksh|ash|fish|source|eval)(?=\s|$|[;&|)<])|(?:^|[\s|;&(])\.\s")
 _GH_CLI_CAT_SUBST_RE = re.compile(
     r"\$\(\s*cat\s+<<-?\s*(['\"]?)([A-Za-z_][\w.-]{0,40})\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*\n?\s*\)",
     re.DOTALL)
@@ -16381,7 +16386,9 @@ def _gh_cli_no_script_operand(args: list) -> bool:
             if re.fullmatch(r"\d*(?:<<<|<<|<|>>|>|&>)", t):
                 skip = True
             continue
-        if t != "-":
+        if t == "--":
+            break                      # `bash -s -- a b`: positional args (QA r7)
+        if t not in ("-", "/dev/stdin", "/proc/self/fd/0", "/dev/fd/0"):
             rest.append(t)
     return all(t.startswith("-") for t in rest)
 
@@ -16431,6 +16438,36 @@ def _gh_cli_stdin_shell_payloads(text: str) -> list:
     return out
 
 
+def _gh_cli_unglue_heredoc_ops(cmd: str) -> str:
+    """`bash<<<'x'` / `bash<<EOF` -> `bash <<<'x'` / `bash <<EOF`, outside
+    quotes, so the shell word tokenizes on its own (QA round 7). Linear."""
+    out, q, k, n = [], None, 0, len(cmd)
+    while k < n:
+        ch = cmd[k]
+        if q:
+            out.append(ch)
+            if ch == "\\" and q == '"' and k + 1 < n:
+                out.append(cmd[k + 1])
+                k += 2
+                continue
+            if ch == q:
+                q = None
+            k += 1
+            continue
+        if ch == "\\" and k + 1 < n:
+            out.append(cmd[k:k + 2])
+            k += 2
+            continue
+        if ch in "'\"":
+            q = ch
+        elif ch == "<" and cmd.startswith("<<", k) and k and (cmd[k - 1].isalnum() or cmd[k - 1] in "_-.") \
+                and not cmd[k - 1].isdigit():
+            out.append(" ")
+        out.append(ch)
+        k += 1
+    return "".join(out)
+
+
 def _gh_cli_prepare(cmd: str):
     """(command text to judge, [shell-fed heredoc bodies]). Heredoc bodies
     are DATA unless a shell/source/eval consumes them (QA round 4: a commit
@@ -16462,6 +16499,8 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
     if not isinstance(cmd, str) or not cmd or _depth > 10:
         return ""
     if _depth == 0:
+        if "<<" in cmd:
+            cmd = _gh_cli_unglue_heredoc_ops(cmd)
         text, fed = _gh_cli_prepare(cmd)
         for b in fed[:16]:
             r = gh_cli_command_verdict(b, 1, True)
@@ -16588,6 +16627,8 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
         rest = pos[2:]
         if group == "config" and sub == "set":
             if not rest:
+                if not rescan:
+                    continue           # quote-stripped piece: `''` vanished
                 # Key and value supplied at run time (`... | xargs gh config
                 # set`) -- otherwise a usage error (QA round 1).
                 return f"`{verb} config set` takes its key/value from input at run time"
@@ -16596,7 +16637,11 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
                 # Brace/glob/xargs-placeholder/variable keys expand at run
                 # time (`{pager,'sh -c x'}`, `p?ger`, `-I{} ... {}` -- QA r2).
                 return f"`{verb} config set` with a computed key ({rest[0][:40]})"
+            if len(rest) < 2 and re.search(r"(?:''|\"\")\s*(?:$|[;&|#])", seg):
+                rest = rest + [""]      # `gh config set pager ''` resets (QA r7)
             if (key in GH_CLI_EXEC_KEYS or key in GH_CLI_REDIRECT_KEYS) and len(rest) < 2:
+                if not rescan:
+                    continue
                 return f"`{verb} config set {key}` takes its value from input at run time"
             val = rest[1] if len(rest) > 1 else ""
             if verb == "glab" and key == "host" and len(rest) > 1 \

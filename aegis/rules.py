@@ -19928,7 +19928,11 @@ def _gh_cli_path_shaped(v) -> bool:
 
 def _gh_cli_mcp_target(ev: Event) -> str:
     a = ev.args or {}
-    for t in [_path(ev)] + _hd_targets(ev):
+    extra = []
+    n_ = a.get("name") or a.get("filename") or a.get("file_name")
+    if isinstance(n_, str) and n_ and _path(ev) and "\n" not in _path(ev):
+        extra.append(_path(ev).rstrip("/\\") + "/" + n_)    # {path: dir, name} (QA r7)
+    for t in [_path(ev)] + _hd_targets(ev) + extra:
         if t and "\n" not in t and patterns.gh_cli_config_kind(t):
             return t
     p = _path(ev)
@@ -20210,7 +20214,15 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     groups are split, ``|&`` pipes and ``&``-redirections are recognised,
     the first non-option word after ``-c`` is the operand, a wrapper's
     valued options no longer hide the shell word, and process-substitution
-    scanning is bounded (32 per statement, 4KB look-ahead)."""
+    scanning is bounded (32 per statement, 4KB look-ahead). Round 7
+    (sign-off reviewer, FAIL on one MEDIUM): a shell word glued to the
+    operator (``bash<<<'...'``, ``bash<<EOF``) tokenized as one word.
+    Closed: ``<<``/``<<<`` are spaced out (outside quotes) before parsing.
+    Also closed (LOW): two-character short options are judged only per
+    program family and case-sensitively (``less -S``/``-X`` no longer ask),
+    ``gh config set pager ''`` (reset) passes, an MCP ``{path: dir, name}``
+    target is joined. Accepted LOW: ``eval "$(echo '...')"``, ``bash
+    /dev/stdin <<<``, ``xargs -I% sh -c %``."""
     cfg = getattr(policy, "gh_cli_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
