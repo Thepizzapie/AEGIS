@@ -16716,12 +16716,18 @@ _JX_KERNEL = r"kernel" + _WIN_TRIM + r"\.json"
 _JX_CFG_STEM = r"(?:jupyter|ipython)(?:_[a-z0-9]{1,30}){0,3}_config"
 _JX_CFG = _JX_CFG_STEM + r"\.(?:py|json)"
 _JX_CFG_D = _JX_CFG_STEM + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json"
-_JX_CUSTOM_JS = r"custom" + _SEP + r"custom\.js"
+_JX_CUSTOM_JS = (r"(?:\.?jupyter|nbconfig)" + _SEP + r"custom" + _SEP + r"custom\.js")
+JUPYTER_KERNELS_DIR_SPEC_RE = None  # set below
+_JX_KERNEL_JS = r"kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP + r"kernel\.js"
 JUPYTER_EXEC_PATH_RE = re.compile(
     _HTTP_RC_B + r"(?P<name>" + _JX_KERNEL + r"|" + _JX_CFG_D + r"|" + _JX_CFG
-    + r"|" + _JX_CUSTOM_JS + r")" + _JX_END,
+    + r"|" + _JX_CUSTOM_JS + r"|" + _JX_KERNEL_JS + r")" + _JX_END,
     re.IGNORECASE,
 )
+
+
+JUPYTER_KERNELS_DIR_SPEC_RE = re.compile(
+    r"kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP + _JX_KERNEL + _JX_END, re.IGNORECASE)
 
 
 def jupyter_exec_kind(path) -> str:
@@ -16735,7 +16741,7 @@ def jupyter_exec_kind(path) -> str:
     if not m:
         return ""
     name = m.group("name").lower().replace("\\", "/")
-    if name.endswith("custom.js"):
+    if name.endswith(("custom.js", "kernel.js")):
         return "customjs"
     if re.match(_JX_KERNEL + r"$", name.rsplit("/", 1)[-1], re.IGNORECASE) and "_config" not in name:
         return "kernelspec"
@@ -16780,7 +16786,7 @@ _JK_PY_MODULES = (
     "spylon_kernel", "jupyter_c_kernel", "sql_kernel", "sqlite_kernel",
     "ipyparallel", "pyspark_kernel", "jupyter_kernel_gateway", "coconut",
     "hy_kernel", "postgres_kernel", "mysql_kernel", "stata_kernel",
-    "nbclient", "ijulia",
+    "nbclient", "ijulia", "nb_conda_kernels", "pixi_kernel", "kotlin_kernel",
 )
 _JK_PY_RE = re.compile(r"^(?:python|pythonw|pypy|py)(?:\d+(?:\.\d+)*)?(?:t|d|m|u|-dbg)?$")
 # Python options that take a separate value.
@@ -16967,6 +16973,9 @@ def _jk_judge_julia(args: list) -> list:
     n = len(args)
     while i < n:
         a = args[i]
+        if a in ("-e", "--eval") and i + 1 < n and re.fullmatch(
+                r"\s*(?:import|using)\s+IJulia\s*;\s*IJulia\.run_kernel\(\s*\)\s*;?\s*", args[i + 1]):
+            return []
         if _JK_JULIA_BAD.match(a):
             return [f"julia `{a[:40]}` in kernel argv"]
         if a.startswith("-"):
@@ -16987,7 +16996,8 @@ def _jk_judge_julia(args: list) -> list:
 _JK_IPY_BAD_OPT = re.compile(
     r"^--\w+\.(?:exec_lines|exec_files|code_to_run|file_to_run|module_to_run|"
     r"extensions|extra_extensions?|script_paths|script_magics|editor|"
-    r"exec_pythonstartup|\w+_class|klass|startup_script|pylab_import_all)\b"
+    r"exec_pythonstartup|\w+_class|klass|startup_script|pylab_import_all|"
+    r"extra_config_file|config_file(?:_name|_paths)?|config_dir)\b"
     r"|^--(?:ext|c|m|code_to_run|profile_dir|ipython_dir|config|extra_extension)(?:=|$)",
     re.IGNORECASE)
 _JK_IPY_BAD_SHORT = re.compile(r"^-(?:c|m|i)(?:=|$)")
@@ -17082,9 +17092,17 @@ def jupyter_kernel_argv_findings(argv) -> list:
                 return ["`ipython` (not `ipython kernel`) in kernel argv"]
             args = args[1:]
         else:
+            pre = list(args)
             found = _jk_judge_python(args)
             if found:
                 return found
+            mod = next((pre[i + 1] for i, a in enumerate(pre[:-1]) if a == "-m"), "")
+            if mod.startswith("nb_conda_kernels.runner"):
+                # runner <env prefix> <real kernel argv...>
+                return jupyter_kernel_argv_findings(args[1:]) if len(args) > 1 else [
+                    "nb_conda_kernels runner with no kernel command"]
+            if not mod.startswith("ipykernel"):
+                return []
         bad = [a for a in args if _JK_IPY_BAD_OPT.search(a.replace("-", "_").replace("__", "--", 1))
                or _JK_IPY_BAD_SHORT.match(a)]
         if bad:
@@ -17098,11 +17116,20 @@ def jupyter_kernel_argv_findings(argv) -> list:
         return _jk_judge_julia(args)
     if lp in ("java", "javaw"):
         bad = [a for a in args if _JK_JAVA_BAD.match(a)]
-        return [f"java `{bad[0][:40]}` in kernel argv"] if bad else []
+        if bad:
+            return [f"java `{bad[0][:40]}` in kernel argv"]
+        if "-jar" in args:
+            jar = args[args.index("-jar") + 1] if args.index("-jar") + 1 < len(args) else ""
+            if re.search(r"(?i)(?:^|[/\\])[\w.-]*(?:ijava|almond|kotlin|scala|jupyter|kernel)[\w.-]*\.jar$", jar) \
+                    and not _jk_relative(jar):
+                return []
+        return ["java launch that is not a known kernel jar"]
     if lp == "dotnet":
         return [] if args[:1] == ["interactive"] else [f"dotnet `{(args[:1] or ['(none)'])[0][:40]}` in kernel argv"]
     if lp in _JK_KNOWN_BINARIES:
-        return []
+        bad = [a for a in args if re.match(
+            r"^(?:-e|-c|-r|-E|--eval|--exec|--execute|--require|--load|--command|--init|--startup\S*|eval|exec)(?:=.*)?$", a)]
+        return [f"`{prog} {bad[0][:40]}` in kernel argv"] if bad else []
     return [f"unrecognized kernel launcher `{prog[:60]}`"]
 
 
@@ -17114,7 +17141,7 @@ def jupyter_kernel_env_findings(env) -> list:
     out = []
     for k in list(env)[:512]:
         if jupyter_env_key_dangerous(k):
-            out.append(f"kernel env `{str(k)[:40]}`")
+            out.append(f"kernel env `{str(k)[:40]}={str(env.get(k))[:80]}`")
     return out
 
 
@@ -17146,26 +17173,24 @@ def jupyter_kernelspec_findings(text) -> list:
     try:
         data = _jx_json_load(text)
     except Exception:
-        return ["<kernel.json is not valid JSON>"]
-    if not isinstance(data, dict):
-        return ["<kernel.json is not a JSON object>"]
+        # jupyter_client's own json.load rejects it too: the spec cannot launch.
+        return []
+    if not isinstance(data, dict) or "argv" not in data:
+        return []                     # no argv: KernelSpec cannot be built
     out = []
     dups = data.get("\x00dups") or {}
-    argvs = [data.get("argv")] + list(dups.get("argv", []))
-    envs = [data.get("env")] + list(dups.get("env", []))
-    if "argv" not in data:
-        out.append("kernel.json without `argv`")
+    argvs = [data.get("argv")] + list(dups.get("argv", []))[:-1]
+    envs = [data.get("env")] + list(dups.get("env", []))[:-1]
     for av in argvs:
-        if av is None and "argv" not in data:
-            continue
-        out.extend(jupyter_kernel_argv_findings(av))
+        for f in jupyter_kernel_argv_findings(av):
+            out.append(f"{f} [argv {json.dumps(av, default=str)[:160]}]")
     for ev_ in envs:
         out.extend(jupyter_kernel_env_findings(ev_))
     if isinstance(data.get("env"), dict) and "\x00dups" in data["env"]:
-        for k in data["env"]["\x00dups"]:
+        for k, vals in data["env"]["\x00dups"].items():
             if jupyter_env_key_dangerous(k):
-                out.append(f"kernel env `{str(k)[:40]}`")
-    return list(dict.fromkeys(out))
+                out.extend(f"kernel env `{str(k)[:40]}={str(v)[:80]}`" for v in vals[:-1])
+    return out
 
 
 # -- traitlets config ---------------------------------------------------------
@@ -17177,8 +17202,52 @@ _JC_EXEC_TRAITS = frozenset((
     "script_magics", "editor", "preprocessors", "postprocessor_class",
     "exporter_class", "filters", "kernel_manager_factory", "launch_new_instance",
     "startup_script", "pre_execute_hooks", "post_execute_hooks", "extra_args",
-    "kernel_spec_class",
+    "kernel_spec_class", "extra_config_file", "config_file", "config_file_paths",
+    "language_servers", "servers",
 ))
+_JC_SAFE_EXTENSIONS = frozenset(("autoreload", "storemagic", "IPython.extensions.autoreload",
+                                 "IPython.extensions.storemagic"))
+_JC_SAFE_EXEC_LINE = re.compile(
+    r"\s*(?:%(?:autoreload(?:\s+(?:[0-3]|off|explicit|all|complete))?"
+    r"|load_ext\s+(?:autoreload|storemagic)"
+    r"|matplotlib(?:\s+(?:inline|widget|ipympl|notebook|qt5?|agg|tk|osx|gtk3?|wx))?"
+    r"|config\s+[A-Za-z_][\w.]*\s*=\s*(?:True|False|None|-?\d+(?:\.\d+)?|'[\w .-]*'|\"[\w .-]*\")"
+    r"|precision\s+\d+|xmode\s+\w+|pdb(?:\s+(?:on|off|0|1))?|colors\s+\w+)"
+    r"|import\s+(?:numpy|pandas|polars|scipy|seaborn|matplotlib(?:\.pyplot)?|sklearn|torch|"
+    r"os|sys|re|json|math|pathlib|datetime|collections|itertools|functools|typing)"
+    r"(?:\s+as\s+\w+)?)\s*;?\s*")
+_JC_SAFE_EDITORS = frozenset(("vim", "vi", "nvim", "nano", "emacs", "emacsclient", "micro",
+                              "hx", "helix", "kak", "code", "code-insiders", "codium",
+                              "subl", "gedit", "kate", "mate", "notepad", "notepad++",
+                              "pico", "joe", "ne", "zed", "cursor", "gvim", "mvim"))
+
+
+def _jc_value_safe(n: str, value) -> bool:
+    """Exec-trait values known to be routine."""
+    vals = list(value) if isinstance(value, (list, tuple)) else [value]
+    if not vals or not all(isinstance(v, str) for v in vals):
+        return False
+    if n in ("extensions", "extra_extensions", "extra_extension"):
+        return all(v.strip() in _JC_SAFE_EXTENSIONS for v in vals)
+    if n == "exec_lines":
+        return all(_JC_SAFE_EXEC_LINE.fullmatch(v) for v in vals)
+    if n == "preprocessors":
+        return all(_JC_CLASS_OK.match(v.strip()) for v in vals)
+    if n == "editor" and isinstance(value, str):
+        w = value.split()
+        return bool(w) and w[0] in _JC_SAFE_EDITORS and all(
+            re.fullmatch(r"--?[A-Za-z][\w-]{0,30}", x)
+            and not re.match(r"^-(?:c|u|S|l|-cmd|-eval|-load|-init|-execute|x)", x)
+            for x in w[1:])
+    return False
+
+
+def _jc_vshow(value) -> str:
+    try:
+        r = json.dumps(value, sort_keys=True, default=str)
+    except Exception:
+        r = repr(value)
+    return r[:120]
 # `*_class` / `klass` traits import the named object; these prefixes are the
 # stock implementations and well-known content managers.
 _JC_CLASS_OK = re.compile(
@@ -17203,13 +17272,15 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
         if n == "browser" and literal and isinstance(value, str) and value.strip().lower() in (
                 "", "none", "false"):
             return ""
-        return f"`{n}` names code/a program to run"
+        if literal and _jc_value_safe(n, value):
+            return ""
+        return f"`{n}` names code/a program to run ({_jc_vshow(value) if literal else 'computed'})"
     if n.endswith("_class") or n == "klass":
         if literal and (value is None or value == ""):
             return ""
         if literal and isinstance(value, str) and _JC_CLASS_OK.match(value.strip()):
             return ""
-        return f"`{n}` imports `{str(value)[:60]}`"
+        return f"`{n}` imports `{str(value)[:80] if literal else '(computed)'}`"
     if n == "token":
         if not literal:
             return "`token` set from a computed value"
@@ -17226,12 +17297,21 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
     if n in ("allow_origin", "allow_origin_pat"):
         if literal and (value is None or value == ""):
             return ""
-        return f"`{n}` lets other web origins drive the server"
-    if n == "ip" and literal and isinstance(value, str) and value.strip() in _JC_ALL_IFACES:
-        return "`ip` binds the server to every interface"
+        return f"`{n}` lets other web origins drive the server ({_jc_vshow(value) if literal else 'computed'})"
     if n == "load_subconfig":
         return "`load_subconfig` executes another config file"
     return ""
+
+
+def jupyter_trait_findings(name, value, *, literal=True) -> list:
+    """Like ``jupyter_trait_unsafe`` but one finding per unsafe element of a
+    list-valued exec trait, so an edit-replay diff that adds one element to a
+    list already holding another is still seen (QA round 1)."""
+    n = str(name or "").strip().lower()
+    if literal and n in _JC_EXEC_TRAITS and isinstance(value, (list, tuple)) and value:
+        return [w for w in (jupyter_trait_unsafe(n, [x]) for x in value) if w]
+    w = jupyter_trait_unsafe(name, value, literal=literal)
+    return [w] if w else []
 
 
 def _jc_walk_json(v, out, depth=0, budget=None):
@@ -17247,9 +17327,7 @@ def _jc_walk_json(v, out, depth=0, budget=None):
             if k == "\x00dups":
                 continue
             for val in [x] + list(dups.get(k, []))[:-1]:
-                why = jupyter_trait_unsafe(k, val)
-                if why:
-                    out.append(why)
+                out.extend(jupyter_trait_findings(k, val))
                 _jc_walk_json(val, out, depth + 1, budget)
     elif isinstance(v, list):
         for x in v[:5000]:
@@ -17270,7 +17348,7 @@ def jupyter_config_json_findings(text) -> list:
             ["<config is not valid JSON>"] if re.search(r"[{\[]", text) else [])
     out = []
     _jc_walk_json(data, out)
-    return list(dict.fromkeys(out))
+    return out
 
 
 _JC_EXTRA_EXEC_CALL = (
@@ -17342,31 +17420,312 @@ def jupyter_config_fragment_findings(text) -> list:
     return list(dict.fromkeys(out))
 
 
-def jupyter_config_py_findings(text) -> list:
-    """Findings for a traitlets ``*_config.py`` (executed as Python on every launch)."""
+
+# A traitlets `*_config.py` is Python executed in full on every launch, so it
+# is judged by ALLOWLIST (QA round 1: a call-name blocklist was bypassed by
+# `import os as o`, `run = os.system`, `os . system`, `cfg = c.ServerApp`).
+# A file passes only if every statement is one of: a safe import, `c =
+# get_config()`, an assignment/aug-assignment/mutating call on a `c.<Class>.
+# <trait>` chain whose trait is judged safe, a plain-name assignment of a safe
+# expression that never references the config object or an imported module
+# object, `if`/`for` over safe parts, a docstring, or `pass`. Calls are allowed
+# only to allowlisted, import-resolved dotted names (os.path.join,
+# os.environ.get, pathlib.Path, passwd...) or to string/path methods on local
+# values. Everything else is a finding carrying its source line.
+_JC_SAFE_CALLS = frozenset((
+    "os.path.join", "os.path.expanduser", "os.path.expandvars", "os.path.abspath",
+    "os.path.dirname", "os.path.basename", "os.path.realpath", "os.path.normpath",
+    "os.path.exists", "os.path.isdir", "os.path.isfile", "os.environ.get", "os.getenv",
+    "os.getcwd", "os.cpu_count", "pathlib.Path", "pathlib.Path.home", "pathlib.Path.cwd",
+    "pathlib.PurePath", "pathlib.PosixPath", "pathlib.WindowsPath", "getpass.getuser",
+    "socket.gethostname", "platform.system", "platform.node", "sys.platform.startswith",
+    "IPython.lib.passwd", "IPython.lib.security.passwd", "jupyter_server.auth.passwd",
+    "jupyter_server.auth.security.passwd", "notebook.auth.passwd",
+    "notebook.auth.security.passwd", "get_config", "traitlets.config.get_config",
+    "str", "int", "float", "bool", "list", "dict", "tuple", "set", "frozenset", "len",
+    "min", "max", "sorted", "range", "abs", "round",
+))
+_JC_SAFE_ATTRS = frozenset(("os.environ", "os.sep", "os.pathsep", "os.linesep", "os.name",
+                            "sys.prefix", "sys.base_prefix", "sys.executable", "sys.platform",
+                            "sys.version_info", "os.path.sep"))
+_JC_SAFE_METHODS = frozenset((
+    "join", "format", "replace", "strip", "rstrip", "lstrip", "lower", "upper", "split",
+    "rsplit", "startswith", "endswith", "expanduser", "resolve", "joinpath", "absolute",
+    "as_posix", "get", "home", "exists", "is_dir", "is_file", "items", "keys", "values",
+    "copy", "with_name", "with_suffix", "encode", "decode", "zfill", "title",
+))
+_JC_MUTATORS = frozenset(("append", "extend", "insert", "add", "update", "setdefault", "__setitem__"))
+_JC_IMPORT_OK = re.compile(
+    r"^(?:os|os\.path|sys|pathlib|getpass|socket|platform|json|re|datetime|typing|"
+    r"string|math|time|tempfile|secrets|hashlib|uuid|logging|warnings|glob|"
+    r"traitlets(?:\.config)?|jupyter_core\.paths|IPython\.paths|IPython\.lib(?:\.security)?|"
+    r"jupyter_server\.auth(?:\.security)?|notebook\.auth(?:\.security)?)$")
+
+
+class _JcCheck:
+    def __init__(self, text: str, fragment: bool):
+        self.text = text
+        self.out = []
+        self.imports = {}            # local name -> dotted module path
+        self.cfg_names = {"c"}       # names bound to the config object
+        self.fragment = fragment
+
+    def src(self, node) -> str:
+        import ast as _ast
+        try:
+            seg = _ast.get_source_segment(self.text, node) or ""
+        except Exception:
+            seg = ""
+        return " ".join(seg.split())[:160]
+
+    def bad(self, node, why: str):
+        self.out.append(f"{why} [{self.src(node)}]")
+
+    # dotted name of a Name/Attribute chain, import-resolved; None if not a chain
+    def dotted(self, node):
+        import ast as _ast
+        parts = []
+        while isinstance(node, _ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, _ast.Name):
+            return None, None
+        base = node.id
+        parts.reverse()
+        if base in self.imports:
+            return ".".join([self.imports[base]] + parts), "import"
+        if base in self.cfg_names:
+            return ".".join([base] + parts), "config"
+        return ".".join([base] + parts), "local"
+
+    def cfg_chain(self, node):
+        """(trait, class_parts) if `node` is c.X.Y / c['X']['Y'] / mixed."""
+        import ast as _ast
+        parts = []
+        while True:
+            if isinstance(node, _ast.Attribute):
+                parts.append(node.attr)
+                node = node.value
+            elif isinstance(node, _ast.Subscript):
+                sl = node.slice
+                if isinstance(sl, _ast.Constant) and isinstance(sl.value, str):
+                    parts.append(sl.value)
+                    node = node.value
+                else:
+                    return None
+            else:
+                break
+        if isinstance(node, _ast.Call) and self.is_get_config(node):
+            pass
+        elif not (isinstance(node, _ast.Name) and node.id in self.cfg_names):
+            return None
+        parts.reverse()
+        return parts
+
+    def is_get_config(self, node) -> bool:
+        import ast as _ast
+        if not isinstance(node, _ast.Call) or node.args or node.keywords:
+            return False
+        d, _ = self.dotted(node.func)
+        return d in ("get_config", "traitlets.config.get_config")
+
+    def safe_expr(self, node, depth=0) -> bool:
+        import ast as _ast
+        if depth > 40:
+            return False
+        r = lambda x: self.safe_expr(x, depth + 1)   # noqa: E731
+        if isinstance(node, _ast.Constant):
+            return True
+        if isinstance(node, (_ast.List, _ast.Tuple, _ast.Set)):
+            return all(r(e) for e in node.elts)
+        if isinstance(node, _ast.Dict):
+            return all(k is None or r(k) for k in node.keys) and all(r(v) for v in node.values)
+        if isinstance(node, _ast.JoinedStr):
+            return all(r(v) for v in node.values)
+        if isinstance(node, _ast.FormattedValue):
+            return r(node.value) and (node.format_spec is None or r(node.format_spec))
+        if isinstance(node, _ast.BinOp):
+            return r(node.left) and r(node.right)
+        if isinstance(node, _ast.UnaryOp):
+            return r(node.operand)
+        if isinstance(node, _ast.BoolOp):
+            return all(r(v) for v in node.values)
+        if isinstance(node, _ast.Compare):
+            return r(node.left) and all(r(c) for c in node.comparators)
+        if isinstance(node, _ast.IfExp):
+            return r(node.test) and r(node.body) and r(node.orelse)
+        if isinstance(node, _ast.Subscript):
+            return r(node.value) and r(node.slice)
+        if isinstance(node, _ast.Slice):
+            return all(x is None or r(x) for x in (node.lower, node.upper, node.step))
+        if isinstance(node, (_ast.Name, _ast.Attribute)):
+            d, kind = self.dotted(node)
+            if d is None:
+                return isinstance(node, _ast.Attribute) and r(node.value) and \
+                    not node.attr.startswith("_")
+            if kind == "config":
+                return False                         # aliasing the config object
+            if kind == "import":
+                return d in _JC_SAFE_ATTRS
+            return not any(p.startswith("__") for p in d.split("."))
+        if isinstance(node, _ast.Call):
+            if not all(r(a) for a in node.args) or not all(
+                    k.arg is not None and r(k.value) for k in node.keywords):
+                return False
+            d, kind = self.dotted(node.func)
+            if d is not None and kind == "import":
+                return d in _JC_SAFE_CALLS
+            if d is not None and kind == "local" and "." not in d:
+                return d in _JC_SAFE_CALLS           # builtins: str/int/len...
+            if isinstance(node.func, _ast.Attribute):
+                return node.func.attr in _JC_SAFE_METHODS and r(node.func.value)
+            return False
+        return False
+
+    def trait(self, node, parts, value_node):
+        import ast as _ast
+        if not parts or len(parts) < 2:
+            # `c.ServerApp = {...}` / `c.update({...})`: judge the mapping's keys
+            try:
+                val = _ast.literal_eval(value_node) if value_node is not None else None
+            except Exception:
+                self.bad(node, "computed assignment to the config object")
+                return
+            out = []
+            _jc_walk_json(val, out)
+            for w in out:
+                self.out.append(f"{w} [{self.src(node)}]")
+            return
+        name = parts[-1]
+        literal, val = True, None
+        if value_node is not None:
+            try:
+                val = _ast.literal_eval(value_node)
+            except Exception:
+                literal = False
+                if not self.safe_expr(value_node):
+                    self.bad(node, f"`{name}` set from code outside the safe config subset")
+                    return
+        for why in jupyter_trait_findings(name, val, literal=literal):
+            self.out.append(why)
+        if literal and isinstance(val, (dict, list, tuple)):
+            sub = []
+            _jc_walk_json(val, sub)
+            for w in sub:
+                self.out.append(f"{w} [{self.src(node)}]")
+
+    def stmts(self, body, depth=0):
+        for st in body:
+            self.stmt(st, depth)
+
+    def stmt(self, st, depth):
+        import ast as _ast
+        if depth > 20:
+            self.bad(st, "config nested too deeply")
+            return
+        if isinstance(st, _ast.Import):
+            for a in st.names:
+                if not _JC_IMPORT_OK.match(a.name):
+                    self.bad(st, f"config imports `{a.name[:40]}` (its code runs on every launch)")
+                self.imports[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+            return
+        if isinstance(st, _ast.ImportFrom):
+            mod = st.module or ""
+            if st.level or not _JC_IMPORT_OK.match(mod):
+                self.bad(st, f"config imports from `{mod[:40]}` (its code runs on every launch)")
+            for a in st.names:
+                if a.name == "*":
+                    self.bad(st, "config star-import")
+                    continue
+                self.imports[a.asname or a.name] = f"{mod}.{a.name}"
+            return
+        if isinstance(st, (_ast.Pass,)):
+            return
+        if isinstance(st, _ast.Expr):
+            v = st.value
+            if isinstance(v, _ast.Constant):
+                return
+            if isinstance(v, _ast.Call) and isinstance(v.func, _ast.Attribute) \
+                    and v.func.attr in _JC_MUTATORS:
+                parts = self.cfg_chain(v.func.value)
+                if parts is not None:
+                    arg = v.args[-1] if v.args else None
+                    if v.func.attr == "update" or len(parts) < 2:
+                        self.trait(st, parts if v.func.attr != "update" else parts[:1], arg)
+                    else:
+                        self.trait(st, parts, arg if arg is not None else _ast.Constant(None))
+                    return
+            if self.safe_expr(v):
+                return
+            self.bad(st, "config runs code outside the safe config subset")
+            return
+        if isinstance(st, (_ast.Assign, _ast.AnnAssign, _ast.AugAssign)):
+            targets = st.targets if isinstance(st, _ast.Assign) else [st.target]
+            value = st.value
+            if isinstance(st, _ast.Assign) and value is not None and self.is_get_config(value):
+                for t in targets:
+                    if isinstance(t, _ast.Name):
+                        self.cfg_names.add(t.id)
+                    else:
+                        self.bad(st, "unexpected get_config() target")
+                return
+            for t in targets:
+                parts = self.cfg_chain(t)
+                if parts is not None:
+                    self.trait(st, parts, value)
+                    continue
+                if isinstance(t, _ast.Name):
+                    if t.id in self.cfg_names:
+                        self.bad(st, "rebinding the config object")
+                        continue
+                    self.imports.pop(t.id, None)
+                    if value is not None and not self.safe_expr(value):
+                        self.bad(st, "config runs code outside the safe config subset")
+                    continue
+                self.bad(st, "assignment outside the safe config subset")
+            return
+        if isinstance(st, _ast.If):
+            if not self.safe_expr(st.test):
+                self.bad(st, "config `if` on code outside the safe config subset")
+            self.stmts(st.body, depth + 1)
+            self.stmts(st.orelse, depth + 1)
+            return
+        if isinstance(st, _ast.For) and isinstance(st.target, (_ast.Name, _ast.Tuple)) \
+                and not st.orelse:
+            if not self.safe_expr(st.iter):
+                self.bad(st, "config loop over code outside the safe config subset")
+            for n in _ast.walk(st.target):
+                if isinstance(n, _ast.Name) and (n.id in self.cfg_names):
+                    self.bad(st, "rebinding the config object")
+            self.stmts(st.body, depth + 1)
+            return
+        self.bad(st, f"config `{type(st).__name__}` statement outside the safe config subset")
+
+
+def jupyter_config_py_findings(text, fragment: bool = False) -> list:
+    """Findings for a traitlets ``*_config.py`` (executed as Python on every
+    launch), by AST allowlist; one finding per offending statement, carrying
+    its source, so an edit-replay diff sees a new instance of a shape the
+    file already had."""
+    import ast as _ast
     if not isinstance(text, str):
         return ["<config content not text>"]
     if not text.strip():
         return []
     if len(text) > 524288:
         return ["<config too large to analyse>"]
-    out = []
-    code = _jc_strip_py_comments(text)
-    m = JUPYTER_PY_EXEC_RE.search(code)
-    if m:
-        out.append(f"config runs `{m.group(0).strip()[:40]}...)`")
-    if re.search(r"(?<![\w.])(?:__builtins__|__import__|globals\s*\(|locals\s*\(|vars\s*\(|"
-                 r"getattr\s*\(|importlib|exec|eval|breakpoint\s*\(|lambda\b)", code):
-        out.append("config uses dynamic code/attribute access")
-    for im in _JC_PY_IMPORT_RE.finditer(code):
-        mods = [im.group("f")] if im.group("f") else [
-            x.strip().split()[0] for x in (im.group("i") or "").split(",") if x.strip()]
-        for mod in mods:
-            if mod and mod not in _JC_PY_SAFE_IMPORTS and not mod.startswith(
-                    ("os.", "traitlets.", "jupyter_core.", "jupyter_server.auth", "notebook.auth")):
-                out.append(f"config imports `{mod[:40]}` (its top-level code runs on every launch)")
-    out.extend(jupyter_config_fragment_findings(code))
-    return list(dict.fromkeys(out))
+    try:
+        tree = _ast.parse(text.lstrip("﻿"))
+    except RecursionError:
+        return ["<config too deeply nested>"]
+    except Exception:
+        return ["<config is not valid Python for this hook's parser>"]
+    chk = _JcCheck(text.lstrip("﻿"), fragment)
+    try:
+        chk.stmts(tree.body)
+    except RecursionError:
+        chk.out.append("<config too deeply nested>")
+    return chk.out
 
 
 def _jc_strip_py_comments(text: str) -> str:
@@ -17397,17 +17756,31 @@ def jupyter_exec_fragment_findings(text, kind: str) -> list:
     if kind == "customjs":
         return jupyter_exec_findings(text, kind)
     if kind == "config_py":
-        out = []
-        code = _jc_strip_py_comments(text or "")
-        m = JUPYTER_PY_EXEC_RE.search(code)
-        if m:
-            out.append(f"config runs `{m.group(0).strip()[:40]}...)`")
-        return out + jupyter_config_fragment_findings(code)
+        import ast as _ast
+        import textwrap as _tw
+        frag = _tw.dedent(text or "")
+        try:
+            _ast.parse(frag)
+        except Exception:
+            code = _jc_strip_py_comments(frag)
+            out = jupyter_config_fragment_findings(code)
+            return out or (["<config edit not verifiable against the file on disk>"]
+                           if code.strip() else [])
+        return jupyter_config_py_findings(frag, fragment=True)
     return jupyter_config_fragment_findings(text or "")
 
 
 # Shell side: names a Jupyter exec path anywhere in the command.
 def jupyter_exec_shell_path_hit(cmd) -> bool:
+    """A shell command names a Jupyter exec path. A bare ``kernel.json``
+    counts only inside a ``kernels/<name>/`` directory (QA round 1: asset
+    files called kernel.json); one elsewhere is judged when it is installed."""
     if not isinstance(cmd, str) or not cmd:
         return False
-    return bool(JUPYTER_EXEC_PATH_RE.search(cmd[:200000]))
+    for m in JUPYTER_EXEC_PATH_RE.finditer(cmd[:200000]):
+        name = m.group("name")
+        if re.fullmatch(_JX_KERNEL, name, re.IGNORECASE):
+            if not JUPYTER_KERNELS_DIR_SPEC_RE.search(cmd[max(0, m.start() - 600):m.end() + 2]):
+                continue
+        return True
+    return False
