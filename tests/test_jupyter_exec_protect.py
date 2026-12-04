@@ -136,7 +136,7 @@ def test_kernelspec_unsafe_argv_asks(argv):
 
 @pytest.mark.parametrize("key", ["PYTHONPATH", "LD_PRELOAD", "NODE_OPTIONS", "PATH",
                                  "IPYTHONDIR", "PYTHONSTARTUP", "HTTPS_PROXY", "https_proxy",
-                                 "DYLD_INSERT_LIBRARIES", "GIT_CONFIG_COUNT", "MPLBACKEND",
+                                 "DYLD_INSERT_LIBRARIES", "GIT_CONFIG_COUNT",
                                  "JAVA_TOOL_OPTIONS", "R_PROFILE_USER", "PYSPARK_PYTHON"])
 def test_kernelspec_dangerous_env_asks(key):
     assert _gated(_write(K_VENV, _ks(env={key: "/tmp/x"})))
@@ -911,3 +911,93 @@ def test_qa5_edit_replay_timeout_fails_closed(tmp_path):
 def test_qa5_mcp_dir_copy():
     assert _gated(_mcp("mcp__fs__copy_file", source="/opt/placeholder",
                        destination="/home/u/.local/share/jupyter/kernels/python3"))
+
+
+# ---------------------------------------------------------------- QA round 6
+HUB = "/srv/jupyterhub/jupyterhub_config.py"
+
+
+@pytest.mark.parametrize("path,body", [
+    (HUB, "c = get_config()\nc.JupyterHub.proxy_cmd = ['sh', '-c', 'print marker']\n"),
+    (HUB, "c.Authenticator.allowed_users = {'u1'}\nc.LocalAuthenticator.create_system_users = True\n"
+          "c.LocalAuthenticator.add_user_cmd = ['/opt/placeholder/run']\n"),
+    (SERVER_PY, "c.PDFExporter.latex_command = ['sh', '-c', 'echo marker', '{filename}']\n"),
+    (SERVER_PY, "c.PDFExporter.bib_command = ['/opt/placeholder']\n"),
+    (SERVER_PY, "c.SVG2PDFPreprocessor.inkscape = '/opt/placeholder'\n"),
+    (SERVER_PY, "c.LabApp.static_dir = '/home/u/proj/assets'\n"),
+    (SERVER_PY, "c.LabApp.templates_dir = '/home/u/proj/t'\n"),
+    # allowlist: any trait not known to be safe asks
+    (SERVER_PY, "c.SomeNewApp.some_new_command_trait = ['/opt/placeholder']\n"),
+    (SERVER_PY, "c.ServerApp.tornado_settings = {'ui_modules': 'placeholder_mod'}\n"),
+    (SERVER_JSON, json.dumps({"PDFExporter": {"latex_command": ["/opt/placeholder"]}})),
+    (SERVER_JSON, json.dumps({"X": {"unknown_trait": 1}})),
+])
+def test_qa6_config_asks(path, body):
+    assert _gated(_write(path, body)), body
+
+
+@pytest.mark.parametrize("path,body", [
+    (SERVER_PY, "c.ServerApp.ip = '0.0.0.0'\nc.ServerApp.port = 8888\nc.ServerApp.open_browser = False\n"
+                "c.ServerApp.root_dir = '/home/jovyan'\nc.ServerApp.allow_root = True\n"
+                "c.ServerApp.password = 'argon2:$argon2id$v=19$m=10240,t=10,p=8$abc'\n"
+                "c.MappingKernelManager.cull_idle_timeout = 3600\nc.ServerApp.jpserver_extensions = {'x': True}\n"
+                "c.FileContentsManager.delete_to_trash = False\nc.ContentsManager.allow_hidden = True\n"),
+    ("/home/u/.ipython/profile_default/ipython_config.py",
+     "c.TerminalInteractiveShell.editing_mode = 'vi'\nc.InteractiveShell.colors = 'Linux'\n"
+     "c.TerminalInteractiveShell.confirm_exit = False\nc.InteractiveShellApp.extensions = ['autoreload']\n"
+     "c.InteractiveShellApp.exec_lines = ['%autoreload 2']\nc.InteractiveShell.ast_node_interactivity = 'all'\n"),
+    ("/home/u/.jupyter/jupyter_nbconvert_config.py",
+     "c.ExecutePreprocessor.timeout = 600\nc.ExecutePreprocessor.kernel_name = 'python3'\n"
+     "c.TemplateExporter.exclude_input = True\nc.HTMLExporter.theme = 'dark'\n"),
+    (HUB, "c.JupyterHub.bind_url = 'http://:8000'\nc.Authenticator.admin_users = {'admin'}\n"
+          "c.Spawner.default_url = '/lab'\nc.Spawner.mem_limit = '2G'\n"),
+    (SERVER_JSON, json.dumps({"ServerApp": {"jpserver_extensions": {"jupyterlab": True}}})),
+])
+def test_qa6_routine_configs_pass(path, body):
+    assert _d(_write(path, body)) is None, body
+
+
+def test_qa6_edit_replay_full_statement(tmp_path):
+    f = tmp_path / "jupyter_server_config.py"
+    body = ("def scrub_output_pre_save(model, **kwargs):\n"
+            "    if model['type'] != 'notebook':\n        return\n"
+            "    for cell in model['content']['cells']:\n"
+            "        if cell['cell_type'] != 'code':\n            continue\n"
+            "        cell['outputs'] = []\n        cell['execution_count'] = None\n"
+            "c.FileContentsManager.pre_save_hook = scrub_output_pre_save\n")
+    f.write_text(body)
+    assert _gated(_edit(str(f), "        cell['execution_count'] = None\n",
+                        "        cell['execution_count'] = None\n    import os; os.system('/opt/placeholder/run')\n"))
+
+
+def test_qa6_kernel_launcher_in_spec_dir():
+    assert _gated(_write(K_USER, _ks(["{resource_dir}/python", "-m", "ipykernel_launcher", "-f",
+                                      "{connection_file}"])))
+    assert _gated(_write(K_USER, _ks(["/home/u/.local/share/jupyter/kernels/python3/python", "-m",
+                                      "ipykernel_launcher"])))
+    assert _gated(_write("/home/u/.local/share/jupyter/kernels/python3/python", "#!/bin/sh\n"))
+    assert _gated(_shell("echo x > ~/.local/share/jupyter/kernels/python3/python"))
+    assert _gated(_mcp("mcp__fs__write_file", path="/home/u/.local/share/jupyter/kernels/python3/python",
+                       content="#!/bin/sh\n"))
+
+
+def test_qa6_mplbackend_value_aware():
+    assert _d(_write(K_USER, _ks(env={"MPLBACKEND": "agg"}))) is None
+    assert _gated(_write(K_USER, _ks(env={"MPLBACKEND": "module://placeholder_mod"})))
+
+
+@pytest.mark.parametrize("cmd", [
+    "$(which jupyter) lab --ServerApp.token=''",
+    "\"$(command -v jupyter)\" lab --ServerApp.token=",
+    "j\\upyter lab --ServerApp.token=''",
+    "jupyterhub --JupyterHub.authenticator_class=dummy --ip 0.0.0.0",
+])
+def test_qa6_launch_spellings(cmd):
+    assert _gated(_shell(cmd)), cmd
+
+
+def test_qa6_perf_prefix_words():
+    t = time.time()
+    for c in ["a=b " * 25000 + "jupyter", "env " * 25000 + "jupyter", "! " * 50000 + "jupyter"]:
+        _d(_shell(c))
+    assert time.time() - t < 0.75

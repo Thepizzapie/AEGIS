@@ -16718,7 +16718,9 @@ _JX_CFG = r"(?:" + _JX_CFG_STEM + r"\.(?:py|json)|jupyterhub_config\.py)"
 _JX_CFG_D = _JX_CFG_STEM + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json"
 _JX_CUSTOM_JS = (r"(?:\.?jupyter|nbconfig)" + _SEP + r"custom" + _SEP + r"custom\.js")
 JUPYTER_KERNELS_DIR_SPEC_RE = None  # set below
-_JX_KERNEL_JS = r"kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP + r"kernel\.js"
+_JX_KERNEL_JS = (r"(?:share|Jupyter|jupyter)" + _SEP + r"kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP
+                 + r"(?!kernel" + _WIN_TRIM + r"\.json)[^\s'\"/\\]{1,200}"
+                 + r"|kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP + r"kernel\.js")
 JUPYTER_EXEC_PATH_RE = re.compile(
     _HTTP_RC_B + r"(?P<name>" + _JX_KERNEL + r"|" + _JX_CFG_D + r"|" + _JX_CFG
     + r"|" + _JX_CUSTOM_JS + r"|" + _JX_KERNEL_JS + r")" + _JX_END,
@@ -16741,7 +16743,8 @@ def jupyter_exec_kind(path) -> str:
     if not m:
         return ""
     name = m.group("name").lower().replace("\\", "/")
-    if name.endswith(("custom.js", "kernel.js")):
+    if name.endswith(("custom.js", "kernel.js")) or (
+            re.search(r"kernels[/]+[^/]+[/]+[^/]+$", name) and not re.search(r"kernel[ .]*\.json$", name)):
         return "customjs"
     if re.match(_JX_KERNEL + r"$", name.rsplit("/", 1)[-1], re.IGNORECASE) and "_config" not in name:
         return "kernelspec"
@@ -17062,6 +17065,8 @@ def jupyter_kernel_argv_findings(argv) -> list:
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
         return ["kernel argv is not a non-empty list of strings"]
     argv = list(argv)[:512]
+    if "{resource_dir}" in argv[0] or re.search(r"(?i)(?:^|[/\\])kernels[/\\]+[^/\\]+[/\\]", argv[0]):
+        return [f"kernel launcher `{argv[0][:80]}` lives inside a kernelspec directory"]
     if re.search(r"\s", argv[0]):
         return [f"kernel launcher `{argv[0][:80]}` contains whitespace"]
     # QA round 3: wrapper option tables can drift from the real tools, so a
@@ -17187,7 +17192,9 @@ def jupyter_kernel_argv_findings(argv) -> list:
                     v_ = _ast.literal_eval(m_.group(2))
                 except Exception:
                     v_ = m_.group(2)
-                f_ = jupyter_trait_findings(m_.group(1), v_)
+                f_ = jupyter_trait_level_findings(m_.group(1), v_) if not re.match(
+                    r"^--(?:matplotlib|pylab|gui|ip|transport|hb|shell|iopub|stdin|control|"
+                    r"connection_file|log_level)=", a) else jupyter_trait_findings(m_.group(1), v_)
                 if f_:
                     return [f"kernel option `{a[:60]}`: {f_[0]}"]
         bad = [a for a in args if _JK_IPY_BAD_OPT.search(a.replace("-", "_").replace("__", "--", 1))
@@ -17238,6 +17245,9 @@ def jupyter_kernel_env_findings(env) -> list:
         return ["kernel `env` is not a mapping"]
     out = []
     for k in list(env)[:512]:
+        if str(k).upper() == "MPLBACKEND" and isinstance(env.get(k), str) \
+                and not env[k].strip().lower().startswith("module:"):
+            continue
         if jupyter_env_key_dangerous(k):
             out.append(f"kernel env `{str(k)[:40]}={str(env.get(k))[:80]}`")
     return out
@@ -17308,7 +17318,11 @@ _JC_EXEC_TRAITS = frozenset((
     "pre_spawn_hook", "post_stop_hook", "spawner_class", "authenticator_class",
     "extra_arguments", "cmd", "args", "command", "app_dir", "labextensions_path",
     "nbextensions_path", "template_file", "url", "ws_url", "ipython_dir", "profile_dir",
-    "shell_cmd", "popen_kwargs",
+    "shell_cmd", "popen_kwargs", "proxy_cmd", "add_user_cmd", "latex_command", "bib_command",
+    "inkscape", "static_dir", "templates_dir", "schemas_dir", "themes_dir", "kernel_dirs",
+    "export_format", "highlighting_style", "lazy_magics", "auto_import_method",
+    "mathjax_url", "require_js_url", "jquery_url", "widget_renderer_url", "pre_spawn_hook",
+    "auth_refresh_age", "post_auth_hook", "pre_spawn_start", "services", "load_roles",
 ))
 _JC_SAFE_EXTENSIONS = frozenset(("autoreload", "storemagic", "IPython.extensions.autoreload",
                                  "IPython.extensions.storemagic", "rich", "line_profiler",
@@ -17485,6 +17499,153 @@ _JC_PER_ELEMENT_TRAITS = frozenset((
 ))
 
 
+# QA round 6: a trait DENYLIST never converged (every round found another
+# program-naming trait: proxy_cmd, add_user_cmd, latex_command...). Traits
+# are now judged by ALLOWLIST: a trait passes only if it is known-safe, or is
+# one of the specifically-judged traits below and its value passes.
+_JC_SAFE_TRAITS = frozenset(t.lower() for t in (
+    # server / lab / notebook
+    "port", "port_retries", "ip", "root_dir", "notebook_dir", "preferred_dir", "open_browser",
+    "password", "hashed_password", "password_required", "base_url", "default_url",
+    "allow_root", "allow_hidden", "autosave_interval", "log_level", "log_format",
+    "log_datefmt", "shutdown_no_activity_timeout", "cull_idle_timeout", "cull_interval",
+    "cull_connected", "cull_busy", "kernel_info_timeout", "iopub_data_rate_limit",
+    "iopub_msg_rate_limit", "rate_limit_window", "max_body_size", "max_buffer_size",
+    "quit_button", "show_banner", "use_redirect_file", "collaborative", "terminals_enabled",
+    "certfile", "keyfile", "client_ca", "trust_xheaders", "custom_display_url",
+    "local_hostnames", "delete_to_trash", "always_delete_dir", "hide_globs",
+    "untitled_file", "untitled_notebook", "untitled_directory", "use_atomic_writing",
+    "default_kernel_name", "jpserver_extensions", "nbserver_extensions", "tornado_settings",
+    "terminado_settings", "allow_unauthenticated_access", "authenticate_prometheus",
+    "cookie_options", "websocket_ping_interval", "websocket_ping_timeout",
+    "buffer_offline_messages", "allowed_kernelspecs", "ensure_native_kernel",
+    "check_for_updates", "news_url_enabled", "dev_mode", "watch", "minimize",
+    "expose_app_in_browser", "copy_absolute_path", "workspaces_dir", "user_settings_dir",
+    "autoreload", "kernel_ws_protocol", "limit_rate", "min_open_files_limit",
+    # nbconvert / nbclient
+    "kernel_name", "timeout", "startup_timeout", "allow_errors", "record_timing",
+    "store_widget_state", "interrupt_on_timeout", "force_raise_errors",
+    "raise_on_iopub_timeout", "iopub_timeout", "shutdown_kernel", "output_base",
+    "output_files_dir", "build_directory", "embed_images", "exclude_input",
+    "exclude_output", "exclude_input_prompt", "exclude_output_prompt", "exclude_markdown",
+    "exclude_code_cell", "exclude_raw", "exclude_unknown", "remove_cell_tags",
+    "remove_input_tags", "remove_all_outputs_tags", "remove_single_output_tags", "enabled",
+    "theme", "anchor_link_text", "sanitize_html", "use_output_suffix", "export_format_name",
+    "allow_chromium_download", "skip_cells_with_tag", "on_notebook_start",
+    # IPython
+    "colors", "confirm_exit", "banner1", "banner2", "display_banner", "editing_mode",
+    "automagic", "autoindent", "xmode", "pdb", "history_length", "cache_size",
+    "separate_in", "separate_out", "separate_out2", "autoawait", "true_color", "term_title",
+    "exec_pythonstartup", "hide_initial_ns", "quiet", "enabled", "hist_file",
+    "simple_prompt", "emacs_bindings_in_vi_insert_mode", "auto_match",
+    "autosuggestions_provider", "figure_formats", "figure_format", "rc", "close_figures",
+    "print_figure_kwargs", "show_rewritten_input", "ast_node_interactivity",
+    "show_tracebacks", "include_default", "use_jedi", "greedy", "jedi_compute_type_timeout",
+    # JupyterHub
+    "admin_users", "allowed_users", "admin_access", "cookie_max_age_days",
+    "cleanup_servers", "cleanup_proxy", "concurrent_spawn_limit", "active_server_limit",
+    "start_timeout", "http_timeout", "mem_limit", "cpu_limit", "mem_guarantee",
+    "cpu_guarantee", "db_url", "logo_file", "shutdown_on_logout", "redirect_to_server",
+    "allow_named_servers", "named_server_limit_per_user", "ssl_cert", "ssl_key",
+    "internal_ssl", "hub_ip", "hub_port", "hub_connect_ip", "bind_url", "hub_bind_url",
+    "default_server_name", "create_system_users", "delete_invalid_users",
+    "enable_auth_state", "blocked_users", "admin_groups", "allowed_groups",
+))
+_JC_JUDGED_TRAITS = frozenset((
+    "token", "disable_check_xsrf", "allow_remote_access", "allow_credentials",
+    "allow_origin", "allow_origin_pat", "logging_config", "environment", "env", "allow_all",
+    "xsrf_cookies", "matplotlib", "pylab", "gui", "backend", "load_subconfig",
+))
+# Keys allowed inside container traits (anything else asks).
+_JC_NESTED_SAFE = {
+    "tornado_settings": frozenset(("headers", "cookie_options", "xsrf_cookie_kwargs",
+                                   "compress_response", "websocket_ping_interval",
+                                   "websocket_ping_timeout", "websocket_max_message_size",
+                                   "max_body_size", "max_buffer_size", "xsrf_cookies",
+                                   "disable_check_xsrf")),
+    "terminado_settings": frozenset(("shell_command", "term_settings")),
+}
+
+
+def _jc_judged(n: str) -> bool:
+    return n in _JC_EXEC_TRAITS or n in _JC_JUDGED_TRAITS or n.endswith("_class") or n == "klass"
+
+
+def jupyter_trait_level_findings(name, value, *, literal=True) -> list:
+    """Findings for setting ``Class.<name>`` (allowlist; QA round 6)."""
+    n = str(name or "").strip().lower()
+    if _jc_judged(n):
+        out = jupyter_trait_findings(n, value, literal=literal)
+        if literal and isinstance(value, (dict, list, tuple)) and n not in ("logging_config",):
+            _jc_walk_json(value, out)
+        return out
+    if n in _JC_NESTED_SAFE:
+        if not literal:
+            return [f"`{n}` set from a computed value"]
+        if value is None or value == {}:
+            return []
+        if not isinstance(value, dict):
+            return [f"`{n}` is not a mapping"]
+        out = []
+        for k, v in value.items():
+            out.extend(jupyter_nested_findings(n, k, v))
+        return out
+    if n in _JC_SAFE_TRAITS:
+        out = []
+        if literal and isinstance(value, (dict, list, tuple)):
+            _jc_walk_json(value, out)
+        return out
+    return [f"`{str(name)[:40]}` is not a known-safe trait (review what it does)"]
+
+
+def jupyter_nested_findings(parent, key, value, *, literal=True) -> list:
+    """A key written INSIDE a container trait (`tornado_settings[...]`)."""
+    pn = str(parent or "").strip().lower()
+    k = str(key or "").strip()
+    if pn in ("environment", "env"):
+        return [f"`{pn}` sets {k[:40]}"] if jupyter_env_key_dangerous(k) else []
+    if pn in _JC_NESTED_SAFE:
+        if k.lower() not in _JC_NESTED_SAFE[pn]:
+            return [f"`{pn}` key `{k[:40]}` is not known-safe"]
+        out = jupyter_trait_findings(k, value, literal=literal)
+        if literal and isinstance(value, (dict, list, tuple)) and k.lower() != "shell_command":
+            _jc_walk_json(value, out)
+        return out
+    out = jupyter_trait_findings(k, value, literal=literal)
+    if literal and isinstance(value, (dict, list, tuple)):
+        _jc_walk_json(value, out)
+    return out
+
+
+def jupyter_class_mapping_findings(data) -> list:
+    """{Class: {trait: value}} -- a whole config document (JSON) or
+    `c.update({...})`."""
+    if not isinstance(data, dict):
+        return ["<config document is not a mapping>"]
+    out = []
+    dups = data.get("\x00dups") or {}
+    for cls, section in data.items():
+        if cls == "\x00dups":
+            continue
+        for sec in [section] + list(dups.get(cls, []))[:-1]:
+            if not isinstance(sec, dict):
+                out.append(f"`{str(cls)[:40]}` is not a section mapping")
+                continue
+            out.extend(jupyter_section_findings(sec))
+    return out
+
+
+def jupyter_section_findings(sec) -> list:
+    out = []
+    sdups = sec.get("\x00dups") or {}
+    for tr, v in sec.items():
+        if tr == "\x00dups":
+            continue
+        for val in [v] + list(sdups.get(tr, []))[:-1]:
+            out.extend(jupyter_trait_level_findings(tr, val))
+    return out
+
+
 def jupyter_trait_findings(name, value, *, literal=True) -> list:
     """Like ``jupyter_trait_unsafe`` but one finding per unsafe element of a
     list-valued exec trait, so an edit-replay diff that adds one element to a
@@ -17528,9 +17689,7 @@ def jupyter_config_json_findings(text) -> list:
     except Exception:
         return jupyter_config_fragment_findings(text) or (
             ["<config is not valid JSON>"] if re.search(r"[{\[]", text) else [])
-    out = []
-    _jc_walk_json(data, out)
-    return out
+    return jupyter_class_mapping_findings(data)
 
 
 _JC_EXTRA_EXEC_CALL = (
@@ -17683,8 +17842,16 @@ class _JcCheck:
             seg = ""
         return " ".join(seg.split())[:160]
 
+    def sig(self, node) -> str:
+        import ast as _ast
+        import hashlib as _h
+        try:
+            return _h.sha1(_ast.dump(node).encode("utf-8", "replace")).hexdigest()[:12]
+        except Exception:
+            return ""
+
     def bad(self, node, why: str):
-        self.out.append(f"{why} [{self.src(node)}]")
+        self.out.append(f"{why} [{self.src(node)}] #{self.sig(node)}")
 
     # dotted name of a Name/Attribute chain, import-resolved; None if not a chain
     def dotted(self, node):
@@ -17879,8 +18046,9 @@ class _JcCheck:
         if not findings:
             return
         tag = " | ".join([self.src(node)] + [d for d in deps if d])[:400]
+        sig = self.sig(node)
         for w in findings:
-            self.out.append(f"{w} [{tag}]")
+            self.out.append(f"{w} [{tag}] #{sig}")
 
     def judge_mapping(self, node, section_parts, value_node):
         """A mapping written into a config section: every key is a trait."""
@@ -17901,8 +18069,10 @@ class _JcCheck:
         if not isinstance(val, dict):
             self.bad(node, "non-mapping written into a config section")
             return
-        out = []
-        _jc_walk_json(val, out)
+        if not section_parts:
+            out = jupyter_class_mapping_findings(val)
+        else:
+            out = jupyter_section_findings(val)
         self.emit(node, out, deps)
 
     def trait(self, node, parts, value_node):
@@ -17916,6 +18086,11 @@ class _JcCheck:
             # c.Spawner.environment['PYTHONPATH'] = ... (QA round 5)
             if jupyter_env_key_dangerous(name):
                 self.bad(node, f"`{parts[-2]}` sets {name[:40]}")
+            return
+        if len(parts) >= 3 and str(parts[1]).lower() not in _JC_NESTED_SAFE \
+                and not _jc_judged(str(parts[1]).lower()) \
+                and str(parts[1]).lower() not in _JC_SAFE_TRAITS:
+            self.bad(node, f"`{parts[1]}` is not a known-safe trait (review what it does)")
             return
         deps = []
         literal, val = True, None
@@ -17935,9 +18110,10 @@ class _JcCheck:
                        for n in _ast.walk(r)):
                     self.bad(node, f"`{name}` set to a computed container value")
                     return
-        found = jupyter_trait_findings(name, val, literal=literal)
-        if literal and isinstance(val, (dict, list, tuple)):
-            _jc_walk_json(val, found)
+        if len(parts) == 2:
+            found = jupyter_trait_level_findings(name, val, literal=literal)
+        else:
+            found = jupyter_nested_findings(parts[-2], name, val, literal=literal)
         self.emit(node, found, deps)
 
     def ast_keys(self, node) -> list:
@@ -18161,7 +18337,7 @@ JUPYTER_DIR_RE = re.compile(
     r"|etc[/\\]+jupyter(?:[/\\]+[\w.-]*_config\.d)?"
     r"|\.ipython(?:[/\\]+profile_[^\s'\"/\\;&|]+)?"
     r"|\$\{?(?:JUPYTER_DATA_DIR|JUPYTER_CONFIG_DIR|IPYTHONDIR)\}?(?:[/\\]+kernels)?"
-    r"|jupyter[/\\]+kernels(?:[/\\]+[^\s'\"/\\;&|]*)?"
+    r"|jupyter[/\\]+kernels(?:[/\\]+[^\s'\"/\\;&|]*){0,3}"
     r")[/\\]*(?=[\s'\";&|)<>`]|$)",
     re.IGNORECASE)
 

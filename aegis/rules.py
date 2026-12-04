@@ -20462,7 +20462,8 @@ _JX_RUN_WRAP = frozenset(("conda", "mamba", "micromamba", "pixi", "poetry", "pip
 _JX_SEG_SPLIT_RE = re.compile(r"&&|\|\||[;&|\n(){}`]|\$\(")
 _JX_EXPOSE_TRAITS = frozenset(("token", "disable_check_xsrf", "allow_origin",
                                "allow_origin_pat", "allow_remote_access",
-                               "allow_credentials", "allow_all", "xsrf_cookies"))
+                               "allow_credentials", "allow_all", "xsrf_cookies",
+                               "authenticator_class"))
 _JX_SERVER_APPS = frozenset(("lab", "notebook", "server", "nbclassic", "labhub",
                              "lite", "kernelgateway", "enterprisegateway"))
 
@@ -20477,28 +20478,35 @@ def _jx_words(seg: str) -> list:
             w = shlex.split(seg, comments=False, posix=True)
         except ValueError:
             w = seg.split()
-    while w:
-        h = w[0]
+    # Advance an index rather than re-slicing (QA round 6: quadratic on
+    # `a=b a=b ... jupyter`); bounded number of prefix words.
+    i = 0
+    n = len(w)
+    steps = 0
+    while i < n and steps < 256:
+        steps += 1
+        h = w[i]
         hb = h.replace("\\", "/").rsplit("/", 1)[-1].lower()
         if hb in _JX_PREFIX or re.match(r"^[A-Za-z_]\w*=", h):
-            w = w[1:]
-            while w and w[0].startswith("-") and hb in ("sudo", "doas", "env", "nice", "xargs", "watch", "stdbuf"):
-                w = w[1:]
+            i += 1
+            while i < n and w[i].startswith("-") and hb in ("sudo", "doas", "env", "nice", "xargs",
+                                                           "watch", "stdbuf"):
+                i += 1
             continue
         if hb in _JX_RUN_WRAP:
-            rest = w[1:]
-            while rest and (rest[0].startswith("-") or rest[0] in ("run", "exec", "tool")):
-                if rest[0] in ("-n", "--name", "-p", "--prefix", "-e", "--environment",
-                               "--with", "--python", "--project", "--directory"):
-                    rest = rest[2:]
+            j = i + 1
+            while j < n and (w[j].startswith("-") or w[j] in ("run", "exec", "tool")):
+                if w[j] in ("-n", "--name", "-p", "--prefix", "-e", "--environment",
+                            "--with", "--python", "--project", "--directory"):
+                    j += 2
                 else:
-                    rest = rest[1:]
-            if rest == w[1:]:
+                    j += 1
+            if j == i + 1:
                 break
-            w = rest
+            i = j
             continue
         break
-    return w
+    return w[i:]
 
 
 def _jx_split_segments(cmd: str) -> list:
@@ -20551,7 +20559,12 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
     and server launches that switch off auth, in one shell command line."""
     installs = 0
     others = None
-    for seg in _jx_split_segments(cmd[:200000])[:2000]:
+    # `$(which jupyter) lab ...`, `"$(command -v jupyter)" lab`, `j\upyter`
+    # (QA round 6): fold the substitution to its program and drop escapes.
+    cmd = re.sub(r"[\"']?(?:\$\(|`)\s*(?:which|command\s+-v|type\s+-p|whence|where)\s+"
+                 r"([\w.-]+)\s*(?:\)|`)[\"']?", r"\1", cmd[:200000])
+    cmd = re.sub(r"\\(?=[A-Za-z0-9_.-])", "", cmd)
+    for seg in _jx_split_segments(cmd)[:2000]:
         if not re.search(r"jupyter|ipykernel|ipython|kernelspec|start-(?:notebook|singleuser)|notebook|"
                          r"nbclassic|voila", seg, re.I):
             continue
@@ -21013,6 +21026,27 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     named ``*_class`` (``highlighting_style``, ``export_format``) import a
     module that must already exist; ``JupyterHub.api_tokens`` plants a
     credential rather than code.
+    Round 6 (fresh sign-off reviewer, FAIL): three more program-naming
+    traits the denylist lacked (JupyterHub ``proxy_cmd``,
+    ``LocalAuthenticator.add_user_cmd``, nbconvert ``latex_command``/
+    ``bib_command``/``inkscape``), plus ``LabApp.static_dir``/
+    ``templates_dir``; finding tags truncated at 160 chars, so an edit
+    past the cut replayed as nothing new; a launcher written inside the
+    kernelspec directory (``{resource_dir}/python``); ``$(which jupyter)
+    lab``/``j\\upyter lab`` and ``jupyterhub
+    --JupyterHub.authenticator_class=dummy`` launches; quadratic prefix-word
+    stripping. DESIGN CHANGE: after six rounds of a trait denylist, traits
+    are judged by ALLOWLIST -- a trait passes only if it is on the known-
+    safe list (ports, paths, timeouts, UI/IPython display options, hub user
+    lists...) or is one of the specifically judged traits whose value passes
+    (``token``, ``*_class``, exec traits with routine values, ...); keys
+    inside ``tornado_settings``/``terminado_settings`` likewise. Any other
+    trait asks. JSON configs are judged as ``{Class: {trait: value}}``.
+    Findings carry a hash of the whole statement; launchers and any file
+    inside ``kernels/<name>/`` ask; command-position ``$(which X)`` and
+    backslash escapes are folded before parsing; ``authenticator_class``
+    is judged on launches; prefix stripping is index-based and bounded.
+    Accepted: an unlisted but harmless trait asks once.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
