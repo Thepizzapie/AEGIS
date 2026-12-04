@@ -17060,11 +17060,41 @@ _JK_IPY_BAD_OPT = re.compile(
 _JK_IPY_BAD_SHORT = re.compile(r"^-(?:c|m|i)(?:=|$)")
 
 
+_JK_TRAIT_WORD = re.compile(r"^-{1,2}([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(=.*)?$", re.S)
+
+
+def jupyter_normalize_trait_args(args: list) -> list:
+    """traitlets accepts `-Class.trait=v`, `--Class.trait=v` and the
+    space-separated `-Class.trait v` alike (QA round 7): rewrite all of them
+    to `--Class.trait=v` so every check sees one spelling."""
+    out = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        m = _JK_TRAIT_WORD.match(a) if isinstance(a, str) else None
+        if m:
+            if m.group(2) is not None:
+                out.append("--" + m.group(1) + m.group(2))
+                i += 1
+                continue
+            if i + 1 < n and isinstance(args[i + 1], str) and not args[i + 1].startswith("-"):
+                out.append("--" + m.group(1) + "=" + args[i + 1])
+                i += 2
+                continue
+            out.append("--" + m.group(1) + "=")
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
 def jupyter_kernel_argv_findings(argv) -> list:
     """Why a kernelspec ``argv`` is not a recognised kernel launch ([] if it is)."""
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
         return ["kernel argv is not a non-empty list of strings"]
-    argv = list(argv)[:512]
+    argv = [argv[0]] + jupyter_normalize_trait_args(list(argv)[1:512])
     if "{resource_dir}" in argv[0] or re.search(r"(?i)(?:^|[/\\])kernels[/\\]+[^/\\]+[/\\]", argv[0]):
         return [f"kernel launcher `{argv[0][:80]}` lives inside a kernelspec directory"]
     if re.search(r"\s", argv[0]):
@@ -17346,6 +17376,11 @@ _JC_SAFE_EDITORS = frozenset(("vim", "vi", "nvim", "nano", "emacs", "emacsclient
 
 def _jc_value_safe(n: str, value) -> bool:
     """Exec-trait values known to be routine."""
+    if n == "auth_refresh_age" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return True
+    if n in ("highlighting_style", "export_format") and isinstance(value, str) \
+            and re.fullmatch(r"[\w-]{1,60}", value.strip()):
+        return True                    # a bare name; only a dotted path imports
     vals = list(value) if isinstance(value, (list, tuple)) else [value]
     if not vals or not all(isinstance(v, str) for v in vals):
         return False
@@ -18086,6 +18121,10 @@ class _JcCheck:
             # c.Spawner.environment['PYTHONPATH'] = ... (QA round 5)
             if jupyter_env_key_dangerous(name):
                 self.bad(node, f"`{parts[-2]}` sets {name[:40]}")
+            return
+        if len(parts) >= 4 and str(parts[1]).lower() in _JC_NESTED_SAFE \
+                and str(parts[2]).lower() not in _JC_NESTED_SAFE[str(parts[1]).lower()]:
+            self.bad(node, f"`{parts[1]}` key `{parts[2]}` is not known-safe")
             return
         if len(parts) >= 3 and str(parts[1]).lower() not in _JC_NESTED_SAFE \
                 and not _jc_judged(str(parts[1]).lower()) \

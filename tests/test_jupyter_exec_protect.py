@@ -1001,3 +1001,44 @@ def test_qa6_perf_prefix_words():
     for c in ["a=b " * 25000 + "jupyter", "env " * 25000 + "jupyter", "! " * 50000 + "jupyter"]:
         _d(_shell(c))
     assert time.time() - t < 0.75
+
+
+# ---------------------------------------------------------------- QA round 7
+@pytest.mark.parametrize("extra", [
+    ["-IPKernelApp.code_to_run=print('marker')"],
+    ["-InteractiveShellApp.exec_lines=[\"print('marker')\"]"],
+    ["-IPKernelApp.extra_extensions=evilmod"],
+    ["-IPKernelApp.file_to_run=/opt/placeholder/x.py"],
+    ["-ProfileDir.location=/opt/placeholder"],
+    ["-IPKernelApp.code_to_run", "print('marker')"],
+    ["--IPKernelApp.code_to_run", "print('marker')"],
+])
+def test_qa7_single_dash_trait_argv(extra):
+    assert _gated(_write(K_USER, _ks(GOOD_ARGV + extra))), extra
+
+
+@pytest.mark.parametrize("cmd", [
+    "jupyter lab -ServerApp.token=",
+    "jupyter lab -IdentityProvider.token=''",
+    "jupyter server -ServerApp.disable_check_xsrf=True",
+    "jupyterhub -JupyterHub.authenticator_class=dummy",
+    "python -m ipykernel install --user --en PYTHONPATH /opt/placeholder",
+    "python -m ipykernel install --user --e LD_PRELOAD /opt/placeholder/x.so",
+    "python -m ipykernel install --user --prof evil",
+    "python -m ipykernel install --user -IPKernelApp.exec_lines=x",
+])
+def test_qa7_cli_spellings(cmd):
+    assert _gated(_shell(cmd)), cmd
+
+
+def test_qa7_cli_benign():
+    assert _d(_shell("python -m ipykernel install --user --na proj --display-na 'Proj'")) is None
+    assert _d(_shell("jupyter lab -ServerApp.port=9999")) is None
+
+
+def test_qa7_nested_depth_and_values():
+    assert _gated(_write(SERVER_PY, "c.ServerApp.tornado_settings['foo']['template_path'] = '/opt/p'\n"))
+    for body in ("c.TerminalInteractiveShell.highlighting_style = 'monokai'\n",
+                 "c.NbConvertApp.export_format = 'html'\n", "c.JupyterHub.auth_refresh_age = 300\n"):
+        assert _d(_write(SERVER_PY, body)) is None, body
+    assert _gated(_write(SERVER_PY, "c.TerminalInteractiveShell.highlighting_style = 'evilpkg.Style'\n"))

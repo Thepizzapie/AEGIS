@@ -20554,6 +20554,24 @@ def _jx_split_segments(cmd: str) -> list:
     return out
 
 
+_JX_IPK_OPTS = ("--user", "--name", "--display-name", "--profile", "--prefix", "--sys-prefix",
+                "--env", "--frozen_modules")
+
+
+def _jx_ipk_expand(args: list) -> list:
+    """argparse lets `ipykernel install` options be abbreviated (`--en` ==
+    `--env`, `--prof` == `--profile`) -- QA round 7."""
+    out = []
+    for t in args:
+        if t.startswith("--") and not t.startswith("---"):
+            name, eq, val = t.partition("=")
+            cands = [o for o in _JX_IPK_OPTS if o.startswith(name)]
+            if name not in _JX_IPK_OPTS and len(cands) == 1:
+                t = cands[0] + eq + val
+        out.append(t)
+    return out
+
+
 def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
     """Verdict for `jupyter kernelspec install`, `ipykernel install --env`,
     and server launches that switch off auth, in one shell command line."""
@@ -20617,6 +20635,7 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
         if verb == "ipykernel":
             if "install" not in args[:3]:
                 continue
+            args = _jx_ipk_expand(patterns.jupyter_normalize_trait_args(args))
             for i, t in enumerate(args):
                 if t == "--env" and i + 1 < len(args):
                     if patterns.jupyter_env_key_dangerous(args[i + 1]):
@@ -20625,7 +20644,7 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                 elif t.startswith("--env="):
                     if patterns.jupyter_env_key_dangerous(t[6:].split("=", 1)[0].split()[0] if t[6:] else ""):
                         return "`ipykernel install --env=` sets a code/exec env var in the kernelspec"
-                elif re.match(r"^--(?:IPKernelApp|InteractiveShellApp|ProfileDir|BaseIPythonApplication)\.", t) \
+                elif re.match(r"^--[A-Za-z_]\w*\.", t) \
                         or re.match(r"^--profile(?:-dir)?(?:=|$)", t):
                     return f"`ipykernel install {t[:40]}` bakes a startup option into the kernelspec"
             continue
@@ -20675,6 +20694,7 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                             f"that sets: {', '.join(found[:3])}")
             continue
         if sub in _JX_SERVER_APPS or (sub.startswith("-") or not sub):
+            args = patterns.jupyter_normalize_trait_args(args)
             for i, t in enumerate(args):
                 m = re.match(r"^--(?:[\w]+\.)*(?P<tr>[\w-]+)(?:=(?P<v>.*))?$", t, re.S)
                 if not m:
@@ -21047,6 +21067,19 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     backslash escapes are folded before parsing; ``authenticator_class``
     is judged on launches; prefix stripping is index-based and bounded.
     Accepted: an unlisted but harmless trait asks once.
+    Round 7 (fresh sign-off reviewer, FAIL): the trait allowlist itself held
+    (no unsafe ``_JC_SAFE_TRAITS`` entry; .py, JSON, mutators, nested and
+    edit replay all judged). Two HIGH option-SPELLING gaps: traitlets
+    accepts single-dash ``-Class.trait=value`` (and the space form), which
+    neither the kernel-argv check nor the server-launch check normalised;
+    MEDIUM: argparse abbreviations in ``ipykernel install`` (``--en`` =
+    ``--env``, ``--prof``). Closed: every argv/CLI word shaped
+    ``-{1,2}Class.trait[=v| v]`` is rewritten to ``--Class.trait=v`` before
+    any check (``jupyter_normalize_trait_args``); ``ipykernel install``
+    options are prefix-expanded and any ``Class.trait`` option asks; LOW:
+    keys one level below a ``tornado_settings``/``terminado_settings`` key
+    are gated, and bare ``highlighting_style``/``export_format`` names and
+    an integer ``auth_refresh_age`` pass.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
