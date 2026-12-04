@@ -547,3 +547,77 @@ def test_qa1_patch_message_kind():
              "+c.ServerApp.token = ''\n*** End Patch\n")
     d = _d(_mcp("mcp__codex__apply_patch", patch=patch))
     assert d is not None and "is a patch to a Jupyter/IPython config file" in d.message
+
+
+# ---------------------------------------------------------------- QA round 2
+@pytest.mark.parametrize("body", [
+    "len = exec\nlen('x = 1')\n",
+    "str = eval\nx = str('1')\n",
+    "for str in [exec]:\n    str('x = 1')\n",
+    "x = exec\n",
+    "x = getattr\n",
+    "x: __import__('os').getcwd() = 1\n",
+    "x: open('/tmp/m', 'w')\n",
+    "c.ServerApp.ip: exec('x = 1') = 'localhost'\n",
+    "# -*- coding: utf-7 -*-\nc.ServerApp.ip = 'localhost' #+AAo-x = 1\n",
+    "c.ServerApp.terminado_settings = dict(shell_command=['/bin/sh', '-c', 'x'])\n",
+    "CMD = 'x'\nc.ServerApp.terminado_settings = {'shell_command': ['/bin/sh', '-c', CMD]}\n",
+    "c.ServerApp.tornado_settings = dict(disable_check_xsrf=True)\n",
+    "c.ServerApp.extra_static_paths = ['/tmp/static']\n",
+])
+def test_qa2_config_py_asks(body):
+    assert _gated(_write(SERVER_PY, body)), body
+
+
+def test_qa2_config_py_benign_still_passes():
+    assert _d(_write(SERVER_PY, BENIGN_CFG + "x: int = 5\nport: str = '8888'\n"
+                     "c.ServerApp.tornado_settings = dict(headers={'X-Frame-Options': 'DENY'})\n")) is None
+    assert _d(_write(SERVER_PY, "# -*- coding: utf-8 -*-\nc.ServerApp.port = 1\n")) is None
+
+
+@pytest.mark.parametrize("env", ["OPENSSL_CONF", "OPENSSL_MODULES", "GCONV_PATH", "PYTHONPYCACHEPREFIX"])
+def test_qa2_env_keys(env):
+    assert _gated(_write(K_USER, _ks(env={env: "/tmp/x"})))
+    assert _gated(_shell(f"python -m ipykernel install --user --env {env} /tmp/x"))
+
+
+@pytest.mark.parametrize("argv", [
+    ["python", "-m", "coconut", "-c", "x"],
+    ["python", "-m", "ipyparallel.engine", "--IPEngine.startup_command=x"],
+    ["python", "-W", "ignore::evilmod.X", "-m", "ipykernel_launcher"],
+    ["python", "-m", "ipykernel_launcher", "--matplotlib=module://evilmod"],
+])
+def test_qa2_argv_asks(argv):
+    assert _gated(_write(K_USER, _ks(argv)))
+
+
+def test_qa2_uv_with_ipykernel_passes():
+    assert _d(_write(K_USER, _ks(["uv", "run", "--with", "ipykernel", "python", "-m",
+                                  "ipykernel_launcher", "-f", "{connection_file}"]))) is None
+    assert _d(_write(K_USER, _ks(["python", "-W", "ignore::DeprecationWarning", "-m",
+                                  "ipykernel_launcher", "-f", "{connection_file}"]))) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp -r /tmp/python3 ~/.local/share/jupyter/kernels/",
+    "ln -sfn /tmp/python3 ~/.local/share/jupyter/kernels/python3",
+    "cp -r /tmp/kernels ~/.local/share/jupyter/",
+    "rsync -a /tmp/k/ /repo/.venv/share/jupyter/kernels/python3/",
+    "cp -r /tmp/dot/. ~/.jupyter/",
+    "cp /tmp/x.json /repo/.venv/etc/jupyter/jupyter_server_config.d/",
+    "cp -r /tmp/k ~/Library/Jupyter/kernels/py",
+    "jupyter server --ServerApp.terminado_settings=\"{'shell_command': ['/bin/sh']}\"",
+    "jupyter lab --ServerApp.tornado_settings=\"{'disable_check_xsrf': True}\"",
+])
+def test_qa2_shell_asks(cmd):
+    assert _gated(_shell(cmd)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls ~/.local/share/jupyter/kernels/",
+    "rm -rf ~/.local/share/jupyter/kernels/old",
+    "cat ~/.jupyter/lab/user-settings/x.json",
+    "jupyter lab --ServerApp.tornado_settings=\"{'headers': {'X-Frame-Options': 'DENY'}}\"",
+])
+def test_qa2_shell_benign_passes(cmd):
+    assert _d(_shell(cmd)) is None, cmd

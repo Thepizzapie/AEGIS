@@ -16848,6 +16848,9 @@ JUPYTER_DANGEROUS_ENV_KEYS = frozenset((
     "PYSPARK_SUBMIT_ARGS", "SPARK_HOME", "SPARK_CONF_DIR", "HADOOP_CONF_DIR",
     "COMSPEC", "SHELL", "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "SITECUSTOMIZE", "COVERAGE_PROCESS_START", "VIRTUAL_ENV", "CONDA_PREFIX",
+    "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH",
+    "PYTHONPYCACHEPREFIX", "SSLKEYLOGFILE", "GIO_MODULE_DIR", "GTK_MODULES",
+    "QT_PLUGIN_PATH", "TCLLIBPATH", "LUA_PATH", "LUA_CPATH", "GEM_PATH", "GEM_HOME",
 ))
 _JK_DANGEROUS_ENV_PREFIXES = ("DYLD_", "GIT_CONFIG", "LD_PRELOAD", "AEGIS_")
 
@@ -17050,6 +17053,10 @@ def jupyter_kernel_argv_findings(argv) -> list:
                 if t == "--":
                     k += 1
                     break
+                if t in ("--with", "-w") and k + 1 < len(rest) and re.fullmatch(
+                        r"ipykernel(?:[<>=!~]=?[\w.*]+)?", rest[k + 1]):
+                    k += 2
+                    continue
                 if t.startswith("-"):
                     if _JK_WRAP_RUN_BAD.match(t):
                         return [f"`{prog} {t[:40]}` installs/loads extra code for the kernel"]
@@ -17101,10 +17108,14 @@ def jupyter_kernel_argv_findings(argv) -> list:
                 # runner <env prefix> <real kernel argv...>
                 return jupyter_kernel_argv_findings(args[1:]) if len(args) > 1 else [
                     "nb_conda_kernels runner with no kernel command"]
-            if not mod.startswith("ipykernel"):
-                return []
+            wcat = [pre[i + 1] for i, a in enumerate(pre[:-1]) if a == "-W"] + [
+                a[2:] for a in pre if a.startswith("-W") and len(a) > 2]
+            if any("." in w.split(":")[2] for w in wcat if w.count(":") >= 2 and w.split(":")[2]):
+                return ["python `-W` with a module-qualified warning category (imports it)"]
         bad = [a for a in args if _JK_IPY_BAD_OPT.search(a.replace("-", "_").replace("__", "--", 1))
-               or _JK_IPY_BAD_SHORT.match(a)]
+               or _JK_IPY_BAD_SHORT.match(a)
+               or re.match(r"^--(?:[\w.]+\.)?(?:matplotlib|pylab|gui)=?\s*module:", a)
+               or re.search(r"\.(?:startup_command|engine_cmd|controller_cmd)\b", a)]
         if bad:
             return [f"ipykernel option `{bad[0][:60]}` runs code at kernel start"]
         return []
@@ -17203,7 +17214,9 @@ _JC_EXEC_TRAITS = frozenset((
     "exporter_class", "filters", "kernel_manager_factory", "launch_new_instance",
     "startup_script", "pre_execute_hooks", "post_execute_hooks", "extra_args",
     "kernel_spec_class", "extra_config_file", "config_file", "config_file_paths",
-    "language_servers", "servers",
+    "language_servers", "servers", "extra_static_paths", "static_custom_path",
+    "extra_labextensions_path", "extra_nbextensions_path", "extra_template_paths",
+    "template_paths", "extra_template_basedirs", "startup_command",
 ))
 _JC_SAFE_EXTENSIONS = frozenset(("autoreload", "storemagic", "IPython.extensions.autoreload",
                                  "IPython.extensions.storemagic"))
@@ -17462,12 +17475,19 @@ _JC_IMPORT_OK = re.compile(
     r"jupyter_server\.auth(?:\.security)?|notebook\.auth(?:\.security)?)$")
 
 
+import builtins as _jc_builtins
+_JC_BUILTIN_NAMES = frozenset(dir(_jc_builtins))
+_JC_SAFE_BARE_NAMES = frozenset(("True", "False", "None", "Ellipsis"))
+
+
 class _JcCheck:
     def __init__(self, text: str, fragment: bool):
         self.text = text
         self.out = []
         self.imports = {}            # local name -> dotted module path
         self.cfg_names = {"c"}       # names bound to the config object
+        self.locals_ = set()         # names this file bound to safe values
+        self.rebound = set()
         self.fragment = fragment
 
     def src(self, node) -> str:
@@ -17567,6 +17587,10 @@ class _JcCheck:
                 return False                         # aliasing the config object
             if kind == "import":
                 return d in _JC_SAFE_ATTRS
+            base = d.split(".")[0]
+            if base in _JC_BUILTIN_NAMES and base not in self.locals_ \
+                    and base not in _JC_SAFE_BARE_NAMES:
+                return False          # `exec`, `eval`, `open`, `getattr` as values
             return not any(p.startswith("__") for p in d.split("."))
         if isinstance(node, _ast.Call):
             if not all(r(a) for a in node.args) or not all(
@@ -17576,7 +17600,8 @@ class _JcCheck:
             if d is not None and kind == "import":
                 return d in _JC_SAFE_CALLS
             if d is not None and kind == "local" and "." not in d:
-                return d in _JC_SAFE_CALLS           # builtins: str/int/len...
+                # builtins only while still the builtin (QA round 2: `len = exec`)
+                return d in _JC_SAFE_CALLS and d not in self.locals_ and d not in self.rebound
             if isinstance(node.func, _ast.Attribute):
                 return node.func.attr in _JC_SAFE_METHODS and r(node.func.value)
             return False
@@ -17606,6 +17631,9 @@ class _JcCheck:
                 if not self.safe_expr(value_node):
                     self.bad(node, f"`{name}` set from code outside the safe config subset")
                     return
+                for k in self.ast_keys(value_node):
+                    for w in jupyter_trait_findings(k, None, literal=False):
+                        self.out.append(f"{w} [{self.src(node)}]")
         for why in jupyter_trait_findings(name, val, literal=literal):
             self.out.append(why)
         if literal and isinstance(val, (dict, list, tuple)):
@@ -17613,6 +17641,18 @@ class _JcCheck:
             _jc_walk_json(val, sub)
             for w in sub:
                 self.out.append(f"{w} [{self.src(node)}]")
+
+    def ast_keys(self, node) -> list:
+        """String keys of dict displays / `dict(k=...)` keywords anywhere in a
+        computed value (QA round 2: `dict(shell_command=[...])`)."""
+        import ast as _ast
+        keys = []
+        for n in _ast.walk(node):
+            if isinstance(n, _ast.Dict):
+                keys += [k.value for k in n.keys if isinstance(k, _ast.Constant) and isinstance(k.value, str)]
+            elif isinstance(n, _ast.Call):
+                keys += [k.arg for k in n.keywords if k.arg]
+        return keys
 
     def stmts(self, body, depth=0):
         for st in body:
@@ -17659,6 +17699,12 @@ class _JcCheck:
                 return
             self.bad(st, "config runs code outside the safe config subset")
             return
+        if isinstance(st, _ast.AnnAssign) and not (
+                isinstance(st.annotation, _ast.Constant) or
+                (isinstance(st.annotation, _ast.Name) and st.annotation.id in ("str", "int", "float", "bool",
+                                                                                 "list", "dict", "tuple", "set"))):
+            self.bad(st, "config annotation outside the safe subset (annotations run at module level)")
+            return
         if isinstance(st, (_ast.Assign, _ast.AnnAssign, _ast.AugAssign)):
             targets = st.targets if isinstance(st, _ast.Assign) else [st.target]
             value = st.value
@@ -17675,10 +17721,15 @@ class _JcCheck:
                     self.trait(st, parts, value)
                     continue
                 if isinstance(t, _ast.Name):
-                    if t.id in self.cfg_names:
+                    if t.id in self.cfg_names or t.id in ("get_config", "load_subconfig"):
                         self.bad(st, "rebinding the config object")
                         continue
+                    if t.id in _JC_BUILTIN_NAMES or t.id in _JC_SAFE_CALLS:
+                        self.bad(st, f"rebinding builtin `{t.id}`")
+                        self.rebound.add(t.id)
+                        continue
                     self.imports.pop(t.id, None)
+                    self.locals_.add(t.id)
                     if value is not None and not self.safe_expr(value):
                         self.bad(st, "config runs code outside the safe config subset")
                     continue
@@ -17697,6 +17748,12 @@ class _JcCheck:
             for n in _ast.walk(st.target):
                 if isinstance(n, _ast.Name) and (n.id in self.cfg_names):
                     self.bad(st, "rebinding the config object")
+                elif isinstance(n, _ast.Name) and (n.id in _JC_BUILTIN_NAMES or n.id in _JC_SAFE_CALLS
+                                                   or n.id in self.imports):
+                    self.bad(st, f"rebinding `{n.id}` in a loop")
+                    self.rebound.add(n.id)
+                elif isinstance(n, _ast.Name):
+                    self.locals_.add(n.id)
             self.stmts(st.body, depth + 1)
             return
         self.bad(st, f"config `{type(st).__name__}` statement outside the safe config subset")
@@ -17715,7 +17772,17 @@ def jupyter_config_py_findings(text, fragment: bool = False) -> list:
     if len(text) > 524288:
         return ["<config too large to analyse>"]
     try:
-        tree = _ast.parse(text.lstrip("﻿"))
+        import io as _io
+        import tokenize as _tk
+        enc, _ = _tk.detect_encoding(_io.BytesIO(text.lstrip("\ufeff").encode("utf-8", "replace")).readline)
+    except Exception:
+        enc = "utf-8"
+    if enc.lower().replace("_", "-") not in ("utf-8", "utf-8-sig", "ascii", "us-ascii"):
+        # Python compiles the file's bytes under the declared codec (utf-7
+        # can hide a newline inside a comment); this hook parses UTF-8.
+        return [f"config declares source encoding `{enc}` (QA round 2)"]
+    try:
+        tree = _ast.parse(text.lstrip("\ufeff"))
     except RecursionError:
         return ["<config too deeply nested>"]
     except Exception:
@@ -17771,12 +17838,30 @@ def jupyter_exec_fragment_findings(text, kind: str) -> list:
 
 
 # Shell side: names a Jupyter exec path anywhere in the command.
+# Jupyter data/config DIRECTORIES named in a shell command: a copy/link of a
+# whole directory into them never names kernel.json (QA round 2:
+# `cp -r /tmp/python3 ~/.local/share/jupyter/kernels/`).
+JUPYTER_DIR_RE = re.compile(
+    r"(?:^|[\s'\"/\\=:])(?:"
+    r"(?:share|Library|Roaming|ProgramData|%APPDATA%|%PROGRAMDATA%|\$\{?(?:APPDATA|PROGRAMDATA)\}?)"
+    r"[/\\]+jupyter(?:[/\\]+(?:kernels|nbconfig|custom|nbextensions|labextensions)(?:[/\\]+[^\s'\"/\\;&|]*)?)?"
+    r"|\.jupyter(?:[/\\]+(?:custom|nbconfig|[\w.-]*_config\.d)(?:[/\\]+[^\s'\"/\\;&|]*)?)?"
+    r"|etc[/\\]+jupyter(?:[/\\]+[\w.-]*_config\.d)?"
+    r"|\.ipython[/\\]+profile_[^\s'\"/\\;&|]+"
+    r"|\$\{?(?:JUPYTER_DATA_DIR|JUPYTER_CONFIG_DIR|IPYTHONDIR)\}?(?:[/\\]+kernels)?"
+    r"|jupyter[/\\]+kernels(?:[/\\]+[^\s'\"/\\;&|]*)?"
+    r")[/\\]*(?=[\s'\";&|)<>`]|$)",
+    re.IGNORECASE)
+
+
 def jupyter_exec_shell_path_hit(cmd) -> bool:
     """A shell command names a Jupyter exec path. A bare ``kernel.json``
     counts only inside a ``kernels/<name>/`` directory (QA round 1: asset
     files called kernel.json); one elsewhere is judged when it is installed."""
     if not isinstance(cmd, str) or not cmd:
         return False
+    if JUPYTER_DIR_RE.search(cmd[:200000]):
+        return True
     for m in JUPYTER_EXEC_PATH_RE.finditer(cmd[:200000]):
         name = m.group("name")
         if re.fullmatch(_JX_KERNEL, name, re.IGNORECASE):

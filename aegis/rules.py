@@ -20493,10 +20493,55 @@ def _jx_words(seg: str) -> list:
     return w
 
 
-def _jx_cli_msg(ev: Event, cmd: str) -> Optional[str]:
+def _jx_split_segments(cmd: str) -> list:
+    """Split on shell control operators OUTSIDE quotes (QA round 2: a quoted
+    `--ServerApp.tornado_settings="{...}"` value was split at its braces)."""
+    out, cur, q, i, n = [], [], None, 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q:
+            cur.append(ch)
+            if ch == "\\" and q == '"' and i + 1 < n:
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in "'\"":
+            q = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.extend((ch, cmd[i + 1]))
+            i += 2
+            continue
+        two = cmd[i:i + 2]
+        if two in ("&&", "||", "$("):
+            out.append("".join(cur))
+            cur = []
+            i += 2
+            continue
+        if ch in ";&|\n(){}`":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    # An unbalanced quote: also judge the plain split, so nothing hides.
+    if q:
+        out += _JX_SEG_SPLIT_RE.split(cmd)
+    return out
+
+
+def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
     """Verdict for `jupyter kernelspec install`, `ipykernel install --env`,
     and server launches that switch off auth, in one shell command line."""
-    for seg in _JX_SEG_SPLIT_RE.split(cmd[:200000])[:2000]:
+    for seg in _jx_split_segments(cmd[:200000])[:2000]:
         if not re.search(r"jupyter|ipykernel|ipython|kernelspec", seg, re.I):
             continue
         w = _jx_words(seg)
@@ -20576,7 +20621,7 @@ def _jx_cli_msg(ev: Event, cmd: str) -> Optional[str]:
                 i += 1
             if not pos:
                 return "`jupyter kernelspec install` with no source directory"
-            others = [x for x in _JX_SEG_SPLIT_RE.split(cmd[:200000]) if x is not seg and x.strip()]
+            others = [x for x in _jx_split_segments(cmd[:200000]) if x.strip()]
             for src in pos[:4]:
                 leaf = src.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
                 if leaf and leaf not in (".", "..") and any(
@@ -20600,6 +20645,24 @@ def _jx_cli_msg(ev: Event, cmd: str) -> Optional[str]:
                 if not m:
                     continue
                 tr = m.group("tr").replace("-", "_").lower()
+                if tr in ("tornado_settings", "terminado_settings", "language_servers", "servers"):
+                    v = m.group("v") if m.group("v") is not None else (args[i + 1] if i + 1 < len(args) else "")
+                    try:
+                        import ast as _ast
+                        lit = _ast.literal_eval(v)
+                    except Exception:
+                        # The quote-stripped rendering of a literal no longer
+                        # parses; there, only a dangerous key name counts.
+                        if raw_form or re.search(
+                                r"shell_command|disable_check_xsrf|allow_origin|argv|command|token|"
+                                r"allow_remote_access|allow_credentials", v, re.I):
+                            return f"`jupyter {sub or ''} {t[:50]}` passes a computed `{tr}`"
+                        continue
+                    sub_f = []
+                    patterns._jc_walk_json(lit, sub_f)
+                    if sub_f or tr in ("language_servers", "servers"):
+                        return f"`jupyter {sub or ''} {t[:50]}` starts a server where {(sub_f or [tr + ' spawns commands'])[0]}"
+                    continue
                 if tr not in _JX_EXPOSE_TRAITS:
                     continue
                 v = m.group("v")
@@ -20658,8 +20721,8 @@ def _jx_shell_msg(ev: Event, raw: str, scan: str) -> Optional[str]:
         return None
     pieces = [raw] + [x for x in dict.fromkeys(
         normalize.scan_surface(raw, sep="\x1e").split("\x1e")) if x and x != raw][:64]
-    for c in pieces:
-        r = _jx_cli_msg(ev, c)
+    for n_, c in enumerate(pieces):
+        r = _jx_cli_msg(ev, c, raw_form=(n_ == 0))
         if r:
             return r
     if patterns.jupyter_exec_shell_path_hit(raw) or patterns.jupyter_exec_shell_path_hit(scan):
@@ -20786,7 +20849,28 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     kernelspec install`` judged the stale on-disk spec; kernelspec
     ``kernel.js``, jupyter-lsp ``language_servers`` and jupyter-server-proxy
     ``servers`` were uncovered; patch messages named the wrong kind. All
-    closed with regression tests.
+    closed with regression tests. Round 2 (fresh sign-off reviewer, FAIL):
+    the allowlist let a file rebind an allowlisted builtin (``len = exec;
+    len(...)``, a ``for str in [exec]`` loop) and accepted bare unsafe
+    builtins as values; ``AnnAssign`` annotations (evaluated at module level
+    before Python 3.14) were never checked; a ``coding: utf-7`` cookie hid a
+    newline inside a comment from the UTF-8 parse; computed container values
+    (``dict(shell_command=[...])``, a dict with a variable) skipped the nested
+    trait walk, also on the CLI (``--ServerApp.terminado_settings=``); a
+    whole directory copied/linked into ``share/jupyter/kernels`` (or
+    ``~/.jupyter``, ``etc/jupyter/*_config.d``, an IPython profile dir) never
+    named kernel.json; ``OPENSSL_CONF``/``OPENSSL_MODULES``/``GCONV_PATH``
+    were missing env keys. LOW: non-ipykernel module args, ``-W
+    ignore::mod.Cls`` (imports the category), ``--matplotlib=module://``,
+    ``extra_static_paths``-style JS paths; false ASK on ``uv run --with
+    ipykernel``. Closed: rebinding builtins/allowlisted names asks and bare
+    unsafe builtins are not safe values; annotations must be a constant or a
+    plain type name; non-UTF-8/ASCII encoding cookies ask; computed values
+    have their dict-display keys and ``dict()`` keywords judged; the
+    Jupyter data/config DIRECTORIES count as paths in the shell check (read-
+    only verbs still pass); the env list, argv checks and exec-trait list
+    were extended; CLI parsing splits segments outside quotes only.
+    Accepted: ``mkdir -p ~/.jupyter`` and copies into the Jupyter dirs ask.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
