@@ -20415,11 +20415,17 @@ def _jx_new_findings(ev: Event, p: str, kind: str) -> list:
         before = _npmrc_read(ev, p)
         after = _npmrc_apply_edits(before, edits) if before is not None else None
         if after is not None:
-            fa = patterns.jupyter_exec_findings(after, kind)
+            dl = time.monotonic() + 0.18          # shared by both parses (QA round 9)
+            fa = patterns.jupyter_exec_findings(after, kind, deadline=dl)
             marks = [f for f in fa if f.startswith("<")]
             if marks:
                 return marks          # too large/complex: fail closed (QA round 5)
-            return _jx_diff(patterns.jupyter_exec_findings(before, kind), fa)
+            if not fa:
+                return []
+            fb = patterns.jupyter_exec_findings(before, kind, deadline=dl)
+            if any(f.startswith("<") for f in fb):
+                return ["<config too complex to compare against the file on disk>"]
+            return _jx_diff(fb, fa)
         found = patterns.jupyter_exec_fragment_findings("\n".join(n for _, n, _ in edits), kind)
         if found:
             return found
@@ -20696,6 +20702,10 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                     return (f"`jupyter kernelspec install {src[:60]}` installs a kernelspec "
                             f"that sets: {', '.join(found[:3])}")
             continue
+        if sub in ("kernelgateway", "enterprisegateway"):
+            if not any(re.match(r"^-{1,2}(?:\w+\.)?auth_token=\S", t) for t in args):
+                return (f"`jupyter {sub}` starts a kernel-execution API without an "
+                        "`auth_token` (unauthenticated by default)")
         if sub in _JX_SERVER_APPS or (sub.startswith("-") or not sub):
             if "--" in args:
                 args = args[:args.index("--")]          # traitlets ignores the rest
@@ -20708,8 +20718,16 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                                 (args[i + 1] if i + 1 < len(args) else ""))
                 elif t in ("-f",) and i + 1 < len(args):
                     cfgs.append(args[i + 1])
+            sib = []
             for cf in cfgs[:4]:
                 cf = cf.strip("'\"")
+                base_, ext_ = posixpath.splitext(cf)
+                sib.append(cf)
+                if ext_.lower() in (".py", ".json"):
+                    other = base_ + (".json" if ext_.lower() == ".py" else ".py")
+                    if _npmrc_read(ev, other) is not None:
+                        sib.append(other)      # traitlets loads both (QA round 9)
+            for cf in sib[:8]:
                 text_ = _npmrc_read(ev, cf) if cf else None
                 if text_ is None:
                     return f"`jupyter {sub or ''}` loads config file `{cf[:60]}` this hook cannot read"
@@ -20773,11 +20791,11 @@ def _jx_shell_only_reads(cmd: str) -> bool:
             w.pop(0)
         if w:
             v = w[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if v == "sed" and "-n" in w[1:] and not any(
-                    x.startswith(("-i", "--in-place", "-s", "-f", "--file", "-e")) for x in w[1:]) and all(
-                    re.fullmatch(r"'?[\d,$]*p'?", x) for x in w[1:] if not x.startswith("-")
-                    and not patterns.jupyter_exec_shell_path_hit(x) and not patterns.JUPYTER_EXEC_PATH_RE.search(x)):
-                continue
+            pos_ = [x for x in w[1:] if not x.startswith("-")]
+            if v == "sed" and "-n" in w[1:] and pos_ and not any(
+                    x.startswith(("-i", "--in-place", "-s", "-f", "--file", "-e", "--expression"))
+                    for x in w[1:]) and re.fullmatch(r"'?[\d,$]*p'?", pos_[0]):
+                continue      # the SCRIPT word must be a pure `Np` print (QA round 9: `w<path>`)
             if v in ("jupyter", "jupyter-kernelspec") and re.match(
                     r"^(?:kernelspec\s+list|--(?:paths|version|data-dir|config-dir|runtime-dir)|list|"
                     r"server\s+list|lab\s+paths|labextension\s+list|serverextension\s+list)\b",
@@ -21125,6 +21143,23 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     named config file is read and judged (unreadable asks); everything
     after ``--`` is ignored like traitlets does; the brace regex is linear
     and skipped on long/unbalanced words.
+    Round 9 (fresh sign-off reviewer, FAIL): ``jupyterhub_config.json``
+    (traitlets loads ``<base>.py`` AND ``<base>.json``) was not a path;
+    augmented assignment on a trait (``token *= 0``, ``**= 0``) and in-place
+    growth of a local already aliased into the config (``L += [...]``,
+    ``s |= {...}``) were not judged; ``sed -n 'w<path>'`` counted as a read;
+    nbconvert/voila templates under ``share/jupyter`` (unsandboxed Jinja)
+    were uncovered; value hashes were truncated for argv/env/JSON findings;
+    ``--config=x.py`` also loads ``x.json``; ipykernel argv without
+    ``{connection_file}`` or with ``--no-secure``; kernel gateway counted
+    as a kernel and its launch was not judged; edit replay could exceed
+    250ms. Closed: all of the above (aug-assign on a config chain asks
+    unless a numeric constant on a safe trait; aug-assign on a non-scalar
+    local asks; the sed SCRIPT word must be a pure print; templates are an
+    any-write path; full-value hashes; sibling config files are judged;
+    gateway launches need a non-empty ``auth_token``; a shared 0.18s budget
+    covers both edit-replay parses and the before-file is parsed only when
+    the after-file has findings). Also tornado-truthy strings, ``vim -s``.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

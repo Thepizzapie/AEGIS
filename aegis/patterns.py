@@ -16714,16 +16714,19 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
 _JX_END = _HTTP_RC_END
 _JX_KERNEL = r"kernel" + _WIN_TRIM + r"\.json"
 _JX_CFG_STEM = r"(?:jupyter|ipython)(?:_[a-z0-9]{1,30}){0,3}_config"
-_JX_CFG = r"(?:" + _JX_CFG_STEM + r"\.(?:py|json)|jupyterhub_config\.py)"
+_JX_CFG = r"(?:" + _JX_CFG_STEM + r"\.(?:py|json)|jupyterhub_config\.(?:py|json))"
 _JX_CFG_D = _JX_CFG_STEM + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json"
 _JX_CUSTOM_JS = (r"(?:\.?jupyter|nbconfig)" + _SEP + r"custom" + _SEP + r"custom\.js")
 JUPYTER_KERNELS_DIR_SPEC_RE = None  # set below
+_JX_TEMPLATES = (r"(?:share|Jupyter|jupyter|Roaming|ProgramData)" + _SEP + r"(?:jupyter" + _SEP + r")?"
+                 + r"(?:nbconvert|voila)" + _SEP + r"templates" + _SEP + r"(?:[^\s'\"/\\]{1,200}" + _SEP
+                 + r"){0,6}[^\s'\"/\\]{1,200}")
 _JX_KERNEL_JS = (r"(?:share|Jupyter|jupyter)" + _SEP + r"kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP
                  + r"(?!kernel" + _WIN_TRIM + r"\.json)[^\s'\"/\\]{1,200}"
                  + r"|kernels" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP + r"kernel\.js")
 JUPYTER_EXEC_PATH_RE = re.compile(
     _HTTP_RC_B + r"(?P<name>" + _JX_KERNEL + r"|" + _JX_CFG_D + r"|" + _JX_CFG
-    + r"|" + _JX_CUSTOM_JS + r"|" + _JX_KERNEL_JS + r")" + _JX_END,
+    + r"|" + _JX_CUSTOM_JS + r"|" + _JX_KERNEL_JS + r"|" + _JX_TEMPLATES + r")" + _JX_END,
     re.IGNORECASE,
 )
 
@@ -16743,6 +16746,8 @@ def jupyter_exec_kind(path) -> str:
     if not m:
         return ""
     name = m.group("name").lower().replace("\\", "/")
+    if re.search(r"(?:nbconvert|voila)/+templates/", name):
+        return "customjs"
     if name.endswith(("custom.js", "kernel.js")) or (
             re.search(r"kernels[/]+[^/]+[/]+[^/]+$", name) and not re.search(r"kernel[ .]*\.json$", name)):
         return "customjs"
@@ -16787,7 +16792,7 @@ _JK_PY_MODULES = (
     "metakernel", "calysto_scheme", "calysto_prolog", "calysto_processing",
     "gnuplot_kernel", "powershell_kernel", "xonsh.jupyter_kernel",
     "spylon_kernel", "jupyter_c_kernel", "sql_kernel", "sqlite_kernel",
-    "ipyparallel", "pyspark_kernel", "jupyter_kernel_gateway", "coconut",
+    "ipyparallel", "pyspark_kernel", "coconut",
     "hy_kernel", "postgres_kernel", "mysql_kernel", "stata_kernel",
     "nbclient", "ijulia", "nb_conda_kernels", "pixi_kernel", "kotlin_kernel",
 )
@@ -17260,6 +17265,10 @@ def jupyter_kernel_argv_findings(argv) -> list:
                     r"connection_file|log_level)=", a) else jupyter_trait_findings(m_.group(1), v_)
                 if f_:
                     return [f"kernel option `{a[:60]}`: {f_[0]}"]
+        if "{connection_file}" not in " ".join(args) or any(
+                a in ("--no-secure", "--keyfile") or a.startswith(("--keyfile=", "--Session.")) for a in args):
+            return ["ipykernel argv without the `{connection_file}` Jupyter supplies, or with "
+                    "message signing switched off"]
         bad = [a for a in args if _JK_IPY_BAD_OPT.search(a.replace("-", "_").replace("__", "--", 1))
                or _JK_IPY_BAD_SHORT.match(a)
                or re.match(r"^--(?:[\w.]+\.)?(?:matplotlib|pylab|gui)=?\s*module:", a)
@@ -17312,7 +17321,7 @@ def jupyter_kernel_env_findings(env) -> list:
                 and not env[k].strip().lower().startswith("module:"):
             continue
         if jupyter_env_key_dangerous(k):
-            out.append(f"kernel env `{str(k)[:40]}={str(env.get(k))[:80]}`")
+            out.append(f"kernel env `{str(k)[:40]}={str(env.get(k))[:80]}` #{_jx_h(env.get(k))}")
     return out
 
 
@@ -17354,7 +17363,7 @@ def jupyter_kernelspec_findings(text) -> list:
     envs = [data.get("env")] + list(dups.get("env", []))[:-1]
     for av in argvs:
         for f in jupyter_kernel_argv_findings(av):
-            out.append(f"{f} [argv {json.dumps(av, default=str)[:160]}]")
+            out.append(f"{f} [argv {json.dumps(av, default=str)[:160]} #{_jx_h(json.dumps(av, default=str))}]")
     for ev_ in envs:
         out.extend(jupyter_kernel_env_findings(ev_))
     if isinstance(data.get("env"), dict) and "\x00dups" in data["env"]:
@@ -17438,9 +17447,14 @@ def _jc_value_safe(n: str, value) -> bool:
         w = value.split()
         return bool(w) and w[0] in _JC_SAFE_EDITORS and all(
             re.fullmatch(r"--?[A-Za-z][\w-]{0,30}", x)
-            and not re.match(r"^-(?:c|u|S|l|-cmd|-eval|-load|-init|-execute|x)", x)
+            and not re.match(r"^-(?:c|u|S|s|l|W|-cmd|-eval|-load|-init|-execute|-script|x)", x)
             for x in w[1:])
     return False
+
+
+def _jx_h(text) -> str:
+    import hashlib as _h
+    return _h.sha1(str(text).encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def _jc_vshow(value) -> str:
@@ -17448,7 +17462,8 @@ def _jc_vshow(value) -> str:
         r = json.dumps(value, sort_keys=True, default=str)
     except Exception:
         r = repr(value)
-    return r[:120]
+    # a hash of the FULL value, so an edit past the shown prefix is new (QA round 9)
+    return r[:120] + (f"...#{_jx_h(r)}" if len(r) > 120 else "")
 # `*_class` / `klass` traits import the named object; these prefixes are the
 # stock implementations and well-known content managers.
 _JC_CLASS_OK = re.compile(
@@ -17539,7 +17554,7 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
         if not literal:
             return f"`{n}` set from a computed value"
         if (not isinstance(value, str) and bool(value)) or (
-                isinstance(value, str) and value.strip().lower() in _JC_TRUTHY):
+                isinstance(value, str) and value.strip().lower() not in ("", "false", "0")):
             return f"`{n} = True` weakens the server's request checks"
         return ""
     if n in ("allow_origin", "allow_origin_pat"):
@@ -17918,7 +17933,12 @@ class _JcCheck:
         except Exception:
             return ""
 
+    def _cap(self):
+        if len(self.out) > 400:
+            raise _JcTimeout()
+
     def bad(self, node, why: str):
+        self._cap()
         self.out.append(f"{why} [{self.src(node)}] #{self.sig(node)}")
 
     # dotted name of a Name/Attribute chain, import-resolved; None if not a chain
@@ -18262,8 +18282,25 @@ class _JcCheck:
             for t in targets:
                 parts = self.cfg_chain(t)
                 if parts is not None:
+                    if isinstance(st, _ast.AugAssign):
+                        # `token *= 0`, `**= 0`, `%=`: the result is computed
+                        # from the old value (QA round 9)
+                        if not (len(parts) == 2 and str(parts[1]).lower() in _JC_SAFE_TRAITS
+                                and isinstance(value, _ast.Constant)
+                                and isinstance(value.value, (int, float))
+                                and not isinstance(value.value, bool)):
+                            self.bad(st, f"augmented assignment to config `{'.'.join(map(str, parts))[:60]}`")
+                        continue
                     self.trait(st, parts, value)
                     continue
+                if isinstance(t, _ast.Name) and isinstance(st, _ast.AugAssign):
+                    prev = self.local_nodes.get(t.id)
+                    if not (isinstance(prev, _ast.Constant) and isinstance(prev.value, (str, int, float))):
+                        # a list/dict/set local may already be aliased into the
+                        # config and is mutated in place (QA round 9)
+                        self.bad(st, f"in-place update of local `{t.id}`")
+                        self.local_nodes.pop(t.id, None)
+                        continue
                 if isinstance(t, _ast.Name):
                     if t.id in self.cfg_names or t.id in ("get_config", "load_subconfig"):
                         self.bad(st, "rebinding the config object")
@@ -18315,7 +18352,7 @@ class _JcCheck:
         self.bad(st, f"config `{type(st).__name__}` statement outside the safe config subset")
 
 
-def jupyter_config_py_findings(text, fragment: bool = False) -> list:
+def jupyter_config_py_findings(text, fragment: bool = False, deadline=None) -> list:
     """Findings for a traitlets ``*_config.py`` (executed as Python on every
     launch), by AST allowlist; one finding per offending statement, carrying
     its source, so an edit-replay diff sees a new instance of a shape the
@@ -18337,6 +18374,8 @@ def jupyter_config_py_findings(text, fragment: bool = False) -> list:
         # Python compiles the file's bytes under the declared codec (utf-7
         # can hide a newline inside a comment); this hook parses UTF-8.
         return [f"config declares source encoding `{enc}` (QA round 2)"]
+    import time as _time
+    dl = deadline if deadline is not None else _time.monotonic() + 0.15
     try:
         tree = _ast.parse(text.lstrip("\ufeff"))
     except RecursionError:
@@ -18344,8 +18383,7 @@ def jupyter_config_py_findings(text, fragment: bool = False) -> list:
     except Exception:
         return ["<config is not valid Python for this hook's parser>"]
     chk = _JcCheck(text.lstrip("﻿"), fragment)
-    import time as _time
-    chk.deadline = _time.monotonic() + 0.15
+    chk.deadline = dl
     try:
         chk.stmts(tree.body)
     except RecursionError:
@@ -18361,11 +18399,11 @@ def _jc_strip_py_comments(text: str) -> str:
     return re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
 
 
-def jupyter_exec_findings(text, kind: str) -> list:
+def jupyter_exec_findings(text, kind: str, deadline=None) -> list:
     if kind == "kernelspec":
         return jupyter_kernelspec_findings(text)
     if kind == "config_py":
-        return jupyter_config_py_findings(text)
+        return jupyter_config_py_findings(text, deadline=deadline)
     if kind == "config_json":
         return jupyter_config_json_findings(text)
     if kind == "customjs":
@@ -18410,6 +18448,7 @@ JUPYTER_DIR_RE = re.compile(
     r"|\.ipython(?:[/\\]+profile_[^\s'\"/\\;&|]+)?"
     r"|\$\{?(?:JUPYTER_DATA_DIR|JUPYTER_CONFIG_DIR|IPYTHONDIR)\}?(?:[/\\]+kernels)?"
     r"|jupyter[/\\]+kernels(?:[/\\]+[^\s'\"/\\;&|]*){0,3}"
+    r"|jupyter[/\\]+(?:nbconvert|voila)(?:[/\\]+[^\s'\"/\\;&|]*){0,8}"
     r")[/\\]*(?=[\s'\";&|)<>`]|$)",
     re.IGNORECASE)
 
@@ -18420,7 +18459,7 @@ _JX_GLOB_VOCAB = (
     "jupyter_config.py", "jupyter_config.json", "jupyter_server_config.py",
     "jupyter_server_config.json", "jupyter_notebook_config.py", "jupyter_notebook_config.json",
     "jupyter_lab_config.py", "jupyter_nbconvert_config.py", "jupyter_console_config.py",
-    "jupyter_qtconsole_config.py", "ipython_config.py", "ipython_config.json",
+    "jupyter_qtconsole_config.py", "ipython_config.py", "ipython_config.json", "jupyterhub_config.json",
     "ipython_kernel_config.py", "ipython_kernel_config.json", "jupyter_server_config.d",
     "jupyter_notebook_config.d",
 )

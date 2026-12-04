@@ -513,7 +513,8 @@ def test_qa1_kernel_argv_asks(argv):
 
 @pytest.mark.parametrize("argv", [
     ["julia", "-i", "--color=yes", "-e", "import IJulia; IJulia.run_kernel()", "{connection_file}"],
-    ["python", "-m", "nb_conda_kernels.runner", "/opt/conda", "python", "-m", "ipykernel_launcher"],
+    ["python", "-m", "nb_conda_kernels.runner", "/opt/conda", "python", "-m", "ipykernel_launcher",
+     "-f", "{connection_file}"],
     ["python", "-m", "pixi_kernel", "-f", "{connection_file}"],
     ["java", "-jar", "/home/u/.local/share/jupyter/kernels/java/ijava-1.3.0.jar", "{connection_file}"],
 ])
@@ -1100,3 +1101,74 @@ def test_qa8_brace_perf():
     _d(_shell("ls /x/{" + "a," * 20000))
     _d(_shell("cp x ~/.jupyter/{" + "aaa," * 5000 + "b}"))
     assert time.time() - t < 0.5
+
+
+# ---------------------------------------------------------------- QA round 9
+@pytest.mark.parametrize("path,body", [
+    ("/srv/jupyterhub/jupyterhub_config.json", json.dumps({"JupyterHub": {"authenticator_class": "dummy"}})),
+    ("/srv/jupyterhub/jupyterhub_config.json", json.dumps({"Spawner": {"cmd": ["/opt/placeholder"]}})),
+    (SERVER_PY, "c.IdentityProvider.token = 'placeholder'\nc.IdentityProvider.token *= 0\n"),
+    (SERVER_PY, "c.ServerApp.disable_check_xsrf = 0\nc.ServerApp.disable_check_xsrf **= 0\n"),
+    (SERVER_PY, "c.ServerApp.tornado_settings = {}\nc.ServerApp.tornado_settings['xsrf_cookies'] -= 1\n"),
+    (IPY_KERNEL_PY, "L = ['%autoreload 2']\nc.InteractiveShellApp.exec_lines = L\nL += ['print(\"marker\")']\n"),
+    ("/srv/jupyterhub/jupyterhub_config.py", "a = []\nc.Spawner.cmd = a\na += ['/opt/placeholder']\n"),
+    (SERVER_PY, "s = {'headers': {}}\nc.ServerApp.tornado_settings = s\ns |= {'disable_check_xsrf': True}\n"),
+    (IPY_KERNEL_PY, "L = []\nc.InteractiveShellApp.exec_lines = L\nfor x in [L]:\n    x += ['print(1)']\n"),
+    ("/home/u/.local/share/jupyter/nbconvert/templates/lab/index.html.j2", "{{ 1 }}"),
+    ("/repo/.venv/share/jupyter/nbconvert/templates/lab/conf.json", "{}x"),
+    (SERVER_PY, "c.ServerApp.tornado_settings = {'disable_check_xsrf': 'no'}\n"),
+])
+def test_qa9_writes_ask(path, body):
+    assert _gated(_write(path, body)), body
+
+
+@pytest.mark.parametrize("cmd", [
+    "printf 'c.IdentityProvider.token = \"\"\\n' | sed -n 'w/home/u/.jupyter/jupyter_server_config.py'",
+    "cat p.py | sed -n '1,$w/home/u/.jupyter/jupyter_server_config.py'",
+    "cp -r tpl/lab ~/.local/share/jupyter/nbconvert/templates/",
+    "echo x > /srv/jupyterhub_config.json",
+    "jupyter kernelgateway --KernelGatewayApp.ip=0.0.0.0",
+    "jupyter enterprisegateway",
+])
+def test_qa9_shell_asks(cmd):
+    assert _gated(_shell(cmd)), cmd
+
+
+def test_qa9_gateway_with_token_and_sed_read():
+    assert _d(_shell("jupyter kernelgateway --KernelGatewayApp.auth_token=s3cret")) is None
+    assert _d(_shell("sed -n 1,40p ~/.jupyter/jupyter_server_config.py")) is None
+
+
+def test_qa9_sibling_json_config(tmp_path):
+    (tmp_path / "x.py").write_text("c.ServerApp.port = 9999\n")
+    (tmp_path / "x.json").write_text(json.dumps({"IdentityProvider": {"token": ""}}))
+    assert _gated(_shell(f"jupyter lab --config={tmp_path / 'x.py'}"))
+
+
+@pytest.mark.parametrize("argv", [
+    ["python", "-m", "ipykernel_launcher", "-f", "/home/u/.cache/k.json", "--no-secure", "--ip=0.0.0.0"],
+    ["python", "-m", "ipykernel_launcher", "--ip=0.0.0.0"],
+    ["python", "-m", "jupyter_kernel_gateway", "--ip=0.0.0.0"],
+])
+def test_qa9_kernel_argv(argv):
+    assert _gated(_write(K_USER, _ks(argv))), argv
+
+
+def test_qa9_truncated_value_edits(tmp_path):
+    k = tmp_path / "kernels" / "py" / "kernel.json"
+    k.parent.mkdir(parents=True)
+    long_path = "/srv/" + "a" * 200 + "/lib"
+    k.write_text(_ks(env={"PYTHONPATH": long_path}))
+    assert _gated(_edit(str(k), "a/lib", "a/../../opt/placeholder"))
+    j = tmp_path / "ipython_kernel_config.json"
+    line = "import mypkg  # " + "x" * 150
+    j.write_text(json.dumps({"InteractiveShellApp": {"exec_lines": [line]}}))
+    assert _gated(_edit(str(j), "x\"", "x; print('marker')\""))
+
+
+def test_qa9_edit_perf(tmp_path):
+    f = tmp_path / "jupyter_server_config.py"
+    f.write_text("".join(f"c.A.b{i} = 1\n" for i in range(4500)) + "c.ServerApp.port = 1\n")
+    t = time.time()
+    _d(_edit(str(f), "c.ServerApp.port = 1", "c.ServerApp.port = 2"))
+    assert time.time() - t < 0.35
