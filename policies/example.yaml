@@ -156,6 +156,17 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/dotfiles/gh/config\.yml$']
 
+# Jupyter/IPython exec-config hijack (optional tuning). Built in and ON by
+# default (mode: ask): kernelspec kernel.json argv/env, jupyter_*_config.py|
+# json, ipython(_kernel)_config.py|json, *_config.d/*.json, custom/custom.js,
+# `jupyter kernelspec install`, `ipykernel install --env`, and server launches
+# with an empty token / XSRF off / allow_origin -- every kernel start runs the
+# kernelspec argv, and the .py config is Python run on every launch.
+# Human escapes: AEGIS_ALLOW_JUPYTER_EXEC=1 or a trailing '# aegis-allow'.
+#   jupyter_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/srv/shared-kernels/']
+
 default_action: allow
 on_error: allow
 

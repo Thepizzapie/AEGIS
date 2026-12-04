@@ -512,6 +512,14 @@ class Policy:
     # config set` / `alias set --shell` / `alias import`. See
     # rules.rule_gh_cli_config_protect.
     gh_cli_config: dict = field(default_factory=dict)
+    # Jupyter/IPython exec-config protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on path / whole command]}. Empty -> defaults (mode=ask).
+    # Covers kernelspec kernel.json argv/env, jupyter_*_config.py|json,
+    # ipython(_kernel)_config.py|json, *_config.d/*.json, custom/custom.js,
+    # `jupyter kernelspec install`, `ipykernel install --env`, and server
+    # launches with token=''/disable_check_xsrf/allow_origin. See
+    # rules.rule_jupyter_exec_protect.
+    jupyter_exec: dict = field(default_factory=dict)
     # Claude Code plugin surface: {mode: deny|ask|monitor|off, allow: [regex]}.
     # Empty -> defaults (mode=ask). Covers enabledPlugins /
     # extraKnownMarketplaces in .claude/settings.local.json, writes into

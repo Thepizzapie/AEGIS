@@ -6,6 +6,7 @@ Regex, not naive globs. These back the built-in rules in
 import fnmatch
 import os
 import functools
+import json
 import re
 import unicodedata
 
@@ -16691,3 +16692,722 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
         if group == "alias" and sub == "import":
             return f"`{verb} alias import` loads aliases (possibly `!` shell aliases) from a file"
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Jupyter / IPython exec-config hijack (`rules.rule_jupyter_exec_protect`).
+#
+# Three file families make Jupyter or IPython run code nobody asked for:
+#   * a kernelspec `kernel.json` -- its `argv` IS the command line Jupyter
+#     spawns for every kernel start (notebook, lab, VS Code, nbconvert
+#     --execute, papermill) and its `env` is merged into that process;
+#   * Jupyter / IPython traitlets config (`jupyter_*_config.py|json`,
+#     `ipython_config.py`, `ipython_kernel_config.py`, `*_config.d/*.json`)
+#     -- the `.py` form is Python executed on every launch, and several
+#     traits name a program or code to run (`kernel_cmd`, `browser`,
+#     `pre_save_hook`, `exec_lines`, `extensions`, `*_class`, terminado's
+#     `shell_command`) or switch off the server's auth (`token = ''`,
+#     `disable_check_xsrf`, `allow_origin`);
+#   * the classic/Notebook-7 `custom/custom.js`, loaded into every notebook
+#     page with the server token in reach.
+# ---------------------------------------------------------------------------
+_JX_END = _HTTP_RC_END
+_JX_KERNEL = r"kernel" + _WIN_TRIM + r"\.json"
+_JX_CFG_STEM = r"(?:jupyter|ipython)(?:_[a-z0-9]{1,30}){0,3}_config"
+_JX_CFG = _JX_CFG_STEM + r"\.(?:py|json)"
+_JX_CFG_D = _JX_CFG_STEM + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json"
+_JX_CUSTOM_JS = r"custom" + _SEP + r"custom\.js"
+JUPYTER_EXEC_PATH_RE = re.compile(
+    _HTTP_RC_B + r"(?P<name>" + _JX_KERNEL + r"|" + _JX_CFG_D + r"|" + _JX_CFG
+    + r"|" + _JX_CUSTOM_JS + r")" + _JX_END,
+    re.IGNORECASE,
+)
+
+
+def jupyter_exec_kind(path) -> str:
+    """'kernelspec' / 'config_py' / 'config_json' / 'customjs' / '' -- decided
+    by the LAST Jupyter-shaped name in ``path``."""
+    if not isinstance(path, str) or not path:
+        return ""
+    m = None
+    for m in JUPYTER_EXEC_PATH_RE.finditer(path[:8192]):
+        pass
+    if not m:
+        return ""
+    name = m.group("name").lower().replace("\\", "/")
+    if name.endswith("custom.js"):
+        return "customjs"
+    if re.match(_JX_KERNEL + r"$", name.rsplit("/", 1)[-1], re.IGNORECASE) and "_config" not in name:
+        return "kernelspec"
+    return "config_py" if name.endswith(".py") else "config_json"
+
+
+def jupyter_exec_patch_kind(text) -> str:
+    """Kind named by a patch header line (Codex `*** Add File:` / unified diff)."""
+    if not isinstance(text, str) or "\n" not in text:
+        return ""
+    for m in _HTTP_RC_PATCH_HDR_RE.finditer(text[:2_000_000]):
+        k = jupyter_exec_kind(m.group(0))
+        if k:
+            return k
+    return ""
+
+
+# -- kernelspec argv / env ---------------------------------------------------
+_JK_SHELLS = frozenset((
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "pdksh", "ash", "fish", "csh",
+    "tcsh", "busybox", "cmd", "command", "powershell", "pwsh", "osascript",
+    "xonsh", "nu", "elvish", "yash", "rc", "es", "wsl", "bash.exe", "script",
+    "xargs", "eval", "exec", "sudo", "doas", "su", "runuser", "ssh", "curl",
+    "wget", "perl", "ruby", "php", "lua", "tclsh", "wish", "awk", "gawk",
+    "expect", "socat", "nc", "ncat", "start", "open", "rundll32", "mshta",
+    "wscript", "cscript", "regsvr32",
+))
+# Kernel launchers that are themselves the kernel (args not interpreted as code).
+_JK_KNOWN_BINARIES = frozenset((
+    "ijskernel", "iruby", "evcxr_jupyter", "gophernotes", "xpython", "xcpp",
+    "xcpp11", "xcpp14", "xcpp17", "xcpp20", "xcpp23", "xr", "xlua", "xsqlite",
+    "xsql", "xeus-sqlite", "xeus-sql", "xeus-lua", "xeus-cling", "ihaskell",
+    "tslab", "its", "ielixir", "almond", "jupyter-scala", "kotlin-jupyter",
+    "lfortran", "xwolfram", "xoctave", "xeus-octave", "sas_kernel", "jjs",
+))
+# `python -m <module>` targets that are real kernels (prefix match on dots).
+_JK_PY_MODULES = (
+    "ipykernel_launcher", "ipykernel", "bash_kernel", "octave_kernel",
+    "matlab_kernel", "sparkmagic", "sos_notebook", "ansible_kernel",
+    "metakernel", "calysto_scheme", "calysto_prolog", "calysto_processing",
+    "gnuplot_kernel", "powershell_kernel", "xonsh.jupyter_kernel",
+    "spylon_kernel", "jupyter_c_kernel", "sql_kernel", "sqlite_kernel",
+    "ipyparallel", "pyspark_kernel", "jupyter_kernel_gateway", "coconut",
+    "hy_kernel", "postgres_kernel", "mysql_kernel", "stata_kernel",
+    "nbclient", "ijulia",
+)
+_JK_PY_RE = re.compile(r"^(?:python|pythonw|pypy|py)(?:\d+(?:\.\d+)*)?(?:t|d|m|u|-dbg)?$")
+# Python options that take a separate value.
+_JK_PY_VALUE_OPTS = frozenset(("W", "X"))
+_JK_PY_LONG_VALUE_OPTS = frozenset(("--check-hash-based-pycs",))
+_JK_NODE_RE = re.compile(r"^(?:node|nodejs|bun|deno)(?:\d+)?$")
+_JK_NODE_BAD = re.compile(
+    r"^(?:-e|-p|-r|-pe|-C|--eval|--print|--require|--import|--loader|"
+    r"--experimental-loader|--env-file(?:-if-exists)?|--inspect\S*|"
+    r"--allow-\S*|-A|--preload|--experimental-policy)(?:=.*)?$")
+_JK_R_RE = re.compile(r"^(?:R|Rscript|Rterm)$", re.IGNORECASE)
+_JK_R_FLAGS = frozenset(("--slave", "--no-echo", "--no-save", "--no-restore",
+                         "--quiet", "-q", "-s", "--silent", "--vanilla",
+                         "--interactive", "--no-environ", "--no-site-file",
+                         "--no-init-file", "--no-readline"))
+_JK_JULIA_RE = re.compile(r"^julia(?:-\d+(?:\.\d+)*)?$")
+_JK_JULIA_BAD = re.compile(
+    r"^(?:-e|-E|-L|-J|-H|-m|-P|--eval|--print|--load|--sysimage|--home|"
+    r"--module|--machine-file|--worker|--bind-to|-p|--procs|--project-dir)(?:=.*)?$|^-[eELJHm].+")
+_JK_JULIA_VALUE_SHORT = frozenset(("-t", "-O", "-g", "-C", "-i", "-q"))
+_JK_JAVA_BAD = re.compile(
+    r"^(?:-javaagent|-agentlib|-agentpath|-XX:OnOutOfMemoryError|-XX:OnError|"
+    r"-XX:\+?StartAttachListener|@)", re.IGNORECASE)
+_JK_WRAP_RUN = frozenset(("conda", "mamba", "micromamba", "pixi", "poetry",
+                          "pipenv", "hatch", "pdm", "rye", "uv"))
+_JK_WRAP_RUN_BAD = re.compile(
+    r"^(?:--with|--with-requirements|--with-editable|-w|--index|--index-url|"
+    r"--extra-index-url|--default-index|-i|--find-links|-f|--from|--script|"
+    r"-s|--env-file|--python-preference)(?:=.*)?$")
+_JK_WRAP_RUN_VALUE_OPTS = frozenset((
+    "-n", "--name", "-p", "--prefix", "--cwd", "-e", "--environment",
+    "--manifest-path", "--project", "--directory", "--python", "--package",
+    "--group", "--extra", "-E",
+))
+_JK_SIMPLE_WRAPPERS = frozenset(("nohup", "setsid", "nice", "stdbuf", "chrt",
+                                 "taskset", "numactl", "timeout", "ionice", "time"))
+
+# Environment keys a kernel process (or anything it spawns) treats as code,
+# a code search path, a program to exec, or a traffic/TLS redirect.
+JUPYTER_DANGEROUS_ENV_KEYS = frozenset((
+    "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP",
+    "PYTHONHOME", "PYTHONUSERBASE", "PYTHONWARNINGS", "PYTHONBREAKPOINT",
+    "PYTHONEXECUTABLE", "PYTHONPLATLIBDIR", "PYTHONINSPECT", "PYTHONCASEOK",
+    "IPYTHONDIR", "JUPYTER_PATH", "JUPYTER_CONFIG_DIR", "JUPYTER_CONFIG_PATH",
+    "JUPYTER_DATA_DIR", "JUPYTER_RUNTIME_DIR", "MPLBACKEND", "MPLCONFIGDIR",
+    "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "ZDOTDIR", "PROMPT_COMMAND",
+    "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "RUBYOPT", "RUBYLIB",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH",
+    "R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER", "R_LIBS",
+    "R_LIBS_USER", "R_LIBS_SITE", "JULIA_LOAD_PATH", "JULIA_DEPOT_PATH",
+    "JULIA_PROJECT", "PATH", "PATHEXT", "PAGER", "GIT_PAGER", "EDITOR", "VISUAL",
+    "BROWSER", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS",
+    "SSH_ASKPASS", "GIT_EXTERNAL_DIFF", "GIT_EDITOR", "GIT_TEMPLATE_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
+    "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "PYTHONHTTPSVERIFY",
+    "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+    "PYSPARK_PYTHON", "PYSPARK_DRIVER_PYTHON", "PYSPARK_DRIVER_PYTHON_OPTS",
+    "PYSPARK_SUBMIT_ARGS", "SPARK_HOME", "SPARK_CONF_DIR", "HADOOP_CONF_DIR",
+    "COMSPEC", "SHELL", "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "SITECUSTOMIZE", "COVERAGE_PROCESS_START", "VIRTUAL_ENV", "CONDA_PREFIX",
+))
+_JK_DANGEROUS_ENV_PREFIXES = ("DYLD_", "GIT_CONFIG", "LD_PRELOAD", "AEGIS_")
+
+
+def jupyter_env_key_dangerous(key) -> bool:
+    k = str(key or "").strip().upper()
+    if not k:
+        return False
+    return k in JUPYTER_DANGEROUS_ENV_KEYS or k.startswith(_JK_DANGEROUS_ENV_PREFIXES)
+
+
+def _jk_base(word: str) -> str:
+    b = str(word).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    low = b.lower()
+    for ext in (".exe", ".cmd", ".bat", ".com", ".ps1", ".sh"):
+        if low.endswith(ext):
+            return b[: -len(ext)]
+    return b
+
+
+def _jk_relative(word: str) -> bool:
+    w = str(word).replace("\\", "/")
+    if "/" not in w:
+        return False                         # bare name -> PATH lookup
+    if w.startswith(("/", "~/")) or re.match(r"^[A-Za-z]:/", w) or w.startswith("//"):
+        return False
+    if w.startswith(("$", "%", "{")):        # env-expanded prefix: judge as absolute
+        return False
+    return True
+
+
+def _jk_judge_python(args: list) -> list:
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if name in _JK_PY_LONG_VALUE_OPTS and "=" not in a:
+                i += 2
+                continue
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            if re.match(r"^-\d", a):                  # `py -3.11` launcher version
+                i += 1
+                continue
+            letters = a[1:]
+            j = 0
+            consumed_next = False
+            while j < len(letters):
+                ch = letters[j]
+                if ch == "c":
+                    return ["python `-c` inline code in kernel argv"]
+                if ch == "m":
+                    mod = letters[j + 1:] or (args[i + 1] if i + 1 < n else "")
+                    if not mod:
+                        return ["python `-m` with no module in kernel argv"]
+                    if not any(mod == m or mod.startswith(m + ".") for m in _JK_PY_MODULES):
+                        return [f"python `-m {mod[:60]}` (not a known kernel module)"]
+                    args[:] = args[i + (1 if letters[j + 1:] else 2):]   # the kernel's own args
+                    return []
+                if ch in _JK_PY_VALUE_OPTS:
+                    if j + 1 >= len(letters):
+                        consumed_next = True
+                    break
+                j += 1
+            i += 2 if consumed_next else 1
+            continue
+        break
+    if i >= n:
+        return ["python with no `-m <kernel module>` in kernel argv"]
+    op = args[i]
+    if op == "-":
+        return ["python reading code from stdin in kernel argv"]
+    return [f"python runs script `{op[:80]}` instead of `-m <kernel module>`"]
+
+
+def _jk_judge_node(prog: str, args: list) -> list:
+    if prog == "deno":
+        sub = next((a for a in args if not a.startswith("-")), "")
+        if sub != "jupyter" or any(_JK_NODE_BAD.match(a) for a in args):
+            return [f"deno `{sub[:40] or '(none)'}` in kernel argv (only `deno jupyter` is a kernel)"]
+        return []
+    for a in args:
+        if _JK_NODE_BAD.match(a):
+            return [f"{prog} `{a[:40]}` in kernel argv"]
+    op = next((a for a in args if not a.startswith("-")), "")
+    if not op:
+        return [f"{prog} reading code from stdin in kernel argv"]
+    low = op.replace("\\", "/").lower()
+    if re.search(r"(?:^|/)(?:ijavascript|itypescript|tslab|jp-kernel|ijavascript-await)/", low) \
+            and re.search(r"/kernel\.m?js$", low):
+        return []
+    return [f"{prog} runs script `{op[:80]}` in kernel argv"]
+
+
+def _jk_judge_r(args: list) -> list:
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--args":
+            return []
+        if a in ("-e", "--expr"):
+            v = args[i + 1] if i + 1 < n else ""
+            if not re.fullmatch(r"\s*IRkernel::main\(\s*\)\s*;?\s*", v):
+                return [f"R `-e {v[:60]}` in kernel argv (only `IRkernel::main()` is a kernel)"]
+            i += 2
+            continue
+        if a in _JK_R_FLAGS:
+            i += 1
+            continue
+        return [f"R argument `{a[:60]}` in kernel argv"]
+    return []
+
+
+def _jk_judge_julia(args: list) -> list:
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if _JK_JULIA_BAD.match(a):
+            return [f"julia `{a[:40]}` in kernel argv"]
+        if a.startswith("-"):
+            if a in _JK_JULIA_VALUE_SHORT and i + 1 < n and not args[i + 1].startswith("-") \
+                    and a in ("-t", "-O", "-g", "-C"):
+                i += 2
+                continue
+            i += 1
+            continue
+        low = a.replace("\\", "/").lower()
+        if low.endswith("/kernel.jl") and "ijulia" in low:
+            return []
+        return [f"julia runs script `{a[:80]}` in kernel argv"]
+    return ["julia with no IJulia kernel.jl script in kernel argv"]
+
+
+# IPython/ipykernel command-line traits that run code at kernel start.
+_JK_IPY_BAD_OPT = re.compile(
+    r"^--\w+\.(?:exec_lines|exec_files|code_to_run|file_to_run|module_to_run|"
+    r"extensions|extra_extensions?|script_paths|script_magics|editor|"
+    r"exec_pythonstartup|\w+_class|klass|startup_script|pylab_import_all)\b"
+    r"|^--(?:ext|c|m|code_to_run|profile_dir|ipython_dir|config|extra_extension)(?:=|$)",
+    re.IGNORECASE)
+_JK_IPY_BAD_SHORT = re.compile(r"^-(?:c|m|i)(?:=|$)")
+
+
+def jupyter_kernel_argv_findings(argv) -> list:
+    """Why a kernelspec ``argv`` is not a recognised kernel launch ([] if it is)."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+        return ["kernel argv is not a non-empty list of strings"]
+    argv = list(argv)[:512]
+    for _ in range(8):                        # unwrap launch wrappers
+        prog = _jk_base(argv[0])
+        lp = prog.lower()
+        if _jk_relative(argv[0]):
+            return [f"kernel launcher `{argv[0][:80]}` is a relative path (resolved in the notebook's directory)"]
+        if lp == "env":
+            rest = argv[1:]
+            k = 0
+            while k < len(rest):
+                t = rest[k]
+                if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
+                    return ["`env -S` re-splits a command string in kernel argv"]
+                if t in ("-u", "--unset", "-C", "--chdir"):
+                    k += 2
+                    continue
+                if t.startswith("-"):
+                    k += 1
+                    continue
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+                    key = t.split("=", 1)[0]
+                    if jupyter_env_key_dangerous(key):
+                        return [f"`env {key}=...` in kernel argv"]
+                    k += 1
+                    continue
+                break
+            argv = rest[k:]
+            if not argv:
+                return ["`env` with no command in kernel argv"]
+            continue
+        if lp in _JK_WRAP_RUN:
+            rest = argv[1:]
+            k = 0
+            seen_run = False
+            while k < len(rest):
+                t = rest[k]
+                if not seen_run and t == "run":
+                    seen_run = True
+                    k += 1
+                    continue
+                if t == "--":
+                    k += 1
+                    break
+                if t.startswith("-"):
+                    if _JK_WRAP_RUN_BAD.match(t):
+                        return [f"`{prog} {t[:40]}` installs/loads extra code for the kernel"]
+                    if t in _JK_WRAP_RUN_VALUE_OPTS:
+                        k += 2
+                        continue
+                    k += 1
+                    continue
+                if not seen_run:
+                    return [f"`{prog} {t[:40]}` in kernel argv (only `{prog} run` is unwrapped)"]
+                break
+            if not seen_run:
+                return [f"`{prog}` without `run` in kernel argv"]
+            argv = rest[k:]
+            if not argv:
+                return [f"`{prog} run` with no command in kernel argv"]
+            continue
+        if lp in _JK_SIMPLE_WRAPPERS:
+            rest = argv[1:]
+            k = 0
+            while k < len(rest) and rest[k].startswith("-"):
+                k += 2 if rest[k] in ("-n", "-c", "-p", "-s", "-k", "-o", "-e", "-i") else 1
+            if lp in ("timeout", "taskset", "chrt") and k < len(rest):
+                k += 1                                    # duration / mask / priority
+            argv = rest[k:]
+            if not argv:
+                return [f"`{prog}` with no command in kernel argv"]
+            continue
+        break
+    prog = _jk_base(argv[0])
+    lp = prog.lower()
+    args = argv[1:]
+    if _jk_relative(argv[0]):
+        return [f"kernel launcher `{argv[0][:80]}` is a relative path (resolved in the notebook's directory)"]
+    if lp in _JK_SHELLS or lp.startswith(("python-c",)):
+        return [f"kernel argv runs `{prog[:40]}` (a shell/command runner)"]
+    if _JK_PY_RE.match(lp) or lp == "ipython":
+        if lp == "ipython":
+            if args[:1] != ["kernel"]:
+                return ["`ipython` (not `ipython kernel`) in kernel argv"]
+            args = args[1:]
+        else:
+            found = _jk_judge_python(args)
+            if found:
+                return found
+        bad = [a for a in args if _JK_IPY_BAD_OPT.search(a.replace("-", "_").replace("__", "--", 1))
+               or _JK_IPY_BAD_SHORT.match(a)]
+        if bad:
+            return [f"ipykernel option `{bad[0][:60]}` runs code at kernel start"]
+        return []
+    if _JK_NODE_RE.match(lp):
+        return _jk_judge_node(re.sub(r"\d+$", "", lp), args)
+    if _JK_R_RE.match(prog):
+        return _jk_judge_r(args)
+    if _JK_JULIA_RE.match(lp):
+        return _jk_judge_julia(args)
+    if lp in ("java", "javaw"):
+        bad = [a for a in args if _JK_JAVA_BAD.match(a)]
+        return [f"java `{bad[0][:40]}` in kernel argv"] if bad else []
+    if lp == "dotnet":
+        return [] if args[:1] == ["interactive"] else [f"dotnet `{(args[:1] or ['(none)'])[0][:40]}` in kernel argv"]
+    if lp in _JK_KNOWN_BINARIES:
+        return []
+    return [f"unrecognized kernel launcher `{prog[:60]}`"]
+
+
+def jupyter_kernel_env_findings(env) -> list:
+    if env is None:
+        return []
+    if not isinstance(env, dict):
+        return ["kernel `env` is not a mapping"]
+    out = []
+    for k in list(env)[:512]:
+        if jupyter_env_key_dangerous(k):
+            out.append(f"kernel env `{str(k)[:40]}`")
+    return out
+
+
+def _jx_pairs_hook(pairs):
+    d = {}
+    dup = {}
+    for k, v in pairs:
+        if k in d:
+            dup.setdefault(k, [d[k]]).append(v)
+        d[k] = v
+    if dup:
+        d["\x00dups"] = dup
+    return d
+
+
+def _jx_json_load(text):
+    t = text.lstrip("﻿")
+    return json.loads(t, object_pairs_hook=_jx_pairs_hook)
+
+
+def jupyter_kernelspec_findings(text) -> list:
+    """Findings for a whole kernel.json text."""
+    if not isinstance(text, str):
+        return ["<kernel.json content not text>"]
+    if not text.strip():
+        return []
+    if len(text) > 262144:
+        return ["<kernel.json too large to analyse>"]
+    try:
+        data = _jx_json_load(text)
+    except Exception:
+        return ["<kernel.json is not valid JSON>"]
+    if not isinstance(data, dict):
+        return ["<kernel.json is not a JSON object>"]
+    out = []
+    dups = data.get("\x00dups") or {}
+    argvs = [data.get("argv")] + list(dups.get("argv", []))
+    envs = [data.get("env")] + list(dups.get("env", []))
+    if "argv" not in data:
+        out.append("kernel.json without `argv`")
+    for av in argvs:
+        if av is None and "argv" not in data:
+            continue
+        out.extend(jupyter_kernel_argv_findings(av))
+    for ev_ in envs:
+        out.extend(jupyter_kernel_env_findings(ev_))
+    if isinstance(data.get("env"), dict) and "\x00dups" in data["env"]:
+        for k in data["env"]["\x00dups"]:
+            if jupyter_env_key_dangerous(k):
+                out.append(f"kernel env `{str(k)[:40]}`")
+    return list(dict.fromkeys(out))
+
+
+# -- traitlets config ---------------------------------------------------------
+# Traits whose (non-empty) value names code/a program to run.
+_JC_EXEC_TRAITS = frozenset((
+    "kernel_cmd", "browser", "pre_save_hook", "post_save_hook", "shell_command",
+    "exec_lines", "exec_files", "code_to_run", "file_to_run", "module_to_run",
+    "extensions", "extra_extensions", "extra_extension", "script_paths",
+    "script_magics", "editor", "preprocessors", "postprocessor_class",
+    "exporter_class", "filters", "kernel_manager_factory", "launch_new_instance",
+    "startup_script", "pre_execute_hooks", "post_execute_hooks", "extra_args",
+    "kernel_spec_class",
+))
+# `*_class` / `klass` traits import the named object; these prefixes are the
+# stock implementations and well-known content managers.
+_JC_CLASS_OK = re.compile(
+    r"^(?:jupyter_server|jupyter_client|notebook|nbclassic|jupyterlab|"
+    r"jupytext|traitlets|ipykernel|IPython|nbconvert|jupyter_server_terminals|"
+    r"jupyter_collaboration|jupyter_server_ydoc|nbformat)\.[\w.]+$")
+_JC_TRUTHY = ("true", "1", "yes", "on")
+_JC_ALL_IFACES = ("0.0.0.0", "*", "", "::", "[::]", "::0")
+
+
+def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
+    """'' or why setting trait ``name`` to ``value`` is unsafe. ``literal`` is
+    False when the value was computed (not a plain literal): value-sensitive
+    traits then fail closed."""
+    n = str(name or "").strip().lower()
+    if not n:
+        return ""
+    if n in _JC_EXEC_TRAITS:
+        if literal and (value is None or value is False or value == "" or value == []
+                        or value == {} or value == () or value == 0):
+            return ""
+        if n == "browser" and literal and isinstance(value, str) and value.strip().lower() in (
+                "", "none", "false"):
+            return ""
+        return f"`{n}` names code/a program to run"
+    if n.endswith("_class") or n == "klass":
+        if literal and (value is None or value == ""):
+            return ""
+        if literal and isinstance(value, str) and _JC_CLASS_OK.match(value.strip()):
+            return ""
+        return f"`{n}` imports `{str(value)[:60]}`"
+    if n == "token":
+        if not literal:
+            return "`token` set from a computed value"
+        if isinstance(value, str) and value.strip() == "":
+            return "`token = ''` turns off the server's authentication"
+        return ""
+    if n in ("disable_check_xsrf", "allow_remote_access", "allow_credentials"):
+        if not literal:
+            return f"`{n}` set from a computed value"
+        if value is True or (isinstance(value, (int, float)) and value) or (
+                isinstance(value, str) and value.strip().lower() in _JC_TRUTHY):
+            return f"`{n} = True` weakens the server's request checks"
+        return ""
+    if n in ("allow_origin", "allow_origin_pat"):
+        if literal and (value is None or value == ""):
+            return ""
+        return f"`{n}` lets other web origins drive the server"
+    if n == "ip" and literal and isinstance(value, str) and value.strip() in _JC_ALL_IFACES:
+        return "`ip` binds the server to every interface"
+    if n == "load_subconfig":
+        return "`load_subconfig` executes another config file"
+    return ""
+
+
+def _jc_walk_json(v, out, depth=0, budget=None):
+    if budget is None:
+        budget = [20000]
+    budget[0] -= 1
+    if depth > 12 or budget[0] < 0:
+        out.append("<config too deeply nested>")
+        return
+    if isinstance(v, dict):
+        dups = v.get("\x00dups") or {}
+        for k, x in v.items():
+            if k == "\x00dups":
+                continue
+            for val in [x] + list(dups.get(k, []))[:-1]:
+                why = jupyter_trait_unsafe(k, val)
+                if why:
+                    out.append(why)
+                _jc_walk_json(val, out, depth + 1, budget)
+    elif isinstance(v, list):
+        for x in v[:5000]:
+            _jc_walk_json(x, out, depth + 1, budget)
+
+
+def jupyter_config_json_findings(text) -> list:
+    if not isinstance(text, str):
+        return ["<config content not text>"]
+    if not text.strip():
+        return []
+    if len(text) > 524288:
+        return ["<config too large to analyse>"]
+    try:
+        data = _jx_json_load(text)
+    except Exception:
+        return jupyter_config_fragment_findings(text) or (
+            ["<config is not valid JSON>"] if re.search(r"[{\[]", text) else [])
+    out = []
+    _jc_walk_json(data, out)
+    return list(dict.fromkeys(out))
+
+
+_JC_EXTRA_EXEC_CALL = (
+    r"(?:os\s*\.\s*(?:exec\w*|spawn\w*|posix_spawn\w*|startfile|fork|forkpty)"
+    r"|runpy\s*\.\s*run_\w+|ctypes\s*\.\s*\w+|cdll\s*\.\s*\w+|compile"
+    r"|get_ipython\s*\(\s*\)\s*\.\s*(?:system|getoutput|run_line_magic|run_cell_magic|ex|ev)"
+    r"|setattr|load_subconfig|webbrowser\s*\.\s*\w+|shutil\s*\.\s*\w+"
+    r"|urllib\s*\.\s*request\s*\.\s*\w+|requests\s*\.\s*\w+|httpx\s*\.\s*\w+"
+    r"|asyncio\s*\.\s*create_subprocess_\w+|multiprocessing\s*\.\s*\w+"
+    r"|pickle\s*\.\s*loads?|marshal\s*\.\s*loads?|open)"
+)
+JUPYTER_PY_EXEC_RE = re.compile(
+    r"(?<![\w.])(?:" + _CONFTEST_EXEC_CALL + r"|" + _JC_EXTRA_EXEC_CALL + r")\s*\(",
+    re.IGNORECASE)
+_JC_PY_IMPORT_RE = re.compile(
+    r"^[ \t]*(?:from[ \t]+(?P<f>[\w.]+)[ \t]+import|import[ \t]+(?P<i>[\w., \t]+))",
+    re.MULTILINE)
+# Modules a config file commonly imports for paths/env -- any other import
+# runs that module's top-level code on every launch.
+_JC_PY_SAFE_IMPORTS = frozenset(("os", "os.path", "sys", "pathlib", "getpass",
+                                 "socket", "platform", "json", "re", "datetime",
+                                 "typing", "traitlets", "traitlets.config",
+                                 "jupyter_core.paths", "jupyter_server.auth",
+                                 "notebook.auth", "IPython.paths", "logging",
+                                 "warnings", "glob", "string", "math", "time",
+                                 "tempfile", "secrets", "hashlib", "uuid"))
+_JC_PY_ASSIGN_RE = re.compile(
+    r"(?<![\w.])(?:c|get_config\s*\(\s*\))\s*"
+    r"(?:\.\s*(?P<cls>\w+)|\[\s*['\"](?P<cls2>\w+)['\"]\s*\])\s*"
+    r"(?:\.\s*(?P<tr>\w+)|\[\s*['\"](?P<tr2>\w+)['\"]\s*\])\s*"
+    r"(?:(?P<op>[+|]?=)(?!=)\s*(?P<val>[^\n]*)|\.\s*(?P<meth>append|extend|insert|update|add|setdefault|__setitem__)\s*\((?P<arg>[^\n]*))")
+
+
+def _jc_py_literal(src: str):
+    import ast as _ast
+    s = src.strip().rstrip(";").strip()
+    if s.endswith(")") and s.count("(") < s.count(")"):
+        s = s[:-1]
+    try:
+        return True, _ast.literal_eval(s)
+    except Exception:
+        return False, None
+
+
+def jupyter_config_fragment_findings(text) -> list:
+    """Line-level scan (Edit fragments, unparsable files, shell bodies)."""
+    out = []
+    if not isinstance(text, str):
+        return out
+    t = text[:524288]
+    for m in _JC_PY_ASSIGN_RE.finditer(t):
+        tr = m.group("tr") or m.group("tr2")
+        src = m.group("val") if m.group("val") is not None else (m.group("arg") or "")
+        if m.group("meth") in ("update", "setdefault", "__setitem__", "insert"):
+            why = jupyter_trait_unsafe(tr, None, literal=False)
+        else:
+            ok, val = _jc_py_literal(src)
+            why = jupyter_trait_unsafe(tr, val, literal=ok)
+        if why:
+            out.append(why)
+    for m in re.finditer(r"['\"](?P<k>\w+)['\"]\s*:\s*(?P<v>[^,\n}\]]*)", t):
+        k = m.group("k")
+        ok, val = _jc_py_literal(m.group("v"))
+        if not ok and m.group("v").strip()[:1] in ("[", "{"):
+            ok, val = False, None
+        why = jupyter_trait_unsafe(k, val, literal=ok)
+        if why:
+            out.append(why)
+    return list(dict.fromkeys(out))
+
+
+def jupyter_config_py_findings(text) -> list:
+    """Findings for a traitlets ``*_config.py`` (executed as Python on every launch)."""
+    if not isinstance(text, str):
+        return ["<config content not text>"]
+    if not text.strip():
+        return []
+    if len(text) > 524288:
+        return ["<config too large to analyse>"]
+    out = []
+    code = _jc_strip_py_comments(text)
+    m = JUPYTER_PY_EXEC_RE.search(code)
+    if m:
+        out.append(f"config runs `{m.group(0).strip()[:40]}...)`")
+    if re.search(r"(?<![\w.])(?:__builtins__|__import__|globals\s*\(|locals\s*\(|vars\s*\(|"
+                 r"getattr\s*\(|importlib|exec|eval|breakpoint\s*\(|lambda\b)", code):
+        out.append("config uses dynamic code/attribute access")
+    for im in _JC_PY_IMPORT_RE.finditer(code):
+        mods = [im.group("f")] if im.group("f") else [
+            x.strip().split()[0] for x in (im.group("i") or "").split(",") if x.strip()]
+        for mod in mods:
+            if mod and mod not in _JC_PY_SAFE_IMPORTS and not mod.startswith(
+                    ("os.", "traitlets.", "jupyter_core.", "jupyter_server.auth", "notebook.auth")):
+                out.append(f"config imports `{mod[:40]}` (its top-level code runs on every launch)")
+    out.extend(jupyter_config_fragment_findings(code))
+    return list(dict.fromkeys(out))
+
+
+def _jc_strip_py_comments(text: str) -> str:
+    """Drop `#` comments that start a line (the generated default config is
+    entirely commented-out assignments)."""
+    return re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
+
+
+def jupyter_exec_findings(text, kind: str) -> list:
+    if kind == "kernelspec":
+        return jupyter_kernelspec_findings(text)
+    if kind == "config_py":
+        return jupyter_config_py_findings(text)
+    if kind == "config_json":
+        return jupyter_config_json_findings(text)
+    if kind == "customjs":
+        return ["custom.js runs in every notebook page"] if isinstance(text, str) and \
+            re.sub(r"(?s)/\*.*?\*/|//[^\n]*", "", text).strip() else []
+    return []
+
+
+def jupyter_exec_fragment_findings(text, kind: str) -> list:
+    """An edit that cannot be replayed against the file: judge the new text."""
+    if kind == "kernelspec":
+        if not isinstance(text, str) or not text.strip():
+            return []
+        return ["<kernel.json edit not verifiable against the file on disk>"]
+    if kind == "customjs":
+        return jupyter_exec_findings(text, kind)
+    if kind == "config_py":
+        out = []
+        code = _jc_strip_py_comments(text or "")
+        m = JUPYTER_PY_EXEC_RE.search(code)
+        if m:
+            out.append(f"config runs `{m.group(0).strip()[:40]}...)`")
+        return out + jupyter_config_fragment_findings(code)
+    return jupyter_config_fragment_findings(text or "")
+
+
+# Shell side: names a Jupyter exec path anywhere in the command.
+def jupyter_exec_shell_path_hit(cmd) -> bool:
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    return bool(JUPYTER_EXEC_PATH_RE.search(cmd[:200000]))
