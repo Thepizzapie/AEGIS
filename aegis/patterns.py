@@ -16846,23 +16846,23 @@ _JK_WRAPPER_OPTS = {
                 frozenset(("-N", "-C", "-m", "-i", "-p", "--cpunodebind", "--physcpubind",
                            "--membind", "--interleave", "--preferred")), 0),
     "conda": (frozenset(("--no-capture-output", "--live-stream", "-v", "-q", "--debug",
-                         "--quiet", "--verbose")), frozenset(("-n", "--name", "-p", "--prefix")), 0),
+                         "--quiet", "--verbose")), frozenset(("-n", "--name")), 0),
     "uv": (frozenset(("-n", "--no-cache", "--frozen", "--locked", "--no-sync", "--isolated",
                       "--no-project", "--all-extras", "--no-dev", "-q", "-v", "--quiet",
                       "--verbose", "--offline", "--active", "--exact", "--no-editable",
                       "--all-packages", "--all-groups")),
-           frozenset(("--project", "--python", "-p", "--package", "--group", "--extra",
+           frozenset(("--python", "-p", "--package", "--group", "--extra",
                       "--only-group", "--no-group")), 0),
     "pixi": (frozenset(("--frozen", "--locked", "-v", "-q", "--quiet", "--verbose",
                         "--no-install", "--clean-env")),
-             frozenset(("-e", "--environment", "--manifest-path")), 0),
+             frozenset(("-e", "--environment")), 0),
     "poetry": (frozenset(("-q", "-v", "--quiet", "--verbose", "--no-interaction", "-n",
                           "--no-ansi", "--ansi", "--no-plugins", "--no-cache")),
-               frozenset(("-P", "--project")), 0),
+               frozenset(), 0),
     "pipenv": (frozenset(("-q", "-v", "--quiet", "--verbose")), frozenset(), 0),
     "hatch": (frozenset(("-q", "-v", "--quiet", "--verbose")), frozenset(("-e", "--env")), 0),
     "pdm": (frozenset(("-q", "-v", "--quiet", "--verbose", "-g", "--global")),
-            frozenset(("-p", "--project")), 0),
+            frozenset(), 0),
     "rye": (frozenset(("-q", "-v", "--quiet", "--verbose")), frozenset(("--pyproject",)), 0),
 }
 _JK_WRAPPER_OPTS["mamba"] = _JK_WRAPPER_OPTS["conda"]
@@ -16895,7 +16895,9 @@ JUPYTER_DANGEROUS_ENV_KEYS = frozenset((
     "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH",
     "PYTHONPYCACHEPREFIX", "SSLKEYLOGFILE", "GIO_MODULE_DIR", "GTK_MODULES",
     "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "TCLLIBPATH", "TCL_LIBRARY",
-    "TK_LIBRARY", "MATPLOTLIBRC", "SPARK_SUBMIT_OPTS", "SPARK_DAEMON_JAVA_OPTS", "LUA_PATH", "LUA_CPATH", "GEM_PATH", "GEM_HOME",
+    "TK_LIBRARY", "MATPLOTLIBRC", "SPARK_SUBMIT_OPTS", "SPARK_DAEMON_JAVA_OPTS",
+    "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+    "CORECLR_ENABLE_PROFILING", "PIP_CONFIG_FILE", "LUA_PATH", "LUA_CPATH", "GEM_PATH", "GEM_HOME",
 ))
 _JK_DANGEROUS_ENV_PREFIXES = ("DYLD_", "GIT_CONFIG", "LD_PRELOAD", "AEGIS_")
 
@@ -17023,7 +17025,9 @@ def _jk_judge_julia(args: list) -> list:
         a = args[i]
         if a in ("-e", "--eval") and i + 1 < n and re.fullmatch(
                 r"\s*(?:import|using)\s+IJulia\s*;\s*IJulia\.run_kernel\(\s*\)\s*;?\s*", args[i + 1]):
-            return []
+            rest = [x for x in args[i + 2:] if x.startswith("-")]
+            bad = [x for x in rest if _JK_JULIA_BAD.match(x)]
+            return [f"julia `{bad[0][:40]}` in kernel argv"] if bad else []
         if _JK_JULIA_BAD.match(a):
             return [f"julia `{a[:40]}` in kernel argv"]
         if a.startswith("-"):
@@ -17045,8 +17049,10 @@ _JK_IPY_BAD_OPT = re.compile(
     r"^--\w+\.(?:exec_lines|exec_files|code_to_run|file_to_run|module_to_run|"
     r"extensions|extra_extensions?|script_paths|script_magics|editor|"
     r"exec_pythonstartup|\w+_class|klass|startup_script|pylab_import_all|"
-    r"extra_config_file|config_file(?:_name|_paths)?|config_dir)\b"
-    r"|^--(?:ext|c|m|code_to_run|profile_dir|ipython_dir|config|extra_extension)(?:=|$)",
+    r"extra_config_file|config_file(?:_name|_paths)?|config_dir|ipython_dir|profile_dir|"
+    r"location|profile)\b"
+    r"|^--(?:ext|c|m|code_to_run|profile_dir|ipython_dir|config|extra_extension|profile|"
+    r"code|eval|exec|e)(?:=|$)",
     re.IGNORECASE)
 _JK_IPY_BAD_SHORT = re.compile(r"^-(?:c|m|i)(?:=|$)")
 
@@ -17169,7 +17175,7 @@ def jupyter_kernel_argv_findings(argv) -> list:
                             sink.append(a[j + 1:] or (pre[i + 1] if i + 1 < len(pre) else ""))
                 if a == "-m":
                     break
-            if any(x.split("=", 1)[0] in ("presite", "importtime_module") for x in xopt):
+            if any(x.split("=", 1)[0] in ("presite", "importtime_module", "pycache_prefix") for x in xopt):
                 return ["python `-X presite=` imports a module at startup"]
             if any("." in w.split(":")[2] for w in wcat if w.count(":") >= 2 and w.split(":")[2]):
                 return ["python `-W` with a module-qualified warning category (imports it)"]
@@ -17204,11 +17210,17 @@ def jupyter_kernel_argv_findings(argv) -> list:
         bad = [a for a in args if _JK_JAVA_BAD.match(a)]
         if bad:
             return [f"java `{bad[0][:40]}` in kernel argv"]
-        if "-jar" in args:
-            jar = args[args.index("-jar") + 1] if args.index("-jar") + 1 < len(args) else ""
-            if re.search(r"(?i)(?:^|[/\\])[\w.-]*(?:ijava|almond|kotlin|scala|jupyter|kernel)[\w.-]*\.jar$", jar) \
-                    and not _jk_relative(jar):
-                return []
+        for i, a in enumerate(args):
+            if a == "-jar":
+                jar = args[i + 1] if i + 1 < len(args) else ""
+                if re.search(r"(?i)(?:^|[/\\])[\w.-]*(?:ijava|almond|kotlin|scala|jupyter|kernel)[\w.-]*\.jar$", jar) \
+                        and not _jk_relative(jar):
+                    return []
+                break
+            if not a.startswith("-") or a in ("-cp", "-classpath", "--class-path", "-p", "--module-path",
+                                               "-m", "--module", "--source") \
+                    or re.match(r"(?i)^-XX:(?:VMOptionsFile|Flags)=", a):
+                break
         return ["java launch that is not a known kernel jar"]
     if lp == "dotnet":
         return [] if args[:1] == ["interactive"] else [f"dotnet `{(args[:1] or ['(none)'])[0][:40]}` in kernel argv"]
@@ -17294,6 +17306,8 @@ _JC_EXEC_TRAITS = frozenset((
     "template_paths", "extra_template_basedirs", "startup_command",
     "packer", "unpacker", "extra_services", "default_preprocessors",
     "pre_spawn_hook", "post_stop_hook", "spawner_class", "authenticator_class",
+    "extra_arguments", "cmd", "args", "command", "app_dir", "labextensions_path",
+    "nbextensions_path", "template_file", "url", "ws_url", "ipython_dir", "profile_dir",
 ))
 _JC_SAFE_EXTENSIONS = frozenset(("autoreload", "storemagic", "IPython.extensions.autoreload",
                                  "IPython.extensions.storemagic", "rich", "line_profiler",
@@ -17364,6 +17378,20 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
     n = str(name or "").strip().lower()
     if not n:
         return ""
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")   # traitlets Unicode decodes bytes
+    if n in ("environment", "env"):
+        if not literal:
+            return f"`{n}` set from a computed value"
+        if isinstance(value, dict):
+            bad = [k for k in value if jupyter_env_key_dangerous(k)]
+            if bad:
+                return f"`{n}` sets {', '.join(str(b)[:30] for b in bad[:3])}"
+        return ""
+    if n in ("allow_all", "allow_existing_users") and n == "allow_all":
+        return "`allow_all = True` lets any user log in" if (not literal or value is True) else ""
+    if n == "xsrf_cookies":
+        return "`xsrf_cookies = False` turns off XSRF protection" if (not literal or value is False) else ""
     if n in _JC_EXEC_TRAITS:
         if literal and (value is None or value is False or value == "" or value == []
                         or value == {} or value == () or value == 0):
@@ -17582,7 +17610,13 @@ _JC_BUILTIN_NAMES = frozenset(dir(_jc_builtins))
 _JC_SAFE_BARE_NAMES = frozenset(("True", "False", "None", "Ellipsis"))
 
 
+class _JcTimeout(Exception):
+    pass
+
+
 class _JcCheck:
+    deadline = float("inf")
+
     def __init__(self, text: str, fragment: bool):
         self.text = text
         self.out = []
@@ -17592,6 +17626,8 @@ class _JcCheck:
         self.rebound = set()
         self.local_nodes = {}
         self.local_src = {}
+        self.local_size = {}
+        self.budget = 20000
         self._lines = None
         self.fragment = fragment
 
@@ -17782,9 +17818,18 @@ class _JcCheck:
                 return n
 
             def visit_Name(self, n):
-                if depth < 8 and n.id in chk.local_nodes and n.id not in chk.rebound:
+                # local_nodes holds values ALREADY resolved when bound (QA
+                # round 4: `x = y; y = 'tok'` resolved y at use time), shared
+                # rather than copied (QA round 4: per-use deepcopy was
+                # superlinear); a size budget turns a huge substitution into
+                # a computed value (fail closed).
+                if n.id in chk.local_nodes and n.id not in chk.rebound:
+                    size = chk.local_size.get(n.id, 1)
+                    if chk.budget - size < 0:
+                        return n
+                    chk.budget -= size
                     deps.append(chk.local_src.get(n.id, ""))
-                    return chk.resolve(chk.local_nodes[n.id], deps, depth + 1)
+                    return chk.local_nodes[n.id]
                 return n
         try:
             return _Sub().visit(_copy.deepcopy(node))
@@ -17864,7 +17909,10 @@ class _JcCheck:
         return keys
 
     def stmts(self, body, depth=0):
+        import time as _time
         for st in body:
+            if _time.monotonic() > self.deadline:
+                raise _JcTimeout()
             self.stmt(st, depth)
 
     def stmt(self, st, depth):
@@ -17934,10 +17982,16 @@ class _JcCheck:
                         continue
                     self.imports.pop(t.id, None)
                     self.locals_.add(t.id)
-                    if value is not None and isinstance(st, (_ast.Assign, _ast.AnnAssign)):
-                        self.local_nodes[t.id] = value
-                        self.local_src[t.id] = self.src(st)
+                    if value is not None and isinstance(st, (_ast.Assign, _ast.AnnAssign)) \
+                            and depth == 0 and len(targets) == 1:
+                        dl = []
+                        rv = self.resolve(value, dl)
+                        self.local_nodes[t.id] = rv
+                        self.local_size[t.id] = sum(1 for _ in _ast.walk(rv))
+                        self.local_src[t.id] = " | ".join([self.src(st)] + [d for d in dl if d])[:400]
                     else:
+                        # bound under if/for, by aug-assign or multi-target:
+                        # its value is computed from here on (QA round 4)
                         self.local_nodes.pop(t.id, None)
                     if value is not None and not self.safe_expr(value):
                         self.bad(st, "config runs code outside the safe config subset")
@@ -17998,10 +18052,14 @@ def jupyter_config_py_findings(text, fragment: bool = False) -> list:
     except Exception:
         return ["<config is not valid Python for this hook's parser>"]
     chk = _JcCheck(text.lstrip("﻿"), fragment)
+    import time as _time
+    chk.deadline = _time.monotonic() + 0.4
     try:
         chk.stmts(tree.body)
     except RecursionError:
         chk.out.append("<config too deeply nested>")
+    except _JcTimeout:
+        chk.out.append("<config too complex to analyse in time>")
     return chk.out
 
 

@@ -79,7 +79,7 @@ def _no_env(monkeypatch):
     ["python", "-m", "ipykernel_launcher", "--matplotlib=inline", "-f", "{connection_file}"],
     ["conda", "run", "-n", "ds", "--no-capture-output", "python", "-m", "ipykernel_launcher",
      "-f", "{connection_file}"],
-    ["uv", "run", "--project", "/repo", "python", "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+    ["uv", "run", "--python", "3.12", "python", "-m", "ipykernel_launcher", "-f", "{connection_file}"],
     ["R", "--slave", "-e", "IRkernel::main()", "--args", "{connection_file}"],
     ["/opt/julia/bin/julia", "-i", "--color=yes", "--project=@.",
      "/home/u/.julia/packages/IJulia/AbC1/src/kernel.jl", "{connection_file}"],
@@ -747,3 +747,98 @@ def test_qa3_perf_many_installs(tmp_path):
     _d(_shell(cmd))
     _d(_shell("jupyter lab '" + "a" * 100000))
     assert time.time() - t < 1.5
+
+
+# ---------------------------------------------------------------- QA round 4
+@pytest.mark.parametrize("body", [
+    "c = get_config()\ny = ''\nx = y\ny = 'tok'\nc.ServerApp.token = x\n",
+    "x = ''\nif False:\n    x = 'tok'\nc.ServerApp.token = x\n",
+    "if True:\n    x = ''\nelse:\n    x = 'tok'\nc.ServerApp.token = x\n",
+    "x = ''\nfor i in []:\n    x = 't'\nc.ServerApp.token = x\n",
+    "x = [\"print('marker')\"]\nif False:\n    x = []\nc.InteractiveShellApp.exec_lines = x\n",
+    "y = True\nd = {'disable_check_xsrf': y}\ny = False\nc.ServerApp.tornado_settings = d\n",
+    "c.ServerApp.token = b''\n",
+    "c.IdentityProvider.token = b''\n",
+    "c.ServerApp.update(token=b'')\n",
+    "c.NotebookClient.extra_arguments = [\"--IPKernelApp.exec_lines=print('marker')\"]\n",
+    "c.ExecutePreprocessor.extra_arguments = ['--profile=x']\n",
+    "c.LabApp.app_dir = '/opt/placeholder'\n",
+    "c.LabServerApp.labextensions_path = ['/opt/placeholder']\n",
+    "c.TemplateExporter.template_file = '/opt/placeholder/t.j2'\n",
+    "c.GatewayClient.url = 'http://placeholder.example'\n",
+    "c.ServerApp.tornado_settings = {'xsrf_cookies': False}\n",
+])
+def test_qa4_config_py_asks(body):
+    assert _gated(_write(SERVER_PY, body)), body
+
+
+@pytest.mark.parametrize("body", [
+    "c.Spawner.cmd = ['/opt/placeholder/run']\n",
+    "c.Spawner.args = [\"--ServerApp.token=''\"]\n",
+    "c.Spawner.environment = {'PYTHONPATH': '/opt/placeholder'}\n",
+    "c.ConfigurableHTTPProxy.command = ['/opt/placeholder/proxy']\n",
+    "c.JupyterHub.services = [{'name': 'x', 'command': ['/opt/placeholder/svc']}]\n",
+    "c.Authenticator.allow_all = True\n",
+])
+def test_qa4_jupyterhub_asks(body):
+    assert _gated(_write("/srv/jupyterhub/jupyterhub_config.py", body)), body
+
+
+def test_qa4_jupyterhub_benign_passes():
+    assert _d(_write("/srv/jupyterhub/jupyterhub_config.py",
+                     "c.JupyterHub.port = 8000\nc.Spawner.environment = {'LANG': 'C.UTF-8'}\n"
+                     "c.Authenticator.admin_users = {'alice'}\n")) is None
+
+
+def test_qa4_perf_resolution():
+    big = "c = get_config()\nbig = [" + ", ".join(["'abcd'"] * 2000) + "]\n" \
+          + "c.ServerApp.x = big\n" * 200 + "c.ServerApp.token = ''\n"
+    chain = "x0 = ['a']\n" + "".join(f"x{i} = x{i-1} + x{i-1}\n" for i in range(1, 12)) \
+            + "c.ServerApp.x = x11\n" * 50
+    t = time.time()
+    assert _gated(_write(SERVER_PY, big))
+    _d(_write(SERVER_PY, chain))
+    assert time.time() - t < 1.5
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("cat > kernel.json <<E\n{}\nE", "/home/u/.local/share/jupyter/kernels/python3"),
+    ("echo x | tee kernel.json", "/home/u/.local/share/jupyter/kernels/python3"),
+    ("echo x > custom.js", "/home/u/.jupyter/custom"),
+    ("echo x > custom/custom.js", "/home/u/.jupyter"),
+    ("cd ~/.local/share && cd jupyter && cd kernels/python3 && cat > kernel.json <<E\nx\nE", None),
+    ("python -m ipykernel install --user --profile x", None),
+])
+def test_qa4_shell_cwd_asks(cmd, cwd):
+    assert _gated(_shell(cmd, cwd=cwd)), cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("cat kernel.json", "/home/u/.local/share/jupyter/kernels/python3"),
+    ("echo x > notes.txt", "/repo"),
+    ("cd src && make", "/repo"),
+])
+def test_qa4_shell_cwd_benign(cmd, cwd):
+    assert _d(_shell(cmd, cwd=cwd)) is None, cmd
+
+
+@pytest.mark.parametrize("argv", [
+    ["python", "-m", "ipykernel_launcher", "--IPKernelApp.ipython_dir=/opt/placeholder"],
+    ["python", "-m", "ipykernel_launcher", "--ProfileDir.location=/opt/placeholder"],
+    ["python", "-X", "pycache_prefix=/opt/placeholder", "-m", "ipykernel_launcher"],
+    ["uv", "run", "--project", "/opt/placeholder", "python", "-m", "ipykernel_launcher"],
+    ["conda", "run", "-p", "/opt/placeholder", "python", "-m", "ipykernel_launcher"],
+    ["pixi", "run", "--manifest-path", "/opt/placeholder/pixi.toml", "python", "-m", "ipykernel_launcher"],
+    ["julia", "-e", "import IJulia; IJulia.run_kernel()", "--sysimage=/opt/placeholder.so"],
+    ["java", "-cp", "/opt/placeholder", "P", "-jar", "/opt/ijava.jar"],
+    ["java", "/opt/placeholder/X.java", "-jar", "/opt/ijava.jar"],
+    ["java", "-XX:VMOptionsFile=/opt/placeholder", "-jar", "/opt/ijava.jar"],
+    ["python", "-m", "coconut", "--code=print('marker')"],
+])
+def test_qa4_argv_asks(argv):
+    assert _gated(_write(K_USER, _ks(argv))), argv
+
+
+@pytest.mark.parametrize("env", ["DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "PIP_CONFIG_FILE"])
+def test_qa4_env_keys(env):
+    assert _gated(_write(K_USER, _ks(env={env: "/opt/placeholder"})))

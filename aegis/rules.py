@@ -20607,7 +20607,8 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                 elif t.startswith("--env="):
                     if patterns.jupyter_env_key_dangerous(t[6:].split("=", 1)[0].split()[0] if t[6:] else ""):
                         return "`ipykernel install --env=` sets a code/exec env var in the kernelspec"
-                elif re.match(r"^--(?:IPKernelApp|InteractiveShellApp)\.", t) or t in ("--profile-dir",):
+                elif re.match(r"^--(?:IPKernelApp|InteractiveShellApp|ProfileDir|BaseIPythonApplication)\.", t) \
+                        or re.match(r"^--profile(?:-dir)?(?:=|$)", t):
                     return f"`ipykernel install {t[:40]}` bakes a startup option into the kernelspec"
             continue
         if verb != "jupyter":
@@ -20737,10 +20738,43 @@ def _jx_prefilter(text: str) -> bool:
     return any(w in low for w in _JX_PREFILTER_WORDS)
 
 
+_JX_CD_RE = re.compile(r"(?:^|[;&|(\n]|&&|\|\|)\s*(?:cd|pushd|chdir|Set-Location|sl)\s+(?:--\s+)?(['\"]?)([^\s;&|'\")]+)\1",
+                       re.IGNORECASE)
+_JX_BARE_NAME_RE = re.compile(
+    r"(?<![^\s;&|<>()`'\"=])[^\s;&|<>()`'\"=]{0,512}?"
+    r"(?:kernel\.jso?n?|kernel\.js|custom\.js|_config\.(?:py|json)|kernels)\b[^\s;&|<>()`'\"]{0,512}",
+    re.IGNORECASE)
+
+
+def _jx_cwd_hit(ev: Event, raw: str) -> bool:
+    """A bare Jupyter name written relative to the session cwd or to a `cd`
+    earlier in the same command (QA round 4: `cat > kernel.json` run in
+    `~/.local/share/jupyter/kernels/python3`)."""
+    names = [m.group(0) for m in _JX_BARE_NAME_RE.finditer(raw or "")][:64]
+    if not names and not _JX_CD_RE.search(raw or ""):
+        return False
+    dirs = []
+    cur = str(ev.cwd or "")
+    if cur:
+        dirs.append(cur)
+    for m in list(_JX_CD_RE.finditer(raw or ""))[:32]:
+        t = m.group(2)
+        cur = t if t.startswith(("/", "~", "$")) or re.match(r"^[A-Za-z]:[/\\]", t) else (cur.rstrip("/\\") + "/" + t)
+        dirs.append(cur)
+    for d in dirs:
+        d = posixpath.normpath(d.replace("\\", "/"))
+        if patterns.JUPYTER_DIR_RE.search(d + " "):
+            return True              # any write while sitting in a Jupyter dir
+        for n in names:
+            if patterns.jupyter_exec_shell_path_hit(d.rstrip("/") + "/" + n.lstrip("./")):
+                return True
+    return False
+
+
 def _jx_shell_msg(ev: Event, raw: str, scan: str) -> Optional[str]:
     # Cheap prefilter: every verdict below needs one of these words in the
     # raw command or its de-obfuscated scan surface.
-    if not (_jx_prefilter(raw) or _jx_prefilter(scan)):
+    if not (_jx_prefilter(raw) or _jx_prefilter(scan) or _jx_prefilter(str(ev.cwd or ""))):
         return None
     pieces = [raw] + [x for x in dict.fromkeys(
         normalize.scan_surface(raw, sep="\x1e").split("\x1e")) if x and x != raw][:64]
@@ -20748,7 +20782,8 @@ def _jx_shell_msg(ev: Event, raw: str, scan: str) -> Optional[str]:
         r = _jx_cli_msg(ev, c, raw_form=(n_ == 0))
         if r:
             return r
-    if patterns.jupyter_exec_shell_path_hit(raw) or patterns.jupyter_exec_shell_path_hit(scan):
+    if (patterns.jupyter_exec_shell_path_hit(raw) or patterns.jupyter_exec_shell_path_hit(scan)
+            or _jx_cwd_hit(ev, raw)):
         # Judge each de-obfuscated rendering on its own: the joined scan
         # surface glues renderings into one pseudo-command (`sed -n 1p f sed
         # -n 1p f`) that no read-only check recognises.
@@ -20920,6 +20955,29 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     judged, ``jupyterhub_config.py`` and docker-stacks ``start-notebook``
     are covered, and terminal ``shell_command`` with a plain shell, common
     IPython extensions and ``%load_ext`` lines pass.
+    Round 4 (fresh sign-off reviewer, FAIL): local substitution used a
+    name's LAST binding and ignored control flow (``x = y; y = 'tok'``, a
+    rebinding under ``if False:``/``for``) and deep-copied on every use
+    (seconds on 18KB); ``token = b''`` (traitlets decodes bytes); nbclient
+    ``extra_arguments`` (appended to the kernel argv), JupyterHub
+    ``Spawner.cmd``/``args``/``environment``, proxy/service ``command`` and
+    ``allow_all``; the shell check ignored the session cwd and ``cd``
+    chains (``cat > kernel.json`` inside a kernels dir); argv
+    ``--IPKernelApp.ipython_dir``/``--ProfileDir.location``, ``-X
+    pycache_prefix``, ``uv run --project``/``conda run -p``/``pixi
+    --manifest-path``, options after IJulia's ``-e``; ``java -cp X Main
+    -jar ijava.jar``; ``app_dir``/``labextensions_path``/``template_file``/
+    ``GatewayClient.url``; ``xsrf_cookies``, ``ipykernel install
+    --profile`` and a few env keys. Closed: locals are resolved once when
+    bound at top level (names bound under ``if``/``for``, by aug-assign or
+    multi-target become computed), shared not copied, under a 20000-node
+    budget, and the AST pass has a 0.4s deadline that fails closed; bytes
+    are decoded before judging; the traits/env keys above were added (env
+    traits judge their keys); bare Jupyter names are joined with the
+    session cwd and literal ``cd``/``pushd`` targets, and any write while
+    sitting in a Jupyter dir asks; the wrapper tables dropped project/
+    prefix options; java needs ``-jar`` before any operand. Accepted: a
+    kernelspec run through ``uv run --project <dir>`` asks.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
