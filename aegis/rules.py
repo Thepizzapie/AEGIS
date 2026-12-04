@@ -20597,7 +20597,8 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
             if b_.endswith(".exe"):
                 b_ = b_[:-4]
             if b_ == "jupyter" or b_.startswith(("jupyter-", "start-notebook", "start-singleuser")) \
-                    or b_ in ("ipython", "ipykernel", "jupyterhub", "voila") \
+                    or b_ in ("ipython", "ipykernel", "jupyterhub", "jupyterhub-singleuser", "voila") \
+                    or re.fullmatch(r"ipython\d*", b_) \
                     or patterns._JK_PY_RE.match(b_):
                 w = w[wi:]
                 break
@@ -20607,14 +20608,16 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
         args = w[1:]
         if patterns._JK_PY_RE.match(verb):
             # python [-opts] -m <module> ...
-            k = 0
-            while k < len(args) and args[k] != "-m" and args[k].startswith("-"):
-                k += 1
-            if k < len(args) and args[k] == "-m" and k + 1 < len(args):
-                mod = args[k + 1].lower()
-                args = args[k + 2:]
-                if mod in ("ipykernel", "ipykernel.kernelspec"):
+            mod, rest_ = patterns.jupyter_python_module(args)
+            if mod:
+                mod = mod.lower()
+                args = rest_
+                if mod == "ipykernel.kernelspec":
+                    verb, args = "ipykernel", ["install"] + args     # installs directly
+                elif mod in ("ipykernel", "ipykernel_launcher"):
                     verb, args = "ipykernel", args
+                elif mod == "ipython" and args[:1] == ["kernel"]:
+                    verb, args = "ipykernel", args[1:]
                 elif mod in ("jupyter", "jupyter_core"):
                     verb = "jupyter"
                 elif mod.startswith(("jupyter_server", "jupyterlab", "notebook", "nbclassic")):
@@ -20625,12 +20628,12 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                     continue
             else:
                 continue
-        if re.fullmatch(r"start-(?:notebook|singleuser)(?:\.sh|\.py)?|jupyterhub|voila", verb):
+        if re.fullmatch(r"start-(?:notebook|singleuser)(?:\.sh|\.py)?|jupyterhub(?:-singleuser)?|voila", verb):
             verb, args = "jupyter", ["server"] + args
         if verb.startswith("jupyter-"):
             args = [verb[len("jupyter-"):]] + args
             verb = "jupyter"
-        if verb == "ipython" and args[:1] == ["kernel"]:
+        if re.fullmatch(r"ipython\d*(?:\.\d+)?", verb) and args[:1] == ["kernel"]:
             verb, args = "ipykernel", args[1:]
         if verb == "ipykernel":
             if "install" not in args[:3]:
@@ -20694,7 +20697,26 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                             f"that sets: {', '.join(found[:3])}")
             continue
         if sub in _JX_SERVER_APPS or (sub.startswith("-") or not sub):
+            if "--" in args:
+                args = args[:args.index("--")]          # traitlets ignores the rest
             args = patterns.jupyter_normalize_trait_args(args)
+            cfgs = []
+            for i, t in enumerate(args):
+                mc = re.match(r"^--(?:config|(?:\w+\.)?config_file)(?:=(.*))?$", t)
+                if mc:
+                    cfgs.append(mc.group(1) if mc.group(1) is not None else
+                                (args[i + 1] if i + 1 < len(args) else ""))
+                elif t in ("-f",) and i + 1 < len(args):
+                    cfgs.append(args[i + 1])
+            for cf in cfgs[:4]:
+                cf = cf.strip("'\"")
+                text_ = _npmrc_read(ev, cf) if cf else None
+                if text_ is None:
+                    return f"`jupyter {sub or ''}` loads config file `{cf[:60]}` this hook cannot read"
+                kind_ = "config_py" if cf.lower().endswith(".py") else "config_json"
+                f_ = patterns.jupyter_exec_findings(text_, kind_)
+                if f_:
+                    return f"`jupyter {sub or ''}` loads config `{cf[:60]}` that sets: {f_[0][:120]}"
             for i, t in enumerate(args):
                 m = re.match(r"^--(?:[\w]+\.)*(?P<tr>[\w-]+)(?:=(?P<v>.*))?$", t, re.S)
                 if not m:
@@ -20726,6 +20748,8 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                         "True" if tr != "token" else None)
                     if v is None:
                         continue
+                if isinstance(v, str) and len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                    v = v[1:-1]          # traitlets strips one quote pair (QA round 8)
                 why = patterns.jupyter_trait_unsafe(tr, v)
                 if why:
                     return f"`jupyter {sub or ''} {t[:50]}` starts a server where {why}"
@@ -20824,6 +20848,10 @@ def _jx_shell_msg(ev: Event, raw: str, scan: str) -> Optional[str]:
         return None
     pieces = [raw] + [x for x in dict.fromkeys(
         normalize.scan_surface(raw, sep="\x1e").split("\x1e")) if x and x != raw][:64]
+    if re.search(r"\bJUPYTER_TOKEN_FILE\s*=", raw or "") or re.search(
+            r"\bJUPYTER_TOKEN=(?:\"''\"|'\"\"'|\\'\\'|\\\"\\\")", raw or ""):
+        return ("`JUPYTER_TOKEN_FILE`/a quoted-empty `JUPYTER_TOKEN` sets the server token "
+                "from content this hook cannot check")
     for n_, c in enumerate(pieces):
         r = _jx_cli_msg(ev, c, raw_form=(n_ == 0))
         if r:
@@ -21080,6 +21108,23 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     keys one level below a ``tornado_settings``/``terminado_settings`` key
     are gated, and bare ``highlighting_style``/``export_format`` names and
     an integer ``auth_refresh_age`` pass.
+    Round 8 (fresh sign-off reviewer, FAIL; round-7 fixes held, and
+    traitlets has no abbreviation or ``@file`` support): an attached short
+    alias in kernel argv (``-cCODE``); the CLI's ``python [opts] -m``
+    walk stopped at ``-X dev``/``-W x`` values and missed ``-mMOD``;
+    shell-escaped quoted-empty tokens (``--ServerApp.token=\\'\\'``,
+    traitlets strips one quote pair) and ``JUPYTER_TOKEN_FILE=/dev/null``;
+    other install entry points (``-m ipykernel_launcher install``, ``-m
+    ipykernel.kernelspec``, ``-m IPython kernel install``, ``ipython3``);
+    ``--config=<file>``/``jupyterhub -f <file>`` launches; a quadratic
+    brace-expansion regex. Closed: any ``-c``/``-m``/``-i``-prefixed word
+    after the kernel module asks; python's options are walked by
+    ``jupyter_python_module``; CLI values lose one quote pair before
+    judging, and ``JUPYTER_TOKEN_FILE``/a quoted-empty ``JUPYTER_TOKEN``
+    asks; those entry points and ``jupyterhub-singleuser`` are parsed; a
+    named config file is read and judged (unreadable asks); everything
+    after ``--`` is ignored like traitlets does; the brace regex is linear
+    and skipped on long/unbalanced words.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

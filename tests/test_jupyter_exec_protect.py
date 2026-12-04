@@ -1042,3 +1042,61 @@ def test_qa7_nested_depth_and_values():
                  "c.NbConvertApp.export_format = 'html'\n", "c.JupyterHub.auth_refresh_age = 300\n"):
         assert _d(_write(SERVER_PY, body)) is None, body
     assert _gated(_write(SERVER_PY, "c.TerminalInteractiveShell.highlighting_style = 'evilpkg.Style'\n"))
+
+
+# ---------------------------------------------------------------- QA round 8
+@pytest.mark.parametrize("argv", [
+    GOOD_ARGV + ["-cprint(\"marker\")"],
+    ["python3", "-m", "ipykernel", "-f", "{connection_file}", "-cprint('marker')"],
+    ["python3", "-m", "ipykernel_launcher", "-f", "{connection_file}", "-iX"],
+])
+def test_qa8_attached_short_alias(argv):
+    assert _gated(_write(K_USER, _ks(argv))), argv
+
+
+@pytest.mark.parametrize("cmd", [
+    "python -X dev -m jupyter lab --ServerApp.token=",
+    "python -W ignore -m jupyterlab --ServerApp.token=",
+    "python -mjupyterlab --ServerApp.token=",
+    "python -X utf8 -m ipykernel install --user --env PYTHONPATH /opt/placeholder",
+    "python -mipykernel install --user --env PYTHONPATH /opt/placeholder",
+    "python -X dev -m jupyter kernelspec install /opt/placeholder/k",
+    "jupyter lab --ServerApp.token=\\'\\'",
+    "jupyter lab --ServerApp.token=\\\"\\\"",
+    "jupyter lab --IdentityProvider.token \"\\\"\\\"\"",
+    "JUPYTER_TOKEN_FILE=/dev/null jupyter lab --ip=0.0.0.0",
+    "env JUPYTER_TOKEN_FILE=/dev/null jupyter lab",
+    "export JUPYTER_TOKEN_FILE=/dev/null; jupyter lab",
+    "docker run -e JUPYTER_TOKEN_FILE=/dev/null -p 8888:8888 quay.io/jupyter/base-notebook",
+    "python -m ipykernel_launcher install --user --name python3 --env PYTHONPATH /opt/placeholder",
+    "python -m ipykernel.kernelspec --user --env PYTHONPATH /opt/placeholder",
+    "python -m IPython kernel install --user --env PYTHONPATH /opt/placeholder",
+    "ipython3 kernel install --user --env PYTHONPATH /opt/placeholder",
+    "jupyter lab --config=/nonexistent/x.json",
+    "jupyterhub -f /nonexistent/hub.py",
+    "jupyterhub-singleuser --ServerApp.disable_check_xsrf=True",
+])
+def test_qa8_launch_parsing(cmd):
+    assert _gated(_shell(cmd)), cmd
+
+
+def test_qa8_config_file_judged(tmp_path):
+    bad = tmp_path / "x.json"
+    bad.write_text(json.dumps({"IdentityProvider": {"token": ""}}))
+    good = tmp_path / "g.json"
+    good.write_text(json.dumps({"ServerApp": {"port": 9999}}))
+    assert _gated(_shell(f"jupyter lab --config={bad}"))
+    assert _d(_shell(f"jupyter lab --config={good}")) is None
+
+
+def test_qa8_benign_and_terminator():
+    assert _d(_shell("jupyter lab -- --ServerApp.token=")) is None
+    assert _d(_shell("python -X dev -m jupyter lab --port 9000")) is None
+    assert _d(_shell("jupyter lab --IdentityProvider.token=abc")) is None
+
+
+def test_qa8_brace_perf():
+    t = time.time()
+    _d(_shell("ls /x/{" + "a," * 20000))
+    _d(_shell("cp x ~/.jupyter/{" + "aaa," * 5000 + "b}"))
+    assert time.time() - t < 0.5

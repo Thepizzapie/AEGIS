@@ -17057,10 +17057,43 @@ _JK_IPY_BAD_OPT = re.compile(
     r"|^--(?:ext|c|m|code_to_run|profile_dir|ipython_dir|config|extra_extension|profile|"
     r"code|eval|exec|e)(?:=|$)",
     re.IGNORECASE)
-_JK_IPY_BAD_SHORT = re.compile(r"^-(?:c|m|i)(?:=|$)")
+_JK_IPY_BAD_SHORT = re.compile(r"^-(?:c|m|i)")      # `-cCODE` attaches its value (QA round 8)
 
 
 _JK_TRAIT_WORD = re.compile(r"^-{1,2}([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(=.*)?$", re.S)
+
+
+def jupyter_python_module(args: list):
+    """(module, args after it) for a `python [opts] -m MOD ...` argument list,
+    walking python's own options the way the interpreter does (`-X v`, `-W v`,
+    clusters, attached `-mMOD`) -- QA round 8. (None, []) if no -m."""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--" or not a.startswith("-") or a == "-":
+            return None, []
+        if a.startswith("--"):
+            i += 2 if a in _JK_PY_LONG_VALUE_OPTS else 1
+            continue
+        letters = a[1:]
+        j = 0
+        while j < len(letters):
+            ch = letters[j]
+            if ch == "m":
+                mod = letters[j + 1:]
+                if mod:
+                    return mod, args[i + 1:]
+                return (args[i + 1], args[i + 2:]) if i + 1 < n else (None, [])
+            if ch == "c":
+                return None, []
+            if ch in _JK_PY_VALUE_OPTS:
+                if j + 1 == len(letters):
+                    i += 1               # value is the next word
+                break
+            j += 1
+        i += 1
+    return None, []
 
 
 def jupyter_normalize_trait_args(args: list) -> list:
@@ -18405,7 +18438,7 @@ def _jx_brace_expand(word: str, limit: int = 64) -> list:
         nxt = []
         changed = False
         for w in out:
-            m = re.search(r"\{([^{}]*,[^{}]*)\}", w)
+            m = re.search(r"\{([^{},]*(?:,[^{},]*)+)\}", w) if ("}" in w and len(w) <= 4096) else None
             if not m:
                 nxt.append(w)
                 continue
