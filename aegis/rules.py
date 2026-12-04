@@ -20415,8 +20415,11 @@ def _jx_new_findings(ev: Event, p: str, kind: str) -> list:
         before = _npmrc_read(ev, p)
         after = _npmrc_apply_edits(before, edits) if before is not None else None
         if after is not None:
-            return _jx_diff(patterns.jupyter_exec_findings(before, kind),
-                            patterns.jupyter_exec_findings(after, kind))
+            fa = patterns.jupyter_exec_findings(after, kind)
+            marks = [f for f in fa if f.startswith("<")]
+            if marks:
+                return marks          # too large/complex: fail closed (QA round 5)
+            return _jx_diff(patterns.jupyter_exec_findings(before, kind), fa)
         found = patterns.jupyter_exec_fragment_findings("\n".join(n for _, n, _ in edits), kind)
         if found:
             return found
@@ -20459,7 +20462,7 @@ _JX_RUN_WRAP = frozenset(("conda", "mamba", "micromamba", "pixi", "poetry", "pip
 _JX_SEG_SPLIT_RE = re.compile(r"&&|\|\||[;&|\n(){}`]|\$\(")
 _JX_EXPOSE_TRAITS = frozenset(("token", "disable_check_xsrf", "allow_origin",
                                "allow_origin_pat", "allow_remote_access",
-                               "allow_credentials"))
+                               "allow_credentials", "allow_all", "xsrf_cookies"))
 _JX_SERVER_APPS = frozenset(("lab", "notebook", "server", "nbclassic", "labhub",
                              "lite", "kernelgateway", "enterprisegateway"))
 
@@ -20549,7 +20552,8 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
     installs = 0
     others = None
     for seg in _jx_split_segments(cmd[:200000])[:2000]:
-        if not re.search(r"jupyter|ipykernel|ipython|kernelspec|start-(?:notebook|singleuser)", seg, re.I):
+        if not re.search(r"jupyter|ipykernel|ipython|kernelspec|start-(?:notebook|singleuser)|notebook|"
+                         r"nbclassic|voila", seg, re.I):
             continue
         w = _jx_words(seg)
         if not w:
@@ -20561,7 +20565,8 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
             b_ = wd.replace("\\", "/").rsplit("/", 1)[-1].lower()
             if b_.endswith(".exe"):
                 b_ = b_[:-4]
-            if b_ == "jupyter" or b_.startswith("jupyter-") or b_ in ("ipython", "ipykernel") \
+            if b_ == "jupyter" or b_.startswith(("jupyter-", "start-notebook", "start-singleuser")) \
+                    or b_ in ("ipython", "ipykernel", "jupyterhub", "voila") \
                     or patterns._JK_PY_RE.match(b_):
                 w = w[wi:]
                 break
@@ -20589,7 +20594,7 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                     continue
             else:
                 continue
-        if re.fullmatch(r"start-(?:notebook|singleuser)(?:\.sh|\.py)?", verb):
+        if re.fullmatch(r"start-(?:notebook|singleuser)(?:\.sh|\.py)?|jupyterhub|voila", verb):
             verb, args = "jupyter", ["server"] + args
         if verb.startswith("jupyter-"):
             args = [verb[len("jupyter-"):]] + args
@@ -20716,6 +20721,11 @@ def _jx_shell_only_reads(cmd: str) -> bool:
                     re.fullmatch(r"'?[\d,$]*p'?", x) for x in w[1:] if not x.startswith("-")
                     and not patterns.jupyter_exec_shell_path_hit(x) and not patterns.JUPYTER_EXEC_PATH_RE.search(x)):
                 continue
+            if v in ("jupyter", "jupyter-kernelspec") and re.match(
+                    r"^(?:kernelspec\s+list|--(?:paths|version|data-dir|config-dir|runtime-dir)|list|"
+                    r"server\s+list|lab\s+paths|labextension\s+list|serverextension\s+list)\b",
+                    " ".join(w[1:])) or (v == "jupyter-kernelspec" and w[1:2] == ["list"]):
+                continue
             if v == "jq" and not any(x.startswith(("--rawfile", "--slurpfile", "-f", "--from-file")) for x in w):
                 continue
             if v == "git":
@@ -20727,7 +20737,7 @@ def _jx_shell_only_reads(cmd: str) -> bool:
     return patterns.http_client_rc_shell_only_reads(";".join(keep))
 
 
-_JX_PREFILTER_WORDS = ("jup", "ipy", "ker", "conf", "cust", "start-notebook",
+_JX_PREFILTER_WORDS = ("jup", "ipy", "ker", "conf", "cust", "notebook", "nbclassic", "voila",
                        "start-singleuser", "..", "/./", "\\", "*", "?", "[", "{")
 
 
@@ -20751,6 +20761,9 @@ def _jx_cwd_hit(ev: Event, raw: str) -> bool:
     earlier in the same command (QA round 4: `cat > kernel.json` run in
     `~/.local/share/jupyter/kernels/python3`)."""
     names = [m.group(0) for m in _JX_BARE_NAME_RE.finditer(raw or "")][:64]
+    if ev.cwd and patterns.JUPYTER_DIR_RE.search(
+            posixpath.normpath(str(ev.cwd).replace("\\", "/")) + " "):
+        return True                  # any write while sitting in a Jupyter dir (QA round 5)
     if not names and not _JX_CD_RE.search(raw or ""):
         return False
     dirs = []
@@ -20978,6 +20991,28 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     sitting in a Jupyter dir asks; the wrapper tables dropped project/
     prefix options; java needs ``-jar`` before any operand. Accepted: a
     kernelspec run through ``uv run --project <dir>`` asks.
+    Round 5 (fresh sign-off reviewer, FAIL; ~420 probes): every traitlets
+    app's ``logging_config`` goes to ``logging.config.dictConfig``, whose
+    ``'()'`` factories and handler ``class`` values are imported and called
+    (HIGH); the cwd fix returned early when the command named no Jupyter
+    file (``cp /opt/x/* .`` inside a kernels dir); edit replay diffed two
+    deadline markers to nothing (fail open) and 100KB configs took ~400ms;
+    ``allow_all = 1``, ``xsrf_cookies: 0``, ``environment['PYTHONPATH']``,
+    ``shell_cmd``/``popen_kwargs``, a terminal ``shell_command`` judged by
+    basename only; ``python -m notebook``/``nbclassic``, ``docker run ...
+    start-notebook.py``, ``jupyterhub``/``voila`` launches. Closed:
+    ``logging_config`` asks on ``()`` keys, non-``logging.`` classes and
+    ``ext://`` references other than sys streams (also as an argv option);
+    the cwd check runs first; a marker in the post-edit findings is
+    returned, and the AST deadline is 0.15s (fail closed); Bool-ish traits
+    are judged by truthiness, environment subscripts by env key, the two
+    spawner traits were added, terminal shells must be bare or in a
+    standard bin dir; the launch parser and prefilter know those verbs; an
+    MCP copy/write into a Jupyter directory asks; ``jupyter kernelspec
+    list``/``--paths`` count as reads. Disclosed LOW: ``Type`` traits not
+    named ``*_class`` (``highlighting_style``, ``export_format``) import a
+    module that must already exist; ``JupyterHub.api_tokens`` plants a
+    credential rather than code.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -21025,6 +21060,24 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             if _http_rc_mcp_read_only(ev):
                 return None
             p = _jx_mcp_target(ev)
+            if not p and _http_rc_words(str(ev.tool or "").split("__")[-1]) & (
+                    _HTTP_RC_COPY_WORDS | _HTTP_RC_WRITE_WORDS):
+                # a whole directory copied/moved/written into a Jupyter dir
+                # never names kernel.json (QA round 5)
+                for s_ in _flatten_strings(ev.args or {}):
+                    s_ = str(s_)
+                    if "\n" not in s_ and len(s_) < 4096 and patterns.JUPYTER_DIR_RE.search(
+                            posixpath.normpath(s_.replace("\\", "/")) + " "):
+                        p = s_.strip()
+                        break
+                if p:
+                    if (os.environ.get("AEGIS_ALLOW_JUPYTER_EXEC")
+                            or _jupyter_exec_allowed_by_policy(cfg, p)):
+                        return None
+                    return _finish(Decision(action, "jupyter-exec-protect",
+                                     f"MCP tool '{ev.tool}' writes into the Jupyter directory "
+                                     f"'{p[:120]}' -- {tail} Review the change, then confirm with "
+                                     "AEGIS_ALLOW_JUPYTER_EXEC=1; a spawned agent cannot."))
         else:
             p = next((t for t in [_path(ev)] + _hd_targets(ev)
                       if t and patterns.jupyter_exec_kind(t)), "")

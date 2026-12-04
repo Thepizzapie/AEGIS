@@ -17050,7 +17050,7 @@ _JK_IPY_BAD_OPT = re.compile(
     r"extensions|extra_extensions?|script_paths|script_magics|editor|"
     r"exec_pythonstartup|\w+_class|klass|startup_script|pylab_import_all|"
     r"extra_config_file|config_file(?:_name|_paths)?|config_dir|ipython_dir|profile_dir|"
-    r"location|profile)\b"
+    r"location|profile|logging_config)\b"
     r"|^--(?:ext|c|m|code_to_run|profile_dir|ipython_dir|config|extra_extension|profile|"
     r"code|eval|exec|e)(?:=|$)",
     re.IGNORECASE)
@@ -17308,6 +17308,7 @@ _JC_EXEC_TRAITS = frozenset((
     "pre_spawn_hook", "post_stop_hook", "spawner_class", "authenticator_class",
     "extra_arguments", "cmd", "args", "command", "app_dir", "labextensions_path",
     "nbextensions_path", "template_file", "url", "ws_url", "ipython_dir", "profile_dir",
+    "shell_cmd", "popen_kwargs",
 ))
 _JC_SAFE_EXTENSIONS = frozenset(("autoreload", "storemagic", "IPython.extensions.autoreload",
                                  "IPython.extensions.storemagic", "rich", "line_profiler",
@@ -17339,6 +17340,11 @@ def _jc_value_safe(n: str, value) -> bool:
     if n in ("packer", "unpacker"):
         return all(v.strip() in ("json", "msgpack", "orjson", "") for v in vals)
     if n == "shell_command":
+        first = vals[0].replace("\\", "/") if vals else ""
+        if "/" in first and not re.match(
+                r"(?i)^(?:/usr/local/bin|/usr/bin|/bin|/opt/homebrew/bin|c:/windows/system32"
+                r"(?:/windowspowershell/v1\.0)?)/[^/]+$", first):
+            return False
         return bool(vals) and _jk_base(vals[0]).lower() in (
             "bash", "zsh", "sh", "fish", "pwsh", "powershell", "cmd", "dash", "ksh", "tcsh") and all(
             re.fullmatch(r"--?(?:l|i|login|interactive|nologo|NoLogo|noprofile|NoProfile)", v) for v in vals[1:])
@@ -17371,6 +17377,32 @@ _JC_TRUTHY = ("true", "1", "yes", "on")
 _JC_ALL_IFACES = ("0.0.0.0", "*", "", "::", "[::]", "::0")
 
 
+def _jc_logging_unsafe(v, depth=0) -> str:
+    if depth > 12:
+        return "is too deeply nested"
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if str(k) == "()":
+                return f"names a factory `{str(x)[:60]}` (imported and called at startup)"
+            if str(k) in ("class", "stream", "filename", "address") and isinstance(x, str) and str(k) == "class" \
+                    and not re.match(r"^logging(?:\.handlers)?\.\w+$", x.strip()):
+                return f"names handler class `{x[:60]}` (imported at startup)"
+            if str(k) == "incremental" and False:
+                pass
+            r = _jc_logging_unsafe(x, depth + 1)
+            if r:
+                return r
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            r = _jc_logging_unsafe(x, depth + 1)
+            if r:
+                return r
+    elif isinstance(v, str) and v.strip().startswith("cfg://") is False and v.strip().startswith("ext://") \
+            and not re.match(r"^ext://(?:sys\.(?:stdout|stderr)|logging\.\w+)$", v.strip()):
+        return f"references `{v[:60]}` (imported at startup)"
+    return ""
+
+
 def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
     """'' or why setting trait ``name`` to ``value`` is unsafe. ``literal`` is
     False when the value was computed (not a plain literal): value-sensitive
@@ -17388,10 +17420,17 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
             if bad:
                 return f"`{n}` sets {', '.join(str(b)[:30] for b in bad[:3])}"
         return ""
-    if n in ("allow_all", "allow_existing_users") and n == "allow_all":
-        return "`allow_all = True` lets any user log in" if (not literal or value is True) else ""
+    if n == "allow_all":
+        return "`allow_all` lets any user log in" if (not literal or bool(value)) else ""
     if n == "xsrf_cookies":
-        return "`xsrf_cookies = False` turns off XSRF protection" if (not literal or value is False) else ""
+        return "`xsrf_cookies` off turns off XSRF protection" if (not literal or not value) else ""
+    if n == "logging_config":
+        # dictConfig imports `()` factories and `class` values and calls them
+        # (QA round 5).
+        if not literal:
+            return "`logging_config` set from a computed value"
+        why = _jc_logging_unsafe(value)
+        return f"`logging_config` {why}" if why else ""
     if n in _JC_EXEC_TRAITS:
         if literal and (value is None or value is False or value == "" or value == []
                         or value == {} or value == () or value == 0):
@@ -17417,7 +17456,7 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
     if n in ("disable_check_xsrf", "allow_remote_access", "allow_credentials"):
         if not literal:
             return f"`{n}` set from a computed value"
-        if value is True or (isinstance(value, (int, float)) and value) or (
+        if (not isinstance(value, str) and bool(value)) or (
                 isinstance(value, str) and value.strip().lower() in _JC_TRUTHY):
             return f"`{n} = True` weakens the server's request checks"
         return ""
@@ -17873,6 +17912,11 @@ class _JcCheck:
             self.judge_mapping(node, parts, value_node)
             return
         name = parts[-1]
+        if len(parts) >= 3 and str(parts[-2]).lower() in ("environment", "env"):
+            # c.Spawner.environment['PYTHONPATH'] = ... (QA round 5)
+            if jupyter_env_key_dangerous(name):
+                self.bad(node, f"`{parts[-2]}` sets {name[:40]}")
+            return
         deps = []
         literal, val = True, None
         if value_node is not None:
@@ -18053,7 +18097,7 @@ def jupyter_config_py_findings(text, fragment: bool = False) -> list:
         return ["<config is not valid Python for this hook's parser>"]
     chk = _JcCheck(text.lstrip("﻿"), fragment)
     import time as _time
-    chk.deadline = _time.monotonic() + 0.4
+    chk.deadline = _time.monotonic() + 0.15
     try:
         chk.stmts(tree.body)
     except RecursionError:

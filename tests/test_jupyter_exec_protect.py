@@ -842,3 +842,72 @@ def test_qa4_argv_asks(argv):
 @pytest.mark.parametrize("env", ["DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "PIP_CONFIG_FILE"])
 def test_qa4_env_keys(env):
     assert _gated(_write(K_USER, _ks(env={env: "/opt/placeholder"})))
+
+
+# ---------------------------------------------------------------- QA round 5
+_LOGCFG = ("{'version': 1, 'formatters': {'f': {'()': 'timeit.timeit', "
+           "'stmt': 'print(\"marker\")', 'number': 1}}}")
+
+
+@pytest.mark.parametrize("path,body", [
+    (SERVER_PY, "c = get_config()\nc.ServerApp.logging_config = " + _LOGCFG + "\n"),
+    ("/home/u/.ipython/profile_default/ipython_config.py", "c.Application.logging_config = " + _LOGCFG + "\n"),
+    (IPY_KERNEL_PY, "c.IPKernelApp.logging_config = {'handlers': {'h': {'class': 'placeholder_pkg.H'}}}\n"),
+    (SERVER_JSON, json.dumps({"ServerApp": {"logging_config": {"formatters": {"f": {"()": "x.y"}}}}})),
+    ("/srv/jupyterhub/jupyterhub_config.py", "c.Authenticator.allow_all = 1\n"),
+    ("/srv/jupyterhub/jupyterhub_config.py", "c.Spawner.environment['PYTHONPATH'] = '/opt/p'\n"),
+    ("/srv/jupyterhub/jupyterhub_config.py", "c.LocalProcessSpawner.shell_cmd = ['/opt/placeholder']\n"),
+    ("/srv/jupyterhub/jupyterhub_config.py",
+     "c.LocalProcessSpawner.popen_kwargs = {'executable': '/opt/placeholder'}\n"),
+    (SERVER_PY, "c.ServerApp.tornado_settings = {'xsrf_cookies': 0}\n"),
+    (SERVER_PY, "c.ServerApp.terminado_settings = {'shell_command': ['/opt/placeholder/bash']}\n"),
+    (SERVER_PY, "c.ServerApp.terminado_settings = {'shell_command': ['./bash']}\n"),
+])
+def test_qa5_config_asks(path, body):
+    assert _gated(_write(path, body)), body
+
+
+def test_qa5_logging_benign_passes():
+    assert _d(_write(SERVER_PY, "c.ServerApp.logging_config = {'version': 1, 'handlers': "
+                     "{'h': {'class': 'logging.StreamHandler', 'stream': 'ext://sys.stderr'}}}\n")) is None
+    assert _d(_write(SERVER_PY, "c.ServerApp.terminado_settings = {'shell_command': ['/usr/bin/zsh']}\n")) is None
+
+
+def test_qa5_argv_logging_config():
+    assert _gated(_write(K_USER, _ks(GOOD_ARGV + ["--IPKernelApp.logging_config={'x': 1}"])))
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("cp -r /opt/placeholder python3", "/home/u/.local/share/jupyter/kernels"),
+    ("cp /opt/placeholder/* .", "/home/u/.local/share/jupyter/kernels/python3"),
+    ("tar xf /opt/placeholder.tar", "/home/u/.jupyter"),
+    ("mv /opt/placeholder/* .", "/home/u/.ipython/profile_default"),
+    ("cp /opt/p/evil.json .", "/repo/.venv/etc/jupyter/jupyter_server_config.d"),
+    ("python3 -m notebook --NotebookApp.token=''", None),
+    ("python -m nbclassic --NotebookApp.token=''", None),
+    ("docker run -p 8888:8888 img start-notebook.py --IdentityProvider.token=''", None),
+    ("jupyterhub --Authenticator.allow_all=True", None),
+    ("voila --token=''", None),
+])
+def test_qa5_shell_asks(cmd, cwd):
+    assert _gated(_shell(cmd, cwd=cwd)), cmd
+
+
+def test_qa5_shell_benign():
+    assert _d(_shell("cd ~/.local/share/jupyter/kernels && jupyter kernelspec list")) is None
+    assert _d(_shell("jupyter kernelspec list", cwd="/home/u/.local/share/jupyter/kernels")) is None
+
+
+def test_qa5_edit_replay_timeout_fails_closed(tmp_path):
+    f = tmp_path / "jupyter_server_config.py"
+    f.write_text("c = get_config()\nx = 'a'\n"
+                 + "".join(f"c.A{i}.b = " + "+".join(["x"] * 16) + "\n" for i in range(1800))
+                 + "c.ServerApp.port = 1\n")
+    t = time.time()
+    assert _gated(_edit(str(f), "c.ServerApp.port = 1", "c.ServerApp.port = 1\nc.ServerApp.token = ''"))
+    assert time.time() - t < 1.0
+
+
+def test_qa5_mcp_dir_copy():
+    assert _gated(_mcp("mcp__fs__copy_file", source="/opt/placeholder",
+                       destination="/home/u/.local/share/jupyter/kernels/python3"))
