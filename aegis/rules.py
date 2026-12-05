@@ -20425,6 +20425,67 @@ _TS_GIT_ANY_WRITE_RE = re.compile(
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
+def _ts_filename_keyed_content(v, _d: int = 0) -> bool:
+    """A mapping keyed by FILE NAMES whose values are strings
+    (`files: {"tmux.conf": "..."}`) carries file content."""
+    if _d > 8:
+        return False
+    if isinstance(v, dict):
+        for k, x in list(v.items())[:2000]:
+            if isinstance(x, str) and isinstance(k, str) and re.search(r"[./\\]", k) \
+                    and not re.match(r"^https?:", k):
+                return True
+            if _ts_filename_keyed_content(x, _d + 1):
+                return True
+    elif isinstance(v, (list, tuple)):
+        return any(_ts_filename_keyed_content(x, _d + 1) for x in list(v)[:2000])
+    return False
+
+
+# `for d in a b c; do` loop variables (QA round 7 #1: the TPM update loop
+# `for d in ~/.tmux/plugins/*; do git -C "$d" pull; done`).
+_TS_FOR_RE = re.compile(r"\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([^;\n]{0,4000}?)[ \t]*(?:;|\n)[ \t\n]*do\b")
+_TS_VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
+
+
+def _ts_var_values(r: str) -> dict:
+    vals = {}
+    try:
+        for k, v in patterns.la_var_map(r).items():
+            vals.setdefault(k, []).extend(v if isinstance(v, (list, tuple)) else [v])
+    except Exception:
+        pass
+    for m in list(_TS_FOR_RE.finditer(r))[:32]:
+        items = [x.strip("'\"") for x in m.group(2).split()][:64]
+        # a glob item stands for any entry of its directory
+        vals.setdefault(m.group(1), []).extend(re.sub(r"[*?]|\[[^\]]*\]", "x", x) for x in items)
+    return vals
+
+
+def _ts_expand(t: str, vals: dict) -> list:
+    t = t.strip("'\"")
+    if "$" not in t or not vals:
+        return [t]
+    out = [t]
+    for _ in range(3):
+        nxt = []
+        for x in out:
+            m = _TS_VAR_REF_RE.search(x)
+            if not m or m.group(1) not in vals:
+                nxt.append(x)
+                continue
+            for v in vals[m.group(1)][:32]:
+                nxt.append(x[:m.start()] + str(v) + x[m.end():])
+        out = list(dict.fromkeys(nxt))[:64]
+    return out
+
+
+# `cd` also after a keyword (`then cd`, `do cd "$d"`, `{ cd`) -- QA round 7.
+_TS_CD_RE = re.compile(
+    r"(?:^|(?<=[;&|\n({`]))[ \t\r]*(?:(?:then|do|else|if|!)[ \t]+)*(?:builtin[ \t]+)?"
+    r"(?:cd|pushd|chdir)[ \t]+(?:-[LPe][ \t]+)*['\"]?([^\s'\";&|)]+)")
+
+
 def _ts_paren_depths(sk: str) -> list:
     d, out = 0, [0] * (len(sk) + 1)
     for i, ch in enumerate(sk):
@@ -20459,13 +20520,21 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
     gits.sort(key=lambda x: x.start())
     if not gits:
         return False
-    cds = list(patterns._LA_CD_RE.finditer(r))
+    cds = list(_TS_CD_RE.finditer(r))
     if len(gits) > 64 or len(cds) > 256:
         # Past the caps: fail CLOSED when any cd/-C target is gated (QA round 5).
         return any(_ts_any_hit(c.group(1).strip("'\"")) for c in cds) or bool(
             re.search(r"\bgit\b[^\n;&|]*-C", r)) or _ts_any_hit(str(cwd or ""))
     depth = _ts_paren_depths(sk)
+    vals = _ts_var_values(r) if "$" in r else {}
     for g in gits:
+        _ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
+        _pre = r[_ls + 1:g.end()]
+        # `sudo -D <dir> git ...`, `env -C <dir> git ...` run git in <dir>
+        for _cm in re.finditer(r"(?:^|\s)(?:-D|-C|--chdir|--working-directory)(?:=|[ \t]+)(\S+)", _pre):
+            for _x in _ts_expand(_cm.group(1), vals):
+                if _ts_any_hit(_x) or _ts_any_hit(_x.rstrip("/\\") + "/x"):
+                    return True
         # The directory git runs in: cwd with every `cd` BEFORE it applied in
         # order, skipping a `cd` inside a subshell that closed before the git
         # (QA rounds 3-4), then its own `-C` chain / `--work-tree`.
@@ -20477,16 +20546,24 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
             cdep = depth[c.start(1)]
             if cdep > gd or min(depth[c.start(1):g.start() + 1] or [cdep]) < cdep:
                 continue
-            d = _ts_join(d, c.group(1))
+            _cv = _ts_expand(c.group(1), vals)
+            if len(_cv) > 1 and any(_ts_any_hit(x) or _ts_any_hit(x.rstrip("/\\") + "/x") for x in _cv):
+                return True
+            d = _ts_join(d, _cv[0])
         glob = g.group("glob") or ""
         for m in re.finditer(r"-C[ \t]*(\S+)", glob):
-            d = _ts_join(d, m.group(1))
+            _cv = _ts_expand(m.group(1), vals)
+            if any(_ts_any_hit(_ts_join(d, x)) or _ts_any_hit(_ts_join(d, x).rstrip("/\\") + "/x")
+                   for x in _cv):
+                return True
+            d = _ts_join(d, _cv[0])
         wt = re.search(r"--work-tree(?:=|[ \t]+)(\S+)", glob)
         if wt:
             d = _ts_join(d, wt.group(1))
         # `GIT_WORK_TREE=<dir> git checkout .` in the same simple command
         ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
-        gw = re.search(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s)", r[ls + 1:g.end()])
+        gw = (re.search(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s)", r[ls + 1:g.end()])
+              or re.search(r"\bexport[ \t]+GIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s|;|$)", r[:g.start()]))
         if gw:
             d = _ts_join(d, gw.group(2))
         if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")
@@ -20758,7 +20835,21 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``worktree list``/``stash list|show`` are reads; the bare-repo dotfiles
     pattern (``--work-tree=$HOME``/``GIT_WORK_TREE=~`` checkout) and
     explicit gated operands (``cd ~ && git checkout -- .tmux.conf``) are
-    writes; redirections are not tmux arguments.
+    writes; redirections are not tmux arguments. The round-7 coverage
+    review (3024-prefix matrix: no live-command gaps) found round-5
+    regressions: the TPM update loop ``for d in ~/.tmux/plugins/*; do git
+    -C "$d" pull; done`` and ``D=...; git -C $D pull`` (loop and single-
+    assignment values are now expanded for ``cd``/``-C``/``--work-tree``),
+    MCP clones into a gated dir under ``targetPath``-style keys (any
+    path-shaped leaf of a work-tree-writing git tool), content in a dict
+    keyed by file NAME; and tokenizer defects -- flag letters were
+    lowercased (every uppercase value flag was dead), a pending value flag
+    before a gated word cancelled all blanking, ``-I{}`` split at ``{``,
+    missing pkexec/run0/systemd-run/firejail tables, ``sudo -D``/``env -C
+    <gated>`` chdir, ``cd`` after ``then``/``do``/``{``, ``export
+    GIT_WORK_TREE``, piped ``| osascript``, ``faketime 'x'``; heredoc
+    blanking was a per-character loop (now C-level, skipping nested
+    markers).
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20808,11 +20899,12 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 if isinstance(v, (list, tuple)) and v and all(isinstance(x, str) for x in v):
                     cmds.append(" ".join(shlex.quote(x) for x in list(v)[:256]))
             _pkeys = ("program", "executable", "binary", "bin") + (
-                ("file",) if any(k in src for k in ("args", "arguments", "argv")) else ())
+                ("file",) if any(k in src for k in ("args", "arguments", "argv", "params",
+                                                    "parameters")) else ())
             prog = next((src[k] for k in _pkeys
                          if isinstance(src.get(k), str) and src.get(k)), None)
             if prog:
-                av = next((src[k] for k in ("args", "arguments", "argv", "params")
+                av = next((src[k] for k in ("args", "arguments", "argv", "params", "parameters")
                            if isinstance(src.get(k), (list, tuple, str))), [])
                 if isinstance(av, str):
                     cmds.append(shlex.quote(prog) + " " + av[:200000])
@@ -20855,7 +20947,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None               # a remote repo / knowledge store, not this machine
         _CK = {"content", "contents", "text", "data", "body", "patch", "diff", "source", "code",
                "new", "blob", "payload", "value", "input", "changes", "bytes", "raw"}
-        _has_content = any(_http_rc_words(str(k)) & _CK for k in _http_rc_mapping_keys(a0))
+        _has_content = (any(_http_rc_words(str(k)) & _CK for k in _http_rc_mapping_keys(a0))
+                        or _ts_filename_keyed_content(a0))
         _git_wt_words = {"checkout", "reset", "restore", "pull", "merge", "clone", "rebase",
                          "apply", "switch", "stash", "cherry", "pick", "revert", "am", "patch",
                          "write", "file", "files", "mv", "move", "init", "fetch", "update", "sync",
@@ -20869,9 +20962,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         if (_srvw | _toolw) & {"git"} and not _http_rc_mcp_read_only(ev) and not _git_readish:
             # A work-tree-writing git tool (checkout/reset/pull/...) on a
             # repo whose directory is gated (QA round 5).
-            for _k in _TS_GIT_REPO_KEYS + ("path", "target"):
-                _v = a0.get(_k)
-                if isinstance(_v, str) and _v.strip() and (
+            _cands = [a0.get(_k) for _k in _TS_GIT_REPO_KEYS + ("path", "target")]
+            # clone/worktree destinations under any key (`targetPath`,
+            # `local_path`, `dest`, `into` -- QA round 7 #2)
+            _cands += [x for x in _flatten_strings(a0)[:2000]
+                       if isinstance(x, str) and _TS_PATHSHAPE_RE.match(x.strip())]
+            for _v in _cands:
+                if isinstance(_v, str) and _v.strip() and "\n" not in _v and (
                         _ts_any_hit(_v.strip()) or _ts_any_hit(_v.strip().rstrip("/\\") + "/x")):
                     return _file_gate(_v.strip())
 

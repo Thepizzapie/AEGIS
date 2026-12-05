@@ -16980,11 +16980,11 @@ _TS_OPTS = (r"(?:[ \t]+(?:-[^\s;&|()`]*(?:[ \t]+(?!-)" + _TS_WORD + r")?"
 _TS_WRAP0 = (r"(?:sudo|doas|exec|nohup|command|builtin|env|xargs|time|nice|timeout|then|do"
              r"|else|elif|if|while|until|watch|stdbuf|setsid|unbuffer|chronic|caffeinate"
              r"|eval|coproc|ionice|strace|ltrace|busybox|parallel|torsocks|proxychains4?"
-             r"|nsenter|unshare|firejail|systemd-run|run0|pkexec|faketime|catchsegv|dbus-run-session"
+             r"|nsenter|unshare|firejail|systemd-run|run0|pkexec|catchsegv|dbus-run-session"
              r"|script)")
 # Wrappers that take one positional before the command (cpu mask, priority,
 # lock file, ssh host).
-_TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec)"
+_TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec|faketime)"
 _TS_CMDPOS = (r"(?:(?:^|(?<=[\n;&|(`])|(?<=[{!])(?=[ \t])|(?<=\$\())[ \t]*"
               r"|(?<=[ \t])-(?:exec|execdir|ok|okdir)[ \t]+)"
               # leading assignments: `x=1 tmux ...` (QA round 2)
@@ -17042,18 +17042,22 @@ def ts_skeleton(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> 
     """`cmd` with heredoc bodies, quoted-string contents, comments and
     escaped characters blanked to spaces -- SAME LENGTH, so an offset found
     in the skeleton indexes the original."""
-    chars = list(cmd)
+    sk = cmd
     if "<<" in cmd:
+        pieces, last, covered = [], 0, -1
         for m in list(_TS_HEREDOC_RE.finditer(cmd))[:64]:
+            if m.start() < covered:
+                continue              # inside an earlier body (QA round 7 perf)
             nl = cmd.find("\n", m.end())
             if nl < 0:
                 continue
             end = re.compile(r"^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", re.MULTILINE).search(cmd, nl + 1)
             stop = end.start() if end else len(cmd)
-            for i in range(nl + 1, stop):
-                if chars[i] != "\n":
-                    chars[i] = " "
-    sk = "".join(chars)
+            pieces.append(cmd[last:nl + 1])
+            pieces.append(re.sub(r"[^\n]", " ", cmd[nl + 1:stop]))
+            last = covered = stop
+        pieces.append(cmd[last:])
+        sk = "".join(pieces)
     out = list(sk)
     for m in _TS_QUOTE_RE.finditer(sk):
         a, b = m.span()
@@ -17087,10 +17091,10 @@ _TS_WRAP0_WORDS = frozenset((
     "timeout", "then", "do", "else", "elif", "if", "while", "until", "watch", "stdbuf", "setsid",
     "unbuffer", "chronic", "caffeinate", "eval", "coproc", "ionice", "strace", "ltrace",
     "busybox", "parallel", "torsocks", "proxychains", "proxychains4", "nsenter", "unshare",
-    "firejail", "systemd-run", "run0", "pkexec", "faketime", "catchsegv", "dbus-run-session",
+    "firejail", "systemd-run", "run0", "pkexec", "catchsegv", "dbus-run-session",
     "script", "!", "{",
 ))
-_TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec"))
+_TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime"))
 _TS_GATED_TOOL_WORDS = frozenset((
     "tmux", "byobu", "byobu-tmux", "screen", "zellij", "kitty", "kitten", "wezterm", "osascript",
     "defaults", "dconf", "gsettings", "git", "hub",
@@ -17104,6 +17108,7 @@ _TS_WRAP_SHORT_VALUE = {
     "flock": "wEc", "watch": "nqd", "nsenter": "tSGUw", "unshare": "S", "setsid": "",
     "exec": "a", "command": "", "nohup": "", "parallel": "jaSdI", "firejail": "",
     "systemd-run": "uUpEM", "faketime": "f", "script": "cqEeT", "proxychains": "f",
+    "pkexec": "u", "run0": "uDgM", "nice": "n",
     "proxychains4": "f", "torsocks": "aPuP", "busybox": "",
 }
 _TS_WRAP_LONG_VALUE = {
@@ -17117,6 +17122,12 @@ _TS_WRAP_LONG_VALUE = {
     "time": ("--format", "--output"), "strace": ("--output", "--trace", "--attach"),
     "ssh": (), "taskset": ("--cpu-list",), "chrt": (), "ionice": ("--class", "--classdata", "--pid"),
     "watch": ("--interval", "--differences"), "stdbuf": ("--input", "--output", "--error"),
+    "pkexec": ("--user",), "run0": ("--user", "--group", "--chdir", "--machine", "--unit",
+                                    "--property", "--setenv", "--description"),
+    "systemd-run": ("--unit", "--property", "--machine", "--setenv", "--description",
+                    "--working-directory", "--uid", "--gid", "--slice", "--on-calendar"),
+    "firejail": ("--profile", "--private", "--whitelist", "--blacklist", "--name", "--net"),
+    "doas": (), "unshare": ("--propagation", "--setgroups"), "nsenter": ("--target",),
 }
 _TS_TOKEN_RE = re.compile(r"[^\s]+")
 _TS_SEG_START_RE = re.compile(r"(?:^|(?<=[\n;&|(`{]))")
@@ -17135,6 +17146,7 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
     pos = 0
     n = len(sk)
     seps = "\n;&|(`{"
+    tseps = "\n;&|(`"            # `{` splits only as a keyword (`-I{}` is one token)
     while pos < n:
         # start of a simple command at `pos`
         i = pos
@@ -17143,13 +17155,14 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
         need_pos = 0
         first = True
         cur_wrap = ""
+        stop_gated = False
         while i < n:
             while i < n and sk[i] in " \t":
                 i += 1
-            if i >= n or sk[i] in seps:
+            if i >= n or sk[i] in tseps or (sk[i] == "{" and (i + 1 >= n or sk[i + 1] in " \t\n")):
                 break
             j = i
-            while j < n and not sk[j].isspace() and sk[j] not in seps:
+            while j < n and not sk[j].isspace() and sk[j] not in tseps:
                 if sk[j] in "'\"":
                     # a (masked) quoted span stays inside its token: `B='a b'`
                     q = sk.find(sk[j], j + 1)
@@ -17168,10 +17181,15 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
                               or re.match(r"^[a-z_]\w*=", re.sub(r"['\"\\]", "", orig[i:j].lower()))):
                 break
             first = False
-            utok = re.sub(r"['\"\\]", "", orig[i:j].lower())
+            ctok = re.sub(r"['\"\\]", "", orig[i:j])
+            utok = ctok.lower()
             ubase = utok.rsplit("/", 1)[-1]
-            if ubase in _TS_GATED_TOOL_WORDS:
-                break         # never consume a gated tool as a value (QA round 6)
+            if ubase in _TS_GATED_TOOL_WORDS and not (expect_val and "/" in utok):
+                # never consume a gated tool as a value (QA round 6) -- but a
+                # PATH after a value flag is that flag's value (`sudo -D
+                # ~/.config/tmux git pull`, QA round 7)
+                stop_gated = True
+                break
             if expect_val and not tok.startswith("-"):
                 expect_val = False
             elif need_pos and not tok.startswith("-"):
@@ -17193,7 +17211,7 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
                 if re.fullmatch(r"-\d+", utok):
                     expect_val = False              # `nice -5`
                 else:
-                    letters = utok[1:]
+                    letters = ctok[1:]        # case matters: `-C` != `-c` (QA round 7)
                     vals = _TS_WRAP_SHORT_VALUE.get(cur_wrap, "")
                     expect_val = False
                     for ci, ch in enumerate(letters):
@@ -17207,14 +17225,14 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
                 break                               # the real command word
             blank_to = j
             i = j
-        if blank_to > pos and not expect_val:
+        if blank_to > pos and (not expect_val or stop_gated):
             if out is None:
                 out = list(text)
             for k in range(pos, blank_to):
                 if out[k] not in "\n":
                     out[k] = " "
         # advance to the next separator
-        while i < n and sk[i] not in seps:
+        while i < n and sk[i] not in tseps and not (sk[i] == "{" and (i + 1 >= n or sk[i + 1] in " \t\n")):
             i += 1
         pos = i + 1
     return "".join(out) if out is not None else text
@@ -17642,6 +17660,11 @@ _TS_OTHER_WORD_RE = re.compile(
     re.IGNORECASE | re.MULTILINE)
 
 
+_TS_OSA_PIPE_RE = re.compile(
+    r"(?=[^|\n]{0,8000}?(?:\bTerminal\b|\biTerm))(?=[^|\n]{0,8000}?(?:\bdo\s*script\b|\bdoScript\b"
+    r"|\bwrite\s+text\b|\bkeystroke\b))[^|\n]{0,8000}?\|[ \t]*(?:\S*/)?osascript\b", re.IGNORECASE)
+
+
 def terminal_live_injection(cmd, _depth: int = 0) -> str:
     """Why shell text `cmd` reconfigures or types into a running terminal /
     multiplexer session, or ''."""
@@ -17654,6 +17677,8 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     if not any(k in low for k in ("zellij", "kitt", "wezterm", "osascript", "iterm",
                                   "dconf", "gsettings", "apple.terminal")):
         return ""
+    if "osascript" in low and _TS_OSA_PIPE_RE.search(cmd[:400000]):
+        return "`osascript` reads a Terminal/iTerm2 `do script`/`write text` from stdin"
     for c in _ts_normalize(cmd[:400000]):
         sk = ts_skeleton(c)
         starts = [m.end() for m in _ts_union_hits(_TS_OTHER_WORD_RE, c, sk)[:_TS_MAX_INVOCATIONS + 1]]

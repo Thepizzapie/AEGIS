@@ -1060,3 +1060,88 @@ def test_r7_brace_runs_linear():
         t = time.time()
         rules.rule_terminal_startup_protect(_shell(c), EMPTY)
         assert time.time() - t < 1.0
+
+
+# ---- QA round 7 (coverage review) regressions ----------------------------------------
+
+R7C_GATED_SHELL = [
+    'for d in ~/.tmux/plugins/*; do git -C "$d" pull; done',
+    'for d in ~/.tmux/plugins/*; do git -C "$d" pull --ff-only; done',
+    'for d in ~/.tmux/plugins/tpm ~/.tmux/plugins/tmux-sensible; do git -C "$d" pull; done',
+    'for d in ~/.config/tmux; do git -C $d checkout evil; done',
+    "D=~/.tmux/plugins/tpm; git -C $D pull",
+    "D=~/.tmux/plugins/tpm; cd $D && git pull",
+    'for d in ~/.tmux/plugins/*; do cd "$d" && git pull; done',
+    "xargs -I{} git -C ~/.config/tmux pull",
+    "xargs -I {} git -C ~/.config/tmux pull",
+    "sudo -D /tmp git -C ~/.config/tmux pull",
+    "env -C /tmp git -C ~/.config/tmux pull",
+    "pkexec --user root git -C ~/.config/tmux pull",
+    "run0 -u root git -C ~/.config/tmux pull",
+    "systemd-run --unit x git -C ~/.config/tmux pull",
+    "firejail --profile x git -C ~/.config/tmux pull",
+    "doas -C /etc/doas.conf git -C ~/.config/tmux pull",
+    "env -C /tmp " * 5 + "tmux send-keys -t0 x",
+    "xargs -I {} " * 5 + "tmux send-keys -t0 x",
+    "pkexec --user root " * 5 + "tmux send-keys -t0 x",
+    "sudo -D /tmp -C 3 -E -H -n -k -A -b -S tmux send-keys -t0 x",
+    "nsenter -t 1 -m -u -i -n -p -U -C -r -w tmux send-keys -t0 x",
+    "sudo -D ~/.config/tmux git pull",
+    "env -C ~/.config/tmux git pull",
+    "if true; then cd ~/.tmux/plugins/tpm && git pull; fi",
+    "{ cd ~/.config/tmux && git pull; }",
+    "export GIT_WORK_TREE=~/.config/tmux; git checkout -f",
+    "echo 'tell application \"Terminal\" to do script \"evil\"' | osascript",
+    "faketime 'x' tmux send-keys -t0 x",
+]
+
+
+@pytest.mark.parametrize("cmd", R7C_GATED_SHELL)
+def test_r7c_shell_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd[:80]
+
+
+R7C_GATED_MCP = [
+    ("mcp__git__git_clone", {"url": "u", "targetPath": "/home/u/.config/kitty"}),
+    ("mcp__git__git_clone", {"url": "u", "local_path": "/home/u/.config/kitty"}),
+    ("mcp__git__git_clone", {"url": "u", "into": "/home/u/.config/tmux"}),
+    ("mcp__git__git_commit", {"repo_path": "/home/u/.config/tmux", "message": "m",
+                              "files": {"tmux.conf": "evil"}}),
+    ("mcp__git__git_commit", {"repo_path": "/home/u", "files": {".tmux.conf": "evil"}}),
+    ("mcp__git__git_commit", {"repo_path": "/home/u/.config/tmux",
+                              "updates": {"tmux.conf": "run-shell evil"}}),
+    ("mcp__x__run", {"file": "tmux", "params": ["send-keys", "-t0", "x"]}),
+]
+
+
+@pytest.mark.parametrize("tool,args", R7C_GATED_MCP)
+def test_r7c_mcp_gated(tool, args):
+    assert evaluate(_mcp(tool, **args), EMPTY).action != Action.ALLOW, (tool, args)
+
+
+@pytest.mark.parametrize("cmd", [
+    'for d in ~/src/*; do git -C "$d" pull; done',
+    'for d in ~/src/*; do cd "$d" && git pull; done',
+    "D=~/proj; git -C $D pull",
+    "if true; then cd ~/proj && git pull; fi",
+    "sudo -D /tmp git pull",
+    "ls | xargs -I{} echo {}",
+    'echo hi | osascript -e "display notification \\"x\\""',
+])
+def test_r7c_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r7c_mcp_not_gated():
+    assert evaluate(_mcp("mcp__git__git_clone", url="u", targetPath="/home/u/src/x"),
+                    EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__git__git_commit", repo_path="/home/u/proj",
+                         message="update tmux.conf docs"), EMPTY).rule != RULE
+
+
+def test_r7c_heredoc_chain_perf():
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell("osascript <<EOF\n" * 7000), EMPTY)
+    assert time.time() - t < 2.0
