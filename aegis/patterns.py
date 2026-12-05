@@ -12880,7 +12880,7 @@ _LA_JOIN_TARGET_RE = re.compile(r"\.(?:tmux|screenrc|bashrc|zshrc|profile|config
                                 r"alacritty|ghostty|zellij|autostart|launchagents|\.conf|\.toml|\.lua|\.ini|rc\b", re.IGNORECASE)
 
 
-def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
+def la_shell_renderings(raw: str, _depth: int = 0, maybe=None, cap: int = 32):
     """The command (substitutions replaced by SUBST) plus every body that
     runs as its own command: $(..)/`..`/<(..)/>(..) bodies, heredoc bodies
     fed to code, trap/eval bodies, decoded / inner-interpreter payloads --
@@ -12948,7 +12948,7 @@ def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
             continue
         seen.add(k)
         out.append(r)
-    return list(dict.fromkeys(out))[:32]
+    return list(dict.fromkeys(out))[:cap]
 
 
 LA_AT_RE = re.compile(
@@ -17047,11 +17047,12 @@ _TS_WRAP0 = (r"(?:sudo|doas|exec|nohup|command|builtin|env|xargs|time|nice|timeo
              r"|eval|coproc|ionice|strace|ltrace|busybox|parallel|torsocks|proxychains4?"
              r"|nsenter|unshare|firejail|systemd-run|run0|pkexec|catchsegv|dbus-run-session"
              r"|script|prlimit|setpriv|numactl|fakeroot|rlwrap|cpulimit|trickle|chpst"
-             r"|s6-setuidgid|tsp|nq|sem|ccache|flatpak-spawn|distrobox-host-exec|host-spawn"
-             r"|runuser|catatonit|tini|dumb-init|gosu|su-exec|setuidgid|envdir|softlimit)")
+             r"|tsp|nq|sem|ccache|flatpak-spawn|distrobox-host-exec|host-spawn|systemd-inhibit"
+             r"|runuser|catatonit|tini|dumb-init|envdir|softlimit)")
 # Wrappers that take one positional before the command (cpu mask, priority,
 # lock file, ssh host, a `run`/`stat`/`enter` subcommand -- QA round 19).
-_TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec|faketime|perf|doppler|distrobox|toolbox|gosu|su-exec)"
+_TS_WRAP1 = (r"(?:taskset|chrt|flock|ssh|lockrun|cgexec|faketime|perf|doppler|distrobox|toolbox|gosu|su-exec"
+             r"|setuidgid|s6-setuidgid)")
 _TS_CMDPOS = (r"(?:(?:^|(?<=[\n;&|(`])|(?<=[{!])(?=[ \t])|(?<=\$\())[ \t]*"
               r"|(?<=[ \t])-(?:exec|execdir|ok|okdir)[ \t]+)"
               # leading assignments: `x=1 tmux ...` (QA round 2)
@@ -17206,8 +17207,8 @@ _TS_WRAP0_WORDS = frozenset((
     "gnome-terminal", "konsole", "gdb", "eval",
     # QA round 19: resource / privilege / container-host wrappers
     "prlimit", "setpriv", "numactl", "fakeroot", "rlwrap", "cpulimit", "trickle", "chpst",
-    "s6-setuidgid", "tsp", "nq", "sem", "ccache", "flatpak-spawn", "distrobox-host-exec",
-    "host-spawn", "catatonit", "envdir", "softlimit", "setuidgid",
+    "tsp", "nq", "sem", "ccache", "systemd-inhibit", "flatpak-spawn", "distrobox-host-exec",
+    "host-spawn", "catatonit", "envdir", "softlimit",
     # dev-tool runners (QA round 12): `uv run X`, `npx X`, `bundle exec X` ...
     "uv", "uvx", "poetry", "pdm", "hatch", "npx", "pnpx", "bunx", "pipx", "bundle", "devbox",
     "mise", "asdf", "rtx", "op", "dotenv", "tini", "dumb-init", "with-contenv", "with-env",
@@ -17217,7 +17218,8 @@ _TS_WRAP0_WORDS = frozenset((
 ))
 _TS_REDIR_TOK_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
 _TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime",
-                             "chroot", "perf", "doppler", "distrobox", "toolbox", "gosu", "su-exec"))
+                             "chroot", "perf", "doppler", "distrobox", "toolbox", "gosu", "su-exec", "setuidgid",
+                             "s6-setuidgid"))
 _TS_GATED_TOOL_WORDS = frozenset((
     "tmux", "byobu", "byobu-tmux", "screen", "zellij", "kitty", "kitten", "wezterm", "osascript",
     "defaults", "dconf", "gsettings", "git", "hub",
@@ -18100,13 +18102,60 @@ _TS_HEREDOC_BODY_RE = re.compile(
     r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,63})\1[^\n]*\n(.*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|\Z)", re.DOTALL)
 
 
+def ts_code_body_hit(body: str) -> str:
+    """Code-call strings (`os.system("..")`, `execSync("..")`) in a source
+    file the command may run, judged with the interpreter context forced."""
+    prev = _TS_CS_BUDGET[1]
+    _TS_CS_BUDGET[1] = True
+    try:
+        return _ts_code_string_hit(body, 1)
+    finally:
+        _TS_CS_BUDGET[1] = prev
+
+
+def ts_heredoc_run_bodies(cmd: str, hd_free: str) -> list:
+    """(target, body) of heredocs whose written file the same command later
+    RUNS, whatever its name: `bash < x.txt`, `sh -s < x.txt`, `sh x.md`,
+    `source x.txt`, `$(cat x.txt)`, `mv x.txt x.sh; ./x.sh` (QA round 20)."""
+    if "<<" not in cmd:
+        return []
+    c = cmd[:400000]
+    out = []
+    for m in list(_TS_HEREDOC_BODY_RE.finditer(c))[:64]:
+        head = c[c.rfind("\n", 0, m.start()) + 1:m.start()]
+        tm = _TS_HD_TARGET_RE.search(head)
+        if not tm:
+            continue
+        bn = re.escape(tm.group(1).rsplit("/", 1)[-1])
+        if not bn:
+            continue
+        names = [bn]
+        for mv in list(re.finditer(r"\b(?:mv|cp|ln(?:[ \t]+-s)?)[ \t]+(?:-\S+[ \t]+)*\S*" + bn
+                                   + r"['\"]?[ \t]+['\"]?(\S+)", hd_free[:400000]))[:8]:
+            names.append(re.escape(mv.group(1).strip("'\";&|)").rsplit("/", 1)[-1]))
+        alt = "|".join(n for n in names if n)
+        run = re.compile(
+            r"(?:\b(?:ba|z|da|k|fi)?sh(?:[ \t]+-\S+)*[ \t]*<?[ \t]*|\bsource[ \t]+|(?:^|[;&|(\s])\.[ \t]+"
+            r"|\$\([ \t]*cat[ \t]+|\$\([ \t]*<[ \t]*|`cat[ \t]+|-exec(?:dir)?[ \t]+\S*sh\b[^;\n]*|\bxargs\b[^;\n]*"
+            r"|(?:^|[;&|(\s])\./|\bchmod\b[^;\n]*)['\"]?(?:\S*/)?(?:" + alt + r")(?=$|[\s;&|)'\"`])", re.MULTILINE)
+        if run.search(hd_free[:400000]) or re.search(
+                r"\bfind\b[^;\n]*['\"]?(?:" + alt + r")['\"]?[^;\n]*-exec(?:dir)?[ \t]+\S*sh\b"
+                r"|\b(?:echo|printf|ls)\b[^;\n|]*(?:" + alt + r")[^;\n|]*\|[ \t]*xargs\b[^;\n]*\bsh\b",
+                hd_free[:400000]):
+            out.append((tm.group(1), m.group(3)[:400000]))
+    return out
+
+
 def ts_heredoc_bodies(cmd: str) -> list:
     """Raw heredoc bodies of `cmd` (bounded)."""
     if "<<" not in cmd:
         return []
     c = cmd[:400000]
     out = []
-    for m in list(_TS_HEREDOC_BODY_RE.finditer(c))[:32]:
+    _all = list(_TS_HEREDOC_BODY_RE.finditer(c))
+    if len(_all) > 32 and any(terminal_live_maybe(m.group(3)) for m in _all[32:]):
+        out.append(("sh", "".join(m.group(3) for m in _all[32:])[:400000]))   # past the cap (QA round 20)
+    for m in _all[:32]:
         head = c[c.rfind("\n", 0, m.start()) + 1:m.start()]
         if _TS_DOC_TARGET_RE.search(head):
             continue                     # written to documentation (never run)
@@ -18115,9 +18164,14 @@ def ts_heredoc_bodies(cmd: str) -> list:
         base = tgt.rsplit("/", 1)[-1].lower()
         if base == "package.json":
             out.append(("json", m.group(3)[:400000]))
+        elif re.search(r"\.(?:py|js|mjs|cjs|ts|rb|pl|php|rs|go|lua)$", base):
+            # source a runner in the same command may execute (`npm start`,
+            # `make` running x.py, `cargo build` with build.rs): judged by the
+            # code-call detectors only (QA round 20)
+            out.append(("code", m.group(3)[:400000]))
         elif (not tgt or "." not in base or re.search(r"\.(?:sh|bash|zsh|ksh|command|mk|make)$", base)
-              or base in ("makefile", "gnumakefile", "justfile") or "/hooks/" in tgt
-              or tgt.startswith(".git/hooks")):
+              or base in ("makefile", "gnumakefile", "justfile", "taskfile.yml", "procfile")
+              or "/hooks/" in tgt or tgt.startswith(".git/hooks") or ".husky/" in tgt):
             # a shell script / Makefile / git hook: its lines are commands
             # (QA round 19 FP: source files for other languages are not --
             # their interpreters are judged by the interpreter/argv checks)
@@ -18137,6 +18191,8 @@ _TS_DOC_TARGET_RE = re.compile(
 # `find -exec sh {}`, `xargs sh`, a git hook then `git commit`, a package.json
 # script then `npm test`, `make`, `eval "$(cat f)"`, `source`, `./f`.
 TS_INDIRECT_RUN_RE = re.compile(
+    r"\.husky/|\bcargo[ \t]+(?:build|run|test)\b|\b(?:go|deno|bun)[ \t]+(?:run|test)\b|\btox\b|\bnox\b|"
+    r"\bpre-commit\b|\bninja\b|\bpytest\b|"
     r"-exec(?:dir)?[ \t]+(?:\S*/)?(?:ba|z|da|k)?sh\b|\bxargs[ \t]+(?:-\S+[ \t]+){0,8}(?:\S*/)?(?:ba|z|da|k)?sh\b|\.git/hooks|\bcore\.hooksPath|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|start|t|exec)\b"
     r"|\bnpx\b|\b(?:make|just|rake|task)\b|\beval\b|\bsource\b|(?:^|[;&|\s(])\.\s|\b(?:ba|z|da|k)?sh\b"
     r"|(?:^|[;&|\s(])\./|\bchmod\b|\bcrontab\b|\bsystemctl\b")
@@ -18187,13 +18243,20 @@ def _ts_code_string_hit(cmd: str, _depth: int) -> str:
     sk = ts_skeleton(c, _mask_only=True) if any(ch in c for ch in "'\"`") else c
     starts = []
     if interp:
-        starts += [m.start(1) for m in list(_TS_CODE_STR_RE.finditer(c))[:64]]
+        _cs = list(_TS_CODE_STR_RE.finditer(c))
+        if len(_cs) > 64 and terminal_live_maybe(c[_cs[64].start():]):
+            return "more code strings run as commands than can be analysed"
+        starts += [m.start(1) for m in _cs[:64]]
         if _TS_CODE_ALL_RE.search(c):
             # `run(c, shell=True)`, `child_process`, `ruby -e`: any string
             # literal may be the command
             starts += [m.start() for m in list(re.finditer(r"['\"`]", c))[:256]]
     if len(sk) == len(c):
-        starts += [m.start(1) for m in list(_TS_SHELL_STR_RE.finditer(sk))[:64]]
+        _ss = list(_TS_SHELL_STR_RE.finditer(sk))
+        if len(_ss) > 64 and terminal_live_maybe(c[_ss[64].start():]):
+            # past the cap: fail closed (QA round 20)
+            return "more strings run as commands than can be analysed"
+        starts += [m.start(1) for m in _ss[:64]]
         for _pm in list(_TS_SHELL_PIPE_RE.finditer(sk))[:16]:
             # `echo '...' | bash`: a quoted string of THIS pipeline segment
             _seg0 = max(sk.rfind(ch, 0, _pm.start()) for ch in ";\n&")

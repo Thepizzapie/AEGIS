@@ -20799,8 +20799,39 @@ _TS_HOMEISH_RE = re.compile(
     r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/Users/[^/\s]+|/root)(?:/\.config)?/?"
     r"|\$XDG_CONFIG_HOME/?|\$\{XDG_CONFIG_HOME\}/?")
 _TS_BULK_TOOLS = frozenset(("curl", "wget", "aria2c", "tar", "bsdtar", "gtar", "unzip", "7z", "7za",
-                            "7zz", "cpio", "patch", "rsync", "cp", "ditto", "stow", "unar", "bunzip2"))
-_TS_BULK_HINT_RE = re.compile(r"\b(?:curl|wget|aria2c|b?g?tar|unzip|7zz?a?|cpio|patch|rsync|cp|ditto|stow|unar)\b")
+                            "7zz", "cpio", "patch", "rsync", "cp", "ditto", "stow", "unar", "bunzip2",
+                            "mv", "ln", "install", "scp", "http", "https", "xh", "git", "rclone"))
+_TS_BULK_HINT_RE = re.compile(
+    r"\b(?:curl|wget|aria2c|b?g?tar|unzip|7zz?a?|cpio|patch|rsync|cp|ditto|stow|unar|mv|ln|install|scp"
+    r"|https?|xh|git[ \t]+(?:apply|am)|rclone)\b")
+_TS_BULK_SPLIT_RE = re.compile(r"\n|;|&&|\|\||\||\(|\)|`|\$\(|\{[ \t]|\}|(?<![<>])&(?![>&])")
+# value-taking options of tools whose operands are judged (so a value is
+# never taken for an operand / destination)
+_TS_BULK_VALUE_OPTS = {
+    "rsync": frozenset(("-e", "--rsh", "--exclude", "--include", "--filter", "-f", "--exclude-from",
+                        "--include-from", "--chmod", "--chown", "--bwlimit", "--log-file", "--partial-dir",
+                        "--backup-dir", "--suffix", "-T", "--temp-dir", "--compare-dest", "--copy-dest",
+                        "--link-dest", "--files-from", "--usermap", "--groupmap", "--timeout", "--port",
+                        "--max-size", "--min-size", "--info", "--debug", "--out-format", "-M")),
+    "cp": frozenset(("-t", "--target-directory", "-S", "--suffix")),
+    "mv": frozenset(("-t", "--target-directory", "-S", "--suffix")),
+    "ln": frozenset(("-t", "--target-directory", "-S", "--suffix")),
+    "install": frozenset(("-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner",
+                          "-g", "--group")),
+    "scp": frozenset(("-P", "-i", "-o", "-F", "-l", "-c", "-S", "-J", "-D")),
+    "rclone": frozenset(("--config", "--exclude", "--include", "--filter", "--transfers")),
+    "ditto": frozenset(("--arch", "--bom")),
+}
+
+
+_TS_REMOTE_BODY_RE = re.compile(
+    r"\b(?:ssh|autossh|mosh|docker|podman|kubectl|nerdctl|lxc|incus|vagrant|oc)\b[^\n;&|'\"]{0,400}?"
+    r"(['\"])([^\n]{0,4000}?)\1")
+
+
+def _ts_is_remote_body(r: str, bodies) -> bool:
+    rs = r.strip()
+    return bool(rs) and any(rs == b.strip() or (len(rs) > 8 and rs in b) for b in bodies)
 
 
 def _ts_dir_norm(d: str, cur: str) -> str:
@@ -20820,39 +20851,115 @@ def _ts_gated_dir(d: str) -> bool:
     return bool(_TS_HOMEISH_RE.fullmatch(d)) or _ts_any_hit(d) or _ts_any_hit(d.rstrip("/") + "/x")
 
 
+def _ts_bulk_strip_wrappers(words: list) -> list:
+    """Drop leading wrappers (with their options and values), assignments,
+    redirections and keywords: `sudo -u bob tar ...`, `nice -n 5 tar ...`,
+    `timeout 9 tar`, `\\tar`, `2>/dev/null tar`, `! tar` (QA round 20)."""
+    i, n = 0, len(words)
+    while i < n and i < 64:
+        w = words[i].lstrip("\\")
+        base = w.rsplit("/", 1)[-1].lower()
+        if (re.match(r"^[A-Za-z_]\w*=", w) or w in ("!", "then", "do", "else", "elif", "if", "while",
+                                                    "until", "{", "(", "time", "--")
+                or re.match(r"^\d*(?:>>|<>|&>>?|>&|<&|[<>])", w)):
+            if re.fullmatch(r"\d*(?:>>|<>|&>>?|>&|<&|[<>])", w):
+                i += 1                           # a standalone redirection's target
+            i += 1
+            continue
+        if base in patterns._TS_WRAP0_WORDS or base in patterns._TS_WRAP1_WORDS:
+            vals = patterns._TS_WRAP_SHORT_VALUE.get(base, "")
+            longs = patterns._TS_WRAP_LONG_VALUE.get(base, ())
+            i += 1
+            while i < n and (words[i].startswith("-") or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[i])):
+                o = words[i]
+                i += 1
+                if o == "--":
+                    break
+                if (o in longs or (len(o) == 2 and o[1] in vals)
+                        or (base in ("nice", "ionice", "timeout", "numactl", "cpulimit", "taskset")
+                            and len(o) == 2)) and i < n:
+                    i += 1
+            if base in patterns._TS_WRAP1_WORDS and i < n:
+                i += 1                           # the one positional (cpu mask, host, ...)
+            continue
+        break
+    return words[i:]
+
+
 def _ts_fetch_bulk_write(r: str, cwd) -> bool:
     r = r[:400000]
     if not _TS_BULK_HINT_RE.search(r):
         return False
     cur = str(cwd) if cwd else ""
-    for seg in re.split(r"\n|;|&&|\|\||\|", r)[:2000]:
-        words = [w.strip("'\"") for w in seg.split()][:400]
-        while words and (re.match(r"^[A-Za-z_]\w*=", words[0]) or words[0] in (
-                "sudo", "doas", "env", "command", "exec", "nohup", "time", "then", "do", "(", "{")):
-            words = words[1:]
+    vars_ = {}
+    # A multi-word quoted string is prose or another program's command line
+    # (`ssh host 'cd ~ && tar ..'` runs on the REMOTE home, `echo '..' >>
+    # notes.md` writes text -- QA round 20 FP); `sh -c` bodies are judged as
+    # their own renderings. Single-word quoted operands stay.
+    r = re.sub(r"'[^'\n]{0,4000}\s[^'\n]{0,4000}'|\"(?:[^\"\\\n]|\\.){0,4000}\s(?:[^\"\\\n]|\\.){0,4000}\"",
+               "''", r)
+    segs = _TS_BULK_SPLIT_RE.split(r)
+    if len(segs) > 4000 and _TS_BULK_HINT_RE.search(" ".join(segs[4000:])) and re.search(
+            r"~|\$\{?HOME|\.config|/root|/home/|/Users/", " ".join(segs[4000:])):
+        return True                              # past the segment cap: fail closed (QA round 20)
+    for seg in segs[:4000]:
+        raw_words = seg.split()
+        if len(raw_words) > 2000:
+            if _TS_BULK_HINT_RE.search(seg) and re.search(r"~|\$\{?HOME|\.config|/root|/home/|/Users/", seg):
+                return True                      # past the word cap: fail closed
+            raw_words = raw_words[:2000]
+        words = [w.strip("'\"") for w in raw_words]
+        for w in words[:16]:
+            am = re.match(r"^([A-Za-z_]\w*)=(.*)$", w)
+            if am:
+                vars_[am.group(1)] = am.group(2)
+            else:
+                break
+        words = [re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: vars_.get(m.group(1), m.group(0)), w)
+                 if "$" in w and not re.match(r"^\$\{?HOME\b", w) else w for w in words]
+        words = _ts_bulk_strip_wrappers(words)
         if not words:
             continue
-        name = words[0].rsplit("/", 1)[-1].lower()
+        name = words[0].lstrip("\\").rsplit("/", 1)[-1].lower()
         args = words[1:]
         if name in ("cd", "pushd"):
-            cur = _ts_dir_norm(args[0], cur) if args else "~"
+            a2 = [a for a in args if a not in ("-P", "-L", "-e", "-@", "--", "-n")]
+            cur = _ts_dir_norm(a2[0], cur) if a2 else "~"
+            continue
+        if name == "git":
+            sub = next((a for a in args if not a.startswith("-")), "")
+            if sub in ("apply", "am") and "--check" not in args and "--stat" not in args \
+                    and _ts_gated_dir(cur):
+                return True                      # `cd ~ && git apply e.diff`
             continue
         if name not in _TS_BULK_TOOLS:
             continue
 
         def opt(*names):
+            found = []
             for i, a in enumerate(args):
                 for nm in names:
                     if a == nm and i + 1 < len(args):
-                        return args[i + 1]
-                    if nm.startswith("--") and a.startswith(nm + "="):
-                        return a.split("=", 1)[1]
-                    if not nm.startswith("--") and a.startswith(nm) and len(a) > len(nm) and nm in ("-C", "-d", "-o", "-P", "-t"):
-                        return a[len(nm):]
-            return None
+                        found.append(args[i + 1])
+                    elif nm.startswith("--") and a.startswith(nm + "="):
+                        found.append(a.split("=", 1)[1])
+                    elif (not nm.startswith("--") and a.startswith(nm) and len(a) > len(nm)
+                          and nm in ("-C", "-d", "-o", "-P", "-t", "-D")):
+                        found.append(a[len(nm):])
+            return found
 
-        ops = [a for a in args if not a.startswith("-")]
-        if name in ("curl", "wget", "aria2c"):
+        ops, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+                continue
+            if a.startswith("-"):
+                skip = a in _TS_BULK_VALUE_OPTS.get(name, ())
+                continue
+            if a.startswith("<"):
+                continue
+            ops.append(a)
+        if name in ("curl", "wget", "aria2c", "http", "https", "xh"):
             urls = [a for a in args if re.match(r"^(?:https?|ftp)://", a)]
             if not urls:
                 continue
@@ -20861,66 +20968,106 @@ def _ts_fetch_bulk_write(r: str, cwd) -> bool:
                              or re.fullmatch(r"-[A-Za-z]*[OJ][A-Za-z]*", a) for a in args)
                 if not remote:
                     continue
-                d = opt("--output-dir")
+                dirs = opt("--output-dir")
             elif name == "wget":
                 if any(a in ("-O", "--output-document") or a.startswith("--output-document=")
                        or re.fullmatch(r"-[A-Za-z]*O.*", a) for a in args):
                     continue
-                d = opt("-P", "--directory-prefix")
-            else:
+                dirs = opt("-P", "--directory-prefix")
+            elif name == "aria2c":
                 if any(a in ("-o", "--out") or a.startswith("--out=") for a in args):
                     continue
-                d = opt("-d", "--dir")
-            base = _ts_dir_norm(d, cur) if d else (cur or "")
+                dirs = opt("-d", "--dir")
+            else:
+                if not any(a in ("--download", "-d") for a in args) or any(
+                        a in ("-o", "--output") for a in args):
+                    continue
+                dirs = []
+            base = _ts_dir_norm(dirs[-1], cur) if dirs else (cur or "")
             for u in urls[:32]:
                 path = re.sub(r"^[a-z]+://[^/]*", "", u).split("?")[0].split("#")[0]
                 parts = [x for x in path.split("/") if x]
                 if not parts:
                     continue
-                cands = [parts[-1]] + (["/".join(parts[-2:])] if len(parts) > 1 else [])
+                # remote name, and any directory suffix `wget -x [-nH]` keeps
+                cands = ["/".join(parts[-k:]) for k in range(1, min(len(parts), 6) + 1)]
                 for cnd in cands:
                     j = (base.rstrip("/") + "/" + cnd) if base else cnd
-                    if _ts_any_hit(j) or (not base and _ts_any_hit("~/" + cnd)
-                                          and not cwd):
+                    if _ts_any_hit(j) or (not base and not cwd and _ts_any_hit("~/" + cnd)):
                         return True
             continue
-        dest = None
+        dests = []
         if name in ("tar", "bsdtar", "gtar"):
-            flags = "".join(a for a in args[:3] if not a.startswith("--"))
-            if not ("x" in flags or "--extract" in args or "--get" in args):
+            clusters = [a for a in args if re.fullmatch(r"-[A-Za-z]+", a)]
+            if args and re.fullmatch(r"[A-Za-z]+", args[0]):
+                clusters.append(args[0])             # old-style `tar xC dir -f e.tar`
+            if not (any("x" in cl for cl in clusters) or "--extract" in args or "--get" in args):
                 continue
-            dest = opt("-C", "--directory") or cur
+            if any("O" in cl for cl in clusters) or "--to-stdout" in args:
+                continue                         # extracts to stdout
+            dests = opt("-C", "--directory")
+            for i, a in enumerate(args):
+                if (a in clusters and "C" in a and len(a) > 2 - (0 if a.startswith("-") else 1)
+                        and i + 1 < len(args)):
+                    # `-xC dir` / `xC dir`: C consumes the next free word
+                    rest = [x for x in args[i + 1:] if not x.startswith("-")]
+                    if "f" in a and a.index("f") < a.index("C") and len(rest) > 1:
+                        dests.append(rest[1])
+                    elif rest:
+                        dests.append(rest[0])
+            dests = dests or [cur]
         elif name == "unzip":
-            dest = opt("-d") or cur
+            if any(re.fullmatch(r"-[a-zA-Z]*[lptvZz][a-zA-Z]*", a) for a in args):
+                continue                         # list / pipe / test modes
+            dests = opt("-d") or [cur]
         elif name in ("7z", "7za", "7zz"):
             if not ops or ops[0] not in ("x", "e"):
                 continue
-            o = next((a[2:] for a in args if a.startswith("-o")), None)
-            dest = o or cur
+            dests = [a[2:] for a in args if a.startswith("-o")] or [cur]
         elif name == "unar":
-            dest = opt("-o", "--output-directory") or cur
+            dests = opt("-o", "--output-directory") or [cur]
         elif name == "cpio":
             if not any(a in ("-i", "--extract") or re.fullmatch(r"-[a-z]*i[a-z]*", a) for a in args):
                 continue
-            dest = opt("-D", "--directory") or cur
+            dests = opt("-D", "--directory") or [cur]
         elif name == "patch":
-            if any(not a.startswith("-") and not a.startswith("<") for a in args[:1]) and ops:
-                # `patch FILE < diff`: a named file is judged by the
-                # destination analysis
-                pass
-            dest = opt("-d", "--directory") or cur
+            if "--dry-run" in args or "-C" in args or "--check" in args:
+                continue
+            dests = opt("-d", "--directory") or [cur]
         elif name == "stow":
-            dest = opt("-t", "--target")
-        elif name in ("rsync", "cp", "ditto"):
-            if name == "cp" and not any(re.fullmatch(r"-[A-Za-z]*[rRa][A-Za-z]*", a) or a in (
-                    "--recursive", "--archive") for a in args):
+            dests = opt("-t", "--target")
+        elif name in ("rsync", "cp", "ditto", "mv", "ln", "install", "scp", "rclone"):
+            tdirs = opt("-t", "--target-directory")
+            if tdirs:
+                dests = tdirs
+                srcs = ops
+            elif len(ops) >= 2:
+                dests = [ops[-1]]
+                srcs = ops[:-1]
+            else:
                 continue
-            ops2 = [a for a in ops if not a.startswith("<")]
-            if len(ops2) < 2:
-                continue
-            dest = ops2[-1]
-        if dest and _ts_gated_dir(_ts_dir_norm(dest, cur)):
-            return True
+            recursive = name in ("ditto", "rclone") or any(
+                re.fullmatch(r"-[A-Za-z]*[rRa][A-Za-z]*", a) or a in ("--recursive", "--archive")
+                for a in args)
+            for dd in dests:
+                dn = _ts_dir_norm(dd, cur)
+                dirish = dd in (".", "..", "./") or dd.endswith("/") or bool(tdirs) or len(srcs) > 1 \
+                    or bool(_TS_HOMEISH_RE.fullmatch(dn)) or _ts_gated_dir(dn)
+                if recursive and _ts_gated_dir(dn):
+                    return True
+                if dirish and (_TS_HOMEISH_RE.fullmatch(dn) or _ts_gated_dir(dn)):
+                    # `cd ~ && cp /tmp/x/.tmux.conf .`: each source lands
+                    # under its own name in HOME / a gated dir (QA round 20)
+                    for sv in srcs[:64]:
+                        bn = sv.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+                        if bn and bn not in (".", "..") and (
+                                _ts_any_hit(dn.rstrip("/") + "/" + bn)
+                                or (recursive and _ts_gated_dir(dn.rstrip("/") + "/" + bn))):
+                            return True
+            continue
+        for dd in dests:
+            if dd and _ts_gated_dir(_ts_dir_norm(dd, cur)):
+                return True
     return False
 
 
@@ -21372,7 +21519,18 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     and package.json bodies are judged, and only ``-exec sh``/``xargs sh``
     count as runners -- and soup naming osascript/screen recursing through
     hundreds of renderings (nested analyses are now bounded per call --
-    64 calls / 300KB -- failing closed past the bound);
+    64 calls / 300KB -- failing closed past the bound); Round 20 found every
+    fixed cap failing OPEN past it (64 code strings, 32 renderings, 2000
+    bulk segments / 400 words, 32 heredoc bodies) -- each now fails closed
+    when the remainder names a terminal tool or target -- and the bulk
+    check blind to wrappers with option values, ``(cd``/``if cd``/``cd -P``,
+    variables, glued ``tar -xC``, non-recursive ``cp/mv/ln/install X .``
+    into HOME, scp/httpie/``git apply``, heredoc files run through ``bash <
+    f``/``$(cat f)``/a rename/``.husky`` hooks, and source files run by
+    ``npm start``/``make``. The FP review found the bulk check reading
+    ``.tar.xz`` names as extract flags, list/stdout/dry-run modes, prose in
+    quoted strings and REMOTE commands (``ssh h 'cd ~ && tar ..'``,
+    ``docker exec``) as local writes -- all now excluded;
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
@@ -21628,9 +21786,10 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 # downloads by remote name / bulk extracts into HOME or
                 # ~/.config (QA round 19)
                 or (_TS_BULK_HINT_RE.search(raw[:400000]) and (
-                    re.search(r"\.config(?![\w.-])|XDG_CONFIG_HOME|~|\$\{?HOME\b|(?:^|[;&|(]\s*)cd\s*(?:$|[;&|)])",
-                              raw)
-                    or _TS_HOMEISH_RE.fullmatch(str(ev.cwd or "").rstrip("/") or "-")))):
+                    re.search(r"\.config(?![\w.-])|XDG_CONFIG_HOME|~|\$\{?HOME\b|(?:^|[;&|(]\s*)cd\s*(?:$|[;&|)])"
+                              r"|/root\b|/home/[^/\s]+|/Users/[^/\s]+", raw)
+                    or _TS_HOMEISH_RE.fullmatch(str(ev.cwd or "").rstrip("/") or "-")
+                    or "/.config" in str(ev.cwd or "")))):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
         patterns.ts_live_budget_scope(True)          # one nested-work budget per call
@@ -21645,13 +21804,24 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         # Live-session commands are judged per rendering only -- `surf` adds
         # a quote-stripped copy that turns a commit message into a command
         # (QA round 1).
-        for r in ([] if live else patterns.la_shell_renderings(raw, maybe=lambda b: (
-                patterns.terminal_startup_maybe_target(b) or patterns.terminal_live_maybe(b)))):
+        _maybe = lambda b: (patterns.terminal_startup_maybe_target(b)    # noqa: E731
+                            or patterns.terminal_live_maybe(b))
+        _rs = [] if live else patterns.la_shell_renderings(raw, maybe=_maybe, cap=33)
+        if len(_rs) > 32 and any(_maybe(x) for x in _rs[32:]):
+            # past the renderings cap: fail closed (QA round 20)
+            live = "more nested command bodies than can be analysed"
+            _rs = []
+        # bodies run on ANOTHER host / container (`ssh h 'cd ~ && tar ..'`,
+        # `docker exec c sh -c '..'`): their `~` is not this HOME (QA round 20)
+        _remote_bodies = [m.group(2) for m in list(_TS_REMOTE_BODY_RE.finditer(raw[:400000]))[:64]
+                          if len(m.group(2)) > 3]
+        for r in _rs[:32]:
             if not writes:
                 try:
                     writes = (_login_autostart_shell_writes(_ts_blank_cfg_reads(r), ev.cwd, _TS_KIT)
                               or _ts_git_work_tree_write(r, ev.cwd)
-                              or _ts_fetch_bulk_write(r, ev.cwd))
+                              or (not _ts_is_remote_body(r, _remote_bodies)
+                                  and _ts_fetch_bulk_write(r, ev.cwd)))
                 except Exception:
                     writes = _ts_any_hit(r)                 # fail closed
             if not live:
@@ -21680,15 +21850,22 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 _hd_free = patterns._la_heredocs(raw)[0]
                 live = patterns.terminal_live_injection(
                     raw if patterns._TS_INTERP_RUN_RE.search(_hd_free[:400000]) else _hd_free)
+                if not live and "<<" in raw:
+                    for _tgt, _hb in patterns.ts_heredoc_run_bodies(raw, _hd_free):
+                        if patterns.terminal_live_maybe(_hb):
+                            live = patterns.terminal_live_injection(_hb)
+                            if live:
+                                break
                 if not live and "<<" in raw and patterns.TS_INDIRECT_RUN_RE.search(_hd_free[:400000]):
                     # a heredoc file run indirectly (`find -exec sh {}`, `xargs sh`,
                     # a git hook then `git commit`, a package.json script then
                     # `npm test` -- QA round 18): judge each body as commands
                     # (JSON string values too)
-                    for _kind, _hb in patterns.ts_heredoc_bodies(raw)[:32]:
+                    for _kind, _hb in patterns.ts_heredoc_bodies(raw)[:34]:
                         if patterns.terminal_live_maybe(_hb):
-                            live = patterns.terminal_live_injection(
-                                _hb.replace('"', "\n") if _kind == "json" else _hb)
+                            live = (patterns.ts_code_body_hit(_hb) if _kind == "code" else
+                                    patterns.terminal_live_injection(
+                                        _hb.replace('"', "\n") if _kind == "json" else _hb))
                             if live:
                                 break
             except Exception:

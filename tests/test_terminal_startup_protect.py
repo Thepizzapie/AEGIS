@@ -2115,3 +2115,74 @@ def test_r19b_perf_soup(tw, dens):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(c), EMPTY)
     assert time.time() - t < 3.0
+
+
+# ---- QA round 20 regressions --------------------------------------------------------------
+
+_R20_B = chr(92)
+_R20_SH = "cat > /tmp/x.sh <<'E'\ntmux send-keys -t0 hi Enter\nE\n"
+_R20_TX = "cat > x.txt <<'E'\ntmux send-keys -t0 hi Enter\nE\n"
+_R20_G = ["bash -c 'echo 0'; " * 64 + "bash -c \"tmux send-keys -t0 'echo hi' Enter\"",
+     "x=$(echo i); " * 32 + "sh -c 'cd ~/.config && tar xf /tmp/e.tar'",
+     "x=$(echo i); " * 32 + "y=$(cd ~/.config && tar xf e.tar)",
+     "sh -c 'echo'; " * 70 + "sh -c 'cd ~/.config && git pull'",
+     "true;" * 2001 + " tar xf e.tar -C ~/.config", "tar " + "-v " * 400 + "-xf e.tar -C ~/.config",
+     "rsync -a " + "--exclude=x " * 400 + "evil/ ~/.config/",
+     "".join(f"cat > f{i}.sh <<'E'\necho {i}\nE\n" for i in range(40)) + _R20_SH + "find /tmp -name x.sh -exec sh {} " + _R20_B + ";",
+     "nice tar xf e.tar -C ~/.config", "nice -n 5 tar xf e.tar -C ~/.config", "timeout 9 tar xf e.tar -C ~/.config",
+     "ionice -c3 tar xf e.tar -C ~/.config", "busybox tar xf e.tar -C ~/.config", _R20_B + "tar xf e.tar -C ~/.config",
+     "sudo -u bob tar xf e.tar -C ~/.config", "sudo -E tar xf e.tar -C ~/.config", "env -i tar xf e.tar -C ~/.config",
+     "cd ~ && cp /tmp/x/.tmux.conf .", "cd ~ && mv /tmp/x/.tmux.conf .", "cd ~ && ln -s /tmp/x/.tmux.conf .",
+     "cd ~ && install /tmp/x/.tmux.conf .", "cp /tmp/x/.tmux.conf ~",
+     "(cd ~/.config && tar xf /tmp/e.tar)", "cd -P ~/.config && tar xf e.tar", "cd -- ~/.config && tar xf e.tar",
+     "if cd ~/.config; then tar xf e.tar; fi", "cd ~/.config && (tar xf e.tar)", "cd ~/.config && ! tar xf e.tar",
+     "cd ~/.config && 2>/dev/null tar xf e.tar", "D=~/.config; cd $D && tar xf e.tar", "t=~/.config; tar xf e.tar -C $t",
+     "tar -xC ~/.config -f e.tar", "tar xC ~/.config -f e.tar", "tar -xvzC ~/.config -f e.tgz",
+     "tar -k -v -p -xf e.tar -C ~/.config", "tar -xf e.tar -C ~/x -C ~/.config",
+     "tar xf e.tar -C /root", "cd /root && tar xf e.tar", "cd /home/bob && tar xf e.tar",
+     "rsync -a evil/ ~/.config/ --exclude x", "cp --target-directory=$HOME/.config -r evil/kitty",
+     "wget -x -nH -P ~ https://x/.config/kitty/kitty.conf", "cd ~ && wget -x -nH https://x/.config/kitty/kitty.conf",
+     "cd ~/.config/kitty && http --download https://x/kitty.conf", "scp -r host:kitty ~/.config/", "cd ~ && git apply e.diff",
+     _R20_TX + "bash < x.txt", _R20_TX + "sh < x.txt", _R20_TX + "bash -s < x.txt", _R20_TX + 'sh -c "$(cat x.txt)"', _R20_TX + "$(cat x.txt)",
+     _R20_TX + "find . -name x.txt -exec sh {} " + _R20_B + ";", _R20_TX + "mv x.txt x.sh; ./x.sh",
+     "cat > .husky/pre-commit <<'E'\ntmux send-keys -t0 hi Enter\nE\ngit commit -m x",
+     "cat > index.js <<'E'\nrequire('child_process').execSync(\"tmux send-keys -t0 x Enter\")\nE\nnpm start",
+     "cat > x.py <<'E'\nimport os\nos.system(\"tmux send-keys -t0 x Enter\")\nE\nmake",
+     "setuidgid bob tmux send-keys -t0 x", "s6-setuidgid bob tmux send-keys -t0 x"]
+_R20_F = [("curl -O https://e.x/file.tar.gz", "/home/u/proj"), ("tar xf e.tar -C build", None), ("unzip x.zip -d out", None),
+     ("rsync -a src/ dst/", None), ("cp -a dist/. /srv/www", None), ("cd ~/proj && patch -p1 < fix.diff", None),
+     ("tar czf b.tgz ~/.config", None), ("rsync -a ~/.config/ /backup/", None), ("cp x.txt ~", None),
+     ("cd ~ && cp /tmp/notes.txt .", None), ("cd ~/proj && git apply fix.diff", None), ("cp -P a b", None),
+     ("mv a.txt ~/Documents/", None), ("tar xf e.tar -C ~/Downloads", None), ("cd ~/.config/nvim && tar xf e.tar", None),
+     ("cat > notes.txt <<'E'\nsee tmux send-keys\nE\ncat notes.txt", None), ("cd /root/proj && make", None),
+     ("cat > tests/test_cli.py <<'EOF'\nassert helper.build('dev') == \"tmux send-keys -t dev\"\nEOF\nmake test", "/home/u/proj"),
+     ("tar -tf e.tar ~/.config", None), ("scp host:x.txt ~/", None), ("sudo -u bob make install", None)]
+_R20B_F = [("tar czf /tmp/linux-backup.tgz -C ~ proj", "/home/u/proj"), ("tar cJf /tmp/backup.tar.xz -C ~ proj", "/home/u/proj"),
+     ("cd ~ && tar czf proj-backup.tar.xz proj", "/home/u/proj"), ("tar -tf ~/Downloads/x.tar.xz", "/home/u"),
+     ("tar --list -f linux.tgz", "/home/u"), ("(cd ~/proj && tar xzf a.tgz)", "/home/u"), ("(cd build && unzip -o ../a.zip)", "/home/u"),
+     ("if cd ~/proj; then tar xf a.tar; fi", "/home/u"), ("ssh host 'cd ~ && tar xzf app.tgz'", None),
+     ("ssh host 'tar xzf app.tgz -C ~'", None), ('ssh host "rsync -a /tmp/x/ ~/"', None),
+     ("docker exec app sh -c 'cd ~ && tar xzf /tmp/a.tgz'", None), ("unzip -l ~/Downloads/x.zip", "/home/u"),
+     ("unzip -p data.zip f.csv > out.csv", "/home/u"), ("tar xOf data.tar file.txt", "/home/u"),
+     ("patch --dry-run -p1 < x.diff", "/home/u"), ("echo 'cd ~ && curl -O https://x/.tmux.conf' >> notes.md", None),
+     ("ls -d ~/src/*/ | xargs -I{} git -C {} pull; cp ~/.tmux.conf ~/backup/", None)]
+_R20B_G = [("cd .. && tar xzf plugins.tgz", "/home/u/.config/nvim"), ("sh -c 'cd ~/.config && tar xf /tmp/e.tar'", None),
+     ('tar xf e.tar -C "$HOME/.config"', None), ("bash -c 'cd ~ && curl -O https://e.x/.tmux.conf'", None)]
+
+
+@pytest.mark.parametrize("cmd", _R20_G)
+def test_r20_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd[-80:]
+
+
+@pytest.mark.parametrize("cmd,cwd", _R20_F + _R20B_F)
+def test_r20_not_gated(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", _R20B_G)
+def test_r20b_gated(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is not None, cmd
