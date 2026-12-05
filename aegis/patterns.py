@@ -17039,6 +17039,11 @@ def _ts_union_hits(rx, cmd: str, sk: str) -> list:
 
 
 def ts_skeleton(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> str:
+    return _ts_skeleton_cached(cmd, _mask_only, _no_blank)
+
+
+@functools.lru_cache(maxsize=64)
+def _ts_skeleton_cached(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> str:
     """`cmd` with heredoc bodies, quoted-string contents, comments and
     escaped characters blanked to spaces -- SAME LENGTH, so an offset found
     in the skeleton indexes the original."""
@@ -17363,13 +17368,76 @@ _TS_VAR_CMDWORD_RE = re.compile(
     r"(\"?\$(?:\{[^}\s]{1,200}\}|\w+|\([^()\n]{1,200}\))\"?)(?=[ \t]+(\S+))")
 
 
+# Variables that conventionally name a NON-terminal program.
+_TS_KNOWN_PROG_VARS = frozenset((
+    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "CC", "CXX", "CPP", "LD", "AR", "FC", "SHELL",
+    "BASH", "ZSH", "PYTHON", "PYTHON3", "PY", "PIP", "NODE", "NPM", "NPX", "YARN", "PNPM",
+    "BUN", "DENO", "DOCKER", "PODMAN", "KUBECTL", "HELM", "POETRY", "UV", "CARGO", "GO",
+    "RUBY", "BUNDLE", "PERL", "JAVA", "MVN", "GRADLE", "MAKE", "CMAKE", "NINJA", "GIT", "SUDO",
+    "SSH", "SCP", "RSYNC", "CURL", "WGET", "JQ", "SED", "AWK", "GREP", "FIND", "XARGS", "TAR",
+    "SERVER", "BROWSER", "OPEN", "TERRAFORM", "AWS", "GCLOUD", "AZ",
+))
+# Exact tmux command names/aliases a variable command word may be judged as
+# (QA round 12: prefixes made `$PYTHON -m pip` read as pipe-pane).
+_TS_VARWORD_TMUX_NEXT = frozenset((
+    "send-keys", "send", "set-hook", "pipe-pane", "pipep", "bind-key", "bind", "source-file",
+    "source", "load-buffer", "loadb", "paste-buffer", "pasteb", "set-buffer", "setb",
+    "set-option", "set", "set-window-option", "setw", "set-environment", "setenv", "pipe",
+    # tmux-specific global flags (generic ones like -u/-c are left out:
+    # `$PY3 -u x.py`, `$CC -c foo.c`)
+    "-2", "-L", "-S", "-CC", "-l",
+))
+_TS_TMUX_KEY_RE = re.compile(
+    r"^(?:-[nrT]\S*|[CMS]-\S+|\S|F\d{1,2}|Enter|Escape|Tab|Space|BSpace|Up|Down|Left|Right|Home|"
+    r"End|PPage|NPage|IC|DC|BTab|MouseDown\w*|WheelUp\w*|WheelDown\w*)$")
+
+
+def _ts_drop_resolved_varwords(c: str) -> str:
+    """`POETRY=poetry; $POETRY source add x`: a variable assigned a literal
+    NON-terminal program in the same command is not a terminal tool."""
+    if "=" not in c:
+        return c
+    keep = {}
+    for a in list(_TS_ASSIGN_RE.finditer(c))[:256]:
+        v = next((g for g in a.group(2, 3, 4) if g is not None), "")
+        keep.setdefault(a.group(1), set()).add(v)
+    bad = {k for k, v in keep.items() if len(v) == 1 and next(iter(v)) and not re.search(
+        r"(?:^|/)(?:tmux|byobu|kitty|kitten|wezterm|zellij)\b", next(iter(v)))}
+    if not bad:
+        return c
+    return re.sub(r"\$\{?(" + "|".join(re.escape(b) for b in list(bad)[:64]) + r")\}?(?!\w)",
+                  "RESOLVED", c)
+
+
 def _ts_var_cmdword_sub(m) -> str:
-    nxt = (m.group(3) or "").lower()
+    var = m.group(2)
+    nxt_raw = m.group(3) or ""
+    nxt = nxt_raw if nxt_raw.startswith("-") else nxt_raw.lower()
     if nxt[:1] in ("$", '"', "'", "`"):
         return m.group(0)        # `$1 "$@"`: nothing literal to judge (QA round 12)
-    tool = ("kitty" if nxt.startswith("@") else "wezterm" if nxt == "cli"
-            else "zellij" if nxt in ("action", "ac") else "tmux")
-    return m.group(1) + tool
+    vname = re.sub(r"^\W*\$\{?|[}\W].*$", "", var)
+    if ":-" in var or ":=" in var:
+        dflt = re.search(r":[-=]([^}]*)\}", var)
+        if dflt and not re.search(r"(?:^|/)(?:tmux|byobu|kitty|kitten|wezterm|zellij)\b",
+                                  dflt.group(1)):
+            return m.group(0)    # `${DOCKER:-docker} load`: a literal non-terminal default
+    if vname.upper() in _TS_KNOWN_PROG_VARS:
+        return m.group(0)
+    if nxt.startswith("@"):
+        return m.group(1) + "kitty"
+    if nxt == "cli":
+        return m.group(1) + "wezterm"
+    if nxt in ("action", "ac"):
+        return m.group(1) + "zellij"
+    if nxt not in _TS_VARWORD_TMUX_NEXT:
+        return m.group(0)
+    rest = m.string[m.end():m.end() + 400].split()
+    if nxt in ("bind", "bind-key") and not (len(rest) > 1 and _TS_TMUX_KEY_RE.match(rest[1])):
+        return m.group(0)        # `$SERVER bind 0.0.0.0:8000`
+    if nxt in ("source", "source-file") and not (
+            len(rest) > 1 and re.search(r"tmux|\.conf$", rest[-1] if len(rest) == 2 else rest[1])):
+        return m.group(0)        # `"$SHELL" source ~/.venv/bin/activate`
+    return m.group(1) + "tmux"
 
 
 _TS_SPACED_PROG_RE = re.compile(
@@ -17417,7 +17485,7 @@ def _ts_normalize(cmd: str) -> list:
     # ...`) is judged as the tool its next word implies -- tmux by default
     # (QA round 12).
     if "$" in c:
-        c4 = _TS_VAR_CMDWORD_RE.sub(_ts_var_cmdword_sub, c[:400000])
+        c4 = _TS_VAR_CMDWORD_RE.sub(_ts_var_cmdword_sub, _ts_drop_resolved_varwords(c[:400000]))
         if c4 != c:
             out.append(c4)
     return list(dict.fromkeys(out))
@@ -17642,6 +17710,10 @@ def _tmux_one(cmd: str) -> str:
             # -n, and stdin into run-shell/new-window/set were all reachable):
             # exactly one arity option `-n1`/`--max-args=1`, no -I/-i/-L, and
             # the single stdin word appended as the `-t` target.
+            _xj = " ".join(_xopts)
+            _xj = re.sub(r"(?:^|\s)-n\s+1(?=\s|$)", " -n1", _xj)          # `-n 1` (QA round 12)
+            _xj = re.sub(r"(?:^|\s)--max-args\s+1(?=\s|$)", " --max-args=1", _xj)
+            _xopts = _xj.split()
             _arity = [o for o in _xopts if re.match(r"-[nLlIi]|--(?:max-args|max-lines|replace)", o)]
             if (_xm and _arity in (["-n1"], ["--max-args=1"]) and "-n" not in _xopts
                     and len(_sub) == 1 and _sub[0] in _TMUX_XARGS_SAFE
@@ -17945,8 +18017,12 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
                 return r
     # (QA round 11) a variable command word followed by a gated tmux
     # subcommand: `$TMUX_BIN send-keys ...`, `"$X" set-hook ...`, `$1 ...`
-    if "$" in cmd and _TS_VAR_CMD_TMUX_RE.search(cmd[:400000]):
-        return "a tmux command run through a variable command word"
+    if "$" in cmd:
+        _dr = _ts_drop_resolved_varwords(cmd[:400000])
+        for _vm in list(_TS_VAR_CMD_TMUX_RE.finditer(_dr))[:64]:
+            _sub_try = _TS_VAR_CMDWORD_RE.sub(_ts_var_cmdword_sub, _dr[_vm.start():_vm.end() + 400])
+            if re.search(r"(?:^|\s)tmux\s", _sub_try):
+                return "a tmux command run through a variable command word"
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
     if not any(k in low for k in ("zellij", "kitt", "wezterm", "osascript", "iterm",
                                   "dconf", "gsettings", "apple.terminal")):

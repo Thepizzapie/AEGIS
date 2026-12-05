@@ -20520,6 +20520,29 @@ _TS_CD_RE = re.compile(
     r"(?:cd|pushd|chdir)[ \t]+(?:(?:-[LPe]|--)[ \t]+)*['\"]?([^\s'\";&|)]+)")
 
 
+def _ts_norm_dir(d: str) -> str:
+    """Collapse `.`/`..` and keep the last 16 components (QA round 12: the
+    past-cap cd join grew without bound)."""
+    if not d:
+        return d
+    t = d.replace("\\", "/")
+    head = ""
+    m = re.match(r"^(~[^/]*|\$\{?\w+\}?|[A-Za-z]:|/)", t)
+    if m:
+        head, t = m.group(1), t[m.end():]
+    parts = []
+    for p in t.split("/"):
+        if p in ("", "."):
+            continue
+        if p == ".." and parts and parts[-1] != "..":
+            parts.pop()
+        else:
+            parts.append(p)
+    parts = parts[-16:]
+    out = (head.rstrip("/") + "/" if head and head != "/" else head) + "/".join(parts)
+    return out or "."
+
+
 def _ts_paren_depths(sk: str) -> list:
     d, out = 0, [0] * (len(sk) + 1)
     for i, ch in enumerate(sk):
@@ -20569,16 +20592,21 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
                 or _ts_any_hit(str(cwd or ""))):
             return True
         _d2 = str(cwd) if cwd else ""
+        _budget = 6000                       # total path checks (QA round 12 perf)
         for c in cds[:4000]:
-            _d2 = _ts_join(_d2, c.group(1))[:4096]
-            if _ts_any_hit(_d2) or _ts_any_hit(_d2.rstrip("/\\") + "/x"):
-                return True
-            # `cd ~/.config && git clone URL tmux`: operands of the next
-            # command joined onto the cd (QA round 10)
-            _nx = r[c.end():c.end() + 400].split("\n", 1)[0]
-            for _t in re.findall(r"[^\s;&|()`'\"<>]+", _nx)[:32]:
-                if not _t.startswith("-") and (_ts_any_hit(_ts_join(_d2, _t))
-                                               or _ts_any_hit(_ts_join(_d2, _t).rstrip("/\\") + "/x")):
+            _d2 = _ts_norm_dir(_ts_join(_d2, c.group(1)))
+            # only a dir/operand that could be gated is checked
+            _cands = [_d2] + [_ts_join(_d2, _t) for _t in
+                              re.findall(r"[^\s;&|()`'\"<>]+",
+                                         r[c.end():c.end() + 400].split("\n", 1)[0])[:32]
+                              if not _t.startswith("-")]
+            for _x in _cands:
+                if not (patterns.terminal_startup_maybe_target(_x) or "config" in _x or ".tmux" in _x):
+                    continue
+                _budget -= 1
+                if _budget <= 0:
+                    return True              # out of budget: fail closed
+                if _ts_any_hit(_x) or _ts_any_hit(_x.rstrip("/\\") + "/x"):
                     return True
         return any(_ts_any_hit(t) or _ts_any_hit(t.rstrip("/\\") + "/x") or _ts_any_hit("/" + t)
                    for t in (x.strip("'\"") for x in list(re.findall(r"[^\s;&|()`'\"]+", r))[:20000]
@@ -20642,11 +20670,19 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         # (QA rounds 3-4), then its own `-C` chain / `--work-tree`.
         d = str(cwd) if cwd else ""
         gd = depth[g.start()]
-        for c in cds:
-            if c.start() >= g.start():
-                break
+        # min depth from each cd to this git, one backward sweep (QA round 12)
+        _before = [c for c in cds if c.start() < g.start()]
+        _mins = {}
+        _run, _prev = depth[g.start()], g.start()
+        for c in reversed(_before):
+            _seg = depth[c.start(1):_prev]
+            if _seg:
+                _run = min(_run, min(_seg))
+            _prev = c.start(1)
+            _mins[c.start(1)] = _run
+        for c in _before:
             cdep = depth[c.start(1)]
-            if cdep > gd or min(depth[c.start(1):g.start() + 1] or [cdep]) < cdep:
+            if cdep > gd or _mins.get(c.start(1), cdep) < cdep:
                 continue
             _cv = _ts_expand(c.group(1), vals)
             if len(_cv) > 1 and any(_ts_any_hit(x) or _ts_any_hit(x.rstrip("/\\") + "/x") for x in _cv):
@@ -21057,7 +21093,19 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     partially quoted git words/subcommands; dev-tool runners (``uv run``,
     ``npx``, ``bundle exec``, ``direnv exec <dir>``, ``nix develop -c``,
     ``op run --``, ...); MCP ``{command, args}`` and list ``command``
-    spaced program paths; backslash-escaped spaced program paths.
+    spaced program paths; backslash-escaped spaced program paths. The
+    round-12 FP/perf review found the variable-command-word rendering asked
+    on routine ``"$EDITOR" "$f"``, ``$CC -c``, ``"${PYTHON:-python3}" -m
+    pip`` (prefix-resolved to pipe-pane), ``$DOCKER load``, ``"$SHELL"
+    source ...`` -- it now needs an EXACT gated tmux name/alias or a
+    tmux-specific flag next, skips conventional program variables, literal
+    non-terminal defaults and values assigned in the same command, and
+    shape-checks ``bind``/``source``; the past-cap cd fallback grew a path
+    without collapsing ``..`` (28 s on a 400-repo update script -- now
+    normalized, gated-candidate-only, with a fail-closed work budget); the
+    cd-depth check was quadratic (now one backward sweep per git); the
+    skeleton is memoized; input over 400KB naming a terminal config or tool
+    fails closed; ``xargs -n 1`` is accepted like ``-n1``.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -21284,6 +21332,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     if _is_shell(ev):
         raw = _cmd(ev)
         surf = _shell_scan(ev)
+        if len(raw) > 400000 and (patterns.terminal_startup_maybe_target(raw)
+                                  or patterns.terminal_live_maybe(raw)):
+            # past the 400KB analysis cap: fail closed (QA round 12)
+            if not (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")):
+                return _finish(Decision(action, "terminal-startup-protect",
+                                 "A command over 400KB that names a terminal config or "
+                                 "terminal-control tool is too large to analyse. A human "
+                                 "may append '# aegis-allow', or set "
+                                 "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot."))
+            return None
         if not (patterns.terminal_startup_maybe_target(surf)
                 or patterns.terminal_startup_maybe_target(raw)
                 or (ev.cwd and patterns.terminal_startup_maybe_target(str(ev.cwd)))

@@ -1582,3 +1582,49 @@ def test_r12_perf(c):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(c), EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 12 (FP/perf review) regressions ---------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'for f in *.md; do "$EDITOR" "$f"; done', '"$EDITOR" "$(git rev-parse --show-toplevel)/README.md"',
+    "$EDITOR $(git diff --name-only)", "$CC $CFLAGS -c foo.c -o foo.o", '"$1" "${@:2}"',
+    '"${PYTHON:-python3}" -m pip install -r requirements.txt', '"$DOCKER" load -i image.tar',
+    "${DOCKER:-docker} load", 'sudo "$DOCKER" load', "$POETRY source add x",
+    '"$SHELL" source ~/.venv/bin/activate', "$SERVER bind 0.0.0.0:8000",
+    "POETRY=poetry; $POETRY source add x", 'X=npm; "$X" send x', "$GIT send-email --to x *.patch",
+    "$X source-map-explorer dist/*.js", "tmux ls -F '#S' | xargs -n 1 tmux kill-session -t",
+    "$PY3 -u x.py", "$X -2 ls",
+])
+def test_r12b_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "$T send-keys -t main x Enter", '"$T" set-hook -g client-attached x', "$1 source-file /tmp/x.conf",
+    "$CMD source f.conf", "$X set -g default-command x", '"$K" @ send-text x',
+    '"$Z" action write-chars x', "$T bind -n C-l run-shell x", 'X=tmux; "$X" send-keys x',
+])
+def test_r12b_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_r12b_perf_repo_update_script():
+    import time
+    from aegis import rules
+    repos = " ".join(f"cd r{i} && git pull --ff-only && cd ..;" for i in range(400)).replace(
+        "r7 ", "kitty-themes ")
+    for c in (repos, "cd kittyx; git pull; " * 5000,
+              "cat ~/.tmux.conf; " + ("cd " + "d" * 370 + "; ") * 256 + "git pull; " * 64):
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 1.5, c[:30]
+    assert rules.rule_terminal_startup_protect(_shell(repos), EMPTY) is None
+
+
+def test_r12b_over_400kb_fails_closed():
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell("x" * 410000 + "; echo x >> ~/.tmux.conf"),
+                                               EMPTY) is not None
