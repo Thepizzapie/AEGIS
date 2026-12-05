@@ -20409,7 +20409,7 @@ _TS_TMUX_SOURCE_RE = re.compile(
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
-_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|mv|fetch[^\n;&|]{0,400}--update-head-ok)"
+_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree|fetch[^\n;&|]{0,400}--update-head-ok)"
 # One linear-time pattern for a work-tree-writing git command (QA round 4:
 # `\s*` after a newline alternative rescanned every blank line -- 28s on a
 # 30000-newline input; wrapper/global-option spellings were missed).
@@ -20449,8 +20449,14 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
     if "git" not in r.lower() and "hub" not in r.lower():
         return False
     sk = patterns.ts_skeleton(r)
-    gits = list(_TS_GIT_ANY_WRITE_RE.finditer(
-        patterns.ts_blank_wrappers(r, patterns.ts_skeleton(r, _mask_only=True))))
+    _seen = set()
+    gits = []
+    for _src in (patterns.ts_blank_wrappers(r, patterns.ts_skeleton(r, _mask_only=True)), r):
+        for _g in _TS_GIT_ANY_WRITE_RE.finditer(_src):
+            if _g.end() not in _seen:          # union: a tokenizer miss only adds (QA round 6)
+                _seen.add(_g.end())
+                gits.append(_g)
+    gits.sort(key=lambda x: x.start())
     if not gits:
         return False
     cds = list(patterns._LA_CD_RE.finditer(r))
@@ -20478,6 +20484,11 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         wt = re.search(r"--work-tree(?:=|[ \t]+)(\S+)", glob)
         if wt:
             d = _ts_join(d, wt.group(1))
+        # `GIT_WORK_TREE=<dir> git checkout .` in the same simple command
+        ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
+        gw = re.search(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s)", r[ls + 1:g.end()])
+        if gw:
+            d = _ts_join(d, gw.group(2))
         if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")
                   or _terminal_startup_rel_hit(d.rstrip("/\\") + "/x", cwd)):
             return True
@@ -20507,6 +20518,9 @@ def _ts_blank_cfg_reads(r: str) -> str:
 # are not GNU screen (QA round 3).
 _TS_MCP_MUX_WORDS = frozenset(("tmux", "gnuscreen", "zellij", "kitty", "wezterm", "iterm",
                                "iterm2", "byobu", "terminal"))
+_TS_GIT_REPO_KEYS = ("repo_path", "repoPath", "repository", "repository_path", "repositoryPath",
+                     "gitDir", "git_dir", "repo_dir", "worktree_path", "cwd", "directory", "repo",
+                     "working_dir", "workdir", "workingDir", "dir", "worktree")
 _TS_MCP_INJECT_WORDS = frozenset(("send", "keys", "key", "text", "write", "type", "execute",
                                   "exec", "command", "run", "input", "paste", "stuff", "inject"))
 _TS_PATHSHAPE_RE = re.compile(r"^(?:file://\S|[/\\~]|[A-Za-z]:[/\\]|%\w+%|\$\{?\w+)")
@@ -20699,7 +20713,25 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     dir (only checkout/reset/pull/merge-style tools ask), commit messages /
     branch names joined as paths, and ``git -C <gated> commit|push|add``.
     Also accepted: deletes under a gated dir ask; ``tmux set -g e x`` (a
-    one-letter, ambiguous prefix tmux itself rejects) passes.
+    one-letter, ambiguous prefix tmux itself rejects) passes. Round 6 (both
+    reviewers) found the round-5 tokenizer REGRESSED coverage: it assumed
+    every two-character flag takes a value, so ``sudo -E tmux ...``,
+    ``env -i``, ``nohup --``, ``ssh -t host``, ``flock -n /tmp/l`` blanked
+    the real command word (every live family and git work-tree write
+    passed); long options with separate values stopped the run part-way;
+    and the round-5 MCP git early return skipped the direct path, leaf and
+    patch scans. Now: a per-wrapper table of value-taking short/long
+    options, ``--`` ends options, ``-5`` stands alone, a gated tool word is
+    never consumed, token content is read from the ORIGINAL text (quoted /
+    escaped assignments); every detector takes the UNION of matches on the
+    blanked and the round-4 skeleton, so a tokenizer mistake can only add
+    hits; MCP git tools are exempt only for their repo-path values (and
+    repo-relative names) -- any other gated path or nested content still
+    counts; ``GIT_WORK_TREE=``, ``read-tree``/``checkout-index``/
+    ``worktree`` added; an MCP ``file`` key is a program only with args.
+    Accepted (shared analyzer): unknown read-only tools on a config path
+    (``delta``, ``vimdiff``, ``chezmoi diff``), reads inside ``sh -c``, and
+    MCP argv runners with a config operand ask.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20722,6 +20754,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
         ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
                         args={"command": txt} if _is_shell(ev) else {"input": txt})
+    _git_readish = False
 
     def _file_gate(p: str) -> Optional[Decision]:
         if os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP") or \
@@ -20747,7 +20780,9 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 v = src.get(pk)
                 if isinstance(v, (list, tuple)) and v and all(isinstance(x, str) for x in v):
                     cmds.append(" ".join(shlex.quote(x) for x in list(v)[:256]))
-            prog = next((src[k] for k in ("program", "executable", "binary", "file", "bin")
+            _pkeys = ("program", "executable", "binary", "bin") + (
+                ("file",) if any(k in src for k in ("args", "arguments", "argv")) else ())
+            prog = next((src[k] for k in _pkeys
                          if isinstance(src.get(k), str) and src.get(k)), None)
             if prog:
                 av = next((src[k] for k in ("args", "arguments", "argv", "params")
@@ -20791,29 +20826,36 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                                  "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot."))
         if len(_parts) >= 3 and _parts[1].lower() in _ED_REMOTE_SERVERS:
             return None               # a remote repo / knowledge store, not this machine
-        _has_content = any(_http_rc_words(str(k)) & {"content", "contents", "text", "data", "body",
-                                                       "patch", "diff", "source", "code", "new"}
-                           for k in a0)
-        if ((_srvw | _toolw) & {"git"} and not _has_content
-                and not (_toolw & {"checkout", "reset", "restore", "pull", "merge", "clone", "rebase",
-                                   "apply", "switch", "stash", "cherry", "pick", "revert", "am",
-                                   "patch", "write", "file", "files", "mv", "move", "init"})):
-            # git_status/log/diff/branch/commit/add/create_branch on a repo in
-            # a gated dir do not write its work tree (QA rounds 4-5).
-            return None
-        if (_srvw | _toolw) & {"git"} and not _http_rc_mcp_read_only(ev):
+        _CK = {"content", "contents", "text", "data", "body", "patch", "diff", "source", "code",
+               "new", "blob", "payload", "value", "input", "changes", "bytes", "raw"}
+        _has_content = any(_http_rc_words(str(k)) & _CK for k in _http_rc_mapping_keys(a0))
+        _git_wt_words = {"checkout", "reset", "restore", "pull", "merge", "clone", "rebase",
+                         "apply", "switch", "stash", "cherry", "pick", "revert", "am", "patch",
+                         "write", "file", "files", "mv", "move", "init", "fetch", "update", "sync",
+                         "worktree", "submodule", "put", "set", "upsert", "save", "blob"}
+        # git_status/log/diff/branch/commit/add on a repo in a gated dir do not
+        # write its work tree: only the REPO-path keys are exempt from the
+        # path scans below; any other gated path / content still counts
+        # (QA rounds 4-6).
+        _git_readish = bool((_srvw | _toolw) & {"git"} and not _has_content
+                            and not (_toolw & _git_wt_words))
+        if (_srvw | _toolw) & {"git"} and not _http_rc_mcp_read_only(ev) and not _git_readish:
             # A work-tree-writing git tool (checkout/reset/pull/...) on a
             # repo whose directory is gated (QA round 5).
-            for _k in ("repo_path", "repoPath", "repository", "path", "cwd", "directory",
-                       "repo", "working_dir", "workdir", "workingDir", "dir", "worktree", "target"):
+            for _k in _TS_GIT_REPO_KEYS + ("path", "target"):
                 _v = a0.get(_k)
                 if isinstance(_v, str) and _v.strip() and (
                         _ts_any_hit(_v.strip()) or _ts_any_hit(_v.strip().rstrip("/\\") + "/x")):
                     return _file_gate(_v.strip())
 
+    _repo_vals = set()
+    if ev.action == ActionClass.MCP and _git_readish:
+        _a = ev.args or {}
+        _repo_vals = {str(_a[k]).strip() for k in _TS_GIT_REPO_KEYS + ("path",)
+                      if isinstance(_a.get(k), str)}
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)
-        _pf = [p] if p else []
+        _pf = [p] if p and p.strip() not in _repo_vals else []
         if p and "%" in p:
             _pf.append(urllib.parse.unquote(p))       # file:///...%20... (QA round 1)
         for p in _pf:
@@ -20841,8 +20883,10 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                         if isinstance(x, str) and _TS_PATHSHAPE_RE.match(x.strip())]
             for leaf in list(dict.fromkeys(_leaves))[:10000]:
                 leaf = leaf.strip()
-                if not leaf or "\n" in leaf or len(leaf) > 4096:
+                if not leaf or "\n" in leaf or len(leaf) > 4096 or leaf in _repo_vals:
                     continue
+                if _git_readish and not _TS_PATHSHAPE_RE.match(leaf):
+                    continue          # a repo-relative name being staged/diffed, not a target
                 forms = [leaf] + ([urllib.parse.unquote(leaf)] if "%" in leaf else [])
                 for f in forms:
                     spaced = bool(re.search(r"\s", re.sub(r"Application Support|Windows Terminal",
@@ -20863,7 +20907,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                      "sha", "commit", "tag", "title", "description", "name", "author", "email",
                      "remote", "url", "query", "pattern", "type", "branch_type", "mode"}
             for _k1, _d in _strs:
-                if not _TS_PATHSHAPE_RE.match(_d):
+                if not _TS_PATHSHAPE_RE.match(_d) or _d in _repo_vals:
                     continue
                 for _k2, _n in _strs:
                     if _k2 == _k1 or _TS_PATHSHAPE_RE.match(_n) or re.search(r"\s", _n):

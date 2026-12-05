@@ -931,3 +931,79 @@ def test_r5_wrapper_runs_linear():
     t = time.time()
     rules.rule_terminal_startup_protect(_shell("env -u X " * 12000 + "tmux ls"), EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 6 regressions (wrapper tokenizer, MCP git) ------------------------------
+
+_R6_PREFIXES = [
+    "sudo -E", "sudo -H", "sudo -i", "sudo --", "sudo -n -E -H", "sudo -u root -E", "sudo sudo -E",
+    "env -i", "env -0", "env --", "nohup --", "exec --", "command --", "command -p", "time -p",
+    "time -v", "nice --", "nice -5", "doas -n", "setsid -f", "xargs -0", "xargs -r", "strace -f",
+    "unshare -r", "caffeinate -i", "nsenter -t 1 -m", "taskset -c 0", "taskset -a 1",
+    "flock -n /tmp/l", "flock -x /tmp/l", "chrt -f 5", "ssh -t host", "ssh -A host", "ssh host --",
+    "sudo --user root", "sudo -Eu root", "sudo -u root --", "timeout --signal KILL 5",
+    "env --unset X", "flock --timeout 5 /tmp/l", "sudo \"-E\"", "s'udo' -E", "/usr/bin/sudo -E",
+    "env 'A=1'", "A=x\\ y", "watch -d", "exec -c",
+]
+
+
+@pytest.mark.parametrize("pre", _R6_PREFIXES)
+def test_r6_wrapper_prefix_send_keys(pre):
+    assert evaluate(_shell(pre + " tmux send-keys -t main evil Enter"), EMPTY).action != Action.ALLOW
+
+
+_R6_TAILS = [
+    "screen -S s -X stuff evil", "kitty @ send-text evil", "wezterm cli send-text evil",
+    "zellij action write-chars evil",
+    "osascript -e 'tell application \"Terminal\" to do script \"evil\"'",
+    "defaults write com.googlecode.iterm2 x y", "git -C ~/.tmux/plugins/tpm pull",
+    "byobu send-keys -t0 x", "tmux set-hook -g a b", "tmux pipe-pane -t0 x",
+]
+
+
+@pytest.mark.parametrize("pre", ["sudo -E", "env -i", "nohup --", "command -p", "taskset -c 0",
+                                 "flock -n /tmp/l", "ssh -t host"])
+@pytest.mark.parametrize("tail", _R6_TAILS)
+def test_r6_wrapper_prefix_families(pre, tail):
+    assert evaluate(_shell(pre + " " + tail), EMPTY).action != Action.ALLOW, pre + " " + tail
+
+
+def test_r6_git_variants():
+    assert evaluate(_shell("GIT_WORK_TREE=~/.config/tmux git checkout ."), EMPTY).action != Action.ALLOW
+    assert evaluate(_shell("git read-tree -mu HEAD", cwd="/home/u/.config/tmux"), EMPTY).action != Action.ALLOW
+    assert evaluate(_shell("sudo -E git pull", cwd="/home/u/.config/kitty"), EMPTY).action != Action.ALLOW
+
+
+R6_GATED_MCP = [
+    ("mcp__git__git_status", {"path": "/home/u/.tmux.conf", "blob": "run evil"}),
+    ("mcp__fs__save_git_blob", {"file_path": "/home/u/.tmux.conf", "blob": "x"}),
+    ("mcp__fs__git_log", {"output": "/home/u/.tmux.conf"}),
+    ("mcp__git__git_log", {"save_to": "/home/u/.config/kitty/kitty.conf"}),
+    ("mcp__tools__git_commit", {"files": {"/home/u/.tmux.conf": "run evil"}}),
+    ("mcp__git__git_commit", {"repo_path": "/home/u/.config/tmux",
+                              "changes": [{"path": "tmux.conf", "content": "x"}]}),
+    ("mcp__git__git_fetch", {"repo_path": "/home/u/.tmux/plugins/tpm"}),
+    ("mcp__git__git_checkout", {"repository_path": "/home/u/.config/tmux", "branch": "x"}),
+    ("mcp__git__git_add", {"files": ["/home/u/.tmux.conf"]}),
+    ("mcp__git__git_add", {"repo_path": "/home/u/.config/tmux", "files": ["tmux.conf"],
+                           "payload": "x"}),
+]
+
+
+@pytest.mark.parametrize("tool,args", R6_GATED_MCP)
+def test_r6_mcp_git_gated(tool, args):
+    assert evaluate(_mcp(tool, **args), EMPTY).action != Action.ALLOW, (tool, args)
+
+
+@pytest.mark.parametrize("cmd", [
+    "sudo -u tmux ls", "timeout 5 tmux ls", "watch -n1 tmux ls", "ssh host cat ~/.tmux.conf",
+    "env FOO=1 grep send-keys f", "A=\"tmux send-keys\" ls",
+])
+def test_r6_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r6_mcp_file_key_read_not_gated():
+    assert evaluate(_mcp("mcp__filesystem__read_file", file="/home/u/.tmux.conf"), EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__ide__getDiagnostics", file="/home/u/.config/wezterm/wezterm.lua"),
+                    EMPTY).rule != RULE

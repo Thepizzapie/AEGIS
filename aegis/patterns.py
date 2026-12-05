@@ -17003,7 +17003,41 @@ _TS_QUOTE_RE = re.compile(
     r"(?<![^\s;&|()<>])#[^\n]*|\$'(?:[^'\\]|\\.)*'|'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.")
 
 
-def ts_skeleton(cmd: str, _mask_only: bool = False) -> str:
+class _TsHit:
+    __slots__ = ("_s", "_e", "_g")
+
+    def __init__(self, m):
+        self._s, self._e, self._g = m.start(), m.end(), m.group(0)
+
+    def start(self):
+        return self._s
+
+    def end(self):
+        return self._e
+
+    def group(self, _i=0):
+        return self._g
+
+
+def _ts_union_hits(rx, cmd: str, sk: str) -> list:
+    """Matches of `rx` on the wrapper-blanked skeleton `sk` AND on the
+    round-4 skeleton (quotes masked, bare-wrapper runs collapsed, no
+    option-aware blanking), deduplicated by END offset (where parsing
+    starts) -- a tokenizer mistake can then only ADD hits (QA round 6)."""
+    alt = ts_skeleton(cmd, _no_blank=True)
+    seen, out = set(), []
+    for src in (sk, alt):
+        for m in rx.finditer(src):
+            if m.end() not in seen:
+                seen.add(m.end())
+                out.append(_TsHit(m))
+                if len(out) > 4 * _TS_MAX_INVOCATIONS + 4:
+                    break
+    out.sort(key=lambda h: h.start())
+    return out
+
+
+def ts_skeleton(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> str:
     """`cmd` with heredoc bodies, quoted-string contents, comments and
     escaped characters blanked to spaces -- SAME LENGTH, so an offset found
     in the skeleton indexes the original."""
@@ -17038,7 +17072,8 @@ def ts_skeleton(cmd: str, _mask_only: bool = False) -> str:
     # count in `_TS_CMDPOS` cannot be exhausted (QA round 2).
     if not _mask_only:
         res = _TS_WRAP_RUN_RE.sub(lambda m: " " * (len(m.group(0)) - len(m.group(1))) + m.group(1), res)
-        res = ts_blank_wrappers(res, res)
+        if not _no_blank:
+            res = ts_blank_wrappers(res, res, cmd)
     return res
 
 
@@ -17055,17 +17090,46 @@ _TS_WRAP0_WORDS = frozenset((
     "script", "!", "{",
 ))
 _TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec"))
+_TS_GATED_TOOL_WORDS = frozenset((
+    "tmux", "byobu", "byobu-tmux", "screen", "zellij", "kitty", "kitten", "wezterm", "osascript",
+    "defaults", "dconf", "gsettings", "git", "hub",
+))
+# Short options that take a VALUE, per wrapper (QA round 6: every
+# two-character flag was assumed to, so `sudo -E tmux` ate `tmux`).
+_TS_WRAP_SHORT_VALUE = {
+    "sudo": "uUgChDprRtT", "doas": "uC", "env": "uCS", "nice": "n", "timeout": "sk",
+    "ssh": "bcDEeFIiJLlmOopQRSWw", "xargs": "ILnPsdaE", "time": "fo", "strace": "oepsSbaPIuE",
+    "ltrace": "oepsSnauE", "stdbuf": "ioe", "ionice": "cnpP", "taskset": "", "chrt": "",
+    "flock": "wEc", "watch": "nqd", "nsenter": "tSGUw", "unshare": "S", "setsid": "",
+    "exec": "a", "command": "", "nohup": "", "parallel": "jaSdI", "firejail": "",
+    "systemd-run": "uUpEM", "faketime": "f", "script": "cqEeT", "proxychains": "f",
+    "proxychains4": "f", "torsocks": "aPuP", "busybox": "",
+}
+_TS_WRAP_LONG_VALUE = {
+    "sudo": ("--user", "--group", "--host", "--prompt", "--chdir", "--chroot", "--role",
+             "--type", "--other-user", "--close-from", "--command-timeout"),
+    "env": ("--unset", "--chdir", "--split-string", "--argv0"),
+    "timeout": ("--signal", "--kill-after"), "nice": ("--adjustment",),
+    "flock": ("--timeout", "--conflict-exit-code", "--command"),
+    "xargs": ("--max-args", "--max-procs", "--delimiter", "--arg-file", "--replace",
+              "--max-lines", "--max-chars", "--eof"),
+    "time": ("--format", "--output"), "strace": ("--output", "--trace", "--attach"),
+    "ssh": (), "taskset": ("--cpu-list",), "chrt": (), "ionice": ("--class", "--classdata", "--pid"),
+    "watch": ("--interval", "--differences"), "stdbuf": ("--input", "--output", "--error"),
+}
 _TS_TOKEN_RE = re.compile(r"[^\s]+")
 _TS_SEG_START_RE = re.compile(r"(?:^|(?<=[\n;&|(`{]))")
 
 
-def ts_blank_wrappers(text: str, sk: str) -> str:
+def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
     """`text` with each simple command's leading wrapper run (wrapper words,
     their options and option values, assignments, counts, and one positional
     after taskset/chrt/flock/ssh) replaced by spaces -- tokens are found on
     the same-length skeleton `sk`, so quoted text never counts."""
     if len(text) != len(sk):
         return text
+    if orig is None or len(orig) != len(sk):
+        orig = text
     out = None
     pos = 0
     n = len(sk)
@@ -17077,6 +17141,7 @@ def ts_blank_wrappers(text: str, sk: str) -> str:
         expect_val = False
         need_pos = 0
         first = True
+        cur_wrap = ""
         while i < n:
             while i < n and sk[i] in " \t":
                 i += 1
@@ -17089,25 +17154,53 @@ def ts_blank_wrappers(text: str, sk: str) -> str:
                     q = sk.find(sk[j], j + 1)
                     j = (q + 1) if q > 0 else n
                     continue
+                if orig[j] == "\\" and j + 1 < n:
+                    j += 2                          # `A=x\ y`: escaped space
+                    continue
                 j += 1
             tok = sk[i:j]
             low = tok.lower()
             base = low.rsplit("/", 1)[-1]
+            _ub = re.sub(r"['\"\\]", "", orig[i:j].lower()).rsplit("/", 1)[-1]
             if first and not (base in _TS_WRAP0_WORDS or base in _TS_WRAP1_WORDS
-                              or re.match(r"^[a-z_]\w*=", low)):
+                              or _ub in _TS_WRAP0_WORDS or _ub in _TS_WRAP1_WORDS
+                              or re.match(r"^[a-z_]\w*=", re.sub(r"['\"\\]", "", orig[i:j].lower()))):
                 break
             first = False
+            utok = re.sub(r"['\"\\]", "", orig[i:j].lower())
+            ubase = utok.rsplit("/", 1)[-1]
+            if ubase in _TS_GATED_TOOL_WORDS:
+                break         # never consume a gated tool as a value (QA round 6)
             if expect_val and not tok.startswith("-"):
                 expect_val = False
             elif need_pos and not tok.startswith("-"):
                 need_pos -= 1
-            elif base in _TS_WRAP0_WORDS:
-                pass
-            elif base in _TS_WRAP1_WORDS:
+            elif base in _TS_WRAP0_WORDS or ubase in _TS_WRAP0_WORDS:
+                cur_wrap = ubase
+                expect_val = False
+            elif base in _TS_WRAP1_WORDS or ubase in _TS_WRAP1_WORDS:
+                cur_wrap = ubase
                 need_pos = 1
-            elif tok.startswith("-"):
-                expect_val = len(tok) == 2          # `-u X`, `-n 5`
-            elif re.match(r"^[a-z_]\w*=", low) or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", low):
+                expect_val = False
+            elif utok == "--":
+                expect_val = False                  # ends options, consumes nothing
+            elif utok.startswith("--"):
+                # `--user root`: a long option's separate value only for
+                # known value-taking long options.
+                expect_val = "=" not in utok and utok in _TS_WRAP_LONG_VALUE.get(cur_wrap, ())
+            elif utok.startswith("-"):
+                if re.fullmatch(r"-\d+", utok):
+                    expect_val = False              # `nice -5`
+                else:
+                    letters = utok[1:]
+                    vals = _TS_WRAP_SHORT_VALUE.get(cur_wrap, "")
+                    expect_val = False
+                    for ci, ch in enumerate(letters):
+                        if ch in vals:
+                            # glued value (`-uroot`) or the next word
+                            expect_val = ci == len(letters) - 1
+                            break
+            elif re.match(r"^[a-z_]\w*=", utok) or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", utok):
                 pass
             else:
                 break                               # the real command word
@@ -17354,7 +17447,7 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
 
 def _tmux_one(cmd: str) -> str:
     sk = ts_skeleton(cmd)
-    hits = list(_TMUX_WORD_RE.finditer(sk))
+    hits = _ts_union_hits(_TMUX_WORD_RE, cmd, sk)
     if len(hits) > _TS_MAX_INVOCATIONS:
         return "more tmux invocations than can be analysed"    # fail closed (QA round 1)
     for m in hits:
@@ -17468,7 +17561,7 @@ def _screen_check(words: list, depth: int = 0) -> str:
 
 
 def _screen_one(cmd: str) -> str:
-    hits = list(_SCREEN_WORD_RE.finditer(ts_skeleton(cmd)))
+    hits = _ts_union_hits(_SCREEN_WORD_RE, cmd, ts_skeleton(cmd))
     if len(hits) > _TS_MAX_INVOCATIONS:
         return "more screen invocations than can be analysed"
     for m in hits:
@@ -17539,7 +17632,7 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
         return ""
     for c in _ts_normalize(cmd[:400000]):
         sk = ts_skeleton(c)
-        starts = [m.end() for m in list(_TS_OTHER_WORD_RE.finditer(sk))[:_TS_MAX_INVOCATIONS + 1]]
+        starts = [m.end() for m in _ts_union_hits(_TS_OTHER_WORD_RE, c, sk)[:_TS_MAX_INVOCATIONS + 1]]
         if len(starts) > _TS_MAX_INVOCATIONS:
             return "more terminal-control invocations than can be analysed"
         for pos in starts:
