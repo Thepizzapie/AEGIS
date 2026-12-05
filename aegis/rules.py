@@ -20385,9 +20385,9 @@ _TS_KIT = _LaKit(patterns.terminal_startup_path_hit, patterns.terminal_startup_d
 # --config ...`) is not a write (QA round 1): that operand is blanked before
 # destination analysis.
 _TS_CFG_FLAG_RE = re.compile(
-    r"(\b(?:tmux|byobu)(?:\.exe)?\s(?:[^\n;&|]{0,400}?\s)?-f)(?:\s*)(\S+)"
+    r"(\b(?:tmux|byobu)(?:\.exe)?\s(?:[^\n;&|]{0,400}?\s)?-f)(?:\s*)(\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s\x27\x22]+)"
     r"|(\b(?:kitty|alacritty|wezterm|ghostty)(?:\.exe)?\s(?:[^\n;&|]{0,400}?\s)?"
-    r"(?:--config(?:-file)?|-c))(?:=|\s+)(\S+)", re.IGNORECASE)
+    r"(?:--config(?:-file)?|-c))(?:=|\s+)(\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s\x27\x22]+)", re.IGNORECASE)
 
 
 _TS_GIT_READ_RE = re.compile(
@@ -20395,7 +20395,7 @@ _TS_GIT_READ_RE = re.compile(
     r"(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog|describe|grep|branch\s+(?:-[avr]+|--list)"
     r"|remote\s+-v|config\s+--get|cat-file|ls-tree|whatchanged|reflog)(?:\s|$))", 0)  # case-sensitive + bounded: `-c`/`-C` overlap was quadratic (QA round 4); a miss only asks
 _TS_GIT_ANY_C_RE = re.compile(
-    r"(\bgit(?:[ \t]+(?:-c[ \t]+\S+|--[\w-]+(?:=\S+)?|-P|-p))*[ \t]+-C)[ \t]*(\S+)", 0)
+    r"(\bgit(?:[ \t]+(?:-c[ \t]+\S+|--[\w-]+(?:=\S+)?|-P|-p))*[ \t]+-C)[ \t]*(\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s\x27\x22]+)", 0)
 _TS_ZIP_RE = re.compile(r"(\bzip\s+(?:-[A-Za-z0-9]+\s+)*\S+\.zip)((?:\s+[^\s;&|<>]+){1,200})",
                         re.IGNORECASE)
 _TS_DOCKER_RO_RE = re.compile(r"((?:-v|--volume)(?:=|\s+))([^\s:;&|]+)(:[^\s:;&|]+:ro\b)")
@@ -20403,9 +20403,9 @@ _TS_DOCKER_RO_RE = re.compile(r"((?:-v|--volume)(?:=|\s+))([^\s:;&|]+)(:[^\s:;&|
 # write (QA round 4); its exec-bearing forms are judged as live commands.
 _TS_TMUX_SET_RE = re.compile(
     r"(\b(?:tmux|byobu)\b[^\n;&|]{0,400}?\bset(?:-option|w|-window-option)?\b(?:[ \t]+-[A-Za-z]+(?:[ \t]+\S+)?)*"
-    r"[ \t]+\S+)[ \t]+(\S+)", re.IGNORECASE)
+    r"[ \t]+\S+)[ \t]+(\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s\x27\x22]+)", re.IGNORECASE)
 _TS_TMUX_SOURCE_RE = re.compile(
-    r"(\b(?:tmux|byobu)\b[^\n;&|]{0,400}?\bsource(?:-file|-fil|-fi|-f)?\b(?:\s+-[nqvF]+)*)\s+(\S+)",
+    r"(\b(?:tmux|byobu)\b[^\n;&|]{0,400}?\bsource(?:-file|-fil|-fi|-f)?\b(?:\s+-[nqvF]+)*)\s+(\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s\x27\x22]+)",
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
@@ -20413,11 +20413,13 @@ _TS_GIT_WRITE_SUBS = r"(?:\"?\$(?:\w+|[{(])|\"?`|pull|checkout|switch|reset|rest
 # One linear-time pattern for a work-tree-writing git command (QA round 4:
 # `\s*` after a newline alternative rescanned every blank line -- 28s on a
 # 30000-newline input; wrapper/global-option spellings were missed).
-_TS_GIT_GLOBAL_RE = (r"(?P<glob>(?:[ \t]+(?:-c[ \t]+\S+|-C[ \t]*\S+|--no-pager|-P|-p|--paginate"
-                     r"|--git-dir(?:=|[ \t]+)\S+|--work-tree(?:=|[ \t]+)\S+|--namespace(?:=|[ \t]+)\S+"
+# option values: quoted spans or unquoted non-separators (QA round 16 perf:
+# `\S+` ran past `;` and backtracked on `git -C x;git -C x;...`)
+_TS_GIT_GLOBAL_RE = (r"(?P<glob>(?:[ \t]+(?:-c[ \t]+(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])+|-C[ \t]*(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])+|--no-pager|-P|-p|--paginate"
+                     r"|--git-dir(?:=|[ \t]+)(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])+|--work-tree(?:=|[ \t]+)(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])+|--namespace(?:=|[ \t]+)(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])+"
                      r"|--bare|--no-replace-objects|--literal-pathspecs|--no-optional-locks"
-                     r"|--exec-path(?:=\S+)?"
-                     r"|(?:\{\w+\})?\d*(?:>>|<>|&>>?|[<>]&?)[ \t]*[^\s;&|]*))*)")
+                     r"|--exec-path(?:=(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])+)?"
+                     r"|(?:\{\w+\})?\d*(?:>>|<>|&>>?|[<>]&?)[ \t]*(?:\x27[^\x27\n]{0,4096}\x27|\x22[^\x22\n]{0,4096}\x22|[^\s;&|\x27\x22])*))*)")
 _TS_GIT_ANY_WRITE_RE = re.compile(
     # `{` starts a command only before whitespace; VAR= values and the path
     # prefix exclude `{(\`` -- every start used to scan to the end of the
@@ -21168,7 +21170,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``os.system("tmux send-keys ..")``, ``execSync``, perl ``system``, awk
     ``system()``, ``do shell script``, git ``alias.x='!..'``) and quoted
     ``sh -c``/``eval``/``<<<``/``| bash`` bodies over 20KB never judged --
-    those strings are now run through the live-injection detectors;
+    those strings are now run through the live-injection detectors; the
+    round-16 FP/perf review found Markdown code spans in quoted commit text
+    making the quote-stripped copy look new (backticks left the dedup key;
+    an empty ```` `` ```` pair is rendered joined instead), config-read
+    operand regexes swallowing a closing quote, and quadratic runs of
+    ``\\<newline>`` (the wrapper scan resumes past its last token) and
+    ``git -C x;`` (git option values stop at separators);
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """

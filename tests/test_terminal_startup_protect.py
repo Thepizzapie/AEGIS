@@ -1848,3 +1848,38 @@ def test_r16_perf(c):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(c), EMPTY)
     assert time.time() - t < 2.0
+
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m 'Run `make`; see ~/.tmux.conf'", "git commit -m 'Run `make`.\n\nDocs: ~/.tmux.conf'",
+    "git commit -m 'Add `tmux.conf` example\n\nCopy to ~/.tmux.conf'",
+    "gh pr create --title x --body 'Summary\n- run `npm test`\n- touches docs for ~/.config/kitty/kitty.conf'",
+    "echo 'echo \"set -g mouse on\" >> ~/.tmux.conf && tmux source-file ~/.tmux.conf' >> INSTALL.md",
+    "git commit -m 'echo foo >> ~/.tmux.conf; tmux source ~/.tmux.conf'",
+    "git commit -m 'a > ~/.tmux.conf then tmux -f ~/.tmux.conf'",
+    "git commit -m 'Write > ~/.tmux.conf then git -C ~/dotfiles'", "echo '>.tmux source x'",
+])
+def test_r16b_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "t``mux send-keys -t 0 x", "cp x ~/.tmux``.conf", "echo x > ~/.tmux.c``onf",
+    "git -c 'x=;' -C ~/.config/kitty pull", "tmux -f '/tmp/a b' new; echo y > ~/.tmux.conf",
+    "sudo \\\n tmux send-keys x", "env A=1 \\\n  tmux \\\n send-keys -t 0 x",
+])
+def test_r16b_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("c", ["tmux ls; " + "\\\n" * 50000, "tmux ls; " + "git -C x;" * 11000,
+                               "tmux ls; " + "git -C ;" * 12000])
+def test_r16b_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 2.0

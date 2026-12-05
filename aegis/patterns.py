@@ -12904,7 +12904,12 @@ def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
     if _depth < 3:
         for b_ in subs:
             out.extend(la_shell_renderings(b_, _depth + 1, maybe))
-    seen = {re.sub(r"[\s'\"$\\\\]", "", x) for x in out + [raw]}
+    if "``" in raw:
+        # an empty substitution splits a word (`t``mux`): backticks are not
+        # part of the dedup key below (QA round 16 FP: Markdown code spans in
+        # quoted commit text), so render the joined word explicitly
+        out.append(raw.replace("``", ""))
+    seen = {re.sub(r"[\s'\"$\\\\`]", "", x) for x in out + [raw]}
     # Past scan_surface's 20KB cut an open heredoc's body would read as shell
     # (prose operands judged as writes): scan the heredoc-free text instead
     # (terminal-startup QA round 14). Bodies fed to code are in `code`.
@@ -12913,11 +12918,11 @@ def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
         # scan_surface cuts at 20KB: its quote-stripped copy of the CUT text
         # is the same command, not a new rendering (QA round 15: a >20KB
         # commit message's prose read as commands)
-        seen.add(re.sub(r"[\s'\"$\\]", "", _surf_src[:20000]))
+        seen.add(re.sub(r"[\s'\"$\\`]", "", _surf_src[:20000]))
     for r in _n.scan_surface(_surf_src, sep="\x1e").split("\x1e")[1:]:
         if not r.strip() or r in out:
             continue
-        k = re.sub(r"[\s'\"$\\\\]", "", r)
+        k = re.sub(r"[\s'\"$\\\\`]", "", r)
         if k in seen:
             continue
         seen.add(k)
@@ -17201,6 +17206,7 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
         cur_wrap = ""
         stop_gated = False
         redir_target = False
+        far = i
         while i < n:
             while i < n and sk[i] in " \t":
                 i += 1
@@ -17220,6 +17226,7 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
                     j += 2                          # `A=x\ y`: escaped space
                     continue
                 j += 1
+            far = j
             tok = sk[i:j]
             low = tok.lower()
             base = low.rsplit("/", 1)[-1]
@@ -17303,6 +17310,11 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
             for k in range(pos, blank_to):
                 if out[k] not in "\n":
                     out[k] = " "
+        # resume past the last token scanned: a token can span escaped
+        # separators / continuations (QA round 16: `\\<newline>` runs
+        # rescanned from each line, quadratic)
+        if far > i:
+            i = far
         # advance to the next separator (an escaped `\;` is not one -- QA
         # round 15: a `\;\;\;...` run rescanned from every `;`, quadratic)
         while i < n and sk[i] not in tseps and not (sk[i] == "{" and (i + 1 >= n or sk[i + 1] in " \t\n")):
