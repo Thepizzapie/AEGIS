@@ -20409,7 +20409,7 @@ _TS_TMUX_SOURCE_RE = re.compile(
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
-_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree|fetch[^\n;&|]{0,400}--update-head-ok)"
+_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash(?![ \t]+(?:list|show)\b)|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree(?![ \t]+(?:list|prune|lock|unlock)\b)|fetch[^\n;&|]{0,400}--update-head-ok)"
 # One linear-time pattern for a work-tree-writing git command (QA round 4:
 # `\s*` after a newline alternative rescanned every blank line -- 28s on a
 # 30000-newline input; wrapper/global-option spellings were missed).
@@ -20492,7 +20492,24 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")
                   or _terminal_startup_rel_hit(d.rstrip("/\\") + "/x", cwd)):
             return True
+        # An explicit work tree at HOME (the bare-repo dotfiles pattern)
+        # rewrites every tracked dotfile, terminal configs included.
+        if (wt or gw) and patterns._LA_HOME_RE.match(d.strip("'\"").rstrip("/\\") or "/"):
+            return True
+        # Operands naming a gated file (`git checkout -- .tmux.conf`).
+        ge = g.end() + _tmux_seg_len(r[g.end():])
+        for tok in r[g.end():ge].split()[:256]:
+            t = tok.strip("'\"")
+            if t.startswith("-") or not t:
+                continue
+            if _ts_any_hit(t) or (d and _ts_any_hit(_ts_join(d, t))):
+                return True
     return False
+
+
+def _tmux_seg_len(rest: str) -> int:
+    m = re.search(r"[\n;&|)`]", rest[:8192])
+    return m.start() if m else min(len(rest), 8192)
 
 
 def _ts_blank_cfg_reads(r: str) -> str:
@@ -20731,7 +20748,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``worktree`` added; an MCP ``file`` key is a program only with args.
     Accepted (shared analyzer): unknown read-only tools on a config path
     (``delta``, ``vimdiff``, ``chezmoi diff``), reads inside ``sh -c``, and
-    MCP argv runners with a config operand ask.
+    MCP argv runners with a config operand ask. Round 7 found the union's
+    round-4 skeleton let a boolean ``xargs`` flag eat the next word, so
+    ``xargs -0 grep tmux`` read as ``xargs tmux`` (the stdin heuristic now
+    needs xargs as tmux's own wrapper on the blanked skeleton); a ``{``/
+    ``!`` command start without following whitespace made the scan
+    quadratic (~100 s on 100KB of ``{``) -- they now need whitespace and
+    the path prefix is bounded; MCP git reads with a ``file`` key;
+    ``worktree list``/``stash list|show`` are reads; the bare-repo dotfiles
+    pattern (``--work-tree=$HOME``/``GIT_WORK_TREE=~`` checkout) and
+    explicit gated operands (``cd ~ && git checkout -- .tmux.conf``) are
+    writes; redirections are not tmux arguments.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20855,7 +20882,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                       if isinstance(_a.get(k), str)}
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)
-        _pf = [p] if p and p.strip() not in _repo_vals else []
+        _pf = [p] if p and p.strip() not in _repo_vals and not (
+            _git_readish and not _TS_PATHSHAPE_RE.match(p.strip())) else []
         if p and "%" in p:
             _pf.append(urllib.parse.unquote(p))       # file:///...%20... (QA round 1)
         for p in _pf:

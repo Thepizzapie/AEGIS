@@ -16985,14 +16985,14 @@ _TS_WRAP0 = (r"(?:sudo|doas|exec|nohup|command|builtin|env|xargs|time|nice|timeo
 # Wrappers that take one positional before the command (cpu mask, priority,
 # lock file, ssh host).
 _TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec)"
-_TS_CMDPOS = (r"(?:(?:^|(?<=[\n;&|(`{!])|(?<=\$\())[ \t]*"
+_TS_CMDPOS = (r"(?:(?:^|(?<=[\n;&|(`])|(?<=[{!])(?=[ \t])|(?<=\$\())[ \t]*"
               r"|(?<=[ \t])-(?:exec|execdir|ok|okdir)[ \t]+)"
               # leading assignments: `x=1 tmux ...` (QA round 2)
               r"(?:[A-Za-z_]\w*=(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s;&|()`]*)[ \t]+){0,16}"
               r"(?:(?:" + _TS_WRAP0 + _TS_OPTS
               + r"|" + _TS_WRAP1 + _TS_OPTS + r"[ \t]+(?!-)" + _TS_WORD + _TS_OPTS
               + r")[ \t]+){0,4}"
-              r"(?:[^\s;&|()`'\"]*[/\\])?")
+              r"(?:[^\s;&|()`'\"]{0,1024}[/\\])?")
 # The tmux binary under its own name, `byobu` (passes subcommands to tmux)
 # or `byobu-tmux` -- QA round 1. `$(which tmux)` is normalized first.
 _TMUX_WORD_RE = re.compile(
@@ -17004,10 +17004,11 @@ _TS_QUOTE_RE = re.compile(
 
 
 class _TsHit:
-    __slots__ = ("_s", "_e", "_g")
+    __slots__ = ("_s", "_e", "_g", "primary")
 
-    def __init__(self, m):
+    def __init__(self, m, primary=True):
         self._s, self._e, self._g = m.start(), m.end(), m.group(0)
+        self.primary = primary
 
     def start(self):
         return self._s
@@ -17030,7 +17031,7 @@ def _ts_union_hits(rx, cmd: str, sk: str) -> list:
         for m in rx.finditer(src):
             if m.end() not in seen:
                 seen.add(m.end())
-                out.append(_TsHit(m))
+                out.append(_TsHit(m, src is sk))
                 if len(out) > 4 * _TS_MAX_INVOCATIONS + 4:
                     break
     out.sort(key=lambda h: h.start())
@@ -17445,6 +17446,23 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
     return ""
 
 
+def _ts_strip_redirects(words: list) -> list:
+    """Drop shell redirections (`< f`, `2>/dev/null`, `>out`) -- they are not
+    tmux arguments (QA round 7: `xargs tmux < f`)."""
+    out, skip = [], False
+    for w in words:
+        if skip:
+            skip = False
+            continue
+        if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||[<>])(?:&\d+|&-)?", w):
+            skip = not re.search(r"&\d+$|&-$", w)
+            continue
+        if re.match(r"^\d*(?:>>|[<>])[^<>&]", w) or re.fullmatch(r"\d*>&\d+|&>.*", w):
+            continue
+        out.append(w)
+    return out
+
+
 def _tmux_one(cmd: str) -> str:
     sk = ts_skeleton(cmd)
     hits = _ts_union_hits(_TMUX_WORD_RE, cmd, sk)
@@ -17458,7 +17476,7 @@ def _tmux_one(cmd: str) -> str:
             # argument hid a later `\; send-keys`).
             return "a tmux command too long to analyse"
         seg = rest[:seg_len]
-        words = _ts_words(seg.replace("\\;", " ; "))
+        words = _ts_strip_redirects(_ts_words(seg.replace("\\;", " ; ")))
         j = 0
         sock = None
         while j < len(words) and words[j].startswith("-") and words[j] != "-":
@@ -17495,9 +17513,15 @@ def _tmux_one(cmd: str) -> str:
         r = _tmux_check_commands(words[j:])
         if r:
             return r
-        if j >= len(words):
+        if j >= len(words) and getattr(m, "primary", True):
             ls = max(cmd.rfind(c, 0, m.start() + 1) for c in "\n;&|(`")
-            if re.search(r"\bxargs\b", cmd[ls + 1:m.end()]):
+            pre = cmd[ls + 1:m.start() + len(m.group(0))]
+            # xargs must be the wrapper that runs tmux: nothing but xargs
+            # options (no other command word) between them.
+            mx = re.search(r"\bxargs\b((?:[ \t]+-[^\s]*(?:[ \t]+(?!-)[^\s]+)?)*)[ \t]+"
+                           r"(?:[^\s]*/)?(?:tmux|byobu(?:-tmux)?)(?:\.exe)?\s*$", pre)
+            if mx and not re.search(r"(?:^|[ \t])-[^\s]*[ \t]+(?:grep|sed|wc|pytest|rg|cat)\b",
+                                    mx.group(1)):
                 return "`xargs tmux` takes its tmux command from stdin"
     # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...]
     for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",

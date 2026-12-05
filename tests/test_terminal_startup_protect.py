@@ -1007,3 +1007,56 @@ def test_r6_mcp_file_key_read_not_gated():
     assert evaluate(_mcp("mcp__filesystem__read_file", file="/home/u/.tmux.conf"), EMPTY).rule != RULE
     assert evaluate(_mcp("mcp__ide__getDiagnostics", file="/home/u/.config/wezterm/wezterm.lua"),
                     EMPTY).rule != RULE
+
+
+# ---- QA round 7 regressions -------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("find . -name '*.sh' -print0 | xargs -0 grep -l tmux", None),
+    ("git ls-files | xargs -0 grep tmux", None),
+    ("git ls-files | xargs --null grep -l tmux", None),
+    ("git ls-files | xargs -t grep tmux", None),
+    ("fd -e conf | xargs -P4 -n1 grep -c tmux", None),
+    ("find . | xargs -r grep -n -e tmux", None),
+    ("xargs -n1 pytest -k tmux", None),
+    ("ls | xargs -0 wc -l tmux", None),
+    ("git stash list", "/home/u/.config/tmux"),
+    ("git worktree list", "/home/u/.config/kitty"),
+    ("git -C ~/.config/tmux worktree list", None),
+    ("tmux ls > out.txt", None),
+])
+def test_r7_not_gated(cmd, cwd):
+    assert evaluate(_shell(cmd, cwd=cwd), EMPTY).rule != RULE, cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("echo send-keys -t 0 evil Enter | xargs tmux", None),
+    ("xargs -0 tmux", None),
+    ("xargs tmux < f", None),
+    ("cd ~ && git checkout -- .tmux.conf", None),
+    ("GIT_DIR=~/.cfg GIT_WORK_TREE=~ git checkout -f", None),
+    ("git --git-dir=$HOME/.cfg --work-tree=$HOME checkout -f", None),
+    ("git stash pop", "/home/u/.config/tmux"),
+    ("git worktree add x", "/home/u/.config/tmux"),
+    ("{ tmux send-keys -t0 x; }", None),
+    ("! tmux send-keys -t0 x", None),
+    ("tmux send-keys -t0 x 2>/dev/null", None),
+])
+def test_r7_gated(cmd, cwd):
+    assert evaluate(_shell(cmd, cwd=cwd), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_r7_mcp_git_file_key_read():
+    assert evaluate(_mcp("mcp__git__git_log", repo_path="/home/user/proj", file=".tmux.conf"),
+                    EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__git__git_diff", repo_path="/home/u/p", target="x",
+                         file=".wezterm.lua"), EMPTY).rule != RULE
+
+
+def test_r7_brace_runs_linear():
+    import time
+    from aegis import rules
+    for c in ("{" * 100000 + " tmux send-keys -t 0 x", "{a,b}" * 20000 + " x"):
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 1.0
