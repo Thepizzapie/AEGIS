@@ -869,3 +869,9 @@ def test_r4b_git_option_runs_are_linear():
         t = time.time()
         rules.rule_terminal_startup_protect(_shell(c), EMPTY)
         assert time.time() - t < 1.0
+
+
+def test_r5_git_add_with_content_is_a_write():
+    ev = _mcp("mcp__git__git_add", repo_path="/home/u/.config/tmux", files=["tmux.conf"],
+              content="run x")
+    assert _hit(evaluate(ev, EMPTY))

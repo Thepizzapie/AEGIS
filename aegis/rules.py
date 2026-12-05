@@ -20770,8 +20770,11 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                                  "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot."))
         if len(_parts) >= 3 and _parts[1].lower() in _ED_REMOTE_SERVERS:
             return None               # a remote repo / knowledge store, not this machine
+        _has_content = any(_http_rc_words(str(k)) & {"content", "contents", "text", "data", "body",
+                                                       "patch", "diff", "source", "code", "new"}
+                           for k in a0)
         if _toolw & {"add", "stage", "unstage"} and not (_toolw & {"file", "write", "create", "content"}) \
-                and (_srvw | _toolw) & {"git"}:
+                and (_srvw | _toolw) & {"git"} and not _has_content:
             return None               # `git_add{files: [.tmux.conf]}` stages, it does not write
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
@@ -20818,6 +20821,10 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             # dir + relative name under any keys (`{root, relpath}`, `{dir, file}`).
             _strs = [(k, v.strip()) for k, v in a0.items() if isinstance(v, str) and v.strip()
                      and "\n" not in v and len(v) <= 4096][:64]
+            # list-valued file names too (`{repo_path, files: [...]}` -- QA round 5)
+            _strs += [(f"{k}[{i}]", x.strip()) for k, v in a0.items() if isinstance(v, (list, tuple))
+                      for i, x in enumerate(list(v)[:64]) if isinstance(x, str) and x.strip()
+                      and "\n" not in x and len(x) <= 4096][:64]
             for _k1, _d in _strs:
                 if not _TS_PATHSHAPE_RE.match(_d):
                     continue
