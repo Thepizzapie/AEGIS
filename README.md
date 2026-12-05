@@ -215,10 +215,11 @@ The terminal startup guard (`terminal-startup-protect`, default `ask`) takes the
 terminal_startup:
   mode: ask            # deny | ask | monitor | off
   allow:
-    - "/dotfiles/tmux/"
+    - "^/home/me/dotfiles/tmux/[^/]+$"                       # file writes: normalized path
+    - "tmux source-file ~/\\.config/tmux/tmux\\.conf"       # shell: must match the WHOLE command
 ```
 
-Escapes: `AEGIS_ALLOW_TERMINAL_STARTUP=1` at launch, or `# aegis-allow` on the shell command (human only). Every write to a listed config is gated regardless of content (tmux/screen configs run arbitrary commands; WezTerm/kitty watchers are full languages). Reading, diffing or copying a config OUT (`cp ~/.tmux.conf /tmp/bak`) and routine tmux use (`tmux ls`/`new -d 'cmd'`/`set -g mouse on`/`capture-pane`/`kill-session`) pass. Accepted false ASKs: `tmux source-file ~/.tmux.conf` (a reload) and `tmux send-keys` driving the agent's own helper pane. On Edit/Write, `allow` regexes match the file path only; on the shell they match the whole command, so anchor them.
+Escapes: `AEGIS_ALLOW_TERMINAL_STARTUP=1` at launch, or `# aegis-allow` on the shell command (human only). Every write to a listed config is gated regardless of content (tmux/screen configs run arbitrary commands; WezTerm/kitty watchers are full languages). Reading, diffing or copying a config OUT (`cp ~/.tmux.conf /tmp/bak`) and routine tmux use (`tmux ls`/`new -d 'cmd'`/`set -g mouse on`/`capture-pane`/`kill-session`) pass. `tmux send-keys` to a session the SAME command just created (`tmux new -d -s dev && tmux send-keys -t dev ...`, or `;`/newline-separated under `set -e`; never with `new -A`) or on a private `tmux -L <name>` server is the agent's own and passes. Accepted false ASKs: `tmux source-file ~/.tmux.conf` (a reload), `send-keys` to a pre-existing helper session, config-named files in test fixtures / a repo root (the live file is often a symlink into a dotfiles repo), and bootstrap scripts with more than 64 tmux invocations. On Edit/Write, `allow` regexes are searched in the lexically normalized path (a path that still climbs with `..` never matches); on the shell and for MCP tool names they must match the WHOLE command (full match), so an agent cannot satisfy them by appending text.
 
 Validate with `aegis validate`. Policy resolves env → `./.aegis/policies` → `~/.aegis/policies`, so a repo can ship its own guardrails.
 

@@ -20340,15 +20340,29 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- terminal emulator / multiplexer startup hijack: human-escapable --------
-def _terminal_startup_allowed_by_policy(cfg: dict, text: str) -> bool:
+def _terminal_startup_allowed_by_policy(cfg: dict, text: str, whole: bool = False) -> bool:
+    """`allow` regexes. A PATH is matched lexically normalized, and never
+    when it still climbs with `..` (QA round 3: `dotfiles/tmux/../../
+    .tmux.conf`). A whole shell command / tool name (``whole=True``) must
+    be matched in FULL -- a search would let the agent satisfy an unanchored
+    pattern with a trailing comment or an extra `ls` (QA round 3)."""
     allow = cfg.get("allow") or []
     if isinstance(allow, str):
         allow = [allow]
+    text = str(text)
+    if not whole:
+        t2 = text.replace("\\", "/")
+        norm = posixpath.normpath(t2) if t2 else t2
+        if ".." in norm.split("/"):
+            return False
+        text = norm
     for pat in allow:
         if pat is None or (isinstance(pat, str) and not pat.strip()):
             continue                  # `allow: [null]` is not the regex "None" (QA round 1)
         try:
-            if re.search(str(pat), str(text), re.IGNORECASE):
+            hit = (re.fullmatch(str(pat), text.strip(), re.IGNORECASE | re.DOTALL) if whole
+                   else re.search(str(pat), text, re.IGNORECASE))
+            if hit:
                 return True
         except re.error:
             continue
@@ -20400,13 +20414,22 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         d = m.group(1).strip("'\"")
         if _ts_any_hit(d) or _terminal_startup_rel_hit(d, cwd):
             return True
-    if not _TS_GIT_WRITE_RE.search(r[:400000]):
+    gits = list(_TS_GIT_WRITE_RE.finditer(r[:400000]))[:64]
+    if not gits:
         return False
-    dirs = [m.group(1) for m in list(patterns._LA_CD_RE.finditer(r[:400000]))[:16]]
-    if cwd:
-        dirs.append(str(cwd))
-    return any(_ts_any_hit(d.strip("'\"")) or _ts_any_hit(d.strip("'\"").rstrip("/\\") + "/x")
-               for d in dirs)
+    cds = list(patterns._LA_CD_RE.finditer(r[:400000]))[:64]
+    for g in gits:
+        # The directory git runs in: cwd with every `cd` BEFORE it applied
+        # in order (QA round 3: an unrelated earlier `cd` no longer counts).
+        d = str(cwd) if cwd else ""
+        for c in cds:
+            if c.start() >= g.start():
+                break
+            t = c.group(1).strip("'\"")
+            d = t if re.match(r"^(?:[/\\~$%]|[A-Za-z]:)", t) or not d else d.rstrip("/\\") + "/" + t
+        if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")):
+            return True
+    return False
 
 
 def _ts_blank_cfg_reads(r: str) -> str:
@@ -20424,7 +20447,9 @@ def _ts_blank_cfg_reads(r: str) -> str:
 
 # Terminal-control MCP servers whose send/type/run tools drive a running
 # session (QA round 1: `mcp__tmux__send_keys{keys}`).
-_TS_MCP_MUX_WORDS = frozenset(("tmux", "screen", "zellij", "kitty", "wezterm", "iterm",
+# `screen` is left out: `android__screen_input_text`/`screen-share` tools
+# are not GNU screen (QA round 3).
+_TS_MCP_MUX_WORDS = frozenset(("tmux", "gnuscreen", "zellij", "kitty", "wezterm", "iterm",
                                "iterm2", "byobu", "terminal"))
 _TS_MCP_INJECT_WORDS = frozenset(("send", "keys", "key", "text", "write", "type", "execute",
                                   "exec", "command", "run", "input", "paste", "stuff", "inject"))
@@ -20564,6 +20589,25 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     login-autostart too). Also accepted false ASKs: config-named files in
     test fixtures, fake temporary homes and a repo root (``.tmux.conf``
     anywhere is gated, since the live file is often a symlink into a repo).
+    Round 3 found the round-2 own-session exemption built its "created by
+    us" set from the RAW text, order-independently, with no success check
+    (``echo tmux new -s main; tmux send-keys -t main ...``, a comment, a
+    later ``new``, ``new -A``, a failed ``new`` followed by ``;`` all
+    reached the human's session) -- now only a plain ``new-session -s
+    NAME`` in command position, on the same socket, EARLIER, joined by
+    ``&&`` only (or ``;``/newline under ``set -e``), and only the exempt
+    ``send-keys`` commands are dropped from a chain; glued global flags
+    (``tmux -uL default ...``, ``-2L``) hid every subcommand; abbreviated
+    option names (``set -g default-comm``) -- tmux resolves unambiguous
+    prefixes, so a >= 3-char prefix of a gated option/hook name fails
+    closed; ``allow`` was searched in the whole command (agent-controlled
+    text) and in un-normalized paths -- the shell form now needs a FULL
+    match and paths are normalized with ``..`` refused; an unrelated
+    earlier ``cd`` made ``git pull`` ask (now: the cd chain before that
+    git only); the word ``screen`` in Android/screen-share MCP tools.
+    Also accepted: more than 64 tmux invocations in one command fail
+    closed; a wildcard middle directory (``~/.config/*/kitty.conf``) and
+    ``shopt -s dotglob`` are not resolved (shared-analyzer behaviour).
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20632,6 +20676,9 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         _srvw = _http_rc_words(_parts[1]) if len(_parts) >= 3 else set()
         _toolw = _http_rc_words(_parts[-1])
         _mux = (_srvw | _toolw) & (_TS_MCP_MUX_WORDS - {"terminal"})
+        if "screen" in _srvw and not (_srvw & {"android", "share", "shot", "capture", "reader",
+                                               "recorder", "recording", "mobile", "ios"}):
+            _mux = _mux | {"screen"}          # a GNU-screen server (`mcp__screen__stuff`)
         _strong = _toolw & {"send", "keys", "text", "type", "paste", "stuff", "inject"}
         if (((_mux and _toolw & _TS_MCP_INJECT_WORDS)
                 # a generic `terminal` runner (`run_terminal_command{npm test}`,
@@ -20643,7 +20690,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             # drives a RUNNING session (a generic `terminal` server's
             # run_command is the agent's own shell, judged above).
             if not (os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")
-                    or _terminal_startup_allowed_by_policy(cfg, str(ev.tool))):
+                    or _terminal_startup_allowed_by_policy(cfg, str(ev.tool), whole=True)):
                 return _finish(Decision(action, "terminal-startup-protect",
                                  f"MCP tool '{ev.tool}' sends keys/text/commands into a "
                                  "running terminal or multiplexer session -- they run in "
@@ -20756,7 +20803,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         if not (writes or live):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")
-                or _terminal_startup_allowed_by_policy(cfg, raw)):
+                or _terminal_startup_allowed_by_policy(cfg, raw, whole=True)):
             return None
         if writes and not live:
             reason = ("A shell command writes a terminal emulator / multiplexer "

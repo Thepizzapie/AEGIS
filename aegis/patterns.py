@@ -16932,6 +16932,27 @@ _TMUX_HOOK_OPTION_RE = re.compile(
     r"|session-(?:closed|created|renamed|window-changed)"
     r"|window-(?:layout-changed|linked|pane-changed|renamed|resized|unlinked))$")
 _TMUX_FMT_EXEC_RE = re.compile(r"#\(")
+_TMUX_HOOK_NAMES = (
+    "alert-activity", "alert-bell", "alert-silence", "client-active", "client-attached",
+    "client-detached", "client-focus-in", "client-focus-out", "client-resized",
+    "client-session-changed", "client-light-theme", "client-dark-theme", "command-error",
+    "pane-died", "pane-exited", "pane-focus-in", "pane-focus-out", "pane-mode-changed",
+    "pane-set-clipboard", "pane-title-changed", "session-closed", "session-created",
+    "session-renamed", "session-window-changed", "window-layout-changed", "window-linked",
+    "window-pane-changed", "window-renamed", "window-resized", "window-unlinked",
+)
+
+
+def _tmux_option_prefix_gated(name: str) -> bool:
+    """tmux resolves an unambiguous option-name PREFIX (`default-comm`);
+    any prefix of a gated option or hook (>= 3 chars) fails closed (QA
+    round 3). `after-*` hooks are open-ended."""
+    if len(name) < 3 or not re.fullmatch(r"[a-z-]+", name):
+        return False
+    if "after-".startswith(name) or name.startswith("after-"):
+        return True
+    return any(o.startswith(name) for o in _TMUX_EXEC_OPTIONS) or any(
+        h.startswith(name) for h in _TMUX_HOOK_NAMES)
 # Environment a running server hands every NEW pane's shell (`tmux setenv -g
 # BASH_ENV /tmp/x` -- QA round 1).
 _TS_EXEC_ENV_RE = re.compile(
@@ -17171,9 +17192,18 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
             nargs += 1
             lw = w.lower().strip("'\"")
             name = re.sub(r"\[\d*\]$", "", lw).lstrip("@")
+            if cur in _TMUX_SET_CMDS:
+                if skip_val:
+                    skip_val = False
+                elif w.startswith("-") and len(w) > 1:
+                    if w[-1:] == "t" and re.fullmatch(r"-[aFgopqsuUw]*t", w):
+                        skip_val = True       # `-t target`, `-gt target`
+                else:
+                    npos += 1
+                    if npos == 1 and (name in _TMUX_EXEC_OPTIONS or _TMUX_HOOK_OPTION_RE.match(name)
+                                      or _tmux_option_prefix_gated(name)):
+                        return f"`tmux {cur} {lw}`"
             if cur in _TMUX_SET_CMDS and not w.startswith("-"):
-                if name in _TMUX_EXEC_OPTIONS or _TMUX_HOOK_OPTION_RE.match(name):
-                    return f"`tmux {cur} {lw}`"
                 if _TMUX_FMT_EXEC_RE.search(w):
                     return f"`tmux {cur}` with a `#(command)` format"
             if cur == "set-environment" and not w.startswith("-"):
@@ -17229,27 +17259,75 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
     return ""
 
 
-_TMUX_NEWSESS_RE = re.compile(
-    r"\btmux\b[^\n;&|]{0,400}?\bnew(?:-session|-sessio|-sessi|-sess|-ses|-se|-s)?\b"
-    r"[^\n;&|]{0,400}?\s-s\s*['\"]?([\w.-]{1,64})")
+_TS_ERREXIT_RE = re.compile(r"(?:^|[\n;&|(])[ \t]*set[ \t]+(?:-[A-Za-z]*e[A-Za-z]*\b|-o[ \t]+errexit\b)"
+                            r"|\A#![^\n]*[ \t]-[A-Za-z]*e\b")
 
 
-def _tmux_own_session_target(words: list, cmd: str) -> bool:
-    """`tmux new-session -d -s dev && tmux send-keys -t dev ...`: the target
-    is a session this same command created (QA round 2) -- the agent's own,
-    not the human's."""
-    created = set(_TMUX_NEWSESS_RE.findall(cmd[:200000]))
-    if not created:
-        return False
-    targets = []
-    for k, w in enumerate(words):
-        if w == "-t" and k + 1 < len(words):
-            targets.append(words[k + 1])
-        elif w.startswith("-t") and len(w) > 2:
-            targets.append(w[2:])
-    if not targets:
-        return False
-    return all(re.split(r"[:.]", t.lstrip("="), maxsplit=1)[0] in created for t in targets)
+def _tmux_split_cmds(words: list) -> list:
+    out, cur = [], []
+    for w in words:
+        if w in (";", "\\;"):
+            out.append(cur)
+            cur = []
+        elif w.endswith(";") and not w.endswith("\\;") and len(w) > 1:
+            cur.append(w[:-1])
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    out.append(cur)
+    return [c for c in out if c]
+
+
+def _tmux_new_session_name(cmd_words: list) -> str:
+    """`new-session -d -s NAME` (also `-ds NAME`, `-sNAME`) -> NAME; '' when
+    it is not a plain create (`-A` attaches to an EXISTING session -- QA
+    round 3)."""
+    if not cmd_words or _tmux_resolve(cmd_words[0]) != ["new-session"]:
+        return ""
+    name = ""
+    k = 1
+    while k < len(cmd_words):
+        w = cmd_words[k]
+        if not w.startswith("-") or w == "-":
+            break
+        letters = w[1:]
+        if "A" in letters:
+            return ""
+        if "s" in letters:
+            i = letters.index("s")
+            if i + 1 < len(letters):
+                name = letters[i + 1:]
+            elif k + 1 < len(cmd_words):
+                name = cmd_words[k + 1]
+                k += 1
+        elif letters[-1:] in set("cntxyefFX") and len(letters) == 1:
+            k += 1                        # a value-taking flag's value
+        k += 1
+    return name.strip()
+
+
+def _tmux_target_session(t: str) -> str:
+    return re.split(r"[:.]", t.lstrip("="), maxsplit=1)[0].strip()
+
+
+def _tmux_drop_own_send_keys(cmds: list, own: set) -> list:
+    """Remove `send-keys` commands whose every `-t` target is a session in
+    `own`; every OTHER command is kept and judged (QA round 3: an exempt
+    send-keys must not hide a chained `set-hook`)."""
+    kept = []
+    for c in cmds:
+        if _tmux_resolve(c[0]) == ["send-keys"] and own:
+            targets = []
+            for k, w in enumerate(c[1:], 1):
+                if w == "-t" and k + 1 < len(c):
+                    targets.append(c[k + 1])
+                elif w.startswith("-t") and len(w) > 2:
+                    targets.append(w[2:])
+            if targets and all(_tmux_target_session(t) in own for t in targets):
+                continue
+        kept.append(c)
+    return kept
 
 
 def _tmux_one(cmd: str) -> str:
@@ -17257,34 +17335,62 @@ def _tmux_one(cmd: str) -> str:
     hits = list(_TMUX_WORD_RE.finditer(sk))
     if len(hits) > _TS_MAX_INVOCATIONS:
         return "more tmux invocations than can be analysed"    # fail closed (QA round 1)
+    errexit = bool(_TS_ERREXIT_RE.search(sk))
+    created = []                          # (name, segment end, socket)
     for m in hits:
         rest = cmd[m.end():m.end() + _TS_SEG_CAP]
-        seg = rest[:_tmux_seg_end(rest)]
+        seg_len = _tmux_seg_end(rest)
+        seg = rest[:seg_len]
         words = _ts_words(seg.replace("\\;", " ; "))
         j = 0
         sock = None
         while j < len(words) and words[j].startswith("-") and words[j] != "-":
             f = words[j]
-            if re.fullmatch(r"-[2CDNluvV]*C[2CDNluvV]*", f):
-                return "`tmux -C` control mode reads tmux commands from stdin"
-            if f in ("-L", "-S") and j + 1 < len(words):
-                sock = (f, words[j + 1])
-            elif f[:2] in ("-L", "-S") and len(f) > 2:
-                sock = (f[:2], f[2:])
-            if f in _TMUX_VALUE_FLAGS:
-                j += 2
-            else:
+            if f == "--":
                 j += 1
+                break
+            letters = f[1:]
+            # getopt clustering: the first value-taking letter takes the
+            # rest of the cluster, or the next word (`-uL default`).
+            consumed_next = False
+            for i, ch in enumerate(letters):
+                if ch == "C":
+                    return "`tmux -C` control mode reads tmux commands from stdin"
+                if ch in "cfLST":
+                    val = letters[i + 1:]
+                    if not val and j + 1 < len(words):
+                        val = words[j + 1]
+                        consumed_next = True
+                    if ch in "LS":
+                        sock = ("-" + ch, val)
+                    break
+            j += 2 if consumed_next else 1
         if sock and sock[0] == "-L" and sock[1] not in ("default", ""):
             # A PRIVATE server (`tmux -L agent ...`) is not the human's:
             # only a socket-name shape, never a `$VAR` (QA round 2).
             if re.fullmatch(r"[\w.-]{1,64}", sock[1]):
                 continue
-        r = _tmux_check_commands(words[j:])
-        if r and r in ("`tmux send-keys`",) and _tmux_own_session_target(words[j:], cmd):
-            r = ""
+        cmds = _tmux_split_cmds(words[j:])
+        # Sessions THIS command created and is certain to be talking to: a
+        # plain `new-session -s NAME` in command position, on the same
+        # socket, followed by only `&&` (or `;`/newline under `set -e`)
+        # up to here (QA round 3: `echo tmux new -s main; ...`, `new -A`,
+        # a failed create followed by `;` reached the human's session).
+        own = set()
+        for name, cend, csock in created:
+            if csock != sock:
+                continue
+            seps = re.findall(r"&&|\|\||[;&|\n]", sk[cend:m.start()])
+            if all(x == "&&" for x in seps) or (errexit and all(x in ("&&", ";", "\n") for x in seps)):
+                own.add(name)
+        r = _tmux_check_commands([w for c in _tmux_drop_own_send_keys(cmds, own)
+                                  for w in c + [";"]])
         if r:
             return r
+        if cmds:
+            nm = _tmux_new_session_name(cmds[0])
+            if nm and len(cmds) == 1:
+                created.append((nm, m.end() + seg_len, sock))
         if j >= len(words) and re.search(r"\bxargs\b", m.group(0)):
             return "`xargs tmux` takes its tmux command from stdin"
     # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...]

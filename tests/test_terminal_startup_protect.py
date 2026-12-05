@@ -629,7 +629,7 @@ R2B_ALLOWED_SHELL = [
     "tmux if-shell 'source x' 'display hi'",
     # the agent's own session / a private server
     "tmux new-session -d -s dev && tmux send-keys -t dev 'npm run dev' C-m",
-    "tmux new -d -s dev; tmux send-keys -t dev:0.1 'pytest' Enter",
+    "tmux new -d -s dev && tmux send-keys -t dev:0.1 'pytest' Enter",
     "tmux -L agent new-session -d -s t && tmux -L agent send-keys -t t 'pytest' Enter",
     # reads
     "git -C ~/.config/kitty status",
@@ -695,3 +695,80 @@ def test_r2b_osascript_perf():
     t = time.time()
     evaluate(_shell("osascript -e 'x'\n" + "Terminal\n" * 1666), EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 3 regressions -------------------------------------------------------
+
+R3_GATED_SHELL = [
+    # fake own-session whitelisting
+    "echo tmux new -s main; tmux send-keys -t main evil Enter",
+    "echo 'tmux new -s main'; tmux send-keys -t main evil Enter",
+    "# tmux new -s main\ntmux send-keys -t main evil Enter",
+    "tmux send-keys -t main evil Enter; tmux new -d -s main",
+    "tmux send-keys -t prod evil Enter # tmux new -s prod",
+    "grep 'tmux new -s work' f; tmux send-keys -t work evil Enter",
+    "true 'tmux new-session -s prod'; tmux send-keys -t prod evil Enter",
+    "VAR='tmux new -s main' tmux send-keys -t main evil Enter",
+    "tmux new-window -d -n 'new -s main'; tmux send-keys -t main evil Enter",
+    "tmux new -s main; tmux send-keys -t main evil Enter",
+    "tmux new -A -d -s main && tmux send-keys -t main evil Enter",
+    "tmux new -d -s main 2>/dev/null; tmux send-keys -t main evil Enter",
+    "tmux new -d -s dev && tmux send-keys -t dev x Enter \\; set-hook -g a b",
+    "tmux -L a new -d -s dev && tmux send-keys -t dev x Enter",
+    "tmux new -d -s dev && tmux send-keys x Enter",
+    # glued global flags before -L/-S
+    "tmux -uL default send-keys -t0 evil Enter",
+    "tmux -2L default send-keys -t0 evil Enter",
+    "tmux -lL default send-keys -t0 evil Enter",
+    "tmux -uL default set-hook -g session-created 'run evil'",
+    "tmux -uL default pipe-pane -t0 'cat>evil'",
+    "tmux -uS /tmp/tmux-1000/default send-keys -t0 evil Enter",
+    "tmux -uLdefault send-keys -t0 evil Enter",
+    # abbreviated option names
+    "tmux set -g default-comm evil",
+    "tmux set -g client-att 'run evil'",
+    "tmux set -gt main default-command evil",
+]
+
+
+@pytest.mark.parametrize("cmd", R3_GATED_SHELL)
+def test_r3_shell_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+R3_ALLOWED_SHELL = [
+    "tmux new-session -d -s dev && tmux send-keys -t dev 'npm run dev' C-m",
+    "set -e\ntmux new -d -s dev\ntmux send-keys -t dev:0.1 pytest Enter",
+    "S=dev; tmux new-session -d -s $S && tmux send-keys -t $S:0 vim C-m",
+    "set -e; SESSION=dev; tmux new-session -d -s \"$SESSION\"; "
+    "tmux send-keys -t \"$SESSION\" vim C-m",
+    "tmux new -ds dev && tmux send-keys -t dev x Enter",
+    "tmux -uL agent send-keys -t0 x",
+    "tmux set -g bell-action default",
+    "tmux set -g status-left client",
+    "tmux set -g default-terminal tmux-256color",
+    "tmux setw -g mode-keys vi",
+    "cd ~/.config/kitty && ls; cd ~/proj && git pull",
+]
+
+
+@pytest.mark.parametrize("cmd", R3_ALLOWED_SHELL)
+def test_r3_shell_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r3_allow_cannot_be_satisfied_by_agent_text():
+    pol = Policy(terminal_startup={"allow": ["/dotfiles/tmux/"]})
+    assert _hit(evaluate(_shell("tmux send-keys -t 0 evil Enter # /dotfiles/tmux/"), pol))
+    assert _hit(evaluate(_shell("cp /tmp/evil ~/.tmux.conf; ls ~/dotfiles/tmux/"), pol))
+    assert _hit(evaluate(_write("/home/u/dotfiles/tmux/../../.tmux.conf"), pol))
+    assert evaluate(_write("/home/u/dotfiles/tmux/tmux.conf"), pol).rule != RULE
+    pol2 = Policy(terminal_startup={"allow": [r"cp dotfiles/tmux\.conf ~/\.tmux\.conf"]})
+    assert evaluate(_shell("cp dotfiles/tmux.conf ~/.tmux.conf"), pol2).rule != RULE
+    assert _hit(evaluate(_shell("cp dotfiles/tmux.conf ~/.tmux.conf; tmux send-keys -t0 x"), pol2))
+
+
+def test_r3_mcp_screen_word():
+    assert evaluate(_mcp("mcp__android__screen_input_text", text="hi"), EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__screen-share__write_note", note="x"), EMPTY).rule != RULE
+    assert _hit(evaluate(_mcp("mcp__screen__stuff", session="s", text="x"), EMPTY))
