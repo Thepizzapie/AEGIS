@@ -17889,12 +17889,17 @@ def _tmux_one(cmd: str) -> str:
                 # a stdin `; send-keys ...` (QA round 9): xargs supplies tmux
                 # arguments at run time.
                 return "`xargs` supplies tmux arguments from stdin"
-    # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...] --
-    # only when the command runs an interpreter (QA round 15: grep patterns,
-    # commit messages and source written to a file asked).
-    _argv_src = cmd[:400000] if _TS_INTERP_RUN_RE.search(cmd[:400000]) else ""
+    # A tmux argv list inside code: ['tmux', 'send-keys', ...] -- judged when
+    # it is a call's argument (`run([`, `execvp(`, `system `, `cmd = [`) or
+    # the command runs an interpreter (QA rounds 15-16: grep patterns and
+    # commit messages asked; an interpreter gate alone missed `| python3`,
+    # `pytest`, `pip install .` ...).
+    _c4 = cmd[:400000]
+    _interp = bool(_TS_INTERP_RUN_RE.search(_c4))
     for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*\[?\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",
-                              _argv_src))[:_TS_MAX_INVOCATIONS]:
+                              _c4 if ("tmux" in _c4) else ""))[:_TS_MAX_INVOCATIONS]:
+        if not _interp and not _TS_CALL_CTX_RE.search(_c4[max(0, m.start() - 80):m.start()]):
+            continue
         argv = re.findall(r"[\"']([^\"']*)[\"']", m.group(1))
         if argv and argv[0].rsplit("/", 1)[-1] == "tmux":
             argv = argv[1:]                   # `execvp('tmux', ['tmux', ...])`
@@ -17908,10 +17913,84 @@ def _tmux_one(cmd: str) -> str:
 
 
 _TS_INTERP_RUN_RE = re.compile(
-    r"(?:^|[\s;&|(`/\"'])(?:python[\d.]*|pypy[\d.]*|py|node|nodejs|ruby|perl|deno|bun|php|lua|"
-    r"luajit|pwsh|powershell|go|tclsh|Rscript|julia|elixir|erl|escript|groovy|kotlin|scala|java|"
-    r"jshell|swift|osascript|uv|uvx|ipython|sbcl|guile|racket|ts-node|tsx)(?:\.exe)?(?=[\s\"';|&)])",
+    r"(?:^|[\s;&|(`/\"'<>{])(?:python|pypy|py|micropython|graalpy|jython|xonsh|node|nodejs|ruby|"
+    r"jruby|irb|perl|deno|bun|php|lua|luajit|pwsh|powershell|go|tclsh|Rscript|julia|elixir|iex|erl|"
+    r"escript|groovy|kotlin|scala|java|jshell|swift|osascript|uv|uvx|ipython|sbcl|guile|racket|"
+    r"ts-node|tsx|pytest|pip|pip3|tox|nox|zx|esno|vite-node|nodemon|pm2|electron|qjs|gjs|jsc|"
+    r"rake|gradle|sage|crystal|blender|gdb)[\d.]*[a-z]?(?:-dbg)?(?:\.exe)?(?=$|[\s\"';|&)<>}])",
     re.IGNORECASE)
+# The text right before a tmux argv list that makes it a call's argument.
+_TS_CALL_CTX_RE = re.compile(
+    r"(?:[\w.$\]]\s*\(\s*\[?|\b(?:system|exec|spawn|qx)\s+\[?|=\s*[\[(]|,\s*\[?|\bcommand:\s*\[|"
+    r"\b(?:CMD|ENTRYPOINT|RUN)\s*\[)\s*$")
+# A string handed to a shell from code / another tool: `os.system("..")`,
+# `execSync('..')`, `system "..."`, `do shell script ".."`, git `alias.x='!..'`,
+# `sh -c '..'` / `eval '..'` / `<<< '..'` (QA round 16: string-form tmux
+# commands were never judged; quoted shell bodies over 20KB failed open).
+_TS_CODE_STR_RE = re.compile(
+    r"(?:\b(?:system|popen|exec\w{0,12}|run|Popen|call|check_output|check_call|spawn\w{0,8}|shell|"
+    r"getoutput|getstatusoutput|qx|Command|capture\w{0,8})\s*\(?\s*\[?\s*(?:\[?[\"'][^\"'\n]{0,40}[\"']\s*,\s*){0,3}"
+    r"|do\s+shell\s+script\s+|alias\.[\w.-]{1,64}=|(?:^|[\s;&|(`])(?:eval|(?:ba|z|da|k|fi|x|nu|mk|c|tc)?sh)"
+    r"(?:\s+-[A-Za-z]+(?:\s+\w+)?){0,6}\s+|<<<\s*\$?|\bspawn\s+)(['\"`])")
+_TS_SHELL_PIPE_RE = re.compile(r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:ba|z|da|k)?sh(?=$|[\s;&|)])")
+
+
+def _ts_quoted_end(c: str, q: int) -> int:
+    """Index of the quote closing the one at `q` (shell-ish: `\\` escapes in
+    double quotes and backticks), or -1."""
+    ch = c[q]
+    if ch == "'":
+        return c.find("'", q + 1)
+    i = q + 1
+    n = len(c)
+    while i < n:
+        j = c.find(ch, i)
+        if j < 0:
+            return -1
+        k = j - 1
+        bs = 0
+        while k > q and c[k] == "\\":
+            bs += 1
+            k -= 1
+        if bs % 2 == 0:
+            return j
+        i = j + 1
+    return -1
+
+
+def _ts_code_string_hit(cmd: str, _depth: int) -> str:
+    c = cmd[:400000]
+    low = re.sub(r"[\\'\"$]", "", c.lower())
+    if not any(k in low for k in ("tmux", "screen", "kitt", "wezterm", "zellij", "osascript",
+                                  "iterm", "dconf", "gsettings", "byobu")):
+        return ""
+    starts = [m.start(1) for m in list(_TS_CODE_STR_RE.finditer(c))[:64]]
+    if _TS_SHELL_PIPE_RE.search(c):
+        # `echo '...' | bash`: any quoted string may be the script
+        starts += [m.start() for m in list(re.finditer(r"['\"]", c))[:256]]
+    budget = 800000
+    done_to = -1
+    for q in sorted(set(starts)):
+        if q <= done_to:
+            continue
+        e = _ts_quoted_end(c, q)
+        if e < 0:
+            e = len(c)
+        done_to = e
+        body = c[q + 1:e]
+        if c[q] == '"':
+            body = re.sub(r"\\([\"\\$`])", r"\1", body)
+        if body.startswith("!"):
+            body = body[1:]                   # git alias `!cmd`
+        if not body.strip() or not terminal_live_maybe(body):
+            continue
+        budget -= len(body)
+        if budget < 0:
+            return "terminal-control text in code strings too long to analyse"
+        r = terminal_live_injection(body, _depth + 1)
+        if r:
+            return r + " (inside a string run as a command)"
+    return ""
 
 
 def tmux_live_injection(cmd) -> str:
@@ -18196,6 +18275,10 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     r = tmux_live_injection(cmd) or screen_live_injection(cmd)
     if r:
         return r
+    if _depth < 3 and any(ch in cmd for ch in "'\"`"):
+        r = _ts_code_string_hit(cmd, _depth)
+        if r:
+            return r
     _lowrc = re.sub(r"['\"\\$]", "", cmd.lower())
     if any(k in _lowrc for k in ("kitty", "kitten", "wezterm", "zellij")) or (
             "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000])):

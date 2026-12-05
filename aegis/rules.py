@@ -21160,7 +21160,15 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     argv list (``["tmux", "send-keys", ...]``) asking in grep patterns,
     commit messages and source written to a file (it now needs an
     interpreter run in the same command, and also matches ``"tmux",
-    ["send-keys", ...]``), and quoted text over 20KB read as commands;
+    ["send-keys", ...]``), and quoted text over 20KB read as commands.
+    Round 16 showed that interpreter gate missed ``| python3``, ``python3.13``,
+    ``pytest``/``pip install .`` running a just-written file -- an argv list
+    is now judged as a call's argument (``run([``, ``execvp(``, ``cmd = [``)
+    or when any interpreter/runner appears; and found string-form commands
+    (``os.system("tmux send-keys ..")``, ``execSync``, perl ``system``, awk
+    ``system()``, ``do shell script``, git ``alias.x='!..'``) and quoted
+    ``sh -c``/``eval``/``<<<``/``| bash`` bodies over 20KB never judged --
+    those strings are now run through the live-injection detectors;
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
