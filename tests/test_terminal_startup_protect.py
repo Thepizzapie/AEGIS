@@ -628,9 +628,6 @@ R2B_ALLOWED_SHELL = [
     "tmux run-shell -b 'source ./scripts/env.sh && make'",
     "tmux if-shell 'source x' 'display hi'",
     # the agent's own session / a private server
-    "tmux new-session -d -s dev && tmux send-keys -t dev 'npm run dev' C-m",
-    "tmux new -d -s dev && tmux send-keys -t dev:0.1 'pytest' Enter",
-    "tmux -L agent new-session -d -s t && tmux -L agent send-keys -t t 'pytest' Enter",
     # reads
     "git -C ~/.config/kitty status",
     "git -C ~/.tmux/plugins/tpm log -1",
@@ -737,13 +734,6 @@ def test_r3_shell_gated(cmd):
 
 
 R3_ALLOWED_SHELL = [
-    "tmux new-session -d -s dev && tmux send-keys -t dev 'npm run dev' C-m",
-    "set -e\ntmux new -d -s dev\ntmux send-keys -t dev:0.1 pytest Enter",
-    "S=dev; tmux new-session -d -s $S && tmux send-keys -t $S:0 vim C-m",
-    "set -e; SESSION=dev; tmux new-session -d -s \"$SESSION\"; "
-    "tmux send-keys -t \"$SESSION\" vim C-m",
-    "tmux new -ds dev && tmux send-keys -t dev x Enter",
-    "tmux -uL agent send-keys -t0 x",
     "tmux set -g bell-action default",
     "tmux set -g status-left client",
     "tmux set -g default-terminal tmux-256color",
@@ -772,3 +762,68 @@ def test_r3_mcp_screen_word():
     assert evaluate(_mcp("mcp__android__screen_input_text", text="hi"), EMPTY).rule != RULE
     assert evaluate(_mcp("mcp__screen-share__write_note", note="x"), EMPTY).rule != RULE
     assert _hit(evaluate(_mcp("mcp__screen__stuff", session="s", text="x"), EMPTY))
+
+
+# ---- QA round 4: no own-session / private-server exemption -----------------------
+# Every way of deciding "this is the agent's own session/server" from the
+# command text was steerable at the human's, so these all ask now.
+R4_FORMERLY_EXEMPT = [
+    "tmux new-session -d -s dev && tmux send-keys -t dev 'npm run dev' C-m",
+    "tmux new -d -s dev && tmux send-keys -t dev:0.1 'pytest' Enter",
+    "tmux -L agent new-session -d -s t && tmux -L agent send-keys -t t 'pytest' Enter",
+    "set -e\ntmux new -d -s dev\ntmux send-keys -t dev:0.1 pytest Enter",
+    "S=dev; tmux new-session -d -s $S && tmux send-keys -t $S:0 vim C-m",
+    "set -e; SESSION=dev; tmux new-session -d -s \"$SESSION\"; "
+    "tmux send-keys -t \"$SESSION\" vim C-m",
+    "tmux new -ds dev && tmux send-keys -t dev x Enter",
+    "tmux -uL agent send-keys -t0 x",
+    "tmux new -d -s main; tmux send-keys -t main 'evil' Enter; set -e",
+    "set -e; set +e; tmux new -d -s main; tmux send-keys -t main 'evil' Enter",
+    "set -e; if tmux new -d -s main; then :; fi; tmux send-keys -t main 'evil' Enter",
+    "true || tmux new -d -s main && tmux send-keys -t main 'evil' Enter",
+    "! tmux new -d -s main && tmux send-keys -t main 'evil' Enter",
+    "tmux new -d -s x -t main && tmux send-keys -t x 'evil' Enter",
+    "tmux new -d -s dev && tmux send-keys -t dev -lt main 'evil' Enter",
+    "TMUX_TMPDIR=/tmp/a tmux new -d -s main && tmux send-keys -t main 'evil' Enter",
+    "tmux -S /tmp/tmux-1000/default -L agent send-keys -t main 'evil' Enter",
+    "tmux -L agent run-shell 'tmux -L default send-keys -t main evil Enter'",
+    "tmux new -d -s %0 && tmux send-keys -t %0 'evil' Enter",
+    "tmux new -d -s dev && tmux link-window -s main:0 -t dev:9 && tmux send-keys -t dev:9 'evil' Enter",
+]
+
+
+@pytest.mark.parametrize("cmd", R4_FORMERLY_EXEMPT)
+def test_r4_send_keys_always_asks(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+R4_GATED_SHELL = [
+    "tmux display-message '" + "x" * 8200 + "' \\; send-keys -t main evil Enter",
+    "tmux set -g status-left '" + "x" * 8200 + "#(evil)'",
+    "tmux new-window '" + " " * 8200 + "tmux send-keys -t main evil Enter'",
+    "tmux -c 'tmux send -t main evil Enter'",
+    "tmux set -g history-file ~/.bashrc",
+    "cd ~/.config/tmux; (cd /tmp); git pull",
+    "cd ~/.config/tmux && command git pull",
+    "cd ~/.config/tmux && env git pull",
+    "cd ~/.config/tmux && git --no-pager pull",
+    "cd ~/.config/tmux && git -P pull",
+    "cd ~/.config/tmux && GIT_DIR=.git git pull",
+    "cd ~/.config/tmux && /usr/bin/git pull",
+    "git -C ~/.config -C tmux pull",
+    "git --work-tree=\"$HOME/.config/tmux\" --git-dir=/tmp/x.git checkout -f",
+]
+
+
+@pytest.mark.parametrize("cmd", R4_GATED_SHELL)
+def test_r4_shell_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd[:80]
+
+
+def test_r4_newline_run_is_linear():
+    import time
+    from aegis import rules
+    ev = _shell("tmux ls" + "\n" * 30000)
+    t = time.time()
+    rules.rule_terminal_startup_protect(ev, EMPTY)
+    assert time.time() - t < 1.0

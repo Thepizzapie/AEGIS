@@ -20402,32 +20402,72 @@ _TS_TMUX_SOURCE_RE = re.compile(
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
-_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|fetch\s+.*--update-head-ok)"
-_TS_GIT_C_WRITE_RE = re.compile(r"\bgit\s+(?:-c\s+\S+\s+)*-C\s+(\S+)\s+(?:-c\s+\S+\s+)*" + _TS_GIT_WRITE_SUBS + r"\b",
-                                re.IGNORECASE)
-_TS_GIT_WRITE_RE = re.compile(r"(?:^|[;&|(\n]|&&)\s*(?:sudo\s+)?git\s+(?:-c\s+\S+\s+)*" + _TS_GIT_WRITE_SUBS + r"\b",
-                              re.IGNORECASE)
+_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|fetch[^\n;&|]{0,400}--update-head-ok)"
+# One linear-time pattern for a work-tree-writing git command (QA round 4:
+# `\s*` after a newline alternative rescanned every blank line -- 28s on a
+# 30000-newline input; wrapper/global-option spellings were missed).
+_TS_GIT_GLOBAL_RE = (r"(?P<glob>(?:[ \t]+(?:-c[ \t]+\S+|-C[ \t]*\S+|--no-pager|-P|-p|--paginate"
+                     r"|--git-dir(?:=|[ \t]+)\S+|--work-tree(?:=|[ \t]+)\S+|--namespace(?:=|[ \t]+)\S+"
+                     r"|--bare|--no-replace-objects|--literal-pathspecs|--no-optional-locks"
+                     r"|--exec-path(?:=\S+)?)){0,16})")
+_TS_GIT_ANY_WRITE_RE = re.compile(
+    r"(?:^|(?<=[;&|(\n{`]))[ \t]*"
+    r"(?:(?:sudo|doas|command|builtin|env|exec|nohup|time|nice|then|do|else|if|!)(?:[ \t]+-[^\s;&|]*){0,4}[ \t]+"
+    r"|[A-Za-z_]\w*=[^\s;&|]*[ \t]+){0,8}"
+    r"(?:[^\s;&|()`'\"]*/)?git" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
+    re.IGNORECASE)
+
+
+def _ts_paren_depths(sk: str) -> list:
+    d, out = 0, [0] * (len(sk) + 1)
+    for i, ch in enumerate(sk):
+        out[i] = d
+        if ch == "(":
+            d += 1
+        elif ch == ")":
+            d = max(0, d - 1)
+    out[len(sk)] = d
+    return out
+
+
+def _ts_join(base: str, t: str) -> str:
+    t = t.strip("'\"")
+    if not base or re.match(r"^(?:[/\\~$%]|[A-Za-z]:)", t):
+        return t
+    return base.rstrip("/\\") + "/" + t
 
 
 def _ts_git_work_tree_write(r: str, cwd) -> bool:
-    for m in list(_TS_GIT_C_WRITE_RE.finditer(r[:400000]))[:64]:
-        d = m.group(1).strip("'\"")
-        if _ts_any_hit(d) or _terminal_startup_rel_hit(d, cwd):
-            return True
-    gits = list(_TS_GIT_WRITE_RE.finditer(r[:400000]))[:64]
+    r = r[:400000]
+    if "git" not in r.lower():
+        return False
+    gits = list(_TS_GIT_ANY_WRITE_RE.finditer(r))[:64]
     if not gits:
         return False
-    cds = list(patterns._LA_CD_RE.finditer(r[:400000]))[:64]
+    sk = patterns.ts_skeleton(r)
+    depth = _ts_paren_depths(sk)
+    cds = list(patterns._LA_CD_RE.finditer(r))[:64]
     for g in gits:
-        # The directory git runs in: cwd with every `cd` BEFORE it applied
-        # in order (QA round 3: an unrelated earlier `cd` no longer counts).
+        # The directory git runs in: cwd with every `cd` BEFORE it applied in
+        # order, skipping a `cd` inside a subshell that closed before the git
+        # (QA rounds 3-4), then its own `-C` chain / `--work-tree`.
         d = str(cwd) if cwd else ""
+        gd = depth[g.start()]
         for c in cds:
             if c.start() >= g.start():
                 break
-            t = c.group(1).strip("'\"")
-            d = t if re.match(r"^(?:[/\\~$%]|[A-Za-z]:)", t) or not d else d.rstrip("/\\") + "/" + t
-        if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")):
+            cdep = depth[c.start(1)]
+            if cdep > gd or min(depth[c.start(1):g.start() + 1] or [cdep]) < cdep:
+                continue
+            d = _ts_join(d, c.group(1))
+        glob = g.group("glob") or ""
+        for m in re.finditer(r"-C[ \t]*(\S+)", glob):
+            d = _ts_join(d, m.group(1))
+        wt = re.search(r"--work-tree(?:=|[ \t]+)(\S+)", glob)
+        if wt:
+            d = _ts_join(d, wt.group(1))
+        if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")
+                  or _terminal_startup_rel_hit(d.rstrip("/\\") + "/x", cwd)):
             return True
     return False
 
@@ -20534,10 +20574,10 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``run-shell``, ``display-popup``) is not gated by itself: it runs
     now, in plain sight of every other guard, exactly like running it
     directly -- but that shell command IS judged as shell (``tmux
-    new-window 'tmux send-keys ...'`` asks). ``send-keys`` to a session
-    created earlier in the same command (``tmux new -d -s dev && tmux
-    send-keys -t dev ...``) or on a private ``-L <name>`` server is the
-    agent's own and passes.
+    new-window 'tmux send-keys ...'`` asks). ``send-keys`` ALWAYS asks,
+    even toward a session the same command just created or a private
+    ``-L`` server (see QA round 4): a human pre-approves agent-driven
+    sessions with a full-match ``allow`` or AEGIS_ALLOW_TERMINAL_STARTUP=1.
     Accepted false ASKs: ``tmux source-file ~/.tmux.conf`` (a reload),
     ``tmux send-keys`` driving the agent's own helper pane, and writes to an
     in-repo dotfiles tree (``~/dotfiles/.tmux.conf`` is very often the
@@ -20608,6 +20648,22 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     Also accepted: more than 64 tmux invocations in one command fail
     closed; a wildcard middle directory (``~/.config/*/kitty.conf``) and
     ``shopt -s dotglob`` are not resolved (shared-analyzer behaviour).
+    Round 4 showed the rebuilt own-session exemption was still steerable at
+    the human's sessions (``set -e`` detected anywhere / undone by ``set
+    +e`` / inert in ``if`` and ``!``, ``||``/``!`` chains, grouped
+    ``new -t main`` sessions, a second ``-lt`` target, ``TMUX_TMPDIR``,
+    ``-S`` overriding ``-L``, nested shell skipped on a "private" server,
+    ``%0``/``@0``/``{last}`` ids, ``link-window``/``join-pane``) -- both
+    exemptions were REMOVED rather than patched. Also: an 8 KB tmux
+    segment cap failed open (now fails closed), ``tmux -c 'cmd'`` was
+    never judged as shell, ``history-file`` added to the exec options,
+    ``git`` work-tree writes via ``command``/``env``/``VAR=``/full-path/
+    ``--no-pager``/``-P`` git, chained ``-C`` and ``--work-tree``, and a
+    subshell ``cd`` leaking into the outer chain; and a quadratic regex on
+    blank-line runs (28 s on 30000 newlines) -- in this guard's git
+    pattern and in the shared ``_LA_CD_RE`` (now linear lookbehind forms).
+    Accepted: ``cd <gated> && sh -c 'git pull'`` (the inner shell loses
+    the cd); ``(cd ~/.config/tmux && git status); git pull`` asks.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
