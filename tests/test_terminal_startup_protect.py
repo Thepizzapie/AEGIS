@@ -1145,3 +1145,82 @@ def test_r7c_heredoc_chain_perf():
     t = time.time()
     rules.rule_terminal_startup_protect(_shell("osascript <<EOF\n" * 7000), EMPTY)
     assert time.time() - t < 2.0
+
+
+# ---- QA round 8 regressions ------------------------------------------------------------
+
+R8_GATED = [
+    ">/dev/null tmux send-keys -t0 x", "2>&1 tmux send-keys -t0 x", "< /dev/null tmux send-keys -t0 x",
+    "x=1 >/dev/null tmux send-keys -t0 x", "sudo >/dev/null tmux send-keys -t0 x",
+    ">/dev/null screen -X stuff evil", "2>/dev/null kitty @ send-text evil",
+    ">/dev/null wezterm cli send-text evil", ">/dev/null git -C ~/.config/tmux pull",
+    "tmux 2>&1 send-keys -t0 x", "tmux &>/dev/null send-keys -t0 x", "tmux >&2 send-keys -t0 x",
+    "tmux 1>&2 send-keys -t0 x", "tmux -S /tmp/s 2>&1 send-keys -t0 x", "screen 2>&1 -X stuff x",
+    "cat f | xargs sudo tmux", "cat f | xargs env tmux", "cat f | xargs nohup tmux",
+    "cat f | xargs timeout 5 tmux",
+    "D=~/.config/tmux; git --work-tree=$D checkout -f",
+    "D=~/.config/tmux; GIT_WORK_TREE=$D git checkout -f",
+    "export GIT_DIR=~/.cfg GIT_WORK_TREE=~/.config/tmux; git checkout -f",
+    "for d in $(ls -d ~/.tmux/plugins/*); do git -C $d pull; done",
+    "for d in ~/.config/{tmux,kitty}; do git -C $d pull; done",
+    "cd -- ~/.config/tmux && git pull", "env -C~/.config/tmux git pull",
+    "systemd-run --working-directory=/home/u/.config/tmux git pull",
+    "echo 'tell application \"Terminal\" to do script \"x\"' | tee /tmp/x | osascript",
+    "echo 'tell application \"Terminal\" to do script \"x\"' |& osascript",
+]
+
+
+@pytest.mark.parametrize("cmd", R8_GATED)
+def test_r8_gated_by_this_rule(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git --git-dir=$HOME/.cfg --work-tree=$HOME checkout -f",
+    "GIT_DIR=~/.cfg GIT_WORK_TREE=~ git checkout -f",
+    "git --work-tree=$HOME checkout -f",
+    "export GIT_WORK_TREE=$HOME; git reset --hard",
+])
+def test_r8_bare_repo_home_is_this_rule(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+    pol = Policy(editor_startup={"mode": "off"}, terminal_startup={"mode": "deny"})
+    assert rules.rule_terminal_startup_protect(_shell(cmd), pol).action == Action.DENY
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__shell__run", {"command": "tmux", "arguments": ["send-keys", "-t0", "x"]}),
+    ("mcp__shell__run", {"command": "tmux", "params": ["send-keys", "-t0", "x"]}),
+])
+def test_r8_mcp_command_arguments(tool, args):
+    assert _hit(evaluate(_mcp(tool, **args), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "find . -print0 | xargs -0 grep tmux", "ls 2>&1 | grep tmux", "make 2>&1 | tee build.log",
+    "tmux ls 2>/dev/null || true", ">/dev/null 2>&1 make", "cd -- ~/proj && git pull",
+    "for d in $(ls -d ~/src/*); do git -C $d pull; done", "FOO=/x/tmux make",
+    "echo hi | osascript -e 'display notification \"x\"'",
+])
+def test_r8_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r8_mcp_dotted_keys_not_content():
+    assert evaluate(_mcp("mcp__git__git_commit", repo_path="/home/u/.config/tmux",
+                         trailers={"Co-authored.by": "x"}), EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__git__git_diff", repo_path="/home/u/.config/tmux",
+                         paths={"a.txt": "b.txt"}), EMPTY).rule != RULE
+
+
+def test_r8_perf():
+    import time
+    from aegis import rules
+    for c in ("osascript " + "a" * 100000,
+              "osascript " + "-e 'display notification \"x\"' " * 3000,
+              "git " + "-C x " * 12000 + "pull; cat ~/.tmux.conf",
+              "for x in a b c d; do :; done; git " + "-C $x$x " * 1000 + "pull; cat ~/.tmux.conf"):
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 1.0, c[:30]

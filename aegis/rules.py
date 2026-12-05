@@ -20425,20 +20425,26 @@ _TS_GIT_ANY_WRITE_RE = re.compile(
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
-def _ts_filename_keyed_content(v, _d: int = 0) -> bool:
-    """A mapping keyed by FILE NAMES whose values are strings
-    (`files: {"tmux.conf": "..."}`) carries file content."""
+_TS_FILEY_KEY_WORDS = frozenset(("files", "file", "updates", "update", "changes", "change",
+                                 "contents", "content", "edits", "writes", "blobs", "tree",
+                                 "entries", "documents", "data"))
+
+
+def _ts_filename_keyed_content(v, _d: int = 0, _filey: bool = False) -> bool:
+    """A mapping keyed by FILE NAMES whose values are strings, under a
+    file-ish key (`files: {"tmux.conf": "..."}`), carries file content --
+    not `trailers: {"Co-authored.by": ...}` (QA round 8)."""
     if _d > 8:
         return False
     if isinstance(v, dict):
         for k, x in list(v.items())[:2000]:
-            if isinstance(x, str) and isinstance(k, str) and re.search(r"[./\\]", k) \
-                    and not re.match(r"^https?:", k):
+            if (_filey and isinstance(x, str) and isinstance(k, str) and re.search(r"[./\\]", k)
+                    and not re.match(r"^https?:", k)):
                 return True
-            if _ts_filename_keyed_content(x, _d + 1):
+            if _ts_filename_keyed_content(x, _d + 1, bool(_http_rc_words(str(k)) & _TS_FILEY_KEY_WORDS)):
                 return True
     elif isinstance(v, (list, tuple)):
-        return any(_ts_filename_keyed_content(x, _d + 1) for x in list(v)[:2000])
+        return any(_ts_filename_keyed_content(x, _d + 1, _filey) for x in list(v)[:2000])
     return False
 
 
@@ -20456,7 +20462,9 @@ def _ts_var_values(r: str) -> dict:
     except Exception:
         pass
     for m in list(_TS_FOR_RE.finditer(r))[:32]:
-        items = [x.strip("'\"") for x in m.group(2).split()][:64]
+        items = [x.strip("'\"()") for x in m.group(2).split()][:64]
+        items = [y for x in items if not x.startswith("-") and x not in ("$(ls", "ls", "find", "echo")
+                 for y in patterns.la_brace_expand(x.lstrip("$("), 16)][:128]
         # a glob item stands for any entry of its directory
         vals.setdefault(m.group(1), []).extend(re.sub(r"[*?]|\[[^\]]*\]", "x", x) for x in items)
     return vals
@@ -20483,7 +20491,7 @@ def _ts_expand(t: str, vals: dict) -> list:
 # `cd` also after a keyword (`then cd`, `do cd "$d"`, `{ cd`) -- QA round 7.
 _TS_CD_RE = re.compile(
     r"(?:^|(?<=[;&|\n({`]))[ \t\r]*(?:(?:then|do|else|if|!)[ \t]+)*(?:builtin[ \t]+)?"
-    r"(?:cd|pushd|chdir)[ \t]+(?:-[LPe][ \t]+)*['\"]?([^\s'\";&|)]+)")
+    r"(?:cd|pushd|chdir)[ \t]+(?:(?:-[LPe]|--)[ \t]+)*['\"]?([^\s'\";&|)]+)")
 
 
 def _ts_paren_depths(sk: str) -> list:
@@ -20531,7 +20539,7 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         _ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
         _pre = r[_ls + 1:g.end()]
         # `sudo -D <dir> git ...`, `env -C <dir> git ...` run git in <dir>
-        for _cm in re.finditer(r"(?:^|\s)(?:-D|-C|--chdir|--working-directory)(?:=|[ \t]+)(\S+)", _pre):
+        for _cm in re.finditer(r"(?:^|\s)(?:-D|-C|--chdir|--working-directory)(?:=|[ \t]+|(?=[~/$]))(\S+)", _pre):
             for _x in _ts_expand(_cm.group(1), vals):
                 if _ts_any_hit(_x) or _ts_any_hit(_x.rstrip("/\\") + "/x"):
                     return True
@@ -20551,21 +20559,38 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
                 return True
             d = _ts_join(d, _cv[0])
         glob = g.group("glob") or ""
-        for m in re.finditer(r"-C[ \t]*(\S+)", glob):
-            _cv = _ts_expand(m.group(1), vals)
+        _cops = list(re.finditer(r"-C[ \t]*(\S+)", glob))
+        if len(_cops) > 32:
+            # Past the -C cap: fail closed if any operand is gated by itself
+            # (QA round 8: joins were quadratic on long -C chains).
+            if any(_ts_any_hit(x) or _ts_any_hit(x.rstrip("/\\") + "/x")
+                   for m in _cops for x in _ts_expand(m.group(1), vals)[:4]):
+                return True
+            _cops = _cops[-32:]
+        for m in _cops:
+            _cv = _ts_expand(m.group(1), vals)[:16]
             if any(_ts_any_hit(_ts_join(d, x)) or _ts_any_hit(_ts_join(d, x).rstrip("/\\") + "/x")
                    for x in _cv):
                 return True
-            d = _ts_join(d, _cv[0])
+            d = _ts_join(d, _cv[0])[:4096]
         wt = re.search(r"--work-tree(?:=|[ \t]+)(\S+)", glob)
         if wt:
-            d = _ts_join(d, wt.group(1))
+            _wv = _ts_expand(wt.group(1), vals)[:16]
+            if any(_ts_any_hit(_ts_join(d, x)) or _ts_any_hit(_ts_join(d, x).rstrip("/\\") + "/x")
+                   for x in _wv):
+                return True
+            d = _ts_join(d, _wv[0])
         # `GIT_WORK_TREE=<dir> git checkout .` in the same simple command
         ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
         gw = (re.search(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s)", r[ls + 1:g.end()])
-              or re.search(r"\bexport[ \t]+GIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s|;|$)", r[:g.start()]))
+              or re.search(r"\bexport[ \t][^;\n&|]*?\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s|;|$)",
+                           r[:g.start()]))
         if gw:
-            d = _ts_join(d, gw.group(2))
+            _gv = _ts_expand(gw.group(2), vals)[:16]
+            if any(_ts_any_hit(_ts_join(d, x)) or _ts_any_hit(_ts_join(d, x).rstrip("/\\") + "/x")
+                   for x in _gv):
+                return True
+            d = _ts_join(d, _gv[0])
         if d and (_ts_any_hit(d) or _ts_any_hit(d.rstrip("/\\") + "/x")
                   or _terminal_startup_rel_hit(d.rstrip("/\\") + "/x", cwd)):
             return True
@@ -20849,7 +20874,23 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     <gated>`` chdir, ``cd`` after ``then``/``do``/``{``, ``export
     GIT_WORK_TREE``, piped ``| osascript``, ``faketime 'x'``; heredoc
     blanking was a per-character loop (now C-level, skipping nested
-    markers).
+    markers). Round 8 (5280-probe wrapper matrices: no misses) found a
+    redirection BEFORE the command word (``>/dev/null tmux send-keys``,
+    ``2>&1 tmux ...``) or between tmux and its subcommand hid every live
+    family and git write (redirections are now part of the wrapper run and
+    ``&`` inside ``2>&1``/``&>`` is not a separator); MCP ``{command,
+    arguments|params}`` runners; ``xargs sudo tmux``; ``--work-tree=$D``/
+    ``GIT_WORK_TREE=$D`` expansion, ``export GIT_DIR=.. GIT_WORK_TREE=..``,
+    ``for d in $(ls -d ...)`` and brace for-lists, ``cd --``, glued ``env
+    -C~/..``, ``--working-directory=`` (an option token is never a command
+    word); ``| tee | osascript``; and the bare-repo HOME check never ran in
+    this rule (the cheap exit skipped it -- the tests passed only via
+    editor-startup-protect; they now assert this rule). Performance: long
+    ``-C`` chains were quadratic (capped, fail closed past 32) and the
+    round-7 piped-osascript regex took 10-90 s on long single-line commands
+    (now a linear pipe scan with a bounded keyword check). False ASKs:
+    dotted keys outside a file-ish parent (``trailers``, ``paths``) are not
+    file content.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20910,6 +20951,15 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                     cmds.append(shlex.quote(prog) + " " + av[:200000])
                 else:
                     cmds.append(" ".join(shlex.quote(str(x)) for x in [prog] + list(av)[:256]))
+            for ck in ("command", "cmd"):
+                cv = src.get(ck)
+                if isinstance(cv, str) and cv.strip():
+                    for ak in ("arguments", "params", "parameters", "argv"):
+                        av = src.get(ak)
+                        if isinstance(av, (list, tuple)):
+                            cmds.append(cv + " " + " ".join(shlex.quote(str(x)) for x in list(av)[:256]))
+                        elif isinstance(av, str) and av.strip():
+                            cmds.append(cv + " " + av[:200000])
         for c in list(dict.fromkeys(cmds))[:64]:
             sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
                              args={"command": c}, cwd=ev.cwd)
@@ -21060,6 +21110,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 or (ev.cwd and patterns.terminal_startup_maybe_target(str(ev.cwd)))
                 or patterns.terminal_live_maybe(surf)
                 or patterns.terminal_live_maybe(raw)
+                or re.search(r"work-tree|GIT_WORK_TREE", raw)
                 or re.search(r"[*?\[]|\{[^{}\s]*,", raw)):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
@@ -21082,6 +21133,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                         if patterns.terminal_live_maybe(r) else ""
             if writes and live:
                 break
+        if not writes:
+            # The outer rendering replaces `$(...)` with SUBST, losing a
+            # `for d in $(ls -d ~/.tmux/plugins/*)` list (QA round 8).
+            try:
+                writes = _ts_git_work_tree_write(raw, ev.cwd)
+            except Exception:
+                writes = _ts_any_hit(raw)
         if not live:
             # Renderings replace `$(...)` with SUBST; the raw text keeps a
             # `$(which tmux) send-keys` command word (QA round 1).

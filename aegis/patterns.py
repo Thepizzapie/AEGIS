@@ -17094,6 +17094,7 @@ _TS_WRAP0_WORDS = frozenset((
     "firejail", "systemd-run", "run0", "pkexec", "catchsegv", "dbus-run-session",
     "script", "!", "{",
 ))
+_TS_REDIR_TOK_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
 _TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime"))
 _TS_GATED_TOOL_WORDS = frozenset((
     "tmux", "byobu", "byobu-tmux", "screen", "zellij", "kitty", "kitten", "wezterm", "osascript",
@@ -17156,13 +17157,17 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
         first = True
         cur_wrap = ""
         stop_gated = False
+        redir_target = False
         while i < n:
             while i < n and sk[i] in " \t":
                 i += 1
-            if i >= n or sk[i] in tseps or (sk[i] == "{" and (i + 1 >= n or sk[i + 1] in " \t\n")):
+            if i >= n or (sk[i] in tseps and not (sk[i] == "&" and sk[i + 1:i + 2] == ">")) or (
+                    sk[i] == "{" and (i + 1 >= n or sk[i + 1] in " \t\n")):
                 break
             j = i
-            while j < n and not sk[j].isspace() and sk[j] not in tseps:
+            while j < n and not sk[j].isspace() and (sk[j] not in tseps or (
+                    sk[j] == "&" and ((j > 0 and sk[j - 1] in "<>") or sk[j + 1:j + 2] == ">"))
+                    or (sk[j] == "|" and j > 0 and sk[j - 1] == ">")):
                 if sk[j] in "'\"":
                     # a (masked) quoted span stays inside its token: `B='a b'`
                     q = sk.find(sk[j], j + 1)
@@ -17176,15 +17181,32 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
             low = tok.lower()
             base = low.rsplit("/", 1)[-1]
             _ub = re.sub(r"['\"\\]", "", orig[i:j].lower()).rsplit("/", 1)[-1]
-            if first and not (base in _TS_WRAP0_WORDS or base in _TS_WRAP1_WORDS
+            if first and _TS_REDIR_TOK_RE.match(sk[i:j]):
+                pass
+            elif first and not (base in _TS_WRAP0_WORDS or base in _TS_WRAP1_WORDS
                               or _ub in _TS_WRAP0_WORDS or _ub in _TS_WRAP1_WORDS
                               or re.match(r"^[a-z_]\w*=", re.sub(r"['\"\\]", "", orig[i:j].lower()))):
                 break
             first = False
+            if _TS_REDIR_TOK_RE.match(sk[i:j]):
+                # `>/dev/null tmux ...`, `2>&1 tmux ...` (QA round 8): a
+                # redirection anywhere in the run is skipped (with its
+                # target when the operator stands alone).
+                if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||&>>?|[<>])", sk[i:j]):
+                    redir_target = True
+                blank_to = j
+                i = j
+                continue
+            if redir_target:
+                redir_target = False
+                blank_to = j
+                i = j
+                continue
             ctok = re.sub(r"['\"\\]", "", orig[i:j])
             utok = ctok.lower()
             ubase = utok.rsplit("/", 1)[-1]
-            if ubase in _TS_GATED_TOOL_WORDS and not (expect_val and "/" in utok):
+            if (ubase in _TS_GATED_TOOL_WORDS and not (expect_val and "/" in utok)
+                    and not utok.startswith("-") and not re.match(r"^[a-z_]\w*=", utok)):
                 # never consume a gated tool as a value (QA round 6) -- but a
                 # PATH after a value flag is that flag's value (`sudo -D
                 # ~/.config/tmux git pull`, QA round 7)
@@ -17355,6 +17377,10 @@ def _tmux_seg_end(rest: str) -> int:
             quote = ch
         elif ch == "\\":
             i += 1
+        elif ch == "&" and ((i > 0 and rest[i - 1] in "<>") or rest[i + 1:i + 2] == ">"):
+            pass                      # `2>&1`, `&>f`, `>&2` (QA round 8)
+        elif ch == "|" and i > 0 and rest[i - 1] == ">":
+            pass                      # `>|f`
         elif ch in "\n;&|)`":
             return i
         i += 1
@@ -17536,10 +17562,9 @@ def _tmux_one(cmd: str) -> str:
             pre = cmd[ls + 1:m.start() + len(m.group(0))]
             # xargs must be the wrapper that runs tmux: nothing but xargs
             # options (no other command word) between them.
-            mx = re.search(r"\bxargs\b((?:[ \t]+-[^\s]*(?:[ \t]+(?!-)[^\s]+)?)*)[ \t]+"
-                           r"(?:[^\s]*/)?(?:tmux|byobu(?:-tmux)?)(?:\.exe)?\s*$", pre)
-            if mx and not re.search(r"(?:^|[ \t])-[^\s]*[ \t]+(?:grep|sed|wc|pytest|rg|cat)\b",
-                                    mx.group(1)):
+            # A primary hit means the whole prefix was a wrapper run, so an
+            # xargs anywhere in it runs tmux (`xargs sudo tmux`, QA round 8).
+            if re.search(r"(?:^|[\s/])xargs\b", pre):
                 return "`xargs tmux` takes its tmux command from stdin"
     # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...]
     for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",
@@ -17660,9 +17685,25 @@ _TS_OTHER_WORD_RE = re.compile(
     re.IGNORECASE | re.MULTILINE)
 
 
+# `... | [tee f |] osascript` with a Terminal/iTerm2 `do script` in the text
+# piped in. Linear (QA round 8: an unanchored 8000-char lookahead regex took
+# 10-90 s on long single-line commands): find each pipe INTO osascript, then
+# check the keywords in the bounded pipeline segment before it.
 _TS_OSA_PIPE_RE = re.compile(
-    r"(?=[^|\n]{0,8000}?(?:\bTerminal\b|\biTerm))(?=[^|\n]{0,8000}?(?:\bdo\s*script\b|\bdoScript\b"
-    r"|\bwrite\s+text\b|\bkeystroke\b))[^|\n]{0,8000}?\|[ \t]*(?:\S*/)?osascript\b", re.IGNORECASE)
+    r"\|&?[ \t]*(?:(?:tee|cat|sudo)\b[^|\n]{0,400}\|&?[ \t]*){0,3}(?:[^\s|;&]*/)?osascript\b",
+    re.IGNORECASE)
+_TS_OSA_APP_RE = re.compile(r"\bTerminal\b|\biTerm", re.IGNORECASE)
+_TS_OSA_VERB_RE = re.compile(r"\bdo\s*script\b|\bdoScript\b|\bwrite\s+text\b|\bkeystroke\b",
+                             re.IGNORECASE)
+
+
+def _ts_osa_pipe_hit(cmd: str) -> bool:
+    for m in list(_TS_OSA_PIPE_RE.finditer(cmd))[:64]:
+        lo = max(cmd.rfind("\n", 0, m.start()) + 1, m.start() - 8000, 0)
+        seg = cmd[lo:m.start()]
+        if _TS_OSA_APP_RE.search(seg) and _TS_OSA_VERB_RE.search(seg):
+            return True
+    return False
 
 
 def terminal_live_injection(cmd, _depth: int = 0) -> str:
@@ -17677,7 +17718,7 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     if not any(k in low for k in ("zellij", "kitt", "wezterm", "osascript", "iterm",
                                   "dconf", "gsettings", "apple.terminal")):
         return ""
-    if "osascript" in low and _TS_OSA_PIPE_RE.search(cmd[:400000]):
+    if "osascript" in low and "|" in cmd and _ts_osa_pipe_hit(cmd[:400000]):
         return "`osascript` reads a Terminal/iTerm2 `do script`/`write text` from stdin"
     for c in _ts_normalize(cmd[:400000]):
         sk = ts_skeleton(c)
