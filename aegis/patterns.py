@@ -12867,6 +12867,19 @@ def la_shell_destinations(cmd: str, cmd_hit=None, home_only=None, readonly_extra
     return dests, cds, unknown
 
 
+def _la_join_target_count(t: str) -> int:
+    low = t.lower()
+    return sum(low.count(k) for k in _LA_JOIN_TARGETS)
+
+
+_LA_JOIN_TARGETS = (".tmux", ".screenrc", ".bashrc", ".zshrc", ".profile", ".config", "kitty",
+                    "wezterm", "alacritty", "ghostty", "zellij", "autostart", "launchagents",
+                    ".conf", ".toml", ".lua", ".ini", "rc")
+# Path words a joined rendering may newly form (`~/.tm$()ux.conf`).
+_LA_JOIN_TARGET_RE = re.compile(r"\.(?:tmux|screenrc|bashrc|zshrc|profile|config)|kitty|wezterm|"
+                                r"alacritty|ghostty|zellij|autostart|launchagents|\.conf|\.toml|\.lua|\.ini|rc\b", re.IGNORECASE)
+
+
 def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
     """The command (substitutions replaced by SUBST) plus every body that
     runs as its own command: $(..)/`..`/<(..)/>(..) bodies, heredoc bodies
@@ -12904,11 +12917,19 @@ def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
     if _depth < 3:
         for b_ in subs:
             out.extend(la_shell_renderings(b_, _depth + 1, maybe))
-    if "``" in raw:
-        # an empty substitution splits a word (`t``mux`): backticks are not
-        # part of the dedup key below (QA round 16 FP: Markdown code spans in
-        # quoted commit text), so render the joined word explicitly
-        out.append(raw.replace("``", ""))
+    _je = ts_join_empties(raw)
+    if _je != raw and ("``" in raw or _ts_toolword_count(_je) > _ts_toolword_count(raw)
+                       or _la_join_target_count(_je) > _la_join_target_count(raw)):
+        # an empty substitution splits a word (`t``mux`, `t$()mux`, `t`:`mux`):
+        # backticks are not part of the dedup key below (QA round 16 FP:
+        # Markdown code spans in quoted commit text), so render the joined
+        # word explicitly (QA rounds 16-17)
+        out.append(_je)
+    if "\\\n" in raw:
+        _jn = raw.replace("\\\n", "")
+        if _jn != raw and (_ts_toolword_count(_jn) > _ts_toolword_count(raw)
+                           or _la_join_target_count(_jn) > _la_join_target_count(raw)):
+            out.append(_jn)                     # `~/.tm\<newline>ux.conf`
     seen = {re.sub(r"[\s'\"$\\\\`]", "", x) for x in out + [raw]}
     # Past scan_surface's 20KB cut an open heredoc's body would read as shell
     # (prose operands judged as writes): scan the heredoc-free text instead
@@ -16831,6 +16852,8 @@ def terminal_startup_maybe_target(text) -> bool:
     low = text.lower()
     if "'" in low or '"' in low or "\\" in low:
         low = low + " " + re.sub(r"['\"\\]", "", low)
+    if "\\\n" in text or "$(" in text or "`" in text:
+        low = low + " " + ts_join_empties(text.lower().replace("\\\n", ""))   # QA round 17
     if any(k in low for k in _TS_LITERALS):
         return True
     # A slash-free trailing `foot`/`rio`/`contour`/`st` dir (`cd ~/.config/foot`,
@@ -17612,6 +17635,27 @@ def _ts_esc_spaced_prog(c: str) -> str:
     return "".join(out)
 
 
+def _ts_toolword_count(t: str) -> int:
+    low = t.lower()
+    return sum(low.count(k) for k in _TS_TOOLWORDS)
+
+
+_TS_TOOLWORDS = ("tmux", "byobu", "screen", "kitt", "wezterm", "zellij", "osascript", "iterm",
+                 "dconf", "gsettings")
+_TS_TOOLWORD_RE = re.compile(
+    r"tmux|byobu|screen|kitt|wezterm|zellij|osascript|iterm|dconf|gsettings", re.IGNORECASE)
+_TS_EMPTY_SUBST_RE = re.compile(
+    r"\"?\$\([ \t]*(?::|true)?[ \t]*\)\"?|`[ \t]*(?::|true)?[ \t]*`|\"\"|''")
+
+
+def ts_join_empties(c: str) -> str:
+    """`c` with empty / no-op substitutions and empty quotes inside words
+    removed (`t$()mux`, `t`:`mux`, `tm"$()"ux`, `t""mux`)."""
+    if "$(" not in c and "`" not in c and '""' not in c and "''" not in c:
+        return c
+    return _TS_EMPTY_SUBST_RE.sub("", c[:400000])
+
+
 def _ts_normalize(cmd: str) -> list:
     """Renderings of `cmd` with `$(which X)` collapsed, whitespace-free quoted
     words dequoted, and single-assignment literal variables substituted
@@ -17621,6 +17665,13 @@ def _ts_normalize(cmd: str) -> list:
     c = _ts_dequote_words(c)
     if "\\" in c:
         out.append(c.replace("\\\n", " ").replace("\\", "") if "\\;" not in c else c)
+        if "\\\n" in c and _ts_toolword_count(c.replace("\\\n", "")) > _ts_toolword_count(
+                c):
+            # `t\<newline>mux`: bash drops the pair INSIDE a word (QA round 17)
+            out.append(c.replace("\\\n", ""))
+    _je = ts_join_empties(c)
+    if _je != c and _ts_toolword_count(_je) > _ts_toolword_count(c):
+        out.append(_je)                      # `t$()mux send-keys` (QA round 17)
     if "$" in c and "=" in c:
         vals = {}
         for m in list(_TS_ASSIGN_RE.finditer(c))[:256]:
@@ -17929,7 +17980,7 @@ _TS_INTERP_RUN_RE = re.compile(
     r"jruby|irb|perl|deno|bun|php|lua|luajit|pwsh|powershell|go|tclsh|Rscript|julia|elixir|iex|erl|"
     r"escript|groovy|kotlin|scala|java|jshell|swift|osascript|uv|uvx|ipython|sbcl|guile|racket|"
     r"ts-node|tsx|pytest|pip|pip3|tox|nox|zx|esno|vite-node|nodemon|pm2|electron|qjs|gjs|jsc|"
-    r"rake|gradle|sage|crystal|blender|gdb)[\d.]*[a-z]?(?:-dbg)?(?:\.exe)?(?=$|[\s\"';|&)<>}])",
+    r"rake|gradle|sage|crystal|blender|gdb|awk|gawk|mawk|nawk|expect|vim|nvim|ex)[\d.]*[a-z]?(?:-dbg)?(?:\.exe)?(?=$|[\s\"';|&)<>}])",
     re.IGNORECASE)
 # The text right before a tmux argv list that makes it a call's argument.
 _TS_CALL_CTX_RE = re.compile(
@@ -17939,18 +17990,55 @@ _TS_CALL_CTX_RE = re.compile(
 # `execSync('..')`, `system "..."`, `do shell script ".."`, git `alias.x='!..'`,
 # `sh -c '..'` / `eval '..'` / `<<< '..'` (QA round 16: string-form tmux
 # commands were never judged; quoted shell bodies over 20KB failed open).
+# Strings run as commands by CODE (judged only when the command runs an
+# interpreter / runner -- QA round 17 FP: "run `tmux ...`" in commit text):
+# a qualified call with a real `(` (`os.system(f"..")`, `subprocess.run(`,
+# `execSync(`, `["execSync"](`, `shell_exec(`), perl `system "..."`,
+# `do shell script ".."`. A leading `"sh", "-c",` argv pair is skipped.
 _TS_CODE_STR_RE = re.compile(
-    r"(?:\b(?:system|popen|exec\w{0,12}|run|Popen|call|check_output|check_call|spawn\w{0,8}|shell|"
-    r"getoutput|getstatusoutput|qx|Command|capture\w{0,8})\s*\(?\s*\[?\s*(?:\[?[\"'][^\"'\n]{0,40}[\"']\s*,\s*){0,3}"
-    r"|do\s+shell\s+script\s+|alias\.[\w.-]{1,64}=|(?:^|[\s;&|(`])(?:eval|(?:ba|z|da|k|fi|x|nu|mk|c|tc)?sh)"
-    r"(?:\s+-[A-Za-z]+(?:\s+\w+)?){0,6}\s+|<<<\s*\$?|\bspawn\s+)(['\"`])")
-_TS_SHELL_PIPE_RE = re.compile(r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*/)?(?:ba|z|da|k)?sh(?=$|[\s;&|)])")
+    r"(?:(?:\b(?:os\.)?(?:system|popen)|\bsubprocess\.\w{1,20}|\bcommands\.\w{1,20}|\bsp\.\w{1,20}"
+    r"|\bexec(?:Sync|File|FileSync)?|\bspawn(?:Sync)?|\bshell_exec|\bpassthru|\bproc_open|\bexeca"
+    r"|\bcheck_output|\bcheck_call|\bgetoutput|\bgetstatusoutput|\bPopen|\bCommand"
+    r"|\[[\"'](?:exec|spawn)\w{0,8}[\"']\])\s*\(\s*\[?\s*"
+    r"(?:[\"'](?:[^\"'\s]*/)?(?:ba|z|da|k)?sh[\"']\s*,\s*\[?\s*[\"']-\w*c[\"']\s*,\s*)?"
+    r"|\bsystem\s+(?=[\"'])|do\s+shell\s+script\s+)"
+    # Python/JS string prefixes (QA round 17: `os.system(f"..")`, `r".."`)
+    r"(?:[fFrRbBuU]{1,2}(?=['\"]))?(['\"`])")
+# Strings run by a SHELL, found on the quote-masked skeleton so text inside
+# another quoted string never counts: `sh -c '..'`, `eval '..'`,
+# `bash <<< '..'`.
+_TS_SHELL_STR_RE = re.compile(
+    r"(?:^|[\s;&|(`])(?:[^\s;&|()'\"`]{0,200}/)?(?:eval|(?:ba|z|da|k|fi|x|nu|mk|c|tc)?sh)"
+    r"(?:[ \t]+-[A-Za-z]+(?:[ \t]+\w+)?){0,6}(?:[ \t]*<<<[ \t]*\$?|[ \t]+)(['\"])")
+# git aliases `alias.x='!..'`, `-c 'alias.x=!..'`, `config alias.x '!..'`
+_TS_GIT_ALIAS_STR_RE = re.compile(
+    r"(?:alias\.[\w.-]{1,64}(?:=|[ \t]+)(?=['\"]!)|-c[ \t]+(?=['\"]alias\.))(['\"])")
+# Ruby/Perl `%x(..)`, `qx{..}` bodies
+_TS_QX_RE = re.compile(r"(?:%x|\bqx)\s*([({\[<|!/])")
+# Code that runs a VARIABLE or computed string as a command: every string
+# literal may be the command (QA round 17: `c="tmux ..."; run(c, shell=True)`,
+# aliased `execSync`, ruby/perl backticks)
+_TS_CODE_ALL_RE = re.compile(
+    r"shell\s*=\s*True|child_process|\bos\.(?:system|popen|exec\w*)\s*\(\s*[A-Za-z_]\w*\s*[),]|"
+    r"\b(?:system|exec|spawn|passthru|shell_exec|popen)\s*\(\s*\$?[A-Za-z_]\w*\s*[),]|"
+    r"(?:ruby|perl|php)[\d.]*\s+(?:-\w+\s+)*-[a-z]*[er]\b")
+# `| bash` reading a script from stdin (not `| sh -c ..`); linear (QA round
+# 17 perf: `(?:\S*/)?` backtracked over every `|`).
+_TS_SHELL_PIPE_RE = re.compile(
+    r"\|[ \t]*(?:sudo[ \t]+(?:-[^\s;&|]{0,40}[ \t]+){0,6})?(?:[^\s;&|/]{0,200}/){0,16}"
+    r"(?:ba|z|da|k)?sh(?=$|[\s;&|)])(?![ \t]+-\w*c\b)")
+_TS_CS_BUDGET = [0, False]
+_TS_CS_CACHE = {}
 
 
 def _ts_quoted_end(c: str, q: int) -> int:
     """Index of the quote closing the one at `q` (shell-ish: `\\` escapes in
-    double quotes and backticks), or -1."""
+    double quotes and backticks), or -1. A Python triple quote ends at its
+    triple."""
     ch = c[q]
+    if c[q:q + 3] in ('"""', "'''"):
+        e = c.find(c[q:q + 3], q + 3)
+        return (e + 2) if e >= 0 else -1
     if ch == "'":
         return c.find("'", q + 1)
     i = q + 1
@@ -17976,10 +18064,37 @@ def _ts_code_string_hit(cmd: str, _depth: int) -> str:
     if not any(k in low for k in ("tmux", "screen", "kitt", "wezterm", "zellij", "osascript",
                                   "iterm", "dconf", "gsettings", "byobu")):
         return ""
-    starts = [m.start(1) for m in list(_TS_CODE_STR_RE.finditer(c))[:64]]
-    if _TS_SHELL_PIPE_RE.search(c):
-        # `echo '...' | bash`: any quoted string may be the script
-        starts += [m.start() for m in list(re.finditer(r"['\"]", c))[:256]]
+    interp = bool(_TS_INTERP_RUN_RE.search(c))
+    if _depth == 0:
+        _TS_CS_BUDGET[0] = 1200000             # total body text analysed (QA round 17 perf)
+        _TS_CS_BUDGET[1] = interp              # nested bodies inherit the interpreter context
+    else:
+        interp = interp or bool(_TS_CS_BUDGET[1])
+    sk = ts_skeleton(c, _mask_only=True) if any(ch in c for ch in "'\"`") else c
+    starts = []
+    if interp:
+        starts += [m.start(1) for m in list(_TS_CODE_STR_RE.finditer(c))[:64]]
+        if _TS_CODE_ALL_RE.search(c):
+            # `run(c, shell=True)`, `child_process`, `ruby -e`: any string
+            # literal may be the command
+            starts += [m.start() for m in list(re.finditer(r"['\"`]", c))[:256]]
+    if len(sk) == len(c):
+        starts += [m.start(1) for m in list(_TS_SHELL_STR_RE.finditer(sk))[:64]]
+        for _pm in list(_TS_SHELL_PIPE_RE.finditer(sk))[:16]:
+            # `echo '...' | bash`: a quoted string of THIS pipeline segment
+            _seg0 = max(sk.rfind(ch, 0, _pm.start()) for ch in ";\n&")
+            starts += [m.start() + _seg0 + 1 for m in
+                       list(re.finditer(r"['\"]", sk[_seg0 + 1:_pm.start()]))[:64]]
+    starts += [m.start(1) for m in list(_TS_GIT_ALIAS_STR_RE.finditer(c))[:16]]
+    for _qm in list(_TS_QX_RE.finditer(c if interp else ""))[:64]:
+        _op = _qm.group(1)
+        _cl = {"(": ")", "{": "}", "[": "]", "<": ">"}.get(_op, _op)
+        _e = c.find(_cl, _qm.end())
+        _body = c[_qm.end():_e if _e >= 0 else len(c)][:400000]
+        if terminal_live_maybe(_body):
+            r = terminal_live_injection(_body, _depth + 1)
+            if r:
+                return r + " (inside a string run as a command)"
     budget = 800000
     done_to = -1
     for q in sorted(set(starts)):
@@ -17990,16 +18105,32 @@ def _ts_code_string_hit(cmd: str, _depth: int) -> str:
             e = len(c)
         done_to = e
         body = c[q + 1:e]
+        if c[q:q + 3] in ('"""', "'''"):
+            body = c[q + 3:e - 2]
+        body = re.sub(r"^alias\.[\w.-]{1,64}=", "", body)     # `-c 'alias.x=!cmd'`
         if c[q] == '"':
             body = re.sub(r"\\([\"\\$`])", r"\1", body)
         if body.startswith("!"):
             body = body[1:]                   # git alias `!cmd`
         if not body.strip() or not terminal_live_maybe(body):
             continue
-        budget -= len(body)
-        if budget < 0:
-            return "terminal-control text in code strings too long to analyse"
-        r = terminal_live_injection(body, _depth + 1)
+        if len(body) > 100000:
+            # a >100KB string run as a command that names a terminal tool:
+            # fail closed rather than re-analyse it at every nesting level
+            # (QA round 17 perf)
+            return "a very long string run as a command names a terminal tool"
+        _ck = (body, _depth, interp)
+        if _ck in _TS_CS_CACHE:
+            r = _TS_CS_CACHE[_ck]            # the same body under another rendering
+        else:
+            budget -= len(body)
+            _TS_CS_BUDGET[0] -= len(body)
+            if budget < 0 or _TS_CS_BUDGET[0] < 0:
+                return "terminal-control text in code strings too long to analyse"
+            r = terminal_live_injection(body, _depth + 1)
+            if len(_TS_CS_CACHE) > 16:
+                _TS_CS_CACHE.clear()
+            _TS_CS_CACHE[_ck] = r
         if r:
             return r + " (inside a string run as a command)"
     return ""
@@ -18284,10 +18415,21 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     multiplexer session, or ''."""
     if not isinstance(cmd, str) or not cmd or _depth > 4:
         return ""
+    if _depth == 0 and ("\\\n" in cmd or "$(" in cmd or "`" in cmd or '""' in cmd or "''" in cmd):
+        # a command word split by a continuation or an empty substitution
+        # (`t\<newline>mux`, `t$()mux`, `t`:`mux` -- QA round 17)
+        _alt = ts_join_empties(cmd[:400000].replace("\\\n", ""))
+        # only when joining CREATES a tool word (QA round 17 perf: `''`/`$(`
+        # are everywhere in source text)
+        if _alt != cmd[:400000] and _ts_toolword_count(_alt) > _ts_toolword_count(
+                cmd[:400000]):
+            r = terminal_live_injection(_alt, 1)
+            if r:
+                return r
     r = tmux_live_injection(cmd) or screen_live_injection(cmd)
     if r:
         return r
-    if _depth < 3 and any(ch in cmd for ch in "'\"`"):
+    if _depth < 2 and any(ch in cmd for ch in "'\"`"):
         r = _ts_code_string_hit(cmd, _depth)
         if r:
             return r
@@ -18338,6 +18480,8 @@ def terminal_live_maybe(cmd, strict: bool = False) -> bool:
         if "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000]):
             return True
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
+    if "\\\n" in cmd or "$(" in cmd or "`" in cmd:
+        low += " " + ts_join_empties(cmd[:400000].lower().replace("\\\n", ""))   # QA round 17
     if any(k in low for k in ("tmux", "screen", "zellij", "kitt", "wezterm", "osascript",
                               "iterm", "dconf", "gsettings", "byobu", "apple.terminal")):
         return True

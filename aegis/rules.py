@@ -21176,7 +21176,24 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     an empty ```` `` ```` pair is rendered joined instead), config-read
     operand regexes swallowing a closing quote, and quadratic runs of
     ``\\<newline>`` (the wrapper scan resumes past its last token) and
-    ``git -C x;`` (git option values stop at separators);
+    ``git -C x;`` (git option values stop at separators); Round 17
+    found a backslash-newline or an empty substitution splitting the tool
+    word (``t\\<newline>mux``, ``t$()mux``, ``t`:`mux``) -- both are
+    now joined before the cheap exits and detectors -- and code strings
+    with Python prefixes / triple quotes (``os.system(f"..")``), a
+    variable run with ``shell=True``, Ruby/Perl backticks, ``%x()``,
+    ``qx{}``, PHP ``shell_exec``/``passthru``, computed or aliased
+    ``child_process`` calls, and ``-c 'alias.x=!..'``. In code that runs a
+    variable or computed string, any string literal naming a gated command
+    asks (accepted false ASK); the round-17 FP/perf review found that
+    string check firing on prose ("run `tmux ...`" in commit text, docs
+    heredocs, ``wc <<<``, ``| sh -c``, later argv items) -- code calls now
+    need a real call shape and an interpreter/runner in the command, shell
+    strings are found on the quote-masked text (``sh -c``/``eval`` at top
+    level, ``<<<`` only into a shell, ``| bash`` only for its own pipeline
+    segment) -- and a quadratic ``| sh`` regex; nested strings are cached,
+    a >100KB string run as a command that names a tool fails closed, and
+    prose heredoc bodies are skipped unless the command runs an interpreter;
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
@@ -21455,8 +21472,14 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         if not live:
             # Renderings replace `$(...)` with SUBST; the raw text keeps a
             # `$(which tmux) send-keys` command word (QA round 1).
+            # Heredoc bodies fed to code are renderings above; prose bodies
+            # are not commands (QA round 17 perf: a 400KB source heredoc).
             try:
-                live = patterns.terminal_live_injection(raw)
+                # (a body stays when the command also runs an interpreter or
+                # test runner that could execute the written file)
+                _hd_free = patterns._la_heredocs(raw)[0]
+                live = patterns.terminal_live_injection(
+                    raw if patterns._TS_INTERP_RUN_RE.search(_hd_free[:400000]) else _hd_free)
             except Exception:
                 live = "a terminal-session command that could not be analysed" \
                     if patterns.terminal_live_maybe(raw) else ""

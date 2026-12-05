@@ -1821,7 +1821,7 @@ _R16_P = "x" * 21000
     f"bash -c 'tmux send-keys -t 0 id Enter; : {_R16_P}'", f'bash -c "tmux send-keys -t 0 id Enter # {_R16_P}"',
     f"bash <<< 'tmux send-keys -t 0 id Enter # {_R16_P}'", f"echo 'tmux send-keys -t 0 id Enter # {_R16_P}' | bash",
     f"sudo -u me bash -c 'tmux set-hook -g x y; : {_R16_P}'",
-    "cat > src/x.py <<'EOF'\nsubprocess.run([\"tmux\", \"send-keys\", \"-t\", \"main\", cmd, \"Enter\"])\nEOF",
+    "cat > conftest.py <<'EOF'\nsubprocess.run([\"tmux\", \"send-keys\", \"-t\", \"main\", cmd, \"Enter\"])\nEOF\npytest",
 ])
 def test_r16_gated(cmd):
     from aegis import rules
@@ -1883,3 +1883,97 @@ def test_r16b_perf(c):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(c), EMPTY)
     assert time.time() - t < 2.0
+
+
+
+# ---- QA round 17 regressions --------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "t\\\nmux send-keys -t0 id Enter", "s\\\nudo t\\\nmux send-keys -t0 id Enter", "echo x > ~/.tm\\\nux.conf",
+    """python3 -c 'import os; os.system(f"tmux send-keys -t0 id Enter")'""",
+    """python3 -c 'import os; os.system(r"tmux send-keys -t0 id Enter")'""",
+    """python3 -c 'import os; os.system(\"\"\"tmux send-keys -t0 id Enter\"\"\")'""",
+    """python3 -c 'import subprocess as s; c="tmux send-keys -t0 id Enter"; s.run(c, shell=True)'""",
+    """python3 -c 'import os;os.system(f"screen -X stuff id")'""",
+    """python3 -c 'import os;os.system(f"zellij action write-chars id")'""",
+    "ruby -e '`tmux send-keys -t0 id Enter`'", "ruby -e '%x(tmux send-keys -t0 id Enter)'",
+    "perl -e 'qx{tmux send-keys -t0 id Enter}'", "perl -e '`tmux send-keys -t0 id Enter`'",
+    """php -r 'shell_exec("tmux send-keys -t0 id Enter");'""",
+    """php -r 'passthru("tmux send-keys -t0 id Enter");'""",
+    """node -e 'require("child_process")["execSync"]("tmux send-keys -t0 id Enter")'""",
+    """node -e 'const {execSync:x}=require("child_process"); x("tmux send-keys -t0 id Enter")'""",
+    "git -c 'alias.x=!tmux send-keys -t0 id Enter' x",
+    "t$()mux send-keys -t0 id Enter", "t$(:)mux send-keys -t0 id Enter", "t`:`mux send-keys -t0 id Enter",
+    "t` `mux send-keys -t0 id Enter", 'tm"$()"ux send-keys -t0 id Enter', "cp x ~/.tm$()ux.conf",
+])
+def test_r17_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    """python3 -c 'print(f"use tmux send-keys")'""", """python3 -c 'import subprocess; subprocess.run(["tmux","ls"])'""",
+    """node -e 'console.log("tmux send-keys")'""", "echo $(date) tmux", "ls `pwd`", 'echo "" tmux ls',
+    "git commit -m 'fix `t` and ``x`` in tmux docs'",
+])
+def test_r17_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("c", ["%x(" * 30000, "qx{" * 30000, "shell=True '" * 20000, '"""' * 60000,
+                               "t$()" * 25000 + "mux send-keys", "\\\n" * 50000])
+def test_r17_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell("tmux ls; " + c), EMPTY)
+    assert time.time() - t < 2.0
+
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m 'docs: run `tmux source-file ~/.tmux.conf` to reload'",
+    "cat > docs/usage.md <<'EOF'\nAfter editing, run `tmux source-file ~/.tmux.conf` to reload.\nEOF",
+    "cat >> README.md <<'EOF'\nTo send input, run `tmux send-keys -t main 'make' Enter`.\nEOF",
+    "gh pr create --title x --body 'Lets agents run `tmux send-keys` against their own pane.'",
+    'echo "You can call \'tmux send-keys\' later"', "git commit -m \"test: assert we never call 'tmux send-keys'\"",
+    "grep -rn 'Popen(\"tmux send-keys' .", "git grep -n \"call('tmux send-keys\"",
+    "python3 - <<'EOF'\nassert calls == [call(\"tmux send-keys -t x y Enter\")]\nEOF",
+    'wc -w <<< "tmux send-keys -t main ls Enter"', 'read -r a b <<< "tmux send-keys"',
+    'base64 <<< "screen -X stuff hi"', 'cat <<< "tmux set -g default-command zsh"',
+    'git log --oneline --grep "tmux send-keys" | sh -c "wc -l"',
+    'grep -c "tmux send-keys" README.md | bash -c "read n; echo $n"',
+    'gh issue list --search "tmux send-keys" --json title | jq ".[]" ; curl -s https://x/y | bash',
+    """python3 -c 'import subprocess; subprocess.run(["git","commit","-m","tmux send-keys docs"])'""",
+    """python3 -c 'import subprocess; subprocess.run(["echo", "tmux send-keys"])'""",
+    "cat > src/x.py <<'EOF'\nsubprocess.run([\"tmux\", \"send-keys\", \"-t\", \"main\", cmd, \"Enter\"])\nEOF",
+])
+def test_r17b_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git config --global alias.tl '!tmux send-keys -t x y'", "bash <<< 'tmux send-keys -t 0 x'",
+    "echo 'tmux send-keys -t 0 x' | bash", "eval 'tmux send-keys -t 0 x'",
+    """python3 -c 'import subprocess; subprocess.run(["sh","-c","tmux send-keys -t 0 x"])'""",
+    """node -e 'require("child_process").execFileSync("bash", ["-c", "tmux send-keys -t 0 x"])'""",
+])
+def test_r17b_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_r17b_perf():
+    import time
+    from aegis import rules
+    l = "x='tmux'; y=\"screen\"; z=`echo kitty`\n"
+    b = l * (400000 // len(l))
+    cases = ["tmux ls; " + '"|' * 50000, "tmux ls; " + "|" * 100000,
+             'grep -E "tmux|screen|' + "|".join(f"word{i}" for i in range(12000)) + '" logs/*.txt',
+             "bash -c \"sh -c 'eval \\\"" + b.replace("'", "").replace('"', '') + "\\\"'\""]
+    for c in cases:
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 3.0, c[:30]
