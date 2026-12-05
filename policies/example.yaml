@@ -166,7 +166,8 @@
 # Human escapes: AEGIS_ALLOW_TERMINAL_STARTUP=1 or a trailing '# aegis-allow'.
 #   terminal_startup:
 #     mode: ask            # deny | ask (default) | monitor | off
-#     allow: ['/dotfiles/tmux/']
+#     allow: ['^/home/me/dotfiles/tmux/']   # Edit/Write paths (normalized); a SHELL
+#                                           # command needs a full-command match
 
 default_action: allow
 on_error: allow

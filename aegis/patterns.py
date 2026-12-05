@@ -17003,7 +17003,7 @@ _TS_QUOTE_RE = re.compile(
     r"(?<![^\s;&|()<>])#[^\n]*|\$'(?:[^'\\]|\\.)*'|'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.")
 
 
-def ts_skeleton(cmd: str) -> str:
+def ts_skeleton(cmd: str, _mask_only: bool = False) -> str:
     """`cmd` with heredoc bodies, quoted-string contents, comments and
     escaped characters blanked to spaces -- SAME LENGTH, so an offset found
     in the skeleton indexes the original."""
@@ -17036,7 +17036,94 @@ def ts_skeleton(cmd: str) -> str:
     # `eval eval eval ... tmux` / `sudo sudo ... tmux`: a run of bare
     # wrapper words is blanked down to its last one, so the bounded wrapper
     # count in `_TS_CMDPOS` cannot be exhausted (QA round 2).
-    return _TS_WRAP_RUN_RE.sub(lambda m: " " * (len(m.group(0)) - len(m.group(1))) + m.group(1), res)
+    if not _mask_only:
+        res = _TS_WRAP_RUN_RE.sub(lambda m: " " * (len(m.group(0)) - len(m.group(1))) + m.group(1), res)
+        res = ts_blank_wrappers(res, res)
+    return res
+
+
+# Leading wrapper runs are BLANKED, unbounded and in linear time, so the
+# bounded wrapper/option/assignment counts in `_TS_CMDPOS` and the git
+# pattern can never be exhausted (QA round 5: `env -u X` x5, `A=1` x17,
+# `sudo` x9 before `git pull` failed open).
+_TS_WRAP0_WORDS = frozenset((
+    "sudo", "doas", "exec", "nohup", "command", "builtin", "env", "xargs", "time", "nice",
+    "timeout", "then", "do", "else", "elif", "if", "while", "until", "watch", "stdbuf", "setsid",
+    "unbuffer", "chronic", "caffeinate", "eval", "coproc", "ionice", "strace", "ltrace",
+    "busybox", "parallel", "torsocks", "proxychains", "proxychains4", "nsenter", "unshare",
+    "firejail", "systemd-run", "run0", "pkexec", "faketime", "catchsegv", "dbus-run-session",
+    "script", "!", "{",
+))
+_TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec"))
+_TS_TOKEN_RE = re.compile(r"[^\s]+")
+_TS_SEG_START_RE = re.compile(r"(?:^|(?<=[\n;&|(`{]))")
+
+
+def ts_blank_wrappers(text: str, sk: str) -> str:
+    """`text` with each simple command's leading wrapper run (wrapper words,
+    their options and option values, assignments, counts, and one positional
+    after taskset/chrt/flock/ssh) replaced by spaces -- tokens are found on
+    the same-length skeleton `sk`, so quoted text never counts."""
+    if len(text) != len(sk):
+        return text
+    out = None
+    pos = 0
+    n = len(sk)
+    seps = "\n;&|(`{"
+    while pos < n:
+        # start of a simple command at `pos`
+        i = pos
+        blank_to = -1
+        expect_val = False
+        need_pos = 0
+        first = True
+        while i < n:
+            while i < n and sk[i] in " \t":
+                i += 1
+            if i >= n or sk[i] in seps:
+                break
+            j = i
+            while j < n and not sk[j].isspace() and sk[j] not in seps:
+                if sk[j] in "'\"":
+                    # a (masked) quoted span stays inside its token: `B='a b'`
+                    q = sk.find(sk[j], j + 1)
+                    j = (q + 1) if q > 0 else n
+                    continue
+                j += 1
+            tok = sk[i:j]
+            low = tok.lower()
+            base = low.rsplit("/", 1)[-1]
+            if first and not (base in _TS_WRAP0_WORDS or base in _TS_WRAP1_WORDS
+                              or re.match(r"^[a-z_]\w*=", low)):
+                break
+            first = False
+            if expect_val and not tok.startswith("-"):
+                expect_val = False
+            elif need_pos and not tok.startswith("-"):
+                need_pos -= 1
+            elif base in _TS_WRAP0_WORDS:
+                pass
+            elif base in _TS_WRAP1_WORDS:
+                need_pos = 1
+            elif tok.startswith("-"):
+                expect_val = len(tok) == 2          # `-u X`, `-n 5`
+            elif re.match(r"^[a-z_]\w*=", low) or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", low):
+                pass
+            else:
+                break                               # the real command word
+            blank_to = j
+            i = j
+        if blank_to > pos and not expect_val:
+            if out is None:
+                out = list(text)
+            for k in range(pos, blank_to):
+                if out[k] not in "\n":
+                    out[k] = " "
+        # advance to the next separator
+        while i < n and sk[i] not in seps:
+            i += 1
+        pos = i + 1
+    return "".join(out) if out is not None else text
 
 
 _TS_WRAP_RUN_RE = re.compile(
@@ -17315,8 +17402,10 @@ def _tmux_one(cmd: str) -> str:
         r = _tmux_check_commands(words[j:])
         if r:
             return r
-        if j >= len(words) and re.search(r"\bxargs\b", m.group(0)):
-            return "`xargs tmux` takes its tmux command from stdin"
+        if j >= len(words):
+            ls = max(cmd.rfind(c, 0, m.start() + 1) for c in "\n;&|(`")
+            if re.search(r"\bxargs\b", cmd[ls + 1:m.end()]):
+                return "`xargs tmux` takes its tmux command from stdin"
     # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...]
     for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",
                               cmd[:400000]))[:_TS_MAX_INVOCATIONS]:

@@ -875,3 +875,59 @@ def test_r5_git_add_with_content_is_a_write():
     ev = _mcp("mcp__git__git_add", repo_path="/home/u/.config/tmux", files=["tmux.conf"],
               content="run x")
     assert _hit(evaluate(ev, EMPTY))
+
+
+# ---- QA round 5 regressions ---------------------------------------------------------
+
+R5_GATED = [
+    ("env -u X " * 5 + "tmux send-keys -t main ls Enter", None),
+    ("nice -n 5 " * 5 + "tmux send-keys -t0 x", None),
+    ("timeout 5 " * 5 + "tmux send-keys -t0 x", None),
+    ("sudo -u root " * 5 + "tmux send-keys -t0 x", None),
+    ("env " + "A=1 " * 9 + "tmux send-keys -t0 x", None),
+    ("A=1 " * 17 + "tmux send-keys -t0 x", None),
+    ("sudo " * 9 + "git pull", "/home/u/.tmux/plugins/tpm"),
+    ("cd /tmp && " * 64 + "cd ~/.tmux/plugins/tpm && git pull", None),
+    ("git -C ~/.config/kitty mv evil.conf kitty.conf", None),
+]
+
+
+@pytest.mark.parametrize("cmd,cwd", R5_GATED)
+def test_r5_gated(cmd, cwd):
+    assert evaluate(_shell(cmd, cwd=cwd), EMPTY).action != Action.ALLOW, cmd[:80]
+
+
+@pytest.mark.parametrize("cmd", [
+    "git -C ~/.config/tmux commit -m x",
+    "git -C ~/.config/tmux push",
+    "git --no-pager -C ~/.config/tmux log",
+    "git -C ~/.config/tmux add .",
+    "git -C ~/.config/tmux tag v1",
+    "nice -n 5 make",
+    "sudo apt install tmux",
+])
+def test_r5_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r5_mcp_git_on_gated_repo():
+    for tool, extra in (("mcp__git__git_diff", {"target": "HEAD~1"}),
+                        ("mcp__git__git_commit", {"message": "update"}),
+                        ("mcp__git__git_create_branch", {"branch_name": "wip"}),
+                        ("mcp__git__git_branch", {"branch_type": "all"})):
+        ev = _mcp(tool, repo_path="/home/u/.config/tmux", **extra)
+        assert evaluate(ev, EMPTY).rule != RULE, tool
+    assert evaluate(_mcp("mcp__git__git_status", repo_path="/home/u/.tmux/plugins/tpm"),
+                    EMPTY).rule != RULE
+    assert _hit(evaluate(_mcp("mcp__git__git_checkout", repo_path="/home/u/.config/tmux",
+                              branch_name="evil"), EMPTY))
+    assert evaluate(_mcp("mcp__git__git_checkout", repo_path="/home/u/proj",
+                         branch_name="x"), EMPTY).rule != RULE
+
+
+def test_r5_wrapper_runs_linear():
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell("env -u X " * 12000 + "tmux ls"), EMPTY)
+    assert time.time() - t < 1.0

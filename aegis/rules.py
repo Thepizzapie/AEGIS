@@ -20394,6 +20394,8 @@ _TS_GIT_READ_RE = re.compile(
     r"(\bgit\s+(?:-c\s+\S+\s+)*-C)\s+(\S+)(?=(?:\s+-c\s+\S+)*\s+(?:--no-pager\s+)?"
     r"(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog|describe|grep|branch\s+(?:-[avr]+|--list)"
     r"|remote\s+-v|config\s+--get|cat-file|ls-tree|whatchanged|reflog)(?:\s|$))", 0)  # case-sensitive + bounded: `-c`/`-C` overlap was quadratic (QA round 4); a miss only asks
+_TS_GIT_ANY_C_RE = re.compile(
+    r"(\bgit(?:[ \t]+(?:-c[ \t]+\S+|--[\w-]+(?:=\S+)?|-P|-p))*[ \t]+-C)[ \t]*(\S+)", 0)
 _TS_ZIP_RE = re.compile(r"(\bzip\s+(?:-[A-Za-z0-9]+\s+)*\S+\.zip)((?:\s+[^\s;&|<>]+){1,200})",
                         re.IGNORECASE)
 _TS_DOCKER_RO_RE = re.compile(r"((?:-v|--volume)(?:=|\s+))([^\s:;&|]+)(:[^\s:;&|]+:ro\b)")
@@ -20407,7 +20409,7 @@ _TS_TMUX_SOURCE_RE = re.compile(
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
-_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|fetch[^\n;&|]{0,400}--update-head-ok)"
+_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|mv|fetch[^\n;&|]{0,400}--update-head-ok)"
 # One linear-time pattern for a work-tree-writing git command (QA round 4:
 # `\s*` after a newline alternative rescanned every blank line -- 28s on a
 # 30000-newline input; wrapper/global-option spellings were missed).
@@ -20446,12 +20448,17 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
     r = r[:400000]
     if "git" not in r.lower() and "hub" not in r.lower():
         return False
-    gits = list(_TS_GIT_ANY_WRITE_RE.finditer(r))[:64]
+    sk = patterns.ts_skeleton(r)
+    gits = list(_TS_GIT_ANY_WRITE_RE.finditer(
+        patterns.ts_blank_wrappers(r, patterns.ts_skeleton(r, _mask_only=True))))
     if not gits:
         return False
-    sk = patterns.ts_skeleton(r)
+    cds = list(patterns._LA_CD_RE.finditer(r))
+    if len(gits) > 64 or len(cds) > 256:
+        # Past the caps: fail CLOSED when any cd/-C target is gated (QA round 5).
+        return any(_ts_any_hit(c.group(1).strip("'\"")) for c in cds) or bool(
+            re.search(r"\bgit\b[^\n;&|]*-C", r)) or _ts_any_hit(str(cwd or ""))
     depth = _ts_paren_depths(sk)
-    cds = list(patterns._LA_CD_RE.finditer(r))[:64]
     for g in gits:
         # The directory git runs in: cwd with every `cd` BEFORE it applied in
         # order, skipping a `cd` inside a subshell that closed before the git
@@ -20484,6 +20491,9 @@ def _ts_blank_cfg_reads(r: str) -> str:
     r = r[:400000]
     r = _TS_CFG_FLAG_RE.sub(lambda m: (m.group(1) + " CFG") if m.group(1) else (m.group(3) + " CFG"), r)
     r = _TS_GIT_READ_RE.sub(lambda m: m.group(1) + " CFG", r)
+    # Any git subcommand: the `-C` operand is where git runs, not what it
+    # writes; work-tree writes are `_ts_git_work_tree_write`'s (QA round 5).
+    r = _TS_GIT_ANY_C_RE.sub(lambda m: m.group(1) + " CFG", r)
     r = _TS_ZIP_RE.sub(lambda m: m.group(1) + " CFG", r)
     r = _TS_DOCKER_RO_RE.sub(lambda m: m.group(1) + "CFG" + m.group(3), r)
     r = _TS_TMUX_SOURCE_RE.sub(lambda m: m.group(1) + " CFG", r)
@@ -20678,7 +20688,18 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     abbreviations (``set -g ed`` really sets ``editor``) -- prefixes now
     count from 2 chars; ``hub pull``. False ASKs fixed: ``@user`` options
     matched as tmux names, ``set -g @resurrect-dir ~/.tmux/...`` operands
-    read as writes, MCP ``git_add`` staging.
+    read as writes, MCP ``git_add`` staging. Round 5 found the bounded
+    wrapper/option/assignment counts in the command-position and git
+    patterns failed OPEN when exceeded (``env -u X`` x5, ``A=1`` x17,
+    ``sudo`` x9 before ``git pull``, 64+ ``cd``s) -- leading wrapper runs
+    are now blanked by an unbounded linear tokenizer
+    (``patterns.ts_blank_wrappers``) and the cd cap fails closed; MCP
+    ``git_add`` carrying content, and list-valued ``files`` joins. False
+    ASKs fixed: MCP git status/log/diff/branch/commit on a repo in a gated
+    dir (only checkout/reset/pull/merge-style tools ask), commit messages /
+    branch names joined as paths, and ``git -C <gated> commit|push|add``.
+    Also accepted: deletes under a gated dir ask; ``tmux set -g e x`` (a
+    one-letter, ambiguous prefix tmux itself rejects) passes.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20773,9 +20794,22 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         _has_content = any(_http_rc_words(str(k)) & {"content", "contents", "text", "data", "body",
                                                        "patch", "diff", "source", "code", "new"}
                            for k in a0)
-        if _toolw & {"add", "stage", "unstage"} and not (_toolw & {"file", "write", "create", "content"}) \
-                and (_srvw | _toolw) & {"git"} and not _has_content:
-            return None               # `git_add{files: [.tmux.conf]}` stages, it does not write
+        if ((_srvw | _toolw) & {"git"} and not _has_content
+                and not (_toolw & {"checkout", "reset", "restore", "pull", "merge", "clone", "rebase",
+                                   "apply", "switch", "stash", "cherry", "pick", "revert", "am",
+                                   "patch", "write", "file", "files", "mv", "move", "init"})):
+            # git_status/log/diff/branch/commit/add/create_branch on a repo in
+            # a gated dir do not write its work tree (QA rounds 4-5).
+            return None
+        if (_srvw | _toolw) & {"git"} and not _http_rc_mcp_read_only(ev):
+            # A work-tree-writing git tool (checkout/reset/pull/...) on a
+            # repo whose directory is gated (QA round 5).
+            for _k in ("repo_path", "repoPath", "repository", "path", "cwd", "directory",
+                       "repo", "working_dir", "workdir", "workingDir", "dir", "worktree", "target"):
+                _v = a0.get(_k)
+                if isinstance(_v, str) and _v.strip() and (
+                        _ts_any_hit(_v.strip()) or _ts_any_hit(_v.strip().rstrip("/\\") + "/x")):
+                    return _file_gate(_v.strip())
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)
@@ -20825,11 +20859,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             _strs += [(f"{k}[{i}]", x.strip()) for k, v in a0.items() if isinstance(v, (list, tuple))
                       for i, x in enumerate(list(v)[:64]) if isinstance(x, str) and x.strip()
                       and "\n" not in x and len(x) <= 4096][:64]
+            _meta = {"message", "msg", "branch", "branch_name", "target", "revision", "rev", "ref",
+                     "sha", "commit", "tag", "title", "description", "name", "author", "email",
+                     "remote", "url", "query", "pattern", "type", "branch_type", "mode"}
             for _k1, _d in _strs:
                 if not _TS_PATHSHAPE_RE.match(_d):
                     continue
                 for _k2, _n in _strs:
                     if _k2 == _k1 or _TS_PATHSHAPE_RE.match(_n) or re.search(r"\s", _n):
+                        continue
+                    if re.sub(r"\[\d+\]$", "", str(_k2)).lower() in _meta or (
+                            _http_rc_words(str(_k2)) & {"message", "branch", "revision", "commit", "ref"}):
                         continue
                     j = _d.rstrip("/\\") + "/" + _n
                     if patterns.terminal_startup_path_hit(j):
