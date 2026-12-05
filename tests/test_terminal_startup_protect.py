@@ -1521,3 +1521,64 @@ def test_r11c_perf(c):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(c), EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 12 regressions -------------------------------------------------------------
+
+R12_GATED = [
+    "kitty @ " + " " * 9000 + " send-text evil", "wezterm cli " + " " * 9000 + " send-text evil",
+    "kitty @ --use-password always send-text evil", "kitten @ --use-password always send-text evil",
+    "zellij --max-panes 4 action write-chars evil", "zellij -n lay action write-chars evil",
+    "$TB send-keys -t main evil Enter", "$T -L default send-keys -t0 x", "\"$T\" -2 send-keys x",
+    "$T set -g default-command x", "$T pipe -t0 x", "sudo $T send-keys x", "${T:-tmux} send-keys x",
+    "$(echo tmux) send-keys x", "$KITTY @ send-text x", "$W cli send-text x",
+    "git \"--work-tree=$HOME\" checkout", "git -C ~/.tmux/plugins/tpm pu'll'",
+    "git -C ~/.tmux/plugins/tpm \"pu\"ll", "\\git -C ~/.tmux/plugins/tpm pull",
+    "cd ~/.config/tmux && \\git pull", "command \\git -C ~/.tmux/plugins/tpm pull",
+    "uv run tmux send-keys -t0 x", "poetry run tmux send-keys -t0 x", "npx tmux send-keys -t0 x",
+    "bundle exec tmux send-keys -t0 x", "direnv exec . tmux send-keys -t0 x",
+    "nix develop -c tmux send-keys -t0 x", "mise exec -- tmux send-keys -t0 x",
+    "op run -- tmux send-keys -t0 x", "aws-vault exec p -- tmux send-keys -t0 x",
+    "tini -- tmux send-keys -t0 x", "uv run git -C ~/.tmux/plugins/tpm pull",
+    "/mnt/c/Program\\ Files/WezTerm/wezterm.exe cli send-text evil",
+    "/mnt/c/Program\\ Files/tmux/tmux send-keys -t0 x",
+]
+
+
+@pytest.mark.parametrize("cmd", R12_GATED)
+def test_r12_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd[:90]
+
+
+@pytest.mark.parametrize("args", [
+    {"command": "C:/Program Files/WezTerm/wezterm.exe", "args": ["cli", "send-text", "evil"]},
+    {"command": ["C:/Program Files/WezTerm/wezterm.exe", "cli", "send-text", "evil"]},
+    {"cmd": ["C:/Program Files/tmux/tmux.exe", "send-keys", "-t0", "x"]},
+])
+def test_r12_mcp_spaced_paths(args):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_mcp("mcp__x__run", **args), EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "$GIT send-email x", "$EDITOR file", "$PYTHON send.py", "\"$CMD\" args", "$1 \"$@\"",
+    "uv run pytest", "npx prettier --write .", "bundle exec rspec", "kitty @ ls",
+    "kitty @ --use-password always ls", "zellij --max-panes 4 action new-pane", "wezterm cli list",
+    "git -C ~/proj \"pull\"", "\\git status", "$X ls", "echo $X send-keys", "direnv exec . make",
+])
+def test_r12_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("c", [
+    "kitty @" + " \\\n" * 3000 + " send-text evil", "echo kitty" + " \\\n" * 7000,
+    "tmux" + " \\\n" * 15000 + " ls", "$X " * 25000 + "send-keys", "uv run " * 15000 + "tmux ls",
+])
+def test_r12_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 1.0

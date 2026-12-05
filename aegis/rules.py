@@ -20546,7 +20546,13 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
     sk = patterns.ts_skeleton(r)
     _seen = set()
     gits = []
-    for _src in (patterns.ts_blank_wrappers(r, patterns.ts_skeleton(r, _mask_only=True)), r):
+    _alt = re.sub(r"\\(?=[A-Za-z])", "", patterns._ts_dequote_words(r))
+    _alt = re.sub(r"([\"'])(--(?:work-tree|git-dir)=[^\"'\n]*)\1", r"\2", _alt)
+    _srcs = [patterns.ts_blank_wrappers(r, patterns.ts_skeleton(r, _mask_only=True)), r]
+    if _alt != r:
+        # `\git`, `pu'll'`, `"--work-tree=$HOME"` (QA round 12)
+        _srcs.append(patterns.ts_blank_wrappers(_alt, patterns.ts_skeleton(_alt, _mask_only=True)))
+    for _src in _srcs:
         for _g in _TS_GIT_ANY_WRITE_RE.finditer(_src):
             if _g.end() not in _seen:          # union: a tokenizer miss only adds (QA round 6)
                 _seen.add(_g.end())
@@ -21041,7 +21047,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``"$X"`` and variable command words before a gated tmux subcommand;
     quoted program paths with spaces (shell and MCP); wrappers ``arch``,
     ``runuser``, ``chroot``, ``wsl``; quoted git words / subcommands; the
-    assignment scan keeps the LAST 4096 assignments.
+    assignment scan keeps the LAST 4096 assignments. Round 12 found the
+    new remote-control token parser failed OPEN past its 8KB segment cap and
+    stopped at unknown value-taking options (``kitty @ --use-password
+    always send-text``, ``zellij --max-panes 4 action write-chars``) -- it
+    now fails closed in both cases; variable command words (``$T
+    send-keys``, ``"$K" @ send-text``, ``sudo $T ...``) are judged as the
+    tool their next word implies, past the cheap exits; a backslash-escaped git word and
+    partially quoted git words/subcommands; dev-tool runners (``uv run``,
+    ``npx``, ``bundle exec``, ``direnv exec <dir>``, ``nix develop -c``,
+    ``op run --``, ...); MCP ``{command, args}`` and list ``command``
+    spaced program paths; backslash-escaped spaced program paths.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -21056,9 +21072,12 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         return would
 
-    if isinstance(ev.args, dict) and isinstance(ev.args.get("command"), (list, tuple)):
-        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
-                        args={**ev.args, "command": " ".join(str(x) for x in ev.args["command"])})
+    for _ck in ("command", "cmd"):
+        if isinstance(ev.args, dict) and isinstance(ev.args.get(_ck), (list, tuple)):
+            # argv list: quote each element (a spaced program path stays one
+            # word -- QA round 12)
+            ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                            args={**ev.args, _ck: " ".join(shlex.quote(str(x)) for x in ev.args[_ck])})
     if ev.args is not None and not isinstance(ev.args, dict):
         raw_args = ev.args
         txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
@@ -21114,7 +21133,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                     # Files/WezTerm/wezterm.exe` -- QA round 11)
                     cvq = (shlex.quote(cv.strip()) if re.search(r"\s", cv.strip())
                            and re.search(r"[/\\]", cv) and not re.search(r"\s-", cv) else cv)
-                    for ak in ("arguments", "params", "parameters", "argv"):
+                    for ak in ("arguments", "params", "parameters", "argv", "args"):
                         av = src.get(ak)
                         if isinstance(av, (list, tuple)):
                             cmds.append(cvq + " " + " ".join(shlex.quote(str(x)) for x in list(av)[:256]))

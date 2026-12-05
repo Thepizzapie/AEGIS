@@ -17094,6 +17094,11 @@ _TS_WRAP0_WORDS = frozenset((
     "firejail", "systemd-run", "run0", "pkexec", "catchsegv", "dbus-run-session",
     "script", "!", "{", "arch", "runuser", "wsl", "wsl.exe", "valgrind", "xterm",
     "gnome-terminal", "konsole", "gdb", "eval",
+    # dev-tool runners (QA round 12): `uv run X`, `npx X`, `bundle exec X` ...
+    "uv", "uvx", "poetry", "pdm", "hatch", "npx", "pnpx", "bunx", "pipx", "bundle", "devbox",
+    "mise", "asdf", "rtx", "op", "dotenv", "tini", "dumb-init", "with-contenv", "with-env",
+    "run", "develop", "nix", "nix-shell", "rye", "conda", "mamba", "micromamba",
+    "direnv", "aws-vault",
 ))
 _TS_REDIR_TOK_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
 _TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime",
@@ -17224,6 +17229,8 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
             elif need_pos and not tok.startswith("-"):
                 need_pos -= 1
             elif base in _TS_WRAP0_WORDS or ubase in _TS_WRAP0_WORDS:
+                if ubase == "exec" and cur_wrap in ("direnv", "aws-vault"):
+                    need_pos = 1              # `direnv exec <dir>`, `aws-vault exec <profile>`
                 cur_wrap = ubase
                 expect_val = False
             elif base in _TS_WRAP1_WORDS or ubase in _TS_WRAP1_WORDS:
@@ -17350,9 +17357,29 @@ def _ts_dequote_words(cmd: str) -> str:
     return _TS_QWORD_RE.sub(_d, cmd[:400000])
 
 
+_TS_VAR_CMDWORD_RE = re.compile(
+    r"(?:^|(?<=[\n;&|(`{]))([ \t]*(?:(?:sudo|doas|env|command|nohup|exec|time|then|do|else|if|!)"
+    r"(?:[ \t]+-[^\s;&|]*)*[ \t]+|[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*)"
+    r"(\"?\$(?:\{[^}\s]{1,200}\}|\w+|\([^()\n]{1,200}\))\"?)(?=[ \t]+(\S+))")
+
+
+def _ts_var_cmdword_sub(m) -> str:
+    nxt = (m.group(3) or "").lower()
+    if nxt[:1] in ("$", '"', "'", "`"):
+        return m.group(0)        # `$1 "$@"`: nothing literal to judge (QA round 12)
+    tool = ("kitty" if nxt.startswith("@") else "wezterm" if nxt == "cli"
+            else "zellij" if nxt in ("action", "ac") else "tmux")
+    return m.group(1) + tool
+
+
 _TS_SPACED_PROG_RE = re.compile(
     r"([\"'])[^\"'\n]{0,400}[/\\]((?:tmux|byobu|screen|kitty|kitten|wezterm|zellij|osascript|git)"
     r"(?:\.exe)?)\1", re.IGNORECASE)
+
+
+_TS_ESC_SPACED_PROG_RE = re.compile(
+    r"(?<![^\s;&|(`])(?:[^\s;&|()`'\"]*\\ )+[^\s;&|()`'\"]*[/\\]"
+    r"((?:tmux|byobu|screen|kitty|kitten|wezterm|zellij|osascript|git)(?:\.exe)?)(?=\s)", re.IGNORECASE)
 
 
 def _ts_normalize(cmd: str) -> list:
@@ -17380,8 +17407,19 @@ def _ts_normalize(cmd: str) -> list:
         c3 = _TS_SPACED_PROG_RE.sub(lambda m: m.group(2), c)
         if c3 != c:
             c = c3
+    if "\\ " in c:
+        c3 = _TS_ESC_SPACED_PROG_RE.sub(lambda m: m.group(1), c)
+        if c3 != c:
+            c = c3
     if c != cmd:
         out.append(c)
+    # A VARIABLE command word (`$T send-keys`, `"$K" @ send-text`, `$W cli
+    # ...`) is judged as the tool its next word implies -- tmux by default
+    # (QA round 12).
+    if "$" in c:
+        c4 = _TS_VAR_CMDWORD_RE.sub(_ts_var_cmdword_sub, c[:400000])
+        if c4 != c:
+            out.append(c4)
     return list(dict.fromkeys(out))
 
 
@@ -17636,7 +17674,8 @@ def tmux_live_injection(cmd) -> str:
     if not isinstance(cmd, str):
         return ""
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
-    if "tmux" not in low and "byobu" not in low:
+    if "tmux" not in low and "byobu" not in low and not (
+            "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000])):
         return ""
     for c in _ts_normalize(cmd):
         r = _tmux_one(c)
@@ -17741,7 +17780,19 @@ def _ts_remote_ctl_hit(cmd: str) -> str:
             continue
         verb, vopts, gated = _TS_RC_TOOLS[tool.group(1).lower()]
         rest = cmd[m.end():m.end() + _TS_SEG_CAP]
-        words = _ts_words(rest[:_tmux_seg_end(rest)])[:4000]
+        seg_len = _tmux_seg_end(rest)
+        if seg_len >= _TS_SEG_CAP and len(cmd) > m.end() + _TS_SEG_CAP:
+            return "a terminal remote-control command too long to analyse"   # QA round 12
+        words = _ts_words(rest[:seg_len])[:4000]
+        _lows = [w.lower() for w in words]
+
+        def _later_gated(k0):
+            # An unknown value-taking option (`--use-password always`,
+            # `zellij --max-panes 4`) stops the parser: fail closed when the
+            # verb and a gated / computed word still follow (QA round 12).
+            tail = _lows[k0:]
+            return any(x in gated for x in tail) and (
+                verb in tail or "ac" in tail or any(x.startswith("@") for x in tail) or opened)
         k, opened, skip = 0, False, False
         while k < len(words):
             w = words[k]
@@ -17763,6 +17814,9 @@ def _ts_remote_ctl_hit(cmd: str) -> str:
                     if lw[1:]:
                         words.insert(k + 1, w[1:])
                 else:
+                    if _later_gated(k):
+                        return (f"`{tool.group(1).lower()} ... {verb}` with a gated subcommand "
+                                "after options the guard cannot parse")
                     break                     # some other kitty/zellij use
             else:
                 if w.startswith("$") or "`" in w or "$(" in w:
@@ -17770,6 +17824,9 @@ def _ts_remote_ctl_hit(cmd: str) -> str:
                 if lw in gated:
                     return (f"`{tool.group(1).lower()} {verb} {lw}` types into or drives a "
                             "running terminal")
+                if _later_gated(k + 1):
+                    return (f"`{tool.group(1).lower()} {verb}` with a gated subcommand after "
+                            "an option value the guard cannot parse")
                 break
             k += 1
     return ""
@@ -17868,7 +17925,7 @@ def _ts_osa_pipe_hit(cmd: str) -> bool:
 _TS_VAR_CMD_TMUX_RE = re.compile(
     r"(?:^|(?<=[\n;&|(`]))[ \t]*\"?\$(?:\{?[A-Za-z_]\w*\}?|\d|@|\*)\"?[ \t]+"
     r"(?:send-keys|send|set-hook|pipe-pane|pipep|bind-key|bind|source-file|source|load-buffer|"
-    r"paste-buffer|set-buffer)\b")
+    r"paste-buffer|set-buffer)(?=[\s;&|)]|$)")
 
 
 def terminal_live_injection(cmd, _depth: int = 0) -> str:
@@ -17880,7 +17937,8 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     if r:
         return r
     _lowrc = re.sub(r"['\"\\$]", "", cmd.lower())
-    if any(k in _lowrc for k in ("kitty", "kitten", "wezterm", "zellij")):
+    if any(k in _lowrc for k in ("kitty", "kitten", "wezterm", "zellij")) or (
+            "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000])):
         for c in _ts_normalize(cmd[:400000]):
             r = _ts_remote_ctl_hit(c)
             if r:
@@ -17911,8 +17969,10 @@ def terminal_live_maybe(cmd) -> bool:
     if not isinstance(cmd, str):
         return False
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
-    return any(k in low for k in ("tmux", "screen", "zellij", "kitt", "wezterm", "osascript",
-                                  "iterm", "dconf", "gsettings", "byobu", "apple.terminal"))
+    if any(k in low for k in ("tmux", "screen", "zellij", "kitt", "wezterm", "osascript",
+                              "iterm", "dconf", "gsettings", "byobu", "apple.terminal")):
+        return True
+    return "$" in cmd and bool(_TS_VAR_CMDWORD_RE.search(cmd[:400000]))
 
 
 # A patch/diff header line naming a file (Codex `*** Add File:`, unified diff).
