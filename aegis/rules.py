@@ -16567,9 +16567,16 @@ class _LaKit:
     The default kit is login-autostart's own; another guard reuses the same
     destination-aware analyzer by passing its own (see
     `rule_terminal_startup_protect`)."""
-    __slots__ = ("path_hit", "dir_hit", "maybe", "find_hit", "glob_names", "home_only_re")
+    __slots__ = ("path_hit", "dir_hit", "maybe", "find_hit", "glob_names", "home_only_re",
+                 "cap_hit", "readonly_extra")
 
-    def __init__(self, path_hit, dir_hit, maybe, find_hit, glob_names=None, home_only_re=None):
+    def __init__(self, path_hit, dir_hit, maybe, find_hit, glob_names=None, home_only_re=None,
+                 cap_hit=None, readonly_extra=None):
+        # cap_hit: what makes a command past an analysis cap fail closed
+        # (default: the cheap `maybe` prefilter). readonly_extra: extra
+        # command names whose operands are only read.
+        self.cap_hit = cap_hit or maybe
+        self.readonly_extra = readonly_extra
         # home_only_re: a copied file's BASENAME that only counts as a plant
         # when copied into a HOME directory (`cp ~/.xinitrc /tmp/bak/` is a
         # backup, `cp x/.xinitrc ~/` is a plant).
@@ -16624,7 +16631,7 @@ def _login_autostart_shell_writes(r: str, cwd, kit=None) -> bool:
         return True
     res = (patterns.la_shell_destinations(r) if kit is _LA_KIT else
            patterns.la_shell_destinations(r, lambda w: kit.path_hit(w) or kit.dir_hit(w),
-                                          kit.home_only_re))
+                                          kit.home_only_re, kit.readonly_extra))
     if res is None:
         named = (kit.path_hit(r) or kit.dir_hit(r)
                  or patterns.login_autostart_cd_hit(r, cwd, kit.path_hit, kit.dir_hit))
@@ -16652,8 +16659,8 @@ def _login_autostart_shell_writes(r: str, cwd, kit=None) -> bool:
     udests = list(dict.fromkeys(dests))
     if len(udests) > 2000:
         tail = udests[2000:]
-        if any(kit.maybe(d) for d in tail) or any(
-                kit.maybe(x) for d in [t for t in tail if "$" in t][:2000]
+        if any(kit.cap_hit(d) for d in tail) or any(
+                kit.cap_hit(x) for d in [t for t in tail if "$" in t][:2000]
                 for x in spellings(d.replace("\x01", "").replace("\x02", "/"))):
             return True                   # past the destination cap: fail closed (QA rounds 15-16)
     joined = []
@@ -16676,7 +16683,7 @@ def _login_autostart_shell_writes(r: str, cwd, kit=None) -> bool:
         cds = [x for d in cds[:64] for x in subst(d)]
         unknown = [x for d in unknown[:2000] for x in subst(d)]
     ucds = list(dict.fromkeys(cds))
-    if len(ucds) > 16 and any(kit.maybe(x) for x in ucds):
+    if len(ucds) > 16 and any(kit.cap_hit(x) for x in ucds):
         return True                       # past the cd cap: fail closed (QA round 7)
     bases = ucds[:16] + ([cwd] if cwd else [])
     dests = list(dict.fromkeys(dests))
@@ -20338,6 +20345,8 @@ def _terminal_startup_allowed_by_policy(cfg: dict, text: str) -> bool:
     if isinstance(allow, str):
         allow = [allow]
     for pat in allow:
+        if pat is None or (isinstance(pat, str) and not pat.strip()):
+            continue                  # `allow: [null]` is not the regex "None" (QA round 1)
         try:
             if re.search(str(pat), str(text), re.IGNORECASE):
                 return True
@@ -20346,10 +20355,41 @@ def _terminal_startup_allowed_by_policy(cfg: dict, text: str) -> bool:
     return False
 
 
+def _ts_any_hit(x) -> bool:
+    return patterns.terminal_startup_path_hit(x) or patterns.terminal_startup_dir_hit(x)
+
+
 _TS_KIT = _LaKit(patterns.terminal_startup_path_hit, patterns.terminal_startup_dir_hit,
                  patterns.terminal_startup_maybe_target, patterns.terminal_startup_find_hit,
                  patterns.TERMINAL_STARTUP_GLOB_NAMES,
-                 re.compile(r"^\.(?:tmux|screenrc|wezterm|alacritty|byobu)", re.IGNORECASE))
+                 re.compile(r"^\.(?:tmux|screenrc|wezterm|alacritty|byobu)", re.IGNORECASE),
+                 # QA round 1: the substring prefilter made long monorepo
+                 # `cd` loops fail closed; a cap now needs a real path hit.
+                 cap_hit=_ts_any_hit,
+                 readonly_extra=frozenset(("shellcheck", "open", "xdg-open", "gio-open")))
+# A terminal reading its OWN config (`tmux -f ~/.tmux.conf new`, `kitty
+# --config ...`) is not a write (QA round 1): that operand is blanked before
+# destination analysis.
+_TS_CFG_FLAG_RE = re.compile(
+    r"(\b(?:tmux|byobu)(?:\.exe)?\s(?:[^\n;&|]{0,400}?\s)?-f)(?:\s*)(\S+)"
+    r"|(\b(?:kitty|alacritty|wezterm|ghostty)(?:\.exe)?\s(?:[^\n;&|]{0,400}?\s)?"
+    r"(?:--config(?:-file)?|-c))(?:=|\s+)(\S+)", re.IGNORECASE)
+
+
+def _ts_blank_cfg_reads(r: str) -> str:
+    if not re.search(r"tmux|byobu|kitty|alacritty|wezterm|ghostty", r, re.IGNORECASE):
+        return r
+    return _TS_CFG_FLAG_RE.sub(lambda m: (m.group(1) + " CFG") if m.group(1) else (m.group(3) + " CFG"),
+                               r[:400000])
+
+
+# Terminal-control MCP servers whose send/type/run tools drive a running
+# session (QA round 1: `mcp__tmux__send_keys{keys}`).
+_TS_MCP_MUX_WORDS = frozenset(("tmux", "screen", "zellij", "kitty", "wezterm", "iterm",
+                               "iterm2", "byobu", "terminal"))
+_TS_MCP_INJECT_WORDS = frozenset(("send", "keys", "key", "text", "write", "type", "execute",
+                                  "exec", "command", "run", "input", "paste", "stuff", "inject"))
+_TS_PATHSHAPE_RE = re.compile(r"^(?:file://\S|[/\\~]|[A-Za-z]:[/\\]|%\w+%|\$\{?\w+)")
 
 
 def _terminal_startup_rel_hit(p: str, cwd) -> bool:
@@ -20429,8 +20469,41 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     immediately inside a NEW tmux window/pane (``tmux new-window 'cmd'``,
     ``run-shell``, ``display-popup``) is not gated here: it runs now, in
     plain sight of every other guard, exactly like running it directly.
-    Accepted false ASKs: ``tmux source-file ~/.tmux.conf`` (a reload) and
-    ``tmux send-keys`` driving the agent's own helper pane.
+    Accepted false ASKs: ``tmux source-file ~/.tmux.conf`` (a reload),
+    ``tmux send-keys`` driving the agent's own helper pane, and writes to an
+    in-repo dotfiles tree (``~/dotfiles/.tmux.conf`` is very often the
+    symlink target of the live file -- add an ``allow`` regex for it).
+    Also not gated: ``tmux capture-pane`` (how an agent reads its own
+    helper pane), ``cp --target-directory=$VAR dir`` with a variable base
+    (a shared analyzer gap login-autostart also has), ``osascript
+    file.scpt`` (a compiled script is opaque), and Terminal.app's binary
+    plist written by a non-``defaults`` tool.
+
+    QA history (independent bypass-hunting and design/false-positive
+    reviews in parallel): round 1 found tmux >= 3.0 hooks set as array
+    OPTIONS (``set -g client-attached``), ``[N]`` array indexes on exec
+    options, gated commands nested in ``if-shell``/``confirm-before``/
+    ``display-menu`` string arguments, a 64-invocation cap that failed
+    OPEN, Alacritty's ``$XDG_CONFIG_HOME/alacritty.toml``, MCP shapes
+    (spaced/percent-encoded paths, patch payloads, ``argv``/``program``
+    runners, unusual keys, dir+relative joins, tmux/terminal MCP servers'
+    send-keys tools), tmux reached indirectly (``$(which tmux)``, a
+    variable, ``xargs tmux``, byobu, a Python argv list), ``tmux setenv -g
+    BASH_ENV``, screen ``at``/``idle`` prefixes and ACL/``blankerprg``
+    commands, zellij ``ac``, kitty ``@ action``/``load-config``, osascript
+    JXA, Terminal.app ``defaults``, Tilix dconf -- all closed. On the
+    false-positive side: live commands were matched anywhere in the text,
+    so commit messages, ``grep`` patterns and ``echo`` prose asked (now:
+    command position only, on a same-length skeleton with quotes,
+    comments and heredoc bodies blanked; inner ``bash -c``/``$(..)``
+    bodies are their own renderings); globs resolved ``*.conf`` to
+    ``.tmux.conf`` (bash dot-file semantics now apply); quadratic time on
+    repeated ``tmux`` words (segments capped); substring literals
+    (``/st``, ``rio``, ``foot``) plus the cd-cap fallback asked on monorepo
+    loops (the cap now needs a real path hit); a terminal reading its own
+    config (``tmux -f``, ``kitty --config``), ``shellcheck``/``xdg-open``,
+    GitHub/memory MCP tools, screen ``hardcopy``, and ``allow: [null]``
+    acting as the regex ``None``.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20469,7 +20542,22 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "cannot."))
 
     if ev.action == ActionClass.MCP:
-        for c in _la_mcp_commands(ev):
+        a0 = ev.args if isinstance(ev.args, dict) else {}
+        cmds = list(_la_mcp_commands(ev))
+        # argv-shaped runners (QA round 1): {argv: [...]}, {program|executable,
+        # args|arguments: [...]}.
+        for src in (a0, a0.get("args") if isinstance(a0.get("args"), dict) else {}):
+            for pk in ("argv", "cmd_argv", "command_argv"):
+                v = src.get(pk)
+                if isinstance(v, (list, tuple)) and v and all(isinstance(x, str) for x in v):
+                    cmds.append(" ".join(shlex.quote(x) for x in list(v)[:256]))
+            prog = next((src[k] for k in ("program", "executable", "binary", "file", "bin")
+                         if isinstance(src.get(k), str) and src.get(k)), None)
+            if prog:
+                av = next((src[k] for k in ("args", "arguments", "argv", "params")
+                           if isinstance(src.get(k), (list, tuple))), [])
+                cmds.append(" ".join(shlex.quote(str(x)) for x in [prog] + list(av)[:256]))
+        for c in list(dict.fromkeys(cmds))[:64]:
             sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
                              args={"command": c}, cwd=ev.cwd)
             d = rule_terminal_startup_protect(sub, policy)
@@ -20477,13 +20565,37 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
                                 "command that writes a terminal startup config "
                                 "or drives a running terminal session. " + d.message)
+        _parts = str(ev.tool or "").split("__")
+        _srvw = _http_rc_words(_parts[1]) if len(_parts) >= 3 else set()
+        _toolw = _http_rc_words(_parts[-1])
+        if ((_srvw | _toolw) & _TS_MCP_MUX_WORDS and _toolw & _TS_MCP_INJECT_WORDS
+                and not _http_rc_mcp_read_only(ev)
+                and not (_srvw & {"terminal"} and not (_toolw & {"send", "keys", "text", "type",
+                                                                   "paste", "stuff", "inject"}))):
+            # A tmux/screen/kitty/... MCP server's send/type/execute tool
+            # drives a RUNNING session (a generic `terminal` server's
+            # run_command is the agent's own shell, judged above).
+            if not (os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")
+                    or _terminal_startup_allowed_by_policy(cfg, str(ev.tool))):
+                return _finish(Decision(action, "terminal-startup-protect",
+                                 f"MCP tool '{ev.tool}' sends keys/text/commands into a "
+                                 "running terminal or multiplexer session -- they run in "
+                                 "the human's own shell (cached sudo and credentials "
+                                 "included), where no Aegis hook runs. Confirm with "
+                                 "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot."))
+        if len(_parts) >= 3 and _parts[1].lower() in _ED_REMOTE_SERVERS:
+            return None               # a remote repo / knowledge store, not this machine
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)
-        if p and (patterns.terminal_startup_path_hit(p) or _terminal_startup_rel_hit(p, ev.cwd)):
-            if ev.action == ActionClass.MCP and _http_rc_mcp_read_only(ev):
-                return None
-            return _file_gate(p)
+        _pf = [p] if p else []
+        if p and "%" in p:
+            _pf.append(urllib.parse.unquote(p))       # file:///...%20... (QA round 1)
+        for p in _pf:
+            if patterns.terminal_startup_path_hit(p) or _terminal_startup_rel_hit(p, ev.cwd):
+                if ev.action == ActionClass.MCP and _http_rc_mcp_read_only(ev):
+                    return None
+                return _file_gate(p)
         if ev.action in (ActionClass.EDIT, ActionClass.WRITE):
             for t in _hd_targets(ev):
                 if t and (patterns.terminal_startup_path_hit(t)
@@ -20497,14 +20609,42 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                         if isinstance(a0.get(k), str)), "")
             if _dir and _fn and patterns.terminal_startup_path_hit(_dir.rstrip("/\\") + "/" + _fn):
                 return _file_gate(_dir.rstrip("/\\") + "/" + _fn)
-            for leaf in list(_la_pathish_leaves(a0))[:5000]:
-                leaf = str(leaf).strip()
-                if (leaf and "\n" not in leaf and len(leaf) <= 4096
-                        and not re.search(r"\s", re.sub(r"Application Support|Windows Terminal",
-                                                        "X", leaf))
-                        and (patterns.terminal_startup_path_hit(leaf)
-                             or _terminal_startup_rel_hit(leaf, ev.cwd))):
-                    return _file_gate(leaf)
+            _leaves = [str(x) for x in list(_la_pathish_leaves(a0))[:5000]]
+            # Any path-SHAPED single-line string, under any key (QA round 1:
+            # `{p: ...}`, `{objectKey: ...}`, `{entries: [[path, data]]}`).
+            _leaves += [str(x) for x in _flatten_strings(a0)[:5000]
+                        if isinstance(x, str) and _TS_PATHSHAPE_RE.match(x.strip())]
+            for leaf in list(dict.fromkeys(_leaves))[:10000]:
+                leaf = leaf.strip()
+                if not leaf or "\n" in leaf or len(leaf) > 4096:
+                    continue
+                forms = [leaf] + ([urllib.parse.unquote(leaf)] if "%" in leaf else [])
+                for f in forms:
+                    spaced = bool(re.search(r"\s", re.sub(r"Application Support|Windows Terminal",
+                                                         "X", f)))
+                    if spaced and not _TS_PATHSHAPE_RE.match(f):
+                        continue      # prose, not a path
+                    if (patterns.terminal_startup_path_hit(f)
+                            or _terminal_startup_rel_hit(f, ev.cwd)):
+                        return _file_gate(f)
+            # dir + relative name under any keys (`{root, relpath}`, `{dir, file}`).
+            _strs = [(k, v.strip()) for k, v in a0.items() if isinstance(v, str) and v.strip()
+                     and "\n" not in v and len(v) <= 4096][:64]
+            for _k1, _d in _strs:
+                if not _TS_PATHSHAPE_RE.match(_d):
+                    continue
+                for _k2, _n in _strs:
+                    if _k2 == _k1 or _TS_PATHSHAPE_RE.match(_n) or re.search(r"\s", _n):
+                        continue
+                    j = _d.rstrip("/\\") + "/" + _n
+                    if patterns.terminal_startup_path_hit(j):
+                        return _file_gate(j)
+            # A patch/diff payload naming a gated file (QA round 1).
+            for x in _flatten_strings(a0)[:2000]:
+                if isinstance(x, str):
+                    t = patterns.terminal_startup_patch_hit(x)
+                    if t:
+                        return _file_gate(t)
         if not _is_shell(ev):
             return None
 
@@ -20519,13 +20659,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 or re.search(r"[*?\[]|\{[^{}\s]*,", raw)):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
+        # Live-session commands are judged per rendering only -- `surf` adds
+        # a quote-stripped copy that turns a commit message into a command
+        # (QA round 1).
         for r in patterns.la_shell_renderings(raw, maybe=lambda b: (
                 patterns.terminal_startup_maybe_target(b) or patterns.terminal_live_maybe(b))):
             if not writes:
                 try:
-                    writes = _login_autostart_shell_writes(r, ev.cwd, _TS_KIT)
+                    writes = _login_autostart_shell_writes(_ts_blank_cfg_reads(r), ev.cwd, _TS_KIT)
                 except Exception:
-                    writes = patterns.terminal_startup_maybe_target(r)   # fail closed
+                    writes = _ts_any_hit(r)                 # fail closed
             if not live:
                 try:
                     live = patterns.terminal_live_injection(r)
@@ -20535,7 +20678,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             if writes and live:
                 break
         if not live:
-            live = patterns.terminal_live_injection(surf)
+            # Renderings replace `$(...)` with SUBST; the raw text keeps a
+            # `$(which tmux) send-keys` command word (QA round 1).
+            try:
+                live = patterns.terminal_live_injection(raw)
+            except Exception:
+                live = "a terminal-session command that could not be analysed" \
+                    if patterns.terminal_live_maybe(raw) else ""
         if not (writes or live):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")

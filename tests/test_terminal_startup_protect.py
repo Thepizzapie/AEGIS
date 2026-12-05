@@ -342,3 +342,199 @@ def test_login_autostart_unchanged_by_kit_refactor():
     assert evaluate(_shell("cp ~/.xinitrc /tmp/bak/"), EMPTY).rule != "login-autostart-protect"
     d = evaluate(_shell("cp x/.xinitrc ~/"), EMPTY)
     assert d.rule == "login-autostart-protect"
+
+
+# ---- QA round 1 regressions: bypasses --------------------------------------------
+
+R1_GATED_SHELL = [
+    # tmux >= 3.0 hooks are array options
+    "tmux set -g client-attached 'run evil'",
+    "tmux set-option -g after-new-window 'run-shell evil'",
+    "tmux set -g pane-focus-in[0] 'run evil'",
+    "tmux set -ga session-created 'run evil'",
+    "tmux set -gw after-select-pane 'run -b evil'",
+    # array index on an exec option
+    "tmux set -g command-alias[0] 'zz=run evil'",
+    "tmux set -g update-environment[5] LD_PRELOAD",
+    "tmux set -s user-keys[0] x",
+    # gated command nested in another tmux command's string argument
+    "tmux if-shell true 'send-keys -t 0 evil Enter'",
+    "tmux if -F 1 'send -t0 evil Enter'",
+    "tmux if true 'set-hook -g client-attached \"run evil\"'",
+    "tmux confirm-before -y 'send-keys -t 0 evil Enter'",
+    "tmux display-menu -T x a a 'send-keys -t 0 evil Enter'",
+    # cap must fail closed
+    "tmux ls; " * 64 + "tmux send-keys -t0 evil Enter",
+    "screen -ls; " * 64 + "screen -S s -X stuff evil",
+    # alacritty.toml directly under XDG config
+    "echo x >> ~/.config/alacritty.toml",
+    "cp x ~/.config/alacritty.toml",
+    "mv alacritty.toml ~/.config",
+    # tmux reached indirectly
+    "$(which tmux) send-keys -t 0 evil Enter",
+    "T=tmux; $T send-keys -t 0 evil Enter",
+    "echo send-keys -t 0 evil Enter | xargs tmux",
+    "byobu send-keys -t 0 evil Enter",
+    "byobu-tmux send-keys -t 0 evil Enter",
+    "python3 -c \"import subprocess; subprocess.run(['tmux','send-keys','-t0','evil','Enter'])\"",
+    "C=send-keys; tmux \"$C\" -t 0 evil Enter",
+    "tmux $TMUX_CMD -t 0 evil",
+    # server environment inherited by new panes
+    "tmux setenv -g BASH_ENV /tmp/evil.sh",
+    "tmux set-environment -g ENV /tmp/evil.sh",
+    "tmux setenv -g LD_PRELOAD /tmp/evil.so",
+    # screen
+    "screen -S s -X at 0 stuff 'evil^M'",
+    "screen -S s -X at '#' exec evil",
+    "screen -S s -X idle 1 stuff evil",
+    "screen -S s -X blankerprg evil",
+    "screen -S s -X -p 0 stuff evil",
+    "$(which screen) -S s -X stuff evil",
+    "screen -X multiuser on",
+    "screen -X acladd bob",
+    # zellij / kitty / osascript JXA
+    "zellij ac write-chars evil",
+    "zellij -s x ac write-chars evil",
+    "kitty @ action send_text all evil",
+    "kitty @ load-config /tmp/evil.conf",
+    "osascript -l JavaScript -e 'Application(\"Terminal\").doScript(\"evil\")'",
+    "osascript -l JavaScript -e 'Application(\"iTerm2\").currentWindow().currentSession()"
+    ".write({text:\"evil\"})'",
+    "defaults write com.apple.Terminal 'Window Settings' -dict x y",
+    "dconf write /com/gexperts/Tilix/profiles/x/custom-command \"'evil'\"",
+    "bash -c 'tmux send-keys -t 0 evil Enter'",
+]
+
+
+@pytest.mark.parametrize("cmd", R1_GATED_SHELL)
+def test_r1_shell_gated(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action != Action.ALLOW, cmd
+
+
+R1_GATED_WRITES = [
+    "/home/u/.config/alacritty.toml",
+    "/home/u/.config/iterm2/AppSupport/Scripts/AutoLaunch/x.py",
+    "/home/u/.local/share/tmux/plugins/x/x.tmux",
+]
+
+
+@pytest.mark.parametrize("path", R1_GATED_WRITES)
+def test_r1_write_gated(path):
+    assert _hit(evaluate(_write(path), EMPTY))
+
+
+def test_r1_relative_alacritty_edit():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit", cwd="/home/u/.config",
+                    args={"file_path": "alacritty.toml", "old_string": "a", "new_string": "b"})
+    assert _hit(evaluate(ev, EMPTY))
+
+
+R1_GATED_MCP = [
+    ("mcp__fs__move_file", {"source": "/tmp/x", "destination": "C:\\Users\\John Doe\\.wezterm.lua"}),
+    ("mcp__fs__move_file", {"source": "/tmp/x", "destination": "/Users/John Doe/.tmux.conf"}),
+    ("mcp__fs__write_file", {"uri": "file:///Users/u/Library/Application%20Support/iTerm2/"
+                                    "Scripts/AutoLaunch/x.py", "content": "x"}),
+    ("mcp__fs__apply_patch", {"patch": "*** Begin Patch\n*** Add File: /home/u/.tmux.conf\n"
+                                       "+run evil\n*** End Patch"}),
+    ("mcp__fs__apply_diff", {"diff": "--- a/.tmux.conf\n+++ b/.tmux.conf\n@@ -1 +1 @@\n-x\n+run y\n",
+                             "cwd": "/home/u"}),
+    ("mcp__shell__run", {"argv": ["tmux", "send-keys", "-t0", "evil", "Enter"]}),
+    ("mcp__shell__exec", {"program": "tmux", "args": ["send-keys", "-t0", "evil", "Enter"]}),
+    ("mcp__shell__exec", {"executable": "tmux", "arguments": ["send-keys", "-t0", "evil"]}),
+    ("mcp__fs__put", {"p": "/home/u/.tmux.conf", "data": "x"}),
+    ("mcp__s3__put_object", {"objectKey": "/home/u/.tmux.conf", "body": "x"}),
+    ("mcp__fs__write_files", {"entries": [["/home/u/.tmux.conf", "x"]]}),
+    ("mcp__fs__write", {"dir": "/home/u", "file": ".config/alacritty.toml", "content": "x"}),
+    ("mcp__fs__write", {"root": "/home/u", "relpath": ".tmux.conf", "content": "x"}),
+    ("mcp__tmux__send_keys", {"session": "main", "keys": "evil"}),
+    ("mcp__tmux__execute_command", {"paneId": "%0", "command": "evil"}),
+    ("mcp__terminal__send_text", {"text": "evil"}),
+]
+
+
+@pytest.mark.parametrize("tool,args", R1_GATED_MCP)
+def test_r1_mcp_gated(tool, args):
+    d = evaluate(_mcp(tool, **args), EMPTY)
+    assert d.action != Action.ALLOW, (tool, args)
+
+
+# ---- QA round 1 regressions: false positives ---------------------------------------
+
+R1_ALLOWED_SHELL = [
+    # prose mentioning tmux/screen/kitty commands
+    "git commit -am 'fix tmux send-keys handling'",
+    "git commit -m \"docs: explain tmux source-file reload\"",
+    "git commit -F - <<'EOF'\nfeat: tmux bind-key support\nEOF",
+    "gh pr create --title \"tmux pipe-pane logging\" --body \"adds tmux set-hook docs\"",
+    "grep -rn 'tmux send-keys' .",
+    "rg \"tmux set-hook\" src/",
+    "rg -n 'kitty @ send-text' docs/",
+    "grep -r 'screen -X stuff' scripts/",
+    "sed -i 's/tmux send-keys/tmux send-keys -l/' scripts/run.sh",
+    "cat run.sh | grep 'tmux send'",
+    "echo 'Tip: run tmux source ~/.tmux.conf to reload' >> README.md",
+    "python -c \"print('tmux send-keys')\"",
+    "echo 'with tmux so the session persists'",
+    "git commit -m 'Use tmux load balancing'",
+    # globs must follow bash dot-file semantics
+    "cp *.conf build/",
+    "mv *.conf backup/",
+    "cp conf/*.conf deploy/nginx/",
+    "sed -i 's/a/b/' *.toml",
+    "cp *.toml dist/",
+    "touch *.lua",
+    "cp *.lua build/",
+    "chmod 644 *.conf",
+    "cp *.conf ~/.config/myapp/",
+    # monorepo cd loops
+    "for d in " + " ".join(f"pkg{i}" for i in range(20)) + "; do (cd $d && npm test); done; "
+    "cd src/stores && npm run lint",
+    "for d in " + " ".join(f"pkg{i}" for i in range(20)) + "; do (cd $d && npm test); done; "
+    "cd tests/scenarios && pytest",
+    "for d in " + " ".join(f"pkg{i}" for i in range(20)) + "; do (cd $d && npm test); done; "
+    "cd packages/footer && npm test",
+    # a terminal reading its own config
+    "tmux -f ~/.tmux.conf new -d",
+    "kitty --config ~/.config/kitty/kitty.conf",
+    "alacritty --config-file ~/.config/alacritty/alacritty.toml",
+    "wezterm --config-file ~/.wezterm.lua start",
+    "shellcheck ~/.tmux/plugins/tpm/tpm",
+    "xdg-open ~/.tmux.conf",
+    # screen hardcopy is how an agent reads a detached session
+    "screen -S srv -p 0 -X hardcopy /tmp/out.txt",
+    "mcp_free_text='x'",
+]
+
+
+@pytest.mark.parametrize("cmd", R1_ALLOWED_SHELL)
+def test_r1_shell_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r1_mcp_remote_and_memory_not_gated():
+    assert evaluate(_mcp("mcp__github__create_or_update_file", owner="o", repo="r",
+                         path=".tmux.conf", content="x", message="m"), EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__memory__create_entities",
+                         entities=[{"name": "~/.tmux.conf", "entityType": "file"}]),
+                    EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__terminal__run_command",
+                         command="git commit -m 'tmux send-keys fix'"), EMPTY).rule != RULE
+
+
+def test_r1_allow_null_is_not_regex_none():
+    pol = Policy(terminal_startup={"allow": [None]})
+    assert _hit(evaluate(_write("/home/none/.tmux.conf"), pol))
+
+
+def test_r1_perf_repeated_words():
+    import time
+    from aegis import patterns
+    for s in ("tmux " * 20000, "echo " + "tmux x " * 14285, "screen " * 14285,
+              ("tmux ls; " * 60) + "x" * 90000):
+        t = time.time()
+        patterns.terminal_live_injection(s)
+        assert time.time() - t < 1.0
+    t = time.time()
+    evaluate(_shell("echo " + "tmux x " * 14285), EMPTY)
+    assert time.time() - t < 2.0
