@@ -1755,3 +1755,44 @@ def test_r14_perf_big_heredoc():
 def test_r15_tee_heredoc_body_is_code(cmd):
     from aegis import rules
     assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+_R15_BODY = "- tmux: fix reload; see ~/.tmux.conf\n" + "- changelog line number something here ok\n" * 600
+
+
+@pytest.mark.parametrize("cmd", [
+    "grep -rn '\"tmux\", \"send-keys\"' src/", "rg -F \"'tmux', 'send-keys'\" .",
+    "git commit -m 'refactor: build [\"tmux\", \"send-keys\", target] argv'",
+    "sed -i 's/\"tmux\", \"send-keys\"/TMUX, \"send-keys\"/' src/term.py",
+    "cat > src/x.py <<'EOF'\nsubprocess.run([\"tmux\", \"send-keys\", \"-t\", \"main\", cmd, \"Enter\"])\nEOF",
+    'git commit -m "' + _R15_BODY + '"', "git commit -m '" + _R15_BODY + "'",
+    'gh pr create --body "' + _R15_BODY + '"',
+])
+def test_r15_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is None, cmd[:60]
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c 'import subprocess; subprocess.run([\"tmux\", \"send-keys\", \"-t\", \"0\", \"x\", \"Enter\"])'",
+    "cat > x.py <<'EOF'\nsubprocess.run([\"tmux\", \"send-keys\", \"-t\", \"0\", \"x\"])\nEOF\npython3 x.py",
+    "python3 - <<'EOF'\nimport os\nos.execvp('tmux', ['tmux', 'send-keys', '-t', '0', 'x'])\nEOF",
+    "node -e 'require(\"child_process\").execFileSync(\"tmux\", [\"send-keys\",\"-t\",\"0\",\"x\"])'",
+    "echo x; " + "true; " * 5000 + "echo y >> ~/.tmux.conf",
+    "tmux ls; " + "x=$(" * 5000 + "; tmux send-keys x",
+])
+def test_r15_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd[:60]
+
+
+@pytest.mark.parametrize("c", [
+    "tmux ls; " + "\\;" * 50000, "tmux ls; " + "a\\;b" * 25000, "tmux ls; " + "x=$(" * 25000,
+    "tmux ls; " + "x=$( " * 20000,
+])
+def test_r15_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 2.0

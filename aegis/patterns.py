@@ -12909,6 +12909,11 @@ def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
     # (prose operands judged as writes): scan the heredoc-free text instead
     # (terminal-startup QA round 14). Bodies fed to code are in `code`.
     _surf_src = stripped if (len(raw) > 20000 and stripped != raw) else raw
+    if len(_surf_src) > 20000:
+        # scan_surface cuts at 20KB: its quote-stripped copy of the CUT text
+        # is the same command, not a new rendering (QA round 15: a >20KB
+        # commit message's prose read as commands)
+        seen.add(re.sub(r"[\s'\"$\\]", "", _surf_src[:20000]))
     for r in _n.scan_surface(_surf_src, sep="\x1e").split("\x1e")[1:]:
         if not r.strip() or r in out:
             continue
@@ -17298,9 +17303,12 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
             for k in range(pos, blank_to):
                 if out[k] not in "\n":
                     out[k] = " "
-        # advance to the next separator
+        # advance to the next separator (an escaped `\;` is not one -- QA
+        # round 15: a `\;\;\;...` run rescanned from every `;`, quadratic)
         while i < n and sk[i] not in tseps and not (sk[i] == "{" and (i + 1 >= n or sk[i + 1] in " \t\n")):
-            i += 1
+            i += 2 if (orig[i] == "\\" and sk[i + 1:i + 2] != "\n") else 1
+        if i > n:
+            i = n
         pos = i + 1
     return "".join(out) if out is not None else text
 
@@ -17391,7 +17399,8 @@ def _ts_dequote_words(cmd: str) -> str:
 _TS_VAR_CMDWORD_RE = re.compile(
     r"(?:^|(?<=[\n;&|(`{]))([ \t]*(?:(?:sudo|doas|env|command|nohup|exec|time|then|do|else|if|!|timeout"
     r"|nice|stdbuf|ionice|setsid|uv|run|npx|bunx|pnpx|poetry|bundle|eval|xargs)"
-    r"(?:[ \t]+(?:-[^\s;&|]*|\d[\w.]*))*[ \t]+|[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*)"
+    r"(?:[ \t]+(?:-[^\s;&|]{0,200}|\d[\w.]{0,20})){0,16}[ \t]+"
+    r"|[A-Za-z_]\w{0,63}=[^\s;&|]{0,400}[ \t]+){0,16})"      # bounded (QA round 15 perf)
     r"(\"?\$(?:\{[^}\s]{1,200}\}|\w+|\([^()\n]{1,200}\))\"?)(?=[ \t]+(\S+))")
 
 
@@ -17880,10 +17889,15 @@ def _tmux_one(cmd: str) -> str:
                 # a stdin `; send-keys ...` (QA round 9): xargs supplies tmux
                 # arguments at run time.
                 return "`xargs` supplies tmux arguments from stdin"
-    # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...]
-    for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",
-                              cmd[:400000]))[:_TS_MAX_INVOCATIONS]:
+    # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...] --
+    # only when the command runs an interpreter (QA round 15: grep patterns,
+    # commit messages and source written to a file asked).
+    _argv_src = cmd[:400000] if _TS_INTERP_RUN_RE.search(cmd[:400000]) else ""
+    for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*\[?\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",
+                              _argv_src))[:_TS_MAX_INVOCATIONS]:
         argv = re.findall(r"[\"']([^\"']*)[\"']", m.group(1))
+        if argv and argv[0].rsplit("/", 1)[-1] == "tmux":
+            argv = argv[1:]                   # `execvp('tmux', ['tmux', ...])`
         k = 0
         while k < len(argv) and argv[k].startswith("-"):
             k += 2 if argv[k] in _TMUX_VALUE_FLAGS else 1
@@ -17891,6 +17905,13 @@ def _tmux_one(cmd: str) -> str:
         if r:
             return r
     return ""
+
+
+_TS_INTERP_RUN_RE = re.compile(
+    r"(?:^|[\s;&|(`/\"'])(?:python[\d.]*|pypy[\d.]*|py|node|nodejs|ruby|perl|deno|bun|php|lua|"
+    r"luajit|pwsh|powershell|go|tclsh|Rscript|julia|elixir|erl|escript|groovy|kotlin|scala|java|"
+    r"jshell|swift|osascript|uv|uvx|ipython|sbcl|guile|racket|ts-node|tsx)(?:\.exe)?(?=[\s\"';|&)])",
+    re.IGNORECASE)
 
 
 def tmux_live_injection(cmd) -> str:

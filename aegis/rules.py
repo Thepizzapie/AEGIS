@@ -21154,7 +21154,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     scan_surface's 20KB cut read as shell; (a round-14 change reading
     ``tee FILE <<EOF`` bodies as data was reverted in round 15: the file
     could be run later as ``mv x y; bash y`` -- prose naming a terminal
-    config in a ``tee`` heredoc is an accepted false ASK);
+    config in a ``tee`` heredoc is an accepted false ASK). Round 15's FP/perf
+    review found ``\\;`` runs and ``x=$(`` runs quadratic (escaped
+    separators are skipped; the variable-word prefix is bounded), a tmux
+    argv list (``["tmux", "send-keys", ...]``) asking in grep patterns,
+    commit messages and source written to a file (it now needs an
+    interpreter run in the same command, and also matches ``"tmux",
+    ["send-keys", ...]``), and quoted text over 20KB read as commands;
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
