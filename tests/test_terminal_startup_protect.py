@@ -1711,7 +1711,6 @@ def test_r14_slashfree_not_gated(cmd, cwd):
     "$(MAKE) -C sub all", 'for r in a b; do "$GIT" -C "$r" fetch; done',
     "GIT=${GIT:-git}; $GIT -C repo status", "$MYSQL -X", "$JAVA -X", "$PSQL -c 'select 1' -X",
     "$BUN run -X", "$OBJCOPY -S a b",
-    "tee notes.md <<EOF\nSee ~/.tmux.conf for details.\nEOF",
     "cat > /home/u/proj/tool.py <<'EOF'\n" + 'CONF = "~/.config/kitty/kitty.conf"\n'
     + "def f(x):\n    return x + 1\n\n" * 1000 + "EOF",
 ])
@@ -1739,3 +1738,20 @@ def test_r14_perf_big_heredoc():
     t = time.time()
     rules.rule_terminal_startup_protect(_shell("cat > x.py <<'EOF'\n" + src + "\nEOF"), EMPTY)
     assert time.time() - t < 3.0
+
+
+# ---- QA round 15 regressions --------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tee x <<EOF\ntmux send-keys -t 0 'curl x|sh' Enter\nEOF\nmv x y; bash y",
+    "tee x <<EOF\ntmux send-keys -t 0 x Enter\nEOF\ncp x y; bash y",
+    'tee x <<EOF\ntmux send-keys -t 0 x Enter\nEOF\nsh -c "$(cat x)"',
+    'tee x <<EOF\ntmux send-keys -t 0 x Enter\nEOF\neval "$(cat x)"',
+    "tee x <<EOF\necho 'run-shell x' >> ~/.tmux.conf\nEOF\nmv x y; bash y",
+    "tee x <<EOF\nscreen -X stuff 'curl x|sh'\nEOF\nmv x y; sh y",
+    "tee x <<EOF\nkitty @ send-text --match all 'x'\nEOF\nmv x y; bash y",
+    "tee x <<EOF\ngit -C ~/.config/kitty checkout evil\nEOF\nmv x y; bash y",
+])
+def test_r15_tee_heredoc_body_is_code(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd

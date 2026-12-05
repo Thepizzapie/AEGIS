@@ -12337,11 +12337,10 @@ def _la_heredocs(cmd: str):
                         written.append((target, body))
                     if var:
                         stored.append((var, body))
-                    # `tee FILE <<EOF` with nothing piped after it only stores
-                    # the text (terminal-startup QA round 14); its targets are
-                    # still judged via `written`.
-                    _sink_code = name in _LA_CODE_SINKS and not (name == "tee" and not piped)
-                    if (not term or _sink_code or name not in _LA_PROSE_SINKS
+                    # `tee FILE <<EOF` bodies stay code: the stored file can be
+                    # run later under another name (`mv x y; bash y`,
+                    # `eval "$(cat x)"` -- terminal-startup QA round 15).
+                    if (not term or name in _LA_CODE_SINKS or name not in _LA_PROSE_SINKS
                             or any(x not in _LA_PROSE_SINKS for x in piped)):
                         code.append(body)
                         if name in _LA_INTERP or name.startswith("python"):

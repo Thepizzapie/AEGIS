@@ -21150,8 +21150,11 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     literal prefilter; variable words before ``-C``/``-X``/``-S`` asking on
     ``$MAKE -C sub``, ``$PSQL -X``, ``$OBJCOPY -S a b`` (control mode now
     needs a tmux command or flag after ``-C``, screen ``-X`` a gated screen
-    command, generic flags a tmux command word); ``tee FILE <<EOF`` prose
-    read as code, and a heredoc over scan_surface's 20KB cut read as shell;
+    command, generic flags a tmux command word); a heredoc over
+    scan_surface's 20KB cut read as shell; (a round-14 change reading
+    ``tee FILE <<EOF`` bodies as data was reverted in round 15: the file
+    could be run later as ``mv x y; bash y`` -- prose naming a terminal
+    config in a ``tee`` heredoc is an accepted false ASK);
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
