@@ -17181,13 +17181,18 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
             low = tok.lower()
             base = low.rsplit("/", 1)[-1]
             _ub = re.sub(r"['\"\\]", "", orig[i:j].lower()).rsplit("/", 1)[-1]
-            if first and _TS_REDIR_TOK_RE.match(sk[i:j]):
+            _is_var = bool(re.match(r'^"?\$(?:\{[^}\s]{1,200}\}|\w+)"?$', orig[i:j]))
+            if first and (_TS_REDIR_TOK_RE.match(sk[i:j]) or _is_var):
                 pass
             elif first and not (base in _TS_WRAP0_WORDS or base in _TS_WRAP1_WORDS
                               or _ub in _TS_WRAP0_WORDS or _ub in _TS_WRAP1_WORDS
                               or re.match(r"^[a-z_]\w*=", re.sub(r"['\"\\]", "", orig[i:j].lower()))):
                 break
             first = False
+            if _is_var and not expect_val and not need_pos:
+                blank_to = j            # `$SUDO tmux ...` (QA round 10)
+                i = j
+                continue
             if _TS_REDIR_TOK_RE.match(sk[i:j]):
                 # `>/dev/null tmux ...`, `2>&1 tmux ...` (QA round 8): a
                 # redirection anywhere in the run is skipped (with its
@@ -17574,7 +17579,17 @@ def _tmux_one(cmd: str) -> str:
                 return "`xargs tmux` takes its tmux command from stdin"
         if getattr(m, "primary", True) and j < len(words):
             ls = max(cmd.rfind(c, 0, m.start() + 1) for c in "\n;&|(`")
-            if re.search(r"(?:^|[\s/])xargs\b", cmd[ls + 1:m.start() + len(m.group(0))]):
+            _xp = cmd[ls + 1:m.start() + len(m.group(0))]
+            _one = re.search(r"\bxargs\b[^|;&\n]*?\s(?:-n[ \t]*1|-L[ \t]*1|--max-args=1|--max-lines=1"
+                             r"|-I[ \t]*\S+|-i\S*|--replace\S*)(?=\s)", _xp)
+            _sub = _tmux_resolve(words[j]) if j < len(words) else []
+            if (_one and len(_sub) == 1 and _sub[0] not in _TMUX_GATED
+                    and not re.search(r"\{\}|%", words[j])):
+                # `tmux ls -F '#S' | xargs -n1 tmux kill-session -t` (QA round
+                # 10): one stdin argument per call, after a fixed non-gated
+                # subcommand, cannot start a second tmux command.
+                pass
+            elif re.search(r"(?:^|[\s/])xargs\b", _xp):
                 # `xargs -I{} tmux {} ...`, `xargs tmux display-message x` +
                 # a stdin `; send-keys ...` (QA round 9): xargs supplies tmux
                 # arguments at run time.
@@ -17673,12 +17688,14 @@ def screen_live_injection(cmd) -> str:
 _TS_OTHER_LIVE = (
     (re.compile(r"\bzellij(?:\.exe)?\b[^\n;&|]{0,400}?\b(?:action|ac)\s+(?:-\S+\s+)*(?:write-chars|write)\b",
                 re.IGNORECASE), "`zellij action write-chars` types into a running session"),
-    (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*(?:send-text|send-key|action|load-config"
+    (re.compile(r"\bkitt(?:y|en)(?:\s+\d*(?:[<>]&?|&>>?|<>)\S*)*\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*(?:send-text|send-key|action|load-config"
                 r"|set-user-vars)\b", re.IGNORECASE),
      "`kitty @ send-text`/`action`/`load-config` drives a running terminal"),
-    (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*[$`]"
+    (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:(?:--to|--password|--password-file|--password-env|-c)(?:=|\s+)\S+\s+"
+                r"|-(?!-to\b|-password|c\b)\S+\s+)*[$`]"
                 r"|\bzellij(?:\.exe)?\b[^\n;&|]{0,400}?\b(?:action|ac)\s+(?:-\S+\s+)*[$`]"
-                r"|\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*[$`]", re.IGNORECASE),
+                r"|\bwezterm(?:\.exe)?\s+cli\s+(?:(?:--class|--unix-socket|--pane-id|--domain)(?:=|\s+)\S+\s+"
+                r"|-(?!-class\b|-unix-socket\b|-pane-id\b|-domain\b)\S+\s+)*[$`]", re.IGNORECASE),
      "a terminal remote-control command computed at run time"),
     (re.compile(r"\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*send-text\b",
                 re.IGNORECASE), "`wezterm cli send-text` types into a running terminal"),
@@ -17709,10 +17726,13 @@ _TS_OTHER_WORD_RE = re.compile(
 # 10-90 s on long single-line commands): find each pipe INTO osascript, then
 # check the keywords in the bounded pipeline segment before it.
 _TS_OSA_PIPE_RE = re.compile(
-    r"\|&?[ \t]*(?:(?:tee|cat|sudo)\b[^|\n]{0,400}\|&?[ \t]*){0,3}"
-    r"(?:(?:sudo|doas|env|nohup|command|exec|timeout|nice|stdbuf|time|xargs)(?:[ \t]+(?:-[^\s|;&]*|\d[^\s|;&]*|[A-Za-z_]\w*=[^\s|;&]*)){0,8}[ \t]+"
-    r"|[A-Za-z_]\w*=[^\s|;&]*[ \t]+|\d*[<>]&?[^\s|;&]*[ \t]+){0,8}"
-    r"(?:[^\s|;&]*/)?osascript\b",
+    r"\|&?(?:[ \t]|\\?\n)*(?:(?:tee|cat|sudo)\b[^|\n]{0,400}\|&?(?:[ \t]|\\?\n)*){0,3}"
+    r"(?:[({][ \t]*)?"
+    r"(?:(?:sudo|doas|env|nohup|command|exec|timeout|nice|stdbuf|time|xargs|arch|caffeinate|"
+    r"(?:ba|z|da|k)?sh)(?:[ \t]+(?:-[^\s|;&]*(?:[ \t]+(?!-)[^\s|;&]+)?|\d[^\s|;&]*|"
+    r"[A-Za-z_]\w*=[^\s|;&]*)){0,8}[ \t]+"
+    r"|[A-Za-z_]\w*=[^\s|;&]*[ \t]+|\d*[<>]&?[^\s|;&]*[ \t]+|\$\{?\w+\}?[ \t]+){0,8}"
+    r"['\"]?(?:[^\s|;&'\"]*/)?osascript\b",
     re.IGNORECASE)
 _TS_OSA_APP_RE = re.compile(r"\bTerminal\b|\biTerm", re.IGNORECASE)
 _TS_OSA_VERB_RE = re.compile(r"(?:\b|\\n)do\s*script\b|\bdoScript\b|(?:\b|\\n)write\s+text\b|\bkeystroke\b",
@@ -17726,10 +17746,32 @@ def _ts_osa_pipe_hit(cmd: str) -> bool:
             sk = ts_skeleton(cmd, _mask_only=True)
         # the pipeline feeding osascript only: back to the last `;`/`&&`/
         # `||`/newline outside quotes (QA round 9 false ASK).
-        cut = max(sk.rfind(";", 0, m.start()), sk.rfind("&&", 0, m.start()) + 1,
-                  sk.rfind("||", 0, m.start()) + 1, sk.rfind("\n", 0, m.start()))
-        lo = max(cut + 1, m.start() - 8000, 0)
+        # Depth-aware: a `;` inside `{ ...; } | osascript` or `( ... ) |`
+        # does not cut (QA round 10).
+        k, depth, lo = m.start() - 1, 0, 0
+        lim = max(m.start() - 8000, 0)
+        while k >= lim:
+            ch = sk[k]
+            if ch in ")}":
+                depth += 1
+            elif ch in "({":
+                if depth == 0:
+                    lo = k + 1
+                    break
+                depth -= 1
+            elif depth == 0 and (ch in ";\n" or (ch in "&|" and k > 0 and sk[k - 1] == ch)):
+                lo = k + 1
+                break
+            k -= 1
+        else:
+            lo = lim
         seg = cmd[lo:m.start()]
+        # `S='...do script...'; echo "$S" | osascript`: add the values of
+        # variables the pipeline references.
+        for vn in list(dict.fromkeys(re.findall(r"\$\{?(\w+)", seg)))[:16]:
+            for va in re.finditer(r"(?:^|[\s;&|(])" + re.escape(vn) + r"=('[^']{0,8000}'|\"(?:[^\"\\]|\\.){0,8000}\"|\S{0,8000})",
+                                  cmd[:m.start()]):
+                seg += " " + va.group(1)
         if _TS_OSA_APP_RE.search(seg) and _TS_OSA_VERB_RE.search(seg):
             return True
     return False

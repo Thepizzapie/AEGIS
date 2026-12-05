@@ -20409,22 +20409,24 @@ _TS_TMUX_SOURCE_RE = re.compile(
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
-_TS_GIT_WRITE_SUBS = r"(?:\$[\w{(]|`|pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash(?![ \t]+(?:list|show)\b)|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree(?![ \t]+(?:list|prune|lock|unlock)\b)|fetch[^\n;&|]{0,400}--update-head-ok)"
+_TS_GIT_WRITE_SUBS = r"(?:\"?\$(?:\w+|[{(])|\"?`|pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash(?![ \t]+(?:list|show)\b)|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree(?![ \t]+(?:list|prune|lock|unlock)\b)|fetch[^\n;&|]{0,400}--update-head-ok)"
 # One linear-time pattern for a work-tree-writing git command (QA round 4:
 # `\s*` after a newline alternative rescanned every blank line -- 28s on a
 # 30000-newline input; wrapper/global-option spellings were missed).
 _TS_GIT_GLOBAL_RE = (r"(?P<glob>(?:[ \t]+(?:-c[ \t]+\S+|-C[ \t]*\S+|--no-pager|-P|-p|--paginate"
                      r"|--git-dir(?:=|[ \t]+)\S+|--work-tree(?:=|[ \t]+)\S+|--namespace(?:=|[ \t]+)\S+"
                      r"|--bare|--no-replace-objects|--literal-pathspecs|--no-optional-locks"
-                     r"|--exec-path(?:=\S+)?))*)")
+                     r"|--exec-path(?:=\S+)?"
+                     r"|(?:\{\w+\})?\d*(?:>>|<>|&>>?|[<>]&?)[ \t]*[^\s;&|]*))*)")
 _TS_GIT_ANY_WRITE_RE = re.compile(
     # `{` starts a command only before whitespace; VAR= values and the path
     # prefix exclude `{(\`` -- every start used to scan to the end of the
     # token (QA round 9: 36-105 s on runs of `{`, `{a=`, `(a=`).
     r"(?:^|(?<=[;&|(\n`])|(?<=\{)(?=[ \t]))[ \t]*"
     r"(?:(?:sudo|doas|command|builtin|env|exec|nohup|time|nice|then|do|else|if|!)(?:[ \t]+-[^\s;&|]*){0,4}[ \t]+"
-    r"|[A-Za-z_]\w*=[^\s;&|{(`]*[ \t]+){0,8}"
-    r"(?:[^\s;&|()`'\"{]{0,1024}/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
+    r"|[A-Za-z_]\w*=(?:[^\s;&|{(`$]|\$\w*|\$\{[^}\s]{0,256}\}|\$\(\([^)\s]{0,256}\)\)"
+    r"|\$\([^()\s]{0,256}\))*[ \t]+){0,8}"
+    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*|\$\{\w{1,64}\}){0,1024}/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
@@ -20453,18 +20455,27 @@ def _ts_filename_keyed_content(v, _d: int = 0, _filey: bool = False) -> bool:
 
 # `for d in a b c; do` loop variables (QA round 7 #1: the TPM update loop
 # `for d in ~/.tmux/plugins/*; do git -C "$d" pull; done`).
+_TS_ASSIGN_SCAN_RE = re.compile(
+    r"(?:^|(?<=[\s;&|(]))(?:export[ \t]+|local[ \t]+|declare[ \t]+-\w+[ \t]+)?([A-Za-z_]\w{0,63})="
+    r"('[^'\n]{0,4096}'|\"[^\"\n]{0,4096}\"|[^\s;&|()`'\"]{0,4096})")
 _TS_FOR_RE = re.compile(r"\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+")
 _TS_VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
 
 
 def _ts_var_values(r: str) -> dict:
     vals = {}
-    if len(r) <= 60000:                    # shared map is costly on huge text (QA round 9)
+    if len(r) <= 60000:
         try:
             for k, v in patterns.la_var_map(r).items():
                 vals.setdefault(k, []).extend(v if isinstance(v, (list, tuple)) else [v])
         except Exception:
             pass
+    else:
+        # Huge text: the shared map is costly (QA round 9), but dropping it
+        # failed OPEN (QA round 10) -- collect assignments with one capped
+        # linear scan instead.
+        for m in list(_TS_ASSIGN_SCAN_RE.finditer(r))[:4096]:
+            vals.setdefault(m.group(1), []).append(m.group(2).strip("'\""))
     for m in list(_TS_FOR_RE.finditer(r))[:32]:
         _end = len(r)
         for _sep in (";", "\n"):
@@ -20548,11 +20559,32 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         if (re.search(r"work-tree|GIT_WORK_TREE|\s(?:-D|-C|--chdir|--working-directory)\b", r)
                 or _ts_any_hit(str(cwd or ""))):
             return True
+        _d2 = str(cwd) if cwd else ""
+        for c in cds[:4000]:
+            _d2 = _ts_join(_d2, c.group(1))[:4096]
+            if _ts_any_hit(_d2) or _ts_any_hit(_d2.rstrip("/\\") + "/x"):
+                return True
+            # `cd ~/.config && git clone URL tmux`: operands of the next
+            # command joined onto the cd (QA round 10)
+            _nx = r[c.end():c.end() + 400].split("\n", 1)[0]
+            for _t in re.findall(r"[^\s;&|()`'\"<>]+", _nx)[:32]:
+                if not _t.startswith("-") and (_ts_any_hit(_ts_join(_d2, _t))
+                                               or _ts_any_hit(_ts_join(_d2, _t).rstrip("/\\") + "/x")):
+                    return True
         return any(_ts_any_hit(t) or _ts_any_hit(t.rstrip("/\\") + "/x") or _ts_any_hit("/" + t)
                    for t in (x.strip("'\"") for x in list(re.findall(r"[^\s;&|()`'\"]+", r))[:20000]
                              if patterns.terminal_startup_maybe_target(x)))
     depth = _ts_paren_depths(sk)
     vals = _ts_var_values(r) if "$" in r else {}
+    # A work-tree write whose target is a run-time value (`xargs -I{} git -C
+    # {} pull`, `while read d; do git -C "$d" pull`) fed from a listing of a
+    # gated dir (QA round 10): fail closed when the command names one.
+    if any(re.search(r"(?:-C|--work-tree)[ =\t]*['\"]?(?:\$|\{\}|%)", g.group(0)) or
+           re.search(r"\bxargs\b", r) for g in gits):
+        for t in list(re.findall(r"[~/$][^\s;&|()`'\"<>]*", r))[:4000]:
+            t2 = re.sub(r"[*?]|\[[^\]]*\]", "x", t.strip("'\""))
+            if _ts_any_hit(t2) or _ts_any_hit(t2.rstrip("/\\") + "/x"):
+                return True
     # `export [..] GIT_WORK_TREE=<dir>` statements, found in ONE linear pass
     # (QA round 9: a per-git backwards search was quadratic).
     _exports = []
@@ -20943,7 +20975,21 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     read-only docker mounts, and osascript keywords from an EARLIER command
     on the line (only the pipeline feeding osascript counts). Note: past 32
     ``-C`` operands every operand is still joined; the chain asks if any
-    operand alone or the final directory is gated.
+    operand alone or the final directory is gated. Round 10 found the
+    round-9 pipeline-only osascript window dropped ``S='...do script...';
+    echo "$S" | osascript`` and ``{ ...; } | osascript`` (the cut is now
+    paren/brace-depth aware and referenced variables' values are added);
+    the MCP dotted-id exclusion dropped ``wezterm.exe``/``tmux.exe``;
+    computed git subcommands only matched one-letter names; variable
+    wrappers (``$SUDO tmux ...``) and redirections between git's options
+    and its subcommand; osascript behind ``sudo -u "$USER"``/``arch``/
+    ``caffeinate``/a group/``bash -c``/a newline; pipe-fed TPM loops
+    (``ls -d ~/.tmux/plugins/* | xargs -I{} git -C {} pull``); a split cd
+    chain past the git cap; and the round-9 60KB variable-map skip failed
+    OPEN (now a capped linear assignment scan). False ASKs fixed: one-arg-
+    per-call ``xargs -n1|-L1|-I`` into a non-gated tmux subcommand
+    (``tmux ls -F '#S' | xargs -n1 tmux kill-session -t``) and ``kitty @
+    --to $SOCK``/``wezterm cli --class $C`` option values.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -21009,7 +21055,9 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 if (isinstance(cv, str) and cv.strip()
                         # not a slash command / dotted command id (QA round 9)
                         and not re.fullmatch(r"/[\w:-]+", cv.strip())
-                        and not re.fullmatch(r"[A-Za-z][\w-]*(?:\.[A-Za-z][\w-]*)+", cv.strip())):
+                        and not (re.fullmatch(r"[A-Za-z][\w-]*(?:\.[A-Za-z][\w-]*)+", cv.strip())
+                                 and not re.search(r"\.(?:exe|com|bat|cmd|ps1|sh|bash|py|pl|rb)$",
+                                                   cv.strip(), re.IGNORECASE))):
                     for ak in ("arguments", "params", "parameters", "argv"):
                         av = src.get(ak)
                         if isinstance(av, (list, tuple)):

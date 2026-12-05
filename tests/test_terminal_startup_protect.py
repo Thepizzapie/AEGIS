@@ -1324,3 +1324,88 @@ def test_r9b_mcp_slash_command_prose():
     assert rules.rule_terminal_startup_protect(
         _mcp("mcp__slash__run", command="/review", arguments="check ~/.tmux.conf for issues"),
         EMPTY) is None
+
+
+# ---- QA round 10 regressions ------------------------------------------------------------
+
+_R10_D = "echo 'tell application \"Terminal\" to do script \"evil\"' "
+_R10_PAD = "#" + "x" * 61000 + "\n"
+R10_GATED_SHELL = [
+    ("S='tell application \"Terminal\" to do script \"evil\"'; echo \"$S\" | osascript", None),
+    ("S='tell application \"iTerm2\" to tell current session of current window to write text "
+     "\"evil\"'; printf '%s' \"$S\" | osascript", None),
+    ("{ echo 'tell application \"Terminal\"'; echo 'do script \"evil\"'; echo 'end tell'; } | osascript", None),
+    ("(echo 'tell application \"Terminal\"'; echo 'do script \"evil\"') | osascript", None),
+    ("sub=pull; git -C ~/.tmux/plugins/tpm $sub", None),
+    ("git -C ~/.tmux/plugins/tpm $SUB", None),
+    ("git -C ~/.tmux/plugins/tpm \"$sub\"", None),
+    ("git -C ~/.tmux/plugins/tpm \"$(echo pull)\"", None),
+    ("cd ~/.config/tmux && git $sub", None),
+    ("git $op", "/home/u/.config/tmux"),
+    ("${HOME}/.local/bin/git -C ~/.tmux/plugins/tpm pull", None),
+    ("${HOME}/bin/git pull", "/home/u/.config/tmux"),
+    ("N=$((N+1)) git -C ~/.tmux/plugins/tpm pull", None),
+    ("git pull; " * 65 + "cd ~/.config && cd tmux && git pull", None),
+    ("git pull; " * 65 + "cd ~/.config && git clone URL tmux", None),
+    ("$SUDO tmux send-keys -t0 evil", None),
+    ("${SUDO} tmux send-keys -t0 evil", None),
+    ("\"$SUDO\" tmux send-keys -t0 evil", None),
+    ("$SUDO git -C ~/.tmux/plugins/tpm pull", None),
+    ("git -C ~/.tmux/plugins/tpm 2>/dev/null pull", None),
+    ("git -C ~/.tmux/plugins/tpm >&2 pull", None),
+    ("kitty 2>/dev/null @ send-text x", None),
+    (_R10_D + "| sudo -u u osascript", None),
+    (_R10_D + "| sudo -u \"$USER\" osascript", None),
+    (_R10_D + "| arch -arm64 osascript", None),
+    (_R10_D + "| caffeinate osascript", None),
+    (_R10_D + "| (osascript)", None),
+    (_R10_D + "| { osascript; }", None),
+    (_R10_D + "| bash -c osascript", None),
+    (_R10_D + "|\nosascript", None),
+    ("ls -d ~/.tmux/plugins/* | xargs -I{} git -C {} pull", None),
+    ("ls -d ~/.tmux/plugins/* | while read d; do git -C \"$d\" pull; done", None),
+    (_R10_PAD + "D=~/.tmux/plugins/tpm; git -C $D pull", None),
+    (_R10_PAD + "W=$HOME; git --work-tree=$W checkout .", None),
+    (_R10_PAD + "D=~/.config/tmux; cd \"$D\" && git checkout .", None),
+    ("echo x | xargs -I{} tmux {} -t main", None),
+    ("x | xargs -n1 tmux send-keys -t main", None),
+    ("kitty @ --to $S $(echo send-text) x", None),
+]
+
+
+@pytest.mark.parametrize("cmd,cwd", R10_GATED_SHELL)
+def test_r10_gated_by_this_rule(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is not None, cmd[-80:]
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__x__run", {"command": "wezterm.exe", "arguments": ["cli", "send-text", "evil"]}),
+    ("mcp__x__run", {"command": "tmux.exe", "arguments": ["send-keys", "-t0", "evil"]}),
+    ("mcp__x__run", {"command": "bash.exe", "params": ["-c", "echo evil >> ~/.tmux.conf"]}),
+])
+def test_r10_mcp_exe_programs(tool, args):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_mcp(tool, **args), EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux ls -F '#S' | xargs -n1 tmux kill-session -t",
+    "tmux ls | xargs -I{} tmux kill-session -t {}",
+    "x | xargs -r -L1 tmux kill-session -t",
+    "tmux list-panes -a -F x | xargs -I{} tmux display -p -t {} y",
+    "kitty @ --to $SOCK ls", "kitty @ --to $KITTY_LISTEN_ON get-text", "wezterm cli --class $C list",
+    "S=\"hello\"; echo \"$S\" | osascript -e 'display notification \"x\"'",
+    "pytest -k \"terminal and keystroke\" tests/; echo finished | osascript -e 'display notification \"x\"'",
+    "ls -d ~/src/* | xargs -I{} git -C {} pull", "$SUDO make install", "git -C ~/proj 2>/dev/null pull",
+    "git pull; " * 65 + "cd ~/src && git clone URL tmux",
+])
+def test_r10_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd[-80:]
+
+
+def test_r10_mcp_slash_and_dotted_ids_not_gated():
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(
+        _mcp("mcp__vsc__run", command="workbench.action.files.save", arguments=["x"]), EMPTY) is None
