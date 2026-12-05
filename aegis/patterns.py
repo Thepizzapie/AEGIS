@@ -12641,8 +12641,11 @@ def la_shell_destinations(cmd: str, cmd_hit=None, home_only=None, readonly_extra
             continue
         if re.search(r"\s", words[0].strip()):
             # A quoted command string as the command (`watch -n 2 'cmd ..'`,
-            # `xargs sh -c` bodies): judge it as its own command.
-            sub = la_shell_destinations(words[0], cmd_hit, home_only, readonly_extra)
+            # `xargs sh -c` bodies): judge it as its own command. A word that
+            # re-tokenizes to itself (`a\ b\ c`) is not re-entered: that
+            # recursed to the interpreter limit (terminal-startup QA round 13).
+            sub = (la_shell_destinations(words[0], cmd_hit, home_only, readonly_extra)
+                   if words[0].strip() != cmd.strip() else None)
             if sub is None:
                 unknown.extend(words)
             else:
@@ -17103,7 +17106,8 @@ _TS_WRAP0_WORDS = frozenset((
     "uv", "uvx", "poetry", "pdm", "hatch", "npx", "pnpx", "bunx", "pipx", "bundle", "devbox",
     "mise", "asdf", "rtx", "op", "dotenv", "tini", "dumb-init", "with-contenv", "with-env",
     "run", "develop", "nix", "nix-shell", "rye", "conda", "mamba", "micromamba",
-    "direnv", "aws-vault",
+    "direnv", "aws-vault", "pipenv", "pnpm", "npm", "yarn", "bun", "x", "dbus-launch", "entr",
+    "shell",
 ))
 _TS_REDIR_TOK_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
 _TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime",
@@ -17122,6 +17126,7 @@ _TS_WRAP_SHORT_VALUE = {
     "exec": "a", "command": "", "nohup": "", "parallel": "jaSdI", "firejail": "",
     "systemd-run": "uUpEM", "faketime": "f", "script": "cqEeT", "proxychains": "f",
     "pkexec": "u", "run0": "uDgM", "nice": "n", "runuser": "ugGl", "wsl": "duD", "wsl.exe": "duD",
+    "conda": "npn", "mamba": "npn", "micromamba": "npn", "run": "npn",
     "proxychains4": "f", "torsocks": "aPuP", "busybox": "",
 }
 _TS_WRAP_LONG_VALUE = {
@@ -17343,7 +17348,7 @@ _TS_WHICH_RE = re.compile(
     r"\$\(\s*(?:which|command\s+-v|command\s+-V|type\s+-[Pp]|whereis\s+-b)\s+"
     r"([\w.-]+)\s*\)|`\s*(?:which|command\s+-v|type\s+-[Pp])\s+([\w.-]+)\s*`")
 _TS_ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w{0,63})="
-                           r"(?:'([^']*)'|\"([^\"$`\\]*)\"|([^\s;&|()'\"`$\\]*))")
+                           r"(?:'([^']*)'|\"([^\"$`\\]*)\"|((?:[^\s;&|()'\"`$\\]|\\[^\n]){0,4096}))")
 
 
 _TS_QWORD_RE = re.compile(
@@ -17363,8 +17368,9 @@ def _ts_dequote_words(cmd: str) -> str:
 
 
 _TS_VAR_CMDWORD_RE = re.compile(
-    r"(?:^|(?<=[\n;&|(`{]))([ \t]*(?:(?:sudo|doas|env|command|nohup|exec|time|then|do|else|if|!)"
-    r"(?:[ \t]+-[^\s;&|]*)*[ \t]+|[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*)"
+    r"(?:^|(?<=[\n;&|(`{]))([ \t]*(?:(?:sudo|doas|env|command|nohup|exec|time|then|do|else|if|!|timeout"
+    r"|nice|stdbuf|ionice|setsid|uv|run|npx|bunx|pnpx|poetry|bundle|eval|xargs)"
+    r"(?:[ \t]+(?:-[^\s;&|]*|\d[\w.]*))*[ \t]+|[A-Za-z_]\w*=[^\s;&|]*[ \t]+)*)"
     r"(\"?\$(?:\{[^}\s]{1,200}\}|\w+|\([^()\n]{1,200}\))\"?)(?=[ \t]+(\S+))")
 
 
@@ -17385,11 +17391,11 @@ _TS_VARWORD_TMUX_NEXT = frozenset((
     "set-option", "set", "set-window-option", "setw", "set-environment", "setenv", "pipe",
     # tmux-specific global flags (generic ones like -u/-c are left out:
     # `$PY3 -u x.py`, `$CC -c foo.c`)
-    "-2", "-L", "-S", "-CC", "-l",
+    "-2", "-L", "-S", "-CC", "-C", "-X", "-l",
 ))
 _TS_TMUX_KEY_RE = re.compile(
-    r"^(?:-[nrT]\S*|[CMS]-\S+|\S|F\d{1,2}|Enter|Escape|Tab|Space|BSpace|Up|Down|Left|Right|Home|"
-    r"End|PPage|NPage|IC|DC|BTab|MouseDown\w*|WheelUp\w*|WheelDown\w*)$")
+    r"^(?:-[nrTN]\S*|[CMS]-\S+|\S|F\d{1,2}|Enter|Escape|Tab|Space|BSpace|Up|Down|Left|Right|Home|"
+    r"End|PPage|NPage|IC|DC|BTab|KP\w+|Mouse\w+|Wheel\w+|\w*Click\w*|\w*Drag\w*)$")
 
 
 def _ts_drop_resolved_varwords(c: str) -> str:
@@ -17400,43 +17406,92 @@ def _ts_drop_resolved_varwords(c: str) -> str:
     keep = {}
     for a in list(_TS_ASSIGN_RE.finditer(c))[:256]:
         v = next((g for g in a.group(2, 3, 4) if g is not None), "")
+        if not v and c[a.end():a.end() + 1] in ("$", "`"):
+            v = "$opaque"
         keep.setdefault(a.group(1), set()).add(v)
-    bad = {k for k, v in keep.items() if len(v) == 1 and next(iter(v)) and not re.search(
-        r"(?:^|/)(?:tmux|byobu|kitty|kitten|wezterm|zellij)\b", next(iter(v)))}
+    # only a plain literal program name counts as "another program" (QA round
+    # 13: `T=/usr/bin/tm?x`, `tm\ux`, `tmux3`, `$(..)` values re-opened the hole)
+    bad = {k for k, v in keep.items() if len(v) == 1 and next(iter(v))
+           and re.fullmatch(r"[\w./+-]+", next(iter(v)))
+           and not re.search(r"(?:tmux|byobu|kitty|kitten|wezterm|zellij|screen)",
+                             next(iter(v)), re.IGNORECASE)}
     if not bad:
         return c
     return re.sub(r"\$\{?(" + "|".join(re.escape(b) for b in list(bad)[:64]) + r")\}?(?!\w)",
                   "RESOLVED", c)
 
 
+_TS_VARWORD_FULL = frozenset((
+    "send-keys", "set-hook", "pipe-pane", "pipep", "bind-key", "source-file", "load-buffer",
+    "loadb", "paste-buffer", "pasteb", "set-buffer", "setb", "set-option", "set-window-option",
+    "set-environment", "if-shell", "new-window", "neww", "run-shell", "display-popup", "popup",
+    "split-window", "splitw", "respawn-pane", "respawn-window", "confirm-before", "command-prompt",
+    "display-menu",
+))
+_TS_VARWORD_AMBIG = frozenset(("send", "bind", "source", "set", "setw", "setenv", "pipe"))
+_TS_SEND_SHAPE_RE = re.compile(
+    r"^(?:-[tlXRNMHK]\S*|Enter|C-\S+|M-\S+|Escape|Tab|Space|BSpace|Up|Down|Left|Right)$")
+_TS_VARWORD_COUNT = [0]
+
+
 def _ts_var_cmdword_sub(m) -> str:
+    _TS_VARWORD_COUNT[0] += 1
+    if _TS_VARWORD_COUNT[0] > 512:
+        return m.group(0)                    # bounded work (QA round 13 perf)
     var = m.group(2)
     nxt_raw = m.group(3) or ""
     nxt = nxt_raw if nxt_raw.startswith("-") else nxt_raw.lower()
     if nxt[:1] in ("$", '"', "'", "`"):
         return m.group(0)        # `$1 "$@"`: nothing literal to judge (QA round 12)
     vname = re.sub(r"^\W*\$\{?|[}\W].*$", "", var)
-    if ":-" in var or ":=" in var:
-        dflt = re.search(r":[-=]([^}]*)\}", var)
-        if dflt and not re.search(r"(?:^|/)(?:tmux|byobu|kitty|kitten|wezterm|zellij)\b",
-                                  dflt.group(1)):
-            return m.group(0)    # `${DOCKER:-docker} load`: a literal non-terminal default
-    if vname.upper() in _TS_KNOWN_PROG_VARS:
-        return m.group(0)
+    rest = m.string[m.end():m.end() + 400].split()
+    # skip generic flags (with their values) to the first word that names a
+    # FULL gated tmux command: `$T -u send-keys`, `$T -f x send-keys`
+    k = 0
+    while k < len(rest) and rest[k].startswith("-") and k < 12:
+        k += 2 if rest[k] in ("-f", "-T", "-L", "-S", "-c") else 1
+    first = rest[k].lower() if k < len(rest) else ""
+    if "-X" in rest[:6]:
+        return m.group(1) + "screen"          # `$S -S x -X stuff ...` (QA round 13)
+    full = (nxt in _TS_VARWORD_FULL or first in _TS_VARWORD_FULL
+            or (k < len(rest) and "\\;" in rest[k:k + 8])
+            or nxt_raw in ("-C", "-CC"))
+    if not full:
+        # ambiguous words: conventional program variables and literal
+        # non-terminal defaults are exempt (QA round 12 false ASKs)
+        if ":-" in var or ":=" in var:
+            dflt = re.search(r":[-=]([^}]*)\}", var)
+            if dflt and re.fullmatch(r"[\w./+-]+", dflt.group(1)) and not re.search(
+                    r"tmux|byobu|kitty|kitten|wezterm|zellij|screen", dflt.group(1), re.IGNORECASE):
+                return m.group(0)
+        if vname.upper() in _TS_KNOWN_PROG_VARS:
+            return m.group(0)
     if nxt.startswith("@"):
         return m.group(1) + "kitty"
     if nxt == "cli":
         return m.group(1) + "wezterm"
     if nxt in ("action", "ac"):
         return m.group(1) + "zellij"
+    if full:
+        return m.group(1) + "tmux"
     if nxt not in _TS_VARWORD_TMUX_NEXT:
         return m.group(0)
-    rest = m.string[m.end():m.end() + 400].split()
-    if nxt in ("bind", "bind-key") and not (len(rest) > 1 and _TS_TMUX_KEY_RE.match(rest[1])):
-        return m.group(0)        # `$SERVER bind 0.0.0.0:8000`
-    if nxt in ("source", "source-file") and not (
-            len(rest) > 1 and re.search(r"tmux|\.conf$", rest[-1] if len(rest) == 2 else rest[1])):
-        return m.group(0)        # `"$SHELL" source ~/.venv/bin/activate`
+    if nxt == "bind":
+        j2 = 1
+        while j2 < len(rest) and rest[j2].startswith("-") and j2 < 8:
+            j2 += 2 if rest[j2] in ("-T", "-N") else 1
+        if not (j2 + 1 < len(rest) and _TS_TMUX_KEY_RE.match(rest[j2])
+                and len(_tmux_resolve(rest[j2 + 1])) == 1):
+            return m.group(0)    # `$SERVER bind 0.0.0.0:8000`, `$X bind a b`
+    if nxt in ("set", "setw", "setenv") and not any(
+            re.fullmatch(r"-[gswauoqFp]+", x) for x in rest[1:4]):
+        return m.group(0)        # `$CLI set editor vim` (QA round 13)
+    if nxt == "source" and not (len(rest) > 1 and re.search(r"tmux", rest[1], re.IGNORECASE)):
+        return m.group(0)        # `$SVC source ~/.config/app.conf` (QA round 13)
+    if nxt == "send" and not any(_TS_SEND_SHAPE_RE.match(x) for x in rest[1:12]):
+        return m.group(0)        # `$MAILER send -t bob` keeps -t... `$APP send hello` passes
+    if nxt == "pipe" and not any(re.match(r"^-[tIOo]", x) for x in rest[1:8]):
+        return m.group(0)
     return m.group(1) + "tmux"
 
 
@@ -17448,6 +17503,57 @@ _TS_SPACED_PROG_RE = re.compile(
 _TS_ESC_SPACED_PROG_RE = re.compile(
     r"(?<![^\s;&|(`])(?:[^\s;&|()`'\"]*\\ )+[^\s;&|()`'\"]*[/\\]"
     r"((?:tmux|byobu|screen|kitty|kitten|wezterm|zellij|osascript|git)(?:\.exe)?)(?=\s)", re.IGNORECASE)
+
+
+_TS_TOOL_NAMES = ("tmux", "byobu", "screen", "kitty", "kitten", "wezterm", "zellij", "osascript",
+                  "git", "tmux.exe", "wezterm.exe", "git.exe")
+# A whitespace-delimited token containing a glob character (found with a
+# linear `\S+` scan -- QA round 13: a lookbehind form was quadratic on `{{{`).
+_TS_GLOB_WORD_RE = re.compile(r"(?<!\S)([^\s;&|()`'\"<>{}]{0,400}[*?\[][^\s;&|()`'\"<>{}]{0,400})(?=\s)")
+
+
+def _ts_glob_word_sub(m) -> str:
+    w = m.group(1)
+    base = re.split(r"[/\\]", w)[-1].lower()
+    if len(base) > 64 or not re.search(r"[*?\[]", base):
+        return w
+    import fnmatch as _fn
+    for name in _TS_TOOL_NAMES:
+        try:
+            if _fn.fnmatchcase(name, base) and len(re.sub(r"[*?]|\[[^\]]*\]", "", base)) >= 2:
+                return name
+        except Exception:
+            continue
+    return w
+
+
+_TS_ESC_PROG_TAIL_RE = re.compile(
+    r"[/\\]((?:tmux|byobu|screen|kitty|kitten|wezterm|zellij|osascript|git)(?:\.exe)?)(?=\s)", re.IGNORECASE)
+
+
+def _ts_esc_spaced_prog(c: str) -> str:
+    """`/mnt/c/Program\\ Files/WezTerm/wezterm.exe cli ...` -> `wezterm.exe cli
+    ...` in linear time (QA round 13: the regex form was quadratic)."""
+    out, last = [], 0
+    for m in list(_TS_ESC_PROG_TAIL_RE.finditer(c))[:256]:
+        k = m.start()
+        # walk back over the word, allowing `\ ` escapes
+        while k > 0:
+            ch = c[k - 1]
+            if ch in " \t" and k >= 2 and c[k - 2] == "\\":
+                k -= 2
+                continue
+            if ch.isspace() or ch in ";&|()`'\"<>":
+                break
+            k -= 1
+        if "\\ " in c[k:m.start()] and k >= last:
+            out.append(c[last:k])
+            out.append(m.group(1))
+            last = m.end()
+    if not out:
+        return c
+    out.append(c[last:])
+    return "".join(out)
 
 
 def _ts_normalize(cmd: str) -> list:
@@ -17463,8 +17569,12 @@ def _ts_normalize(cmd: str) -> list:
         vals = {}
         for m in list(_TS_ASSIGN_RE.finditer(c))[:256]:
             v = next((g for g in m.group(2, 3, 4) if g is not None), "")
+            if not v and c[m.end():m.end() + 1] in ("$", "`"):
+                v = "\x00opaque"             # `T=$(printf ..)` (QA round 13)
+            v = v.replace("\\", "")          # `T=/usr/bin/tm\ux`
             vals.setdefault(m.group(1), set()).add(v)
-        subst = {k: next(iter(v)) for k, v in vals.items() if len(v) == 1}
+        subst = {k: next(iter(v)) for k, v in vals.items()
+                 if len(v) == 1 and next(iter(v)) != "\x00opaque"}
         if subst:
             c2 = re.sub(r"\$\{?([A-Za-z_]\w{0,63})\}?",
                         lambda m: subst.get(m.group(1), m.group(0)), c)
@@ -17476,7 +17586,13 @@ def _ts_normalize(cmd: str) -> list:
         if c3 != c:
             c = c3
     if "\\ " in c:
-        c3 = _TS_ESC_SPACED_PROG_RE.sub(lambda m: m.group(1), c)
+        c3 = _ts_esc_spaced_prog(c)
+        if c3 != c:
+            c = c3
+    # (QA round 13) a GLOBBED command word that matches a terminal tool
+    # (`/usr/bin/tm?x send-keys`, `t*x`, `kitt?`) -> the tool name
+    if any(ch in c for ch in "*?["):
+        c3 = _TS_GLOB_WORD_RE.sub(_ts_glob_word_sub, c)
         if c3 != c:
             c = c3
     if c != cmd:
@@ -17485,6 +17601,7 @@ def _ts_normalize(cmd: str) -> list:
     # ...`) is judged as the tool its next word implies -- tmux by default
     # (QA round 12).
     if "$" in c:
+        _TS_VARWORD_COUNT[0] = 0
         c4 = _TS_VAR_CMDWORD_RE.sub(_ts_var_cmdword_sub, _ts_drop_resolved_varwords(c[:400000]))
         if c4 != c:
             out.append(c4)
@@ -17747,7 +17864,8 @@ def tmux_live_injection(cmd) -> str:
         return ""
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
     if "tmux" not in low and "byobu" not in low and not (
-            "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000])):
+            "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000])) and not (
+            any(ch in cmd for ch in "*?[") and _TS_GLOB_WORD_RE.search(cmd[:400000])):
         return ""
     for c in _ts_normalize(cmd):
         r = _tmux_one(c)
@@ -17811,7 +17929,8 @@ def _screen_one(cmd: str) -> str:
 
 
 def screen_live_injection(cmd) -> str:
-    if not isinstance(cmd, str) or "screen" not in re.sub(r"[\\'\"$]", "", cmd.lower()):
+    if not isinstance(cmd, str) or ("screen" not in re.sub(r"[\\'\"$]", "", cmd.lower())
+                                    and "-X" not in cmd):
         return ""
     for c in _ts_normalize(cmd):
         r = _screen_one(c)
@@ -17855,7 +17974,11 @@ def _ts_remote_ctl_hit(cmd: str) -> str:
         seg_len = _tmux_seg_end(rest)
         if seg_len >= _TS_SEG_CAP and len(cmd) > m.end() + _TS_SEG_CAP:
             return "a terminal remote-control command too long to analyse"   # QA round 12
-        words = _ts_words(rest[:seg_len])[:4000]
+        words = _ts_words(rest[:seg_len])
+        if len(words) > 4000:
+            if any(w.lower() in gated for w in words):
+                return "a terminal remote-control command too long to analyse"
+            words = words[:4000]
         _lows = [w.lower() for w in words]
 
         def _later_gated(k0):
@@ -18041,14 +18164,31 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     return ""
 
 
-def terminal_live_maybe(cmd) -> bool:
+def terminal_live_maybe(cmd, strict: bool = False) -> bool:
+    """Cheap pre-filter. `strict` (the >400KB gate) only counts a variable
+    command word before a gated next word; the default also lets any
+    variable command word, glob command word or `\\;` chain through."""
     if not isinstance(cmd, str):
         return False
+    if not strict:
+        if any(ch in cmd for ch in "*?[") and _TS_GLOB_WORD_RE.search(cmd[:400000]):
+            for _g in list(_TS_GLOB_WORD_RE.finditer(cmd[:400000]))[:256]:
+                if _ts_glob_word_sub(_g) != _g.group(1):
+                    return True
+        if "$" in cmd and _TS_VAR_CMDWORD_RE.search(cmd[:400000]):
+            return True
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
     if any(k in low for k in ("tmux", "screen", "zellij", "kitt", "wezterm", "osascript",
                               "iterm", "dconf", "gsettings", "byobu", "apple.terminal")):
         return True
-    return "$" in cmd and bool(_TS_VAR_CMDWORD_RE.search(cmd[:400000]))
+    if "$" not in cmd:
+        return False
+    for _m in list(_TS_VAR_CMDWORD_RE.finditer(cmd[:400000]))[:4096]:
+        _n = (_m.group(3) or "").lower()
+        if _n in _TS_VARWORD_TMUX_NEXT or _n in _TS_VARWORD_FULL or _n.startswith("@") \
+                or _n in ("cli", "action", "ac") or _n.startswith("-"):
+            return True
+    return False
 
 
 # A patch/diff header line naming a file (Codex `*** Add File:`, unified diff).

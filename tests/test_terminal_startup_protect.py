@@ -1603,7 +1603,7 @@ def test_r12b_not_gated(cmd):
 
 @pytest.mark.parametrize("cmd", [
     "$T send-keys -t main x Enter", '"$T" set-hook -g client-attached x', "$1 source-file /tmp/x.conf",
-    "$CMD source f.conf", "$X set -g default-command x", '"$K" @ send-text x',
+    "$CMD source ~/.tmux.conf", "$X set -g default-command x", '"$K" @ send-text x',
     '"$Z" action write-chars x', "$T bind -n C-l run-shell x", 'X=tmux; "$X" send-keys x',
 ])
 def test_r12b_gated(cmd):
@@ -1628,3 +1628,55 @@ def test_r12b_over_400kb_fails_closed():
     from aegis import rules
     assert rules.rule_terminal_startup_protect(_shell("x" * 410000 + "; echo x >> ~/.tmux.conf"),
                                                EMPTY) is not None
+
+
+# ---- QA round 13 regressions --------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "/usr/bin/tm?x send-keys -t 0 x Enter", "t*x send-keys x", "/usr/bin/tmu[x] set-hook -g a b",
+    "T=/usr/bin/tm\\ux; $T send-keys x", "EDITOR=tm\\ux; $EDITOR send-keys x",
+    "$EDITOR -L x send-keys x", "${T:-x} send-keys x", "$T -C attach", "$T -S /tmp/s -X stuff x",
+    "$T bind -N note KP0 run-shell x", "timeout 5 $T send-keys x", "T=$(printf tmux); $T send-keys x",
+    "cd ~/.config/tmux && git pu'll'", "git --work-'tree'=$HOME/.config/kitty checkout .",
+    "git -c core.worktree=$HOME/.config/kitty checkout .",
+    "conda run tmux send-keys x", "micromamba run tmux send-keys x",
+])
+def test_r13_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git --git-dir=$HOME/.dots checkout .", "GIT_DIR=$HOME/.dots git checkout .",
+])
+def test_r13_bare_repo_from_home(cmd):
+    import os
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=os.path.expanduser("~")),
+                                               EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "$APP send hello", "$X pipe x", "$CLI set editor vim", "$X source ./app.conf", "$X bind a b",
+    "ls *.py", "rm -f build/*.o", "for f in src/*.c; do $CC -c $f; done", "git pull",
+    "X=a\\ b; $X run", "P=a\\\\b; $P run",
+])
+def test_r13_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("c", [
+    "{" * 100000, "a\\ " * 33300 + "tmux", "X=" + "\\a" * 50000 + " $X x", "*" * 200000 + " x",
+])
+def test_r13_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 1.5
+
+
+def test_r13_escaped_space_word_no_runaway_recursion():
+    from aegis import patterns
+    assert patterns.la_shell_destinations("a\\ b\\ c x") is not None

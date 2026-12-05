@@ -20428,7 +20428,7 @@ _TS_GIT_ANY_WRITE_RE = re.compile(
     # alternatives (QA round 11: exponential on `PATH=$A/x:$B/y:...`).
     r"|[A-Za-z_]\w*=(?:[^\s;&|{(`$]|\$\w*+|\$\{[^}\s]{0,256}\}|\$\(\([^)\s]{0,256}\)\)"
     r"|\$\([^()\s]{0,256}\))*[ \t]+){0,8}"
-    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*+|\$\{\w{1,64}\}){0,1024}/)?['\"]?(?:git|hub)['\"]?" + _TS_GIT_GLOBAL_RE
+    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*+|\$\{\w{1,64}\}){0,1024}/)?['\"]?(?:git|hub)(?:\.exe)?['\"]?" + _TS_GIT_GLOBAL_RE
     + r"[ \t]+['\"]?" + _TS_GIT_WRITE_SUBS + r"\b",
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
@@ -20538,7 +20538,7 @@ def _ts_norm_dir(d: str) -> str:
             parts.pop()
         else:
             parts.append(p)
-    parts = parts[-16:]
+    parts = parts[-256:]
     out = (head.rstrip("/") + "/" if head and head != "/" else head) + "/".join(parts)
     return out or "."
 
@@ -20564,17 +20564,26 @@ def _ts_join(base: str, t: str) -> str:
 
 def _ts_git_work_tree_write(r: str, cwd) -> bool:
     r = r[:400000]
-    if "git" not in r.lower() and "hub" not in r.lower():
+    if "git" not in re.sub(r"['\"\\]", "", r.lower()) and "hub" not in r.lower():
         return False
+    if _ts_git_work_tree_write_one(r, cwd):
+        return True
+    # Alternate spellings judged as their OWN text, so cd/depth offsets line
+    # up (QA round 13: `cd ~/.config/tmux && g'i't pull` was missed).
+    alt = re.sub(r"\\(?=[A-Za-z-])", "", patterns._ts_dequote_words(r))
+    alt = re.sub(r"(['\"])([\w./=$:{}-]*)\1", r"\2", alt)
+    alt = re.sub(r"(['\"])(--(?:work-tree|git-dir)=[^\"'\n]*)\1", r"\2", alt)
+    alt = patterns._TS_SPACED_PROG_RE.sub(lambda m: m.group(2), alt)
+    if alt != r:
+        return _ts_git_work_tree_write_one(alt, cwd)
+    return False
+
+
+def _ts_git_work_tree_write_one(r: str, cwd) -> bool:
     sk = patterns.ts_skeleton(r)
     _seen = set()
     gits = []
-    _alt = re.sub(r"\\(?=[A-Za-z])", "", patterns._ts_dequote_words(r))
-    _alt = re.sub(r"([\"'])(--(?:work-tree|git-dir)=[^\"'\n]*)\1", r"\2", _alt)
     _srcs = [patterns.ts_blank_wrappers(r, patterns.ts_skeleton(r, _mask_only=True)), r]
-    if _alt != r:
-        # `\git`, `pu'll'`, `"--work-tree=$HOME"` (QA round 12)
-        _srcs.append(patterns.ts_blank_wrappers(_alt, patterns.ts_skeleton(_alt, _mask_only=True)))
     for _src in _srcs:
         for _g in _TS_GIT_ANY_WRITE_RE.finditer(_src):
             if _g.end() not in _seen:          # union: a tokenizer miss only adds (QA round 6)
@@ -20591,6 +20600,11 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         if (re.search(r"work-tree|GIT_WORK_TREE|\s(?:-D|-C|--chdir|--working-directory)\b", r)
                 or _ts_any_hit(str(cwd or ""))):
             return True
+        if len(cds) > 4000 or len(re.findall(r"\S+", r[:400000])) > 20000:
+            # past the slice limits (QA round 13): fail closed when anything
+            # names a terminal target
+            if patterns.terminal_startup_maybe_target(r) or _ts_any_hit(str(cwd or "")):
+                return True
         _d2 = str(cwd) if cwd else ""
         _budget = 6000                       # total path checks (QA round 12 perf)
         for c in cds[:4000]:
@@ -20733,6 +20747,17 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         # An explicit work tree at HOME (the bare-repo dotfiles pattern)
         # rewrites every tracked dotfile, terminal configs included.
         _dn = posixpath.normpath(d.strip("'\"").replace("\\", "/")) if d else ""
+        _gd = (re.search(r"--git-dir(?:=|[ \t]+)\S+", glob)
+               or re.search(r"\bGIT_DIR=\S+", r[ls + 1:g.end()]))
+        _cw = re.search(r"-c[ \t]+core\.worktree=(['\"]?)(\S+?)\1(?=\s|$)", glob)
+        if _cw:
+            for _cx in [_cw.group(2)] + _ts_expand(_cw.group(2), vals)[:16]:
+                _cwv = posixpath.normpath(_ts_join(d, _cx).replace("\\", "/"))
+                if patterns._LA_HOME_RE.match(_cwv.rstrip("/") or "/") or _ts_any_hit(_cwv) \
+                        or _ts_any_hit(_cwv.rstrip("/") + "/x"):
+                    return True
+        if _gd and not wt and patterns._LA_HOME_RE.match(_dn.rstrip("/") or "/"):
+            return True          # `cd ~ && git --git-dir=~/.cfg checkout -f` (QA round 13)
         if (wt or gw) and patterns._LA_HOME_RE.match(_dn.rstrip("/") or "/"):
             return True
         # Operands naming a gated file (`git checkout -- .tmux.conf`).
@@ -21105,7 +21130,21 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     normalized, gated-candidate-only, with a fail-closed work budget); the
     cd-depth check was quadratic (now one backward sweep per git); the
     skeleton is memoized; input over 400KB naming a terminal config or tool
-    fails closed; ``xargs -n 1`` is accepted like ``-n1``.
+    fails closed; ``xargs -n 1`` is accepted like ``-n1``. Round 13 found
+    globbed command words (``/usr/bin/tm?x``, ``t*x``), backslashes inside
+    assigned values (``T=/usr/bin/tm\\ux``), variable command words before
+    generic flags / ``-C`` / ``-X`` (screen) / ``bind -N .. KP0``, run-time
+    ``T=$(..)`` values treated as literal, numeric wrapper operands
+    (``timeout 5 $T``), ``conda``/``micromamba`` runners, ``git.exe``,
+    quoted ``--work-'tree'`` and partially quoted git words after a ``cd``
+    (now a separate alternate-spelling pass), ``-c core.worktree=`` as the
+    last git option, a bare repo (``--git-dir``/``GIT_DIR``) run from HOME,
+    and the past-cap cd fallback / remote-control parser failing open past
+    their slice limits (both fail closed now). The FP review narrowed the
+    variable-word rendering by command shape (``$CLI set editor vim``,
+    ``$X bind a b``, ``$X source ./app.conf`` pass); the perf review found
+    a quadratic glob-word regex and an unbounded recursion in the shared
+    shell analyzer on a backslash-escaped spaced word (both linear now).
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -21333,7 +21372,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         raw = _cmd(ev)
         surf = _shell_scan(ev)
         if len(raw) > 400000 and (patterns.terminal_startup_maybe_target(raw)
-                                  or patterns.terminal_live_maybe(raw)):
+                                  or patterns.terminal_live_maybe(raw, strict=True)
+                                  or re.search(r"work-tree|GIT_WORK_TREE|core\.worktree", raw)):
             # past the 400KB analysis cap: fail closed (QA round 12)
             if not (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")):
                 return _finish(Decision(action, "terminal-startup-protect",
@@ -21347,7 +21387,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 or (ev.cwd and patterns.terminal_startup_maybe_target(str(ev.cwd)))
                 or patterns.terminal_live_maybe(surf)
                 or patterns.terminal_live_maybe(raw)
-                or re.search(r"work-tree|GIT_WORK_TREE", raw)
+                or re.search(r"work-['\"]?tree|GIT_WORK_TREE|--git-dir|GIT_DIR=|core\.worktree",
+                             raw)
                 or re.search(r"[*?\[]|\{[^{}\s]*,", raw)):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
