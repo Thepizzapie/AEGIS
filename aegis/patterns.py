@@ -17046,10 +17046,12 @@ _TS_WRAP0 = (r"(?:sudo|doas|exec|nohup|command|builtin|env|xargs|time|nice|timeo
              r"|else|elif|if|while|until|watch|stdbuf|setsid|unbuffer|chronic|caffeinate"
              r"|eval|coproc|ionice|strace|ltrace|busybox|parallel|torsocks|proxychains4?"
              r"|nsenter|unshare|firejail|systemd-run|run0|pkexec|catchsegv|dbus-run-session"
-             r"|script)")
+             r"|script|prlimit|setpriv|numactl|fakeroot|rlwrap|cpulimit|trickle|chpst"
+             r"|s6-setuidgid|tsp|nq|sem|ccache|flatpak-spawn|distrobox-host-exec|host-spawn"
+             r"|runuser|catatonit|tini|dumb-init|gosu|su-exec|setuidgid|envdir|softlimit)")
 # Wrappers that take one positional before the command (cpu mask, priority,
-# lock file, ssh host).
-_TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec|faketime)"
+# lock file, ssh host, a `run`/`stat`/`enter` subcommand -- QA round 19).
+_TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec|faketime|perf|doppler|distrobox|toolbox|gosu|su-exec)"
 _TS_CMDPOS = (r"(?:(?:^|(?<=[\n;&|(`])|(?<=[{!])(?=[ \t])|(?<=\$\())[ \t]*"
               r"|(?<=[ \t])-(?:exec|execdir|ok|okdir)[ \t]+)"
               # leading assignments: `x=1 tmux ...` (QA round 2)
@@ -17202,6 +17204,10 @@ _TS_WRAP0_WORDS = frozenset((
     "firejail", "systemd-run", "run0", "pkexec", "catchsegv", "dbus-run-session",
     "script", "!", "{", "arch", "runuser", "wsl", "wsl.exe", "valgrind", "xterm",
     "gnome-terminal", "konsole", "gdb", "eval",
+    # QA round 19: resource / privilege / container-host wrappers
+    "prlimit", "setpriv", "numactl", "fakeroot", "rlwrap", "cpulimit", "trickle", "chpst",
+    "s6-setuidgid", "tsp", "nq", "sem", "ccache", "flatpak-spawn", "distrobox-host-exec",
+    "host-spawn", "catatonit", "envdir", "softlimit", "setuidgid",
     # dev-tool runners (QA round 12): `uv run X`, `npx X`, `bundle exec X` ...
     "uv", "uvx", "poetry", "pdm", "hatch", "npx", "pnpx", "bunx", "pipx", "bundle", "devbox",
     "mise", "asdf", "rtx", "op", "dotenv", "tini", "dumb-init", "with-contenv", "with-env",
@@ -17211,7 +17217,7 @@ _TS_WRAP0_WORDS = frozenset((
 ))
 _TS_REDIR_TOK_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
 _TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime",
-                             "chroot"))
+                             "chroot", "perf", "doppler", "distrobox", "toolbox", "gosu", "su-exec"))
 _TS_GATED_TOOL_WORDS = frozenset((
     "tmux", "byobu", "byobu-tmux", "screen", "zellij", "kitty", "kitten", "wezterm", "osascript",
     "defaults", "dconf", "gsettings", "git", "hub",
@@ -17228,6 +17234,9 @@ _TS_WRAP_SHORT_VALUE = {
     "pkexec": "u", "run0": "uDgM", "nice": "n", "runuser": "ugGl", "wsl": "duD", "wsl.exe": "duD",
     "conda": "npn", "mamba": "npn", "micromamba": "npn", "run": "npn",
     "proxychains4": "f", "torsocks": "aPuP", "busybox": "",
+    "numactl": "NmCpiP", "cpulimit": "lpe", "trickle": "udwtln", "chpst": "uUenlmdofpcr",
+    "rlwrap": "abcCDfFhHiIlmMnNoOpPqrRsStvwWz", "tsp": "LDWN", "nq": "", "sem": "jI",
+    "softlimit": "mdsalfoprct", "s6-setuidgid": "", "setpriv": "", "prlimit": "p",
 }
 _TS_WRAP_LONG_VALUE = {
     "sudo": ("--user", "--group", "--host", "--prompt", "--chdir", "--chroot", "--role",
@@ -17690,6 +17699,11 @@ _TS_TOOLWORDS = ("tmux", "byobu", "screen", "kitt", "wezterm", "zellij", "osascr
                  "dconf", "gsettings")
 _TS_TOOLWORD_RE = re.compile(
     r"tmux|byobu|screen|kitt|wezterm|zellij|osascript|iterm|dconf|gsettings", re.IGNORECASE)
+_TS_EXPANSION_RE = re.compile(
+    r"\$\{[^{}\n]{0,400}\}|\$\(\((?:[^()\n]|\([^()\n]{0,200}\)){0,400}\)\)|\$\[[^\[\]\n]{0,400}\]")
+_TS_ASSIGN_TOOL_RE = re.compile(
+    r"[A-Za-z_]\w{0,63}=X[^\s;&|]{0,400}[ \t]+(?:\S{0,400}[ \t]+){0,12}(?:[^\s;&|]{0,400}/)?"
+    r"(?:tmux|byobu|screen|kitty|kitten|wezterm|zellij|osascript|defaults|dconf|gsettings)\b", re.IGNORECASE)
 _TS_EMPTY_SUBST_RE = re.compile(
     r"\"?\$\([ \t]*(?::|true)?[ \t]*\)\"?|`[ \t]*(?::|true)?[ \t]*`|\"\"|''")
 
@@ -18521,6 +18535,15 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
         if _alt != cmd[:400000] and _ts_toolword_count(_alt) > _ts_toolword_count(
                 cmd[:400000]):
             r = terminal_live_injection(_alt, 1)
+            if r:
+                return r
+    if _depth == 0 and ("${" in cmd or "$((" in cmd or "$[" in cmd):
+        # `X=${Y:-a;b} tmux send-keys ...`: a separator inside a parameter /
+        # arithmetic expansion is not a command boundary (QA round 19)
+        _ex = _TS_EXPANSION_RE.sub(
+            lambda m: "X" if re.search(r"[;&|()<>`\n]", m.group(0)[2:]) else m.group(0), cmd[:400000])
+        if _ex != cmd[:400000] and _TS_ASSIGN_TOOL_RE.search(_ex):
+            r = terminal_live_injection(_ex, 1)
             if r:
                 return r
     r = tmux_live_injection(cmd) or screen_live_injection(cmd)

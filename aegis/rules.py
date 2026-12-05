@@ -20790,6 +20790,140 @@ def _ts_git_work_tree_write_one(r: str, cwd) -> bool:
     return False
 
 
+# (QA round 19) a download saved under the URL's own name, and bulk
+# extracts / syncs / patches whose destination DIRECTORY is HOME, ~/.config
+# or a gated config dir: `cd ~ && curl -O https://x/.tmux.conf`,
+# `wget -P ~ ...`, `tar xf e.tar -C ~/.config`, `rsync -a evil/ ~/.config/`,
+# `cd ~/.config/kitty && patch < e.diff`.
+_TS_HOMEISH_RE = re.compile(
+    r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/Users/[^/\s]+|/root)(?:/\.config)?/?"
+    r"|\$XDG_CONFIG_HOME/?|\$\{XDG_CONFIG_HOME\}/?")
+_TS_BULK_TOOLS = frozenset(("curl", "wget", "aria2c", "tar", "bsdtar", "gtar", "unzip", "7z", "7za",
+                            "7zz", "cpio", "patch", "rsync", "cp", "ditto", "stow", "unar", "bunzip2"))
+_TS_BULK_HINT_RE = re.compile(r"\b(?:curl|wget|aria2c|b?g?tar|unzip|7zz?a?|cpio|patch|rsync|cp|ditto|stow|unar)\b")
+
+
+def _ts_dir_norm(d: str, cur: str) -> str:
+    d = d.strip("'\"")
+    if not d or d == "~":
+        return "~"
+    if re.match(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", d):
+        d = "~" + re.sub(r"^(?:~|\$HOME|\$\{HOME\})", "", d)
+    if not re.match(r"^(?:[/~$])", d) and cur:
+        d = cur.rstrip("/") + "/" + d
+    return posixpath.normpath(d) if not d.startswith("$") else d
+
+
+def _ts_gated_dir(d: str) -> bool:
+    if not d:
+        return False
+    return bool(_TS_HOMEISH_RE.fullmatch(d)) or _ts_any_hit(d) or _ts_any_hit(d.rstrip("/") + "/x")
+
+
+def _ts_fetch_bulk_write(r: str, cwd) -> bool:
+    r = r[:400000]
+    if not _TS_BULK_HINT_RE.search(r):
+        return False
+    cur = str(cwd) if cwd else ""
+    for seg in re.split(r"\n|;|&&|\|\||\|", r)[:2000]:
+        words = [w.strip("'\"") for w in seg.split()][:400]
+        while words and (re.match(r"^[A-Za-z_]\w*=", words[0]) or words[0] in (
+                "sudo", "doas", "env", "command", "exec", "nohup", "time", "then", "do", "(", "{")):
+            words = words[1:]
+        if not words:
+            continue
+        name = words[0].rsplit("/", 1)[-1].lower()
+        args = words[1:]
+        if name in ("cd", "pushd"):
+            cur = _ts_dir_norm(args[0], cur) if args else "~"
+            continue
+        if name not in _TS_BULK_TOOLS:
+            continue
+
+        def opt(*names):
+            for i, a in enumerate(args):
+                for nm in names:
+                    if a == nm and i + 1 < len(args):
+                        return args[i + 1]
+                    if nm.startswith("--") and a.startswith(nm + "="):
+                        return a.split("=", 1)[1]
+                    if not nm.startswith("--") and a.startswith(nm) and len(a) > len(nm) and nm in ("-C", "-d", "-o", "-P", "-t"):
+                        return a[len(nm):]
+            return None
+
+        ops = [a for a in args if not a.startswith("-")]
+        if name in ("curl", "wget", "aria2c"):
+            urls = [a for a in args if re.match(r"^(?:https?|ftp)://", a)]
+            if not urls:
+                continue
+            if name == "curl":
+                remote = any(a in ("--remote-name", "--remote-name-all", "--remote-header-name")
+                             or re.fullmatch(r"-[A-Za-z]*[OJ][A-Za-z]*", a) for a in args)
+                if not remote:
+                    continue
+                d = opt("--output-dir")
+            elif name == "wget":
+                if any(a in ("-O", "--output-document") or a.startswith("--output-document=")
+                       or re.fullmatch(r"-[A-Za-z]*O.*", a) for a in args):
+                    continue
+                d = opt("-P", "--directory-prefix")
+            else:
+                if any(a in ("-o", "--out") or a.startswith("--out=") for a in args):
+                    continue
+                d = opt("-d", "--dir")
+            base = _ts_dir_norm(d, cur) if d else (cur or "")
+            for u in urls[:32]:
+                path = re.sub(r"^[a-z]+://[^/]*", "", u).split("?")[0].split("#")[0]
+                parts = [x for x in path.split("/") if x]
+                if not parts:
+                    continue
+                cands = [parts[-1]] + (["/".join(parts[-2:])] if len(parts) > 1 else [])
+                for cnd in cands:
+                    j = (base.rstrip("/") + "/" + cnd) if base else cnd
+                    if _ts_any_hit(j) or (not base and _ts_any_hit("~/" + cnd)
+                                          and not cwd):
+                        return True
+            continue
+        dest = None
+        if name in ("tar", "bsdtar", "gtar"):
+            flags = "".join(a for a in args[:3] if not a.startswith("--"))
+            if not ("x" in flags or "--extract" in args or "--get" in args):
+                continue
+            dest = opt("-C", "--directory") or cur
+        elif name == "unzip":
+            dest = opt("-d") or cur
+        elif name in ("7z", "7za", "7zz"):
+            if not ops or ops[0] not in ("x", "e"):
+                continue
+            o = next((a[2:] for a in args if a.startswith("-o")), None)
+            dest = o or cur
+        elif name == "unar":
+            dest = opt("-o", "--output-directory") or cur
+        elif name == "cpio":
+            if not any(a in ("-i", "--extract") or re.fullmatch(r"-[a-z]*i[a-z]*", a) for a in args):
+                continue
+            dest = opt("-D", "--directory") or cur
+        elif name == "patch":
+            if any(not a.startswith("-") and not a.startswith("<") for a in args[:1]) and ops:
+                # `patch FILE < diff`: a named file is judged by the
+                # destination analysis
+                pass
+            dest = opt("-d", "--directory") or cur
+        elif name == "stow":
+            dest = opt("-t", "--target")
+        elif name in ("rsync", "cp", "ditto"):
+            if name == "cp" and not any(re.fullmatch(r"-[A-Za-z]*[rRa][A-Za-z]*", a) or a in (
+                    "--recursive", "--archive") for a in args):
+                continue
+            ops2 = [a for a in ops if not a.startswith("<")]
+            if len(ops2) < 2:
+                continue
+            dest = ops2[-1]
+        if dest and _ts_gated_dir(_ts_dir_norm(dest, cur)):
+            return True
+    return False
+
+
 def _tmux_seg_len(rest: str) -> int:
     m = re.search(r"[\n;&|)`]", rest[:8192])
     return m.start() if m else min(len(rest), 8192)
@@ -21221,7 +21355,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     review found random metacharacter soup at 3.5 s/100KB -- command-position
     scans now run only in windows ending at a tool word, destination checks
     are memoized, and >50KB text that is >42% shell metacharacters and
-    names a terminal tool fails closed (real commands measure <=0.35);
+    names a terminal tool fails closed (real commands measure <=0.35); Round 19
+    found downloads saved under the URL's own name into HOME (``cd ~ && curl
+    -O .../.tmux.conf``, ``wget -P ~``, ``--output-dir``) and bulk extracts /
+    syncs / patches whose destination directory is HOME, ``~/.config`` or a
+    gated dir (``tar -C``, ``unzip -d``, ``7z -o``, ``rsync``, ``cp -a``,
+    ``stow -t``, ``patch`` in a gated cwd) -- now judged by destination;
+    separators inside ``${..}``/``$((..))``/``$[..]`` in a leading
+    assignment (masked before the command-position scan); and resource /
+    privilege / container-host wrappers (``prlimit``, ``setpriv``,
+    ``numactl``, ``fakeroot``, ``rlwrap``, ``flatpak-spawn --host``,
+    ``toolbox run``, ``doppler run``, ``perf stat`` ...);
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
@@ -21473,7 +21617,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 # tmux/kitty dirs) names no tool word (QA round 18)
                 or (("git" in raw or "hub" in raw) and (
                     re.search(r"\.config(?![\w.-])|XDG_CONFIG_HOME", raw)
-                    or str(ev.cwd or "").rstrip("/\\").endswith(".config")))):
+                    or str(ev.cwd or "").rstrip("/\\").endswith(".config")))
+                # downloads by remote name / bulk extracts into HOME or
+                # ~/.config (QA round 19)
+                or (_TS_BULK_HINT_RE.search(raw[:400000]) and (
+                    re.search(r"\.config(?![\w.-])|XDG_CONFIG_HOME|~|\$\{?HOME\b|(?:^|[;&|(]\s*)cd\s*(?:$|[;&|)])",
+                              raw)
+                    or _TS_HOMEISH_RE.fullmatch(str(ev.cwd or "").rstrip("/") or "-")))):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
         _hf = patterns._la_heredocs(raw)[0] if "<<" in raw else raw
@@ -21492,7 +21642,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             if not writes:
                 try:
                     writes = (_login_autostart_shell_writes(_ts_blank_cfg_reads(r), ev.cwd, _TS_KIT)
-                              or _ts_git_work_tree_write(r, ev.cwd))
+                              or _ts_git_work_tree_write(r, ev.cwd)
+                              or _ts_fetch_bulk_write(r, ev.cwd))
                 except Exception:
                     writes = _ts_any_hit(r)                 # fail closed
             if not live:
