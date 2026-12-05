@@ -16948,9 +16948,10 @@ _TMUX_HOOK_NAMES = (
 
 def _tmux_option_prefix_gated(name: str) -> bool:
     """tmux resolves an unambiguous option-name PREFIX (`default-comm`);
-    any prefix of a gated option or hook (>= 3 chars) fails closed (QA
-    round 3). `after-*` hooks are open-ended."""
-    if len(name) < 3 or not re.fullmatch(r"[a-z-]+", name):
+    any prefix of a gated option or hook (>= 2 chars: `set -g ed` IS
+    `editor` on tmux 3.4 -- QA round 4) fails closed. `after-*` hooks are
+    open-ended."""
+    if len(name) < 2 or not re.fullmatch(r"[a-z-]+", name):
         return False
     if "after-".startswith(name) or name.startswith("after-"):
         return True
@@ -17194,7 +17195,9 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
         else:
             nargs += 1
             lw = w.lower().strip("'\"")
-            name = re.sub(r"\[\d*\]$", "", lw).lstrip("@")
+            name = re.sub(r"\[\d*\]$", "", lw)
+            if name.startswith("@"):
+                name = ""                 # a user option: never resolved/exec'd by name (QA round 4)
             if cur in _TMUX_SET_CMDS:
                 if skip_val:
                     skip_val = False

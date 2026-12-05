@@ -20393,10 +20393,15 @@ _TS_CFG_FLAG_RE = re.compile(
 _TS_GIT_READ_RE = re.compile(
     r"(\bgit\s+(?:-c\s+\S+\s+)*-C)\s+(\S+)(?=(?:\s+-c\s+\S+)*\s+(?:--no-pager\s+)?"
     r"(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog|describe|grep|branch\s+(?:-[avr]+|--list)"
-    r"|remote\s+-v|config\s+--get|cat-file|ls-tree|whatchanged|reflog)(?:\s|$))", re.IGNORECASE)
+    r"|remote\s+-v|config\s+--get|cat-file|ls-tree|whatchanged|reflog)(?:\s|$))", 0)  # case-sensitive + bounded: `-c`/`-C` overlap was quadratic (QA round 4); a miss only asks
 _TS_ZIP_RE = re.compile(r"(\bzip\s+(?:-[A-Za-z0-9]+\s+)*\S+\.zip)((?:\s+[^\s;&|<>]+){1,200})",
                         re.IGNORECASE)
 _TS_DOCKER_RO_RE = re.compile(r"((?:-v|--volume)(?:=|\s+))([^\s:;&|]+)(:[^\s:;&|]+:ro\b)")
+# `tmux set -g @resurrect-dir ~/.tmux/resurrect`: an option VALUE, not a
+# write (QA round 4); its exec-bearing forms are judged as live commands.
+_TS_TMUX_SET_RE = re.compile(
+    r"(\b(?:tmux|byobu)\b[^\n;&|]{0,400}?\bset(?:-option|w|-window-option)?\b(?:[ \t]+-[A-Za-z]+(?:[ \t]+\S+)?)*"
+    r"[ \t]+\S+)[ \t]+(\S+)", re.IGNORECASE)
 _TS_TMUX_SOURCE_RE = re.compile(
     r"(\b(?:tmux|byobu)\b[^\n;&|]{0,400}?\bsource(?:-file|-fil|-fi|-f)?\b(?:\s+-[nqvF]+)*)\s+(\S+)",
     re.IGNORECASE)
@@ -20409,13 +20414,13 @@ _TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|app
 _TS_GIT_GLOBAL_RE = (r"(?P<glob>(?:[ \t]+(?:-c[ \t]+\S+|-C[ \t]*\S+|--no-pager|-P|-p|--paginate"
                      r"|--git-dir(?:=|[ \t]+)\S+|--work-tree(?:=|[ \t]+)\S+|--namespace(?:=|[ \t]+)\S+"
                      r"|--bare|--no-replace-objects|--literal-pathspecs|--no-optional-locks"
-                     r"|--exec-path(?:=\S+)?)){0,16})")
+                     r"|--exec-path(?:=\S+)?))*)")
 _TS_GIT_ANY_WRITE_RE = re.compile(
     r"(?:^|(?<=[;&|(\n{`]))[ \t]*"
     r"(?:(?:sudo|doas|command|builtin|env|exec|nohup|time|nice|then|do|else|if|!)(?:[ \t]+-[^\s;&|]*){0,4}[ \t]+"
     r"|[A-Za-z_]\w*=[^\s;&|]*[ \t]+){0,8}"
-    r"(?:[^\s;&|()`'\"]*/)?git" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
-    re.IGNORECASE)
+    r"(?:[^\s;&|()`'\"]*/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
+    0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
 def _ts_paren_depths(sk: str) -> list:
@@ -20439,7 +20444,7 @@ def _ts_join(base: str, t: str) -> str:
 
 def _ts_git_work_tree_write(r: str, cwd) -> bool:
     r = r[:400000]
-    if "git" not in r.lower():
+    if "git" not in r.lower() and "hub" not in r.lower():
         return False
     gits = list(_TS_GIT_ANY_WRITE_RE.finditer(r))[:64]
     if not gits:
@@ -20482,6 +20487,7 @@ def _ts_blank_cfg_reads(r: str) -> str:
     r = _TS_ZIP_RE.sub(lambda m: m.group(1) + " CFG", r)
     r = _TS_DOCKER_RO_RE.sub(lambda m: m.group(1) + "CFG" + m.group(3), r)
     r = _TS_TMUX_SOURCE_RE.sub(lambda m: m.group(1) + " CFG", r)
+    r = _TS_TMUX_SET_RE.sub(lambda m: m.group(1) + " CFG", r)
     return r
 
 
@@ -20581,7 +20587,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     Accepted false ASKs: ``tmux source-file ~/.tmux.conf`` (a reload),
     ``tmux send-keys`` driving the agent's own helper pane, and writes to an
     in-repo dotfiles tree (``~/dotfiles/.tmux.conf`` is very often the
-    symlink target of the live file -- add an ``allow`` regex for it).
+    symlink target of the live file -- an ``allow`` path regex covers
+    Edit/Write; a SHELL write needs a full-command ``allow``).
     Also not gated: ``tmux capture-pane`` (how an agent reads its own
     helper pane), ``cp --target-directory=$VAR dir`` with a variable base
     (a shared analyzer gap login-autostart also has), ``osascript
@@ -20663,7 +20670,15 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     blank-line runs (28 s on 30000 newlines) -- in this guard's git
     pattern and in the shared ``_LA_CD_RE`` (now linear lookbehind forms).
     Accepted: ``cd <gated> && sh -c 'git pull'`` (the inner shell loses
-    the cd); ``(cd ~/.config/tmux && git status); git pull`` asks.
+    the cd); ``(cd ~/.config/tmux && git status); git pull`` asks. The
+    round-4 design review (with live tmux 3.4 confirmation) also found:
+    ``git -c a=b`` x17 escaped a 16-option bound (now unbounded and
+    linear: the git regexes were case-insensitive, so ``-c``/``-C`` and
+    ``-p``/``-P`` overlapped and backtracked); two-letter option
+    abbreviations (``set -g ed`` really sets ``editor``) -- prefixes now
+    count from 2 chars; ``hub pull``. False ASKs fixed: ``@user`` options
+    matched as tmux names, ``set -g @resurrect-dir ~/.tmux/...`` operands
+    read as writes, MCP ``git_add`` staging.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20755,6 +20770,9 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                                  "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot."))
         if len(_parts) >= 3 and _parts[1].lower() in _ED_REMOTE_SERVERS:
             return None               # a remote repo / knowledge store, not this machine
+        if _toolw & {"add", "stage", "unstage"} and not (_toolw & {"file", "write", "create", "content"}) \
+                and (_srvw | _toolw) & {"git"}:
+            return None               # `git_add{files: [.tmux.conf]}` stages, it does not write
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)

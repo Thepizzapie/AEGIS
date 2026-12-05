@@ -752,7 +752,8 @@ def test_r3_allow_cannot_be_satisfied_by_agent_text():
     assert _hit(evaluate(_shell("tmux send-keys -t 0 evil Enter # /dotfiles/tmux/"), pol))
     assert _hit(evaluate(_shell("cp /tmp/evil ~/.tmux.conf; ls ~/dotfiles/tmux/"), pol))
     assert _hit(evaluate(_write("/home/u/dotfiles/tmux/../../.tmux.conf"), pol))
-    assert evaluate(_write("/home/u/dotfiles/tmux/tmux.conf"), pol).rule != RULE
+    assert _hit(evaluate(_write("/home/u/dotfiles/tmux/.tmux.conf"), EMPTY))   # gated w/o allow
+    assert evaluate(_write("/home/u/dotfiles/tmux/.tmux.conf"), pol).rule != RULE
     pol2 = Policy(terminal_startup={"allow": [r"cp dotfiles/tmux\.conf ~/\.tmux\.conf"]})
     assert evaluate(_shell("cp dotfiles/tmux.conf ~/.tmux.conf"), pol2).rule != RULE
     assert _hit(evaluate(_shell("cp dotfiles/tmux.conf ~/.tmux.conf; tmux send-keys -t0 x"), pol2))
@@ -827,3 +828,44 @@ def test_r4_newline_run_is_linear():
     t = time.time()
     rules.rule_terminal_startup_protect(ev, EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 4 (FP/verify) regressions ---------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cd ~/.config/kitty && git " + "-c a=b " * 17 + "pull",
+    "cd ~/.config/kitty && hub pull",
+    "tmux set -g ed evil",
+    "tmux set -g up LD_PRELOAD",
+    "tmux set -g us x",
+    "tmux set -g @x '#(evil)'",
+])
+def test_r4b_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux set -g @editor nvim",
+    "tmux set -g @client-name foo",
+    "tmux set -g @resurrect-dir '~/.tmux/resurrect'",
+    "tmux set -g @plugin 'tmux-plugins/tmux-resurrect'",
+    "tmux set -g base-index 1",
+    "tmux set -g escape-time 0",
+])
+def test_r4b_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+def test_r4b_mcp_git_add_is_not_a_write():
+    ev = _mcp("mcp__git__git_add", repo_path="~/dotfiles", files=[".tmux.conf"])
+    assert evaluate(ev, EMPTY).rule != RULE
+
+
+def test_r4b_git_option_runs_are_linear():
+    import time
+    from aegis import rules
+    for c in ("cd ~/.config/kitty && git " + "-c a=b " * 14000 + "pull",
+              "cd ~/.config/kitty && git " + "-c a=b " * 14000 + "xx"):
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 1.0
