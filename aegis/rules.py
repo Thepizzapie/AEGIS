@@ -20428,7 +20428,8 @@ _TS_GIT_ANY_WRITE_RE = re.compile(
     # alternatives (QA round 11: exponential on `PATH=$A/x:$B/y:...`).
     r"|[A-Za-z_]\w*=(?:[^\s;&|{(`$]|\$\w*+|\$\{[^}\s]{0,256}\}|\$\(\([^)\s]{0,256}\)\)"
     r"|\$\([^()\s]{0,256}\))*[ \t]+){0,8}"
-    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*+|\$\{\w{1,64}\}){0,1024}/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
+    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*+|\$\{\w{1,64}\}){0,1024}/)?['\"]?(?:git|hub)['\"]?" + _TS_GIT_GLOBAL_RE
+    + r"[ \t]+['\"]?" + _TS_GIT_WRITE_SUBS + r"\b",
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
@@ -20476,7 +20477,7 @@ def _ts_var_values(r: str) -> dict:
         # Huge text: the shared map is costly (QA round 9), but dropping it
         # failed OPEN (QA round 10) -- collect assignments with one capped
         # linear scan instead.
-        for m in list(_TS_ASSIGN_SCAN_RE.finditer(r))[:4096]:
+        for m in list(_TS_ASSIGN_SCAN_RE.finditer(r))[-4096:]:
             vals.setdefault(m.group(1), []).append(m.group(2).strip("'\""))
     for m in list(_TS_FOR_RE.finditer(r))[:32]:
         _end = len(r)
@@ -20584,8 +20585,15 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
     for g in gits[:64]:
         rt = re.search(r"(?:-C|--work-tree)[ =\t]*['\"]?(\$\{?(\w+)\}?|\{\}|%)", g.group(0))
         if not rt:
-            continue
-        if rt.group(2) and rt.group(2) in vals:
+            # `... | while read d; do cd "$d" && git pull; done` (QA round 11)
+            _prev = [c for c in cds if c.start() < g.start() and g.start() - c.start() < 600]
+            if _prev:
+                rt = re.match(r"['\"]?\$\{?(\w+)", _prev[-1].group(1))
+                if rt and rt.group(1) in vals:
+                    continue
+            if not rt:
+                continue
+        elif rt.group(2) and rt.group(2) in vals:
             continue                  # resolved: judged by the -C/--work-tree checks below
         # The source that produces the run-time value: the loop/xargs head
         # before this git (back to the separator before `for`/`while`/
@@ -21021,7 +21029,19 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     UNRESOLVED variable or an xargs placeholder, and only from the loop /
     xargs SOURCE text); the osascript variable lookup is one linear map per
     command. Accepted: a notification whose own text mentions Terminal and
-    a "do script" phrase asks.
+    a "do script" phrase asks. The round-11 coverage review found the
+    round-10 xargs exemption was reachable (a custom ``-I`` string equal to
+    the subcommand, a placeholder after an escaped semicolon, ``-L1``, a later ``-n``,
+    stdin into ``run-shell``/``new-window``/``set``) -- now only ``xargs
+    -n1 tmux <kill-*|has-session|select-*> ... -t`` passes; the kitty
+    redirection prefix and the kitty/wezterm option loop were exponential
+    regexes -- kitty/kitten ``@``, ``wezterm cli`` and ``zellij action`` are
+    now parsed as tokens (redirections and quoted ``"$CMD"`` before the
+    subcommand included); ``cd "$d"`` pipe-fed plugin loops; quoted
+    ``"$X"`` and variable command words before a gated tmux subcommand;
+    quoted program paths with spaces (shell and MCP); wrappers ``arch``,
+    ``runuser``, ``chroot``, ``wsl``; quoted git words / subcommands; the
+    assignment scan keeps the LAST 4096 assignments.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -21090,12 +21110,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                         and not (re.fullmatch(r"[A-Za-z][\w-]*(?:\.[A-Za-z][\w-]*)+", cv.strip())
                                  and not re.search(r"\.(?:exe|com|bat|cmd|ps1|sh|bash|py|pl|rb)$",
                                                    cv.strip(), re.IGNORECASE))):
+                    # a program PATH with spaces is one word (`C:/Program
+                    # Files/WezTerm/wezterm.exe` -- QA round 11)
+                    cvq = (shlex.quote(cv.strip()) if re.search(r"\s", cv.strip())
+                           and re.search(r"[/\\]", cv) and not re.search(r"\s-", cv) else cv)
                     for ak in ("arguments", "params", "parameters", "argv"):
                         av = src.get(ak)
                         if isinstance(av, (list, tuple)):
-                            cmds.append(cv + " " + " ".join(shlex.quote(str(x)) for x in list(av)[:256]))
+                            cmds.append(cvq + " " + " ".join(shlex.quote(str(x)) for x in list(av)[:256]))
                         elif isinstance(av, str) and av.strip():
-                            cmds.append(cv + " " + av[:200000])
+                            cmds.append(cvq + " " + av[:200000])
         for c in list(dict.fromkeys(cmds))[:64]:
             sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
                              args={"command": c}, cwd=ev.cwd)

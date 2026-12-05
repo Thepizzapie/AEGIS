@@ -17092,10 +17092,12 @@ _TS_WRAP0_WORDS = frozenset((
     "unbuffer", "chronic", "caffeinate", "eval", "coproc", "ionice", "strace", "ltrace",
     "busybox", "parallel", "torsocks", "proxychains", "proxychains4", "nsenter", "unshare",
     "firejail", "systemd-run", "run0", "pkexec", "catchsegv", "dbus-run-session",
-    "script", "!", "{",
+    "script", "!", "{", "arch", "runuser", "wsl", "wsl.exe", "valgrind", "xterm",
+    "gnome-terminal", "konsole", "gdb", "eval",
 ))
 _TS_REDIR_TOK_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
-_TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime"))
+_TS_WRAP1_WORDS = frozenset(("taskset", "chrt", "flock", "ssh", "lockrun", "cgexec", "faketime",
+                             "chroot"))
 _TS_GATED_TOOL_WORDS = frozenset((
     "tmux", "byobu", "byobu-tmux", "screen", "zellij", "kitty", "kitten", "wezterm", "osascript",
     "defaults", "dconf", "gsettings", "git", "hub",
@@ -17109,7 +17111,7 @@ _TS_WRAP_SHORT_VALUE = {
     "flock": "wEc", "watch": "nqd", "nsenter": "tSGUw", "unshare": "S", "setsid": "",
     "exec": "a", "command": "", "nohup": "", "parallel": "jaSdI", "firejail": "",
     "systemd-run": "uUpEM", "faketime": "f", "script": "cqEeT", "proxychains": "f",
-    "pkexec": "u", "run0": "uDgM", "nice": "n",
+    "pkexec": "u", "run0": "uDgM", "nice": "n", "runuser": "ugGl", "wsl": "duD", "wsl.exe": "duD",
     "proxychains4": "f", "torsocks": "aPuP", "busybox": "",
 }
 _TS_WRAP_LONG_VALUE = {
@@ -17294,6 +17296,10 @@ _TMUX_BOOL_FLAGS = {
     "display-popup": set("BCEkN"),
 }
 _TS_MAX_INVOCATIONS = 64
+# tmux subcommands whose `-t` target is the ONLY place a stdin word lands in
+# the exempt `xargs -n1 tmux <sub> ... -t` cleanup shape.
+_TMUX_XARGS_SAFE = frozenset(("kill-session", "kill-window", "kill-pane", "has-session",
+                              "select-window", "select-pane", "unlink-window"))
 
 
 def _tmux_resolve(word: str) -> list:
@@ -17344,6 +17350,11 @@ def _ts_dequote_words(cmd: str) -> str:
     return _TS_QWORD_RE.sub(_d, cmd[:400000])
 
 
+_TS_SPACED_PROG_RE = re.compile(
+    r"([\"'])[^\"'\n]{0,400}[/\\]((?:tmux|byobu|screen|kitty|kitten|wezterm|zellij|osascript|git)"
+    r"(?:\.exe)?)\1", re.IGNORECASE)
+
+
 def _ts_normalize(cmd: str) -> list:
     """Renderings of `cmd` with `$(which X)` collapsed, whitespace-free quoted
     words dequoted, and single-assignment literal variables substituted
@@ -17363,7 +17374,12 @@ def _ts_normalize(cmd: str) -> list:
             c2 = re.sub(r"\$\{?([A-Za-z_]\w{0,63})\}?",
                         lambda m: subst.get(m.group(1), m.group(0)), c)
             if c2 != c:
-                c = c2
+                c = _ts_dequote_words(c2)      # `X=tmux; "$X" send-keys` (QA round 11)
+    # `"/c/Program Files/WezTerm/wezterm.exe" cli ...` -> `wezterm.exe cli ...`
+    if '"' in c or "'" in c:
+        c3 = _TS_SPACED_PROG_RE.sub(lambda m: m.group(2), c)
+        if c3 != c:
+            c = c3
     if c != cmd:
         out.append(c)
     return list(dict.fromkeys(out))
@@ -17580,11 +17596,19 @@ def _tmux_one(cmd: str) -> str:
         if getattr(m, "primary", True) and j < len(words):
             ls = max(cmd.rfind(c, 0, m.start() + 1) for c in "\n;&|(`")
             _xp = cmd[ls + 1:m.start() + len(m.group(0))]
-            _one = re.search(r"\bxargs\b[^|;&\n]*?\s(?:-n[ \t]*1|-L[ \t]*1|--max-args=1|--max-lines=1"
-                             r"|-I[ \t]*\S+|-i\S*|--replace\S*)(?=\s)", _xp)
+            _xm = re.search(r"\bxargs\b([^|;&\n]*)$", _xp)
+            _xopts = _xm.group(1).split() if _xm else []
             _sub = _tmux_resolve(words[j]) if j < len(words) else []
-            if (_one and len(_sub) == 1 and _sub[0] not in _TMUX_GATED
-                    and not re.search(r"\{\}|%", words[j])):
+            # Exempt ONLY `xargs -n1 tmux <safe subcommand> ... -t` (QA round
+            # 11: custom -I strings, placeholders after `\;`, -L1, a later
+            # -n, and stdin into run-shell/new-window/set were all reachable):
+            # exactly one arity option `-n1`/`--max-args=1`, no -I/-i/-L, and
+            # the single stdin word appended as the `-t` target.
+            _arity = [o for o in _xopts if re.match(r"-[nLlIi]|--(?:max-args|max-lines|replace)", o)]
+            if (_xm and _arity in (["-n1"], ["--max-args=1"]) and "-n" not in _xopts
+                    and len(_sub) == 1 and _sub[0] in _TMUX_XARGS_SAFE
+                    and words[-1] == "-t" and "\\;" not in words and ";" not in words
+                    and not any(w.endswith(";") for w in words)):
                 # `tmux ls -F '#S' | xargs -n1 tmux kill-session -t` (QA round
                 # 10): one stdin argument per call, after a fixed non-gated
                 # subcommand, cannot start a second tmux command.
@@ -17685,20 +17709,73 @@ def screen_live_injection(cmd) -> str:
     return ""
 
 
+# kitty/kitten `@`, `wezterm cli` and `zellij action` are parsed as TOKENS
+# (QA round 11: the regex forms backtracked exponentially on `kitty 2>&1
+# 2>&1 ... @` and `kitty @ -x -x ...`, and missed a redirection or a quoted
+# "$CMD" before the subcommand).
+_TS_RC_TOOLS = {
+    # tool: (verb that opens the remote-control part, value-taking options,
+    #        gated subcommands)
+    "kitty": ("@", {"--to", "--password", "--password-file", "--password-env", "-c"},
+              {"send-text", "send-key", "action", "load-config", "set-user-vars"}),
+    "kitten": ("@", {"--to", "--password", "--password-file", "--password-env", "-c"},
+               {"send-text", "send-key", "action", "load-config", "set-user-vars"}),
+    "wezterm": ("cli", {"--class", "--unix-socket", "--domain", "--config-file", "--config"},
+                {"send-text"}),
+    "zellij": ("action", {"-s", "--session", "-c", "--config", "-l", "--layout", "--config-dir",
+                          "--data-dir"}, {"write-chars", "write"}),
+}
+_TS_RC_WORD_RE = re.compile(_TS_CMDPOS + r"(?P<tool>kitty|kitten|wezterm|zellij)(?:\.exe)?(?=\s)",
+                            re.IGNORECASE | re.MULTILINE)
+_TS_REDIR_WORD_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
+
+
+def _ts_remote_ctl_hit(cmd: str) -> str:
+    sk = ts_skeleton(cmd)
+    hits = _ts_union_hits(_TS_RC_WORD_RE, cmd, sk)
+    if len(hits) > _TS_MAX_INVOCATIONS:
+        return "more terminal remote-control invocations than can be analysed"
+    for m in hits:
+        tool = re.search(r"(kitty|kitten|wezterm|zellij)(?:\.exe)?$", m.group(0), re.IGNORECASE)
+        if not tool:
+            continue
+        verb, vopts, gated = _TS_RC_TOOLS[tool.group(1).lower()]
+        rest = cmd[m.end():m.end() + _TS_SEG_CAP]
+        words = _ts_words(rest[:_tmux_seg_end(rest)])[:4000]
+        k, opened, skip = 0, False, False
+        while k < len(words):
+            w = words[k]
+            lw = w.lower()
+            if skip:
+                skip = False
+            elif _TS_REDIR_WORD_RE.match(w):
+                if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])", w):
+                    skip = True
+            elif lw in vopts:
+                skip = True
+            elif w.startswith("-"):
+                pass
+            elif not opened:
+                if lw == verb or (verb == "action" and lw == "ac"):
+                    opened = True
+                elif lw.startswith("@"):
+                    opened = True             # `kitty @send-text`
+                    if lw[1:]:
+                        words.insert(k + 1, w[1:])
+                else:
+                    break                     # some other kitty/zellij use
+            else:
+                if w.startswith("$") or "`" in w or "$(" in w:
+                    return "a terminal remote-control command computed at run time"
+                if lw in gated:
+                    return (f"`{tool.group(1).lower()} {verb} {lw}` types into or drives a "
+                            "running terminal")
+                break
+            k += 1
+    return ""
+
+
 _TS_OTHER_LIVE = (
-    (re.compile(r"\bzellij(?:\.exe)?\b[^\n;&|]{0,400}?\b(?:action|ac)\s+(?:-\S+\s+)*(?:write-chars|write)\b",
-                re.IGNORECASE), "`zellij action write-chars` types into a running session"),
-    (re.compile(r"\bkitt(?:y|en)(?:\s+\d*(?:[<>]&?|&>>?|<>)\S*)*\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*(?:send-text|send-key|action|load-config"
-                r"|set-user-vars)\b", re.IGNORECASE),
-     "`kitty @ send-text`/`action`/`load-config` drives a running terminal"),
-    (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:(?:--to|--password|--password-file|--password-env|-c)(?:=|\s+)\S+\s+"
-                r"|-(?!-to\b|-password|c\b)\S+\s+)*[$`]"
-                r"|\bzellij(?:\.exe)?\b[^\n;&|]{0,400}?\b(?:action|ac)\s+(?:-\S+\s+)*[$`]"
-                r"|\bwezterm(?:\.exe)?\s+cli\s+(?:(?:--class|--unix-socket|--pane-id|--domain)(?:=|\s+)\S+\s+"
-                r"|-(?!-class\b|-unix-socket\b|-pane-id\b|-domain\b)\S+\s+)*[$`]", re.IGNORECASE),
-     "a terminal remote-control command computed at run time"),
-    (re.compile(r"\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*send-text\b",
-                re.IGNORECASE), "`wezterm cli send-text` types into a running terminal"),
     (re.compile(r"\bosascript\b(?=[\s\S]{0,8000}?(?:\bTerminal\b|\biTerm))"
                 r"(?=[\s\S]{0,8000}?(?:\bdo\s*script\b|\bdoScript\b|\bwrite\s+text\b|\.write\s*\("
                 r"|\bkeystroke\b))", re.IGNORECASE),
@@ -17788,6 +17865,12 @@ def _ts_osa_pipe_hit(cmd: str) -> bool:
     return False
 
 
+_TS_VAR_CMD_TMUX_RE = re.compile(
+    r"(?:^|(?<=[\n;&|(`]))[ \t]*\"?\$(?:\{?[A-Za-z_]\w*\}?|\d|@|\*)\"?[ \t]+"
+    r"(?:send-keys|send|set-hook|pipe-pane|pipep|bind-key|bind|source-file|source|load-buffer|"
+    r"paste-buffer|set-buffer)\b")
+
+
 def terminal_live_injection(cmd, _depth: int = 0) -> str:
     """Why shell text `cmd` reconfigures or types into a running terminal /
     multiplexer session, or ''."""
@@ -17796,6 +17879,16 @@ def terminal_live_injection(cmd, _depth: int = 0) -> str:
     r = tmux_live_injection(cmd) or screen_live_injection(cmd)
     if r:
         return r
+    _lowrc = re.sub(r"['\"\\$]", "", cmd.lower())
+    if any(k in _lowrc for k in ("kitty", "kitten", "wezterm", "zellij")):
+        for c in _ts_normalize(cmd[:400000]):
+            r = _ts_remote_ctl_hit(c)
+            if r:
+                return r
+    # (QA round 11) a variable command word followed by a gated tmux
+    # subcommand: `$TMUX_BIN send-keys ...`, `"$X" set-hook ...`, `$1 ...`
+    if "$" in cmd and _TS_VAR_CMD_TMUX_RE.search(cmd[:400000]):
+        return "a tmux command run through a variable command word"
     low = re.sub(r"[\\'\"$]", "", cmd.lower())
     if not any(k in low for k in ("zellij", "kitt", "wezterm", "osascript", "iterm",
                                   "dconf", "gsettings", "apple.terminal")):

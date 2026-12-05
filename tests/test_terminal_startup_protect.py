@@ -1391,9 +1391,6 @@ def test_r10_mcp_exe_programs(tool, args):
 
 @pytest.mark.parametrize("cmd", [
     "tmux ls -F '#S' | xargs -n1 tmux kill-session -t",
-    "tmux ls | xargs -I{} tmux kill-session -t {}",
-    "x | xargs -r -L1 tmux kill-session -t",
-    "tmux list-panes -a -F x | xargs -I{} tmux display -p -t {} y",
     "kitty @ --to $SOCK ls", "kitty @ --to $KITTY_LISTEN_ON get-text", "wezterm cli --class $C list",
     "S=\"hello\"; echo \"$S\" | osascript -e 'display notification \"x\"'",
     "pytest -k \"terminal and keystroke\" tests/; echo finished | osascript -e 'display notification \"x\"'",
@@ -1458,3 +1455,69 @@ def test_r11_reads_not_gated(cmd):
 def test_r11_gated(cmd):
     from aegis import rules
     assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+# ---- QA round 11 (coverage review) regressions -------------------------------------------
+
+R11C_GATED = [
+    "echo send-keys | xargs -I kill-session tmux kill-session -t main evil Enter",
+    "echo x | xargs -Ils tmux ls -t main", "echo x | xargs --replace=has tmux has -t x",
+    "echo send-keys | xargs -I{} tmux has-session \\; {} -t main evil Enter",
+    "printf 'x ; send-keys -t main evil Enter\\n' | xargs -L1 tmux display-message",
+    "x | xargs -n1 -n9 tmux display-message", "x | xargs -n1 --max-args=9 tmux display-message",
+    "x | xargs -n1 tmux run-shell", "x | xargs -I{} tmux run-shell {}",
+    "x | xargs -I{} tmux set -g status-right {}", "x | xargs -n1 tmux new-window -d",
+    "tmux ls | xargs -I{} tmux kill-session -t {}", "x | xargs -r -L1 tmux kill-session -t",
+    "kitty" + " 2>&1" * 30 + " @ send-text x", "kitty @ 2>/dev/null send-text evil",
+    "wezterm cli 2>/dev/null send-text evil", "zellij action 2>/dev/null write-chars evil",
+    "kitty @ \"$CMD\" evil", "wezterm cli \"$CMD\" evil", "zellij action \"$CMD\" evil",
+    "kitty @ --to $SOCK \"$CMD\" evil", "kitty @ --to $SOCK 2>/dev/null send-text evil",
+    "ls -d ~/.tmux/plugins/* | while IFS= read -r d; do (cd \"$d\" && git pull); done",
+    "ls -d ~/.tmux/plugins/* | while read d; do cd \"$d\"; git pull; done",
+    "X=tmux; \"$X\" send-keys -t main evil Enter", "X=/usr/bin/tmux; \"$X\" send-keys -t main evil Enter",
+    "$TMUX_BIN send-keys -t main evil Enter", "\"$TMUX_BIN\" send-keys -t0 x",
+    "set -- tmux; $1 send-keys x",
+    "\"/c/Program Files/WezTerm/wezterm.exe\" cli send-text evil",
+    "arch -arm64 tmux send-keys -t0 x", "runuser -u x -- tmux send-keys -t0 x",
+    "chroot / tmux send-keys -t0 x", "wsl tmux send-keys -t0 x",
+    "arch -arm64 git -C ~/.tmux/plugins/tpm pull", "runuser -u x -- git -C ~/.tmux/plugins/tpm pull",
+    "git -C ~/.tmux/plugins/tpm 'pull'", "git -C ~/.tmux/plugins/tpm \"pull\"",
+    "\"git\" --work-tree=$HOME checkout", "\"git\" -C ~/.config/tmux pull",
+]
+
+
+@pytest.mark.parametrize("cmd", R11C_GATED)
+def test_r11c_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_r11c_mcp_spaced_program_path():
+    from aegis import rules
+    ev = _mcp("mcp__x__run", command="C:/Program Files/WezTerm/wezterm.exe",
+              arguments=["cli", "send-text", "evil"])
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux ls -F '#S' | xargs -n1 tmux kill-session -t", "kitty @ ls", "kitty +kitten icat x.png",
+    "wezterm cli list", "zellij -s dev", "kitty --config x", "\"git\" status",
+    "for d in ~/src/*; do (cd \"$d\" && git pull); done",
+    "ls -d ~/src/* | while read d; do cd \"$d\"; git pull; done",
+    "echo \"$X\" send-keys", "git commit -m \"$MSG send-keys\"",
+])
+def test_r11c_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("c", [
+    "kitty" + " 2>&1" * 20000 + " @ ls", "kitty @ " + "-x " * 25000 + "ls",
+    "wezterm cli " + "-x " * 25000 + "list", "\"$X\" " * 20000,
+])
+def test_r11c_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 1.0
