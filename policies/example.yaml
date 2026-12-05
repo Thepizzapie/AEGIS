@@ -156,6 +156,18 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/dotfiles/gh/config\.yml$']
 
+# Terminal emulator / multiplexer startup hijack + live-session injection:
+# any write to ~/.tmux.conf, ~/.config/{tmux,kitty,alacritty,wezterm,ghostty,
+# zellij,...}/, ~/.screenrc, ~/.wezterm.lua, Windows Terminal settings.json,
+# iTerm2 AutoLaunch/DynamicProfiles; and `tmux set-hook|bind-key|pipe-pane|
+# send-keys|source-file`, `screen -X stuff`, `kitty @ send-text`, `wezterm cli
+# send-text`, osascript Terminal/iTerm2 `do script` (types into the human's
+# own shell, where no hook runs).
+# Human escapes: AEGIS_ALLOW_TERMINAL_STARTUP=1 or a trailing '# aegis-allow'.
+#   terminal_startup:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/dotfiles/tmux/']
+
 default_action: allow
 on_error: allow
 

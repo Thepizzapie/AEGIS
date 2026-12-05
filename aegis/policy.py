@@ -512,6 +512,17 @@ class Policy:
     # config set` / `alias set --shell` / `alias import`. See
     # rules.rule_gh_cli_config_protect.
     gh_cli_config: dict = field(default_factory=dict)
+    # Terminal emulator / multiplexer startup hijack + live-session
+    # injection: {mode: deny|ask|monitor|off, allow: [regex on path / whole
+    # command]}. Empty -> defaults (mode=ask). Covers ~/.tmux.conf,
+    # ~/.config/{tmux,kitty,alacritty,wezterm,ghostty,zellij,...}/**,
+    # ~/.screenrc, ~/.wezterm.lua, Windows Terminal settings.json/fragments,
+    # iTerm2 AutoLaunch/DynamicProfiles, and `tmux set-hook|bind-key|
+    # pipe-pane|send-keys|source-file`, `screen -X stuff|exec`, `kitty @
+    # send-text`, `wezterm cli send-text`, `zellij action write-chars`,
+    # osascript Terminal/iTerm2 `do script`. See
+    # rules.rule_terminal_startup_protect.
+    terminal_startup: dict = field(default_factory=dict)
     # Claude Code plugin surface: {mode: deny|ask|monitor|off, allow: [regex]}.
     # Empty -> defaults (mode=ask). Covers enabledPlugins /
     # extraKnownMarketplaces in .claude/settings.local.json, writes into

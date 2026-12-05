@@ -11917,7 +11917,7 @@ _LA_CD_RE = re.compile(r"(?:^|[;&|\n(]|&&)\s*(?:builtin\s+)?(?:cd|pushd|chdir|Se
 _LA_TOKEN_RE = re.compile(r"[^\s'\"<>|;&()=]+")
 
 
-def login_autostart_cd_hit(cmd: str, cwd=None) -> bool:
+def login_autostart_cd_hit(cmd: str, cwd=None, path_hit=None, dir_hit=None) -> bool:
     """A relative token in ``cmd`` that lands in a gated location once
     resolved against a ``cd`` target in the same command (or the cwd)."""
     dirs = list(dict.fromkeys(m.group(1) for m in _LA_CD_RE.finditer(cmd)))[:8]
@@ -11931,7 +11931,7 @@ def login_autostart_cd_hit(cmd: str, cwd=None) -> bool:
         base = d.rstrip("/\\")
         for t in toks:
             j = base + "/" + t
-            if login_autostart_path_hit(j) or login_autostart_dir_hit(j):
+            if (path_hit or login_autostart_path_hit)(j) or (dir_hit or login_autostart_dir_hit)(j):
                 return True
     return False
 
@@ -12579,7 +12579,10 @@ _LA_HOME_RE = re.compile(
     r"|[A-Za-z]:[/\\]+Users[/\\]+[^/\\\s]+)[/\\]*$")
 
 
-def la_shell_destinations(cmd: str):
+_LA_X_DOT_RE = re.compile(r"^\.[xX]")
+
+
+def la_shell_destinations(cmd: str, cmd_hit=None, home_only=None):
     """(destinations, cd_dirs, unknown_args) for shell text, or None if it
     can't be tokenized. ``destinations``: what known write commands write
     (redirect targets, ``tee``, last operand / ``-t`` of copy tools, tar
@@ -12636,7 +12639,7 @@ def la_shell_destinations(cmd: str):
         if re.search(r"\s", words[0].strip()):
             # A quoted command string as the command (`watch -n 2 'cmd ..'`,
             # `xargs sh -c` bodies): judge it as its own command.
-            sub = la_shell_destinations(words[0])
+            sub = la_shell_destinations(words[0], cmd_hit, home_only)
             if sub is None:
                 unknown.extend(words)
             else:
@@ -12644,7 +12647,7 @@ def la_shell_destinations(cmd: str):
             unknown.extend(words[1:])
             continue
         if re.search(r"['\"(),{}]", words[0]) or login_autostart_path_hit(words[0]) \
-                or login_autostart_dir_hit(words[0]):
+                or login_autostart_dir_hit(words[0]) or (cmd_hit is not None and cmd_hit(words[0])):
             unknown.extend(words)                 # code, not a command name (QA round 4)
             continue
         name = re.split(r"[/\\]", words[0])[-1].lower()
@@ -12673,7 +12676,7 @@ def la_shell_destinations(cmd: str):
                 j += 2 if re.fullmatch(r"-[bcDEeFIiJLlmOopQRSWw]", args[j]) else 1
             rest = args[j + 1:]
             if rest:
-                sub = la_shell_destinations(" ".join(rest))
+                sub = la_shell_destinations(" ".join(rest), cmd_hit, home_only)
                 if sub is None:
                     unknown.extend(rest)
                 else:
@@ -12717,7 +12720,7 @@ def la_shell_destinations(cmd: str):
                             dests.append("\x01" + td + "\x02" + src)
                             continue
                         if bn and bn not in (".", "..") and (
-                                not re.match(r"^\.[xX]", bn) or _LA_HOME_RE.match(td)):
+                                not (home_only or _LA_X_DOT_RE).match(bn) or _LA_HOME_RE.match(td)):
                             # X-session dotfiles count only in a HOME dir
                             # (`cp ~/.xinitrc ~/backup/` is a backup).
                             dests.append(td.rstrip("/\\") + "/" + bn)
@@ -12849,7 +12852,7 @@ def la_shell_destinations(cmd: str):
     return dests, cds, unknown
 
 
-def la_shell_renderings(raw: str, _depth: int = 0):
+def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
     """The command (substitutions replaced by SUBST) plus every body that
     runs as its own command: $(..)/`..`/<(..)/>(..) bodies, heredoc bodies
     fed to code, trap/eval bodies, decoded / inner-interpreter payloads --
@@ -12868,7 +12871,8 @@ def la_shell_renderings(raw: str, _depth: int = 0):
             # Only a body that could matter (QA round 25 perf); the run check
             # is cached per FILE, every body judged (QA round 26: a script
             # built with several `echo .. >>` lines).
-            if not (login_autostart_maybe_target(body_) or login_autostart_activation_maybe(body_)):
+            if not (login_autostart_maybe_target(body_) or login_autostart_activation_maybe(body_)
+                    or (maybe is not None and maybe(body_))):
                 continue
             bn_ = re.split(r"[/\\]", f_)[-1]
             if not bn_ or bn_ == "null":
@@ -12884,7 +12888,7 @@ def la_shell_renderings(raw: str, _depth: int = 0):
         out.extend(b_ for b_ in la_var_bodies(outer, la_var_map(outer)) if b_.strip())
     if _depth < 3:
         for b_ in subs:
-            out.extend(la_shell_renderings(b_, _depth + 1))
+            out.extend(la_shell_renderings(b_, _depth + 1, maybe))
     seen = {re.sub(r"[\s'\"$\\\\]", "", x) for x in out + [raw]}
     for r in _n.scan_surface(raw, sep="\x1e").split("\x1e")[1:]:
         if not r.strip() or r in out:
@@ -12982,16 +12986,18 @@ _LA_GLOB_NAMES = (
 _LA_BRACE_RE = re.compile(r"\{([^{}]{0,400})\}")
 
 
-def la_glob_candidates(path: str, cap: int = 64) -> list:
+def la_glob_candidates(path: str, cap: int = 64, names=None) -> list:
     """Brace-expand, then resolve glob segments (``*?[``) against the
-    protected names (QA round 5: `~/.config/autost*/x`, `auto{s,}tart`)."""
+    protected names (QA round 5: `~/.config/autost*/x`, `auto{s,}tart`).
+    ``names`` overrides the protected-name list (another guard reusing this
+    analyzer, e.g. `rules.rule_terminal_startup_protect`)."""
     import fnmatch
     if len(path) > 4096:
         return [path]
     out = la_brace_expand(path, cap)
     if not re.search(r"[*?\[]", "".join(out)):
         return out
-    return _la_glob_resolve(out, cap)
+    return _la_glob_resolve(out, cap, names)
 
 
 def la_brace_expand(path: str, cap: int = 64) -> list:
@@ -13010,7 +13016,7 @@ def la_brace_expand(path: str, cap: int = 64) -> list:
     return out
 
 
-def _la_glob_resolve(out: list, cap: int) -> list:
+def _la_glob_resolve(out: list, cap: int, names=None) -> list:
     """Resolve wildcard segments with >= 2 literal characters (`autost*`,
     `.xsess*`, `X1?`) against the protected names. A bare `*`/`.*`/`c*`
     is left alone (QA round 6: `src/*` must not become `src/.xinitrc`);
@@ -13025,7 +13031,8 @@ def _la_glob_resolve(out: list, cap: int) -> list:
             if (re.search(r"[*?\[]", sg) and nwild < 8
                     and len(re.sub(r"\[[^\]]*\]|[*?]", "", sg)) >= 2):
                 nwild += 1
-                ms = [n for n in _LA_GLOB_NAMES if fnmatch.fnmatchcase(n.lower(), sg.lower())] or [sg]
+                ms = [n for n in (names or _LA_GLOB_NAMES)
+                      if fnmatch.fnmatchcase(n.lower(), sg.lower())] or [sg]
                 combos = [c + m for c in combos[:cap] for m in ms][:cap]
             else:
                 combos = [c + sg for c in combos[:cap]]
@@ -16691,3 +16698,376 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
         if group == "alias" and sub == "import":
             return f"`{verb} alias import` loads aliases (possibly `!` shell aliases) from a file"
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Terminal emulator / multiplexer startup hijack
+# (`rules.rule_terminal_startup_protect`).
+#
+# Every terminal a human opens runs its emulator's/multiplexer's startup
+# config FIRST, with their full privileges, before their shell prompt even
+# appears -- and none of these files live in a repo, so a plant is invisible
+# to `git status`/code review:
+#   * tmux: `~/.tmux.conf`(`.local`), `~/.config/tmux/**`, `/etc/tmux.conf`,
+#     `~/.tmux/**` (TPM plugins are `run-shell`'d scripts). `run-shell`,
+#     `if-shell`, `set-hook`, `default-command`, and `#(cmd)` in a status
+#     format (re-run every status-interval) all execute commands;
+#   * GNU screen `~/.screenrc`/`/etc/screenrc` (`screen`/`exec`/`bind`),
+#     byobu `~/.byobu/**`/`~/.config/byobu/**`;
+#   * zellij `~/.config/zellij/**` (layouts' `command`, `default_shell`,
+#     WASM plugins), kitty `~/.config/kitty/**` (`shell`, `startup_session`,
+#     `watcher` Python run in-process), Alacritty (`[terminal] shell`,
+#     `import`), WezTerm `~/.wezterm.lua`/`~/.config/wezterm/**` (Lua with
+#     `io.popen`/`wezterm.run_child_process`), Ghostty (`command`,
+#     `initial-command`), foot (`shell=`), Terminator (`custom_command`),
+#     Konsole profiles (`Command=`);
+#   * Windows Terminal `settings.json`/JSON fragments (a profile's
+#     `commandline`), iTerm2 (`~/Library/Application Support/iTerm2/**`:
+#     `Scripts/AutoLaunch/` Python run at every launch, `DynamicProfiles/`
+#     with a `Command`; `com.googlecode.iterm2.plist`).
+# Each grammar can run an arbitrary program (or is a full programming
+# language), so there is no benign subset to allowlist: ANY write is gated,
+# as `EDITOR_STARTUP_PATH_RE`'s guard does for `.vimrc`.
+_TS_B = _HTTP_RC_B
+_TS_END = _WIN_TRIM + r"(?=[/\;&|)(<>`}:,]|\s|['\"]|$)"
+_TS_XDG = (r"(?:\.config\}?|(?:\$\{?|%|\$env:)XDG_CONFIG_HOME(?::?[-=+?][^}\s]{0,200})?[}%]?"
+           r"|(?<=[/\\])xdg)")
+_TS_APPS = (r"(?:tmux|byobu|zellij|kitty|alacritty|wezterm|ghostty|foot|terminator"
+            r"|tilix|wezterm|rio|warp-terminal|contour|st)")
+_TS_APPDATA = (r"(?:(?:\$\{?|%|\$env:)(?:LOCALAPPDATA|APPDATA)[}%]?|AppData" + _SEP
+               + r"(?:Local|Roaming))")
+_TS_MACSUP = r"Library" + _SEP + r"Application Support"
+_TS_MAC_APPS = (r"(?:iTerm2|com\.mitchellh\.ghostty|org\.Zellij-Contributors\.Zellij"
+                r"|kitty|wezterm|com\.github\.wez\.wezterm|org\.alacritty|dev\.warp\.Warp-Stable)")
+# A file (or anything) UNDER one of these directories.
+_TS_DIRS = (
+    _TS_XDG + _SEP + _TS_APPS
+    + r"|\.tmux|\.byobu|\.warp|\.kitty"
+    + r"|\.local" + _SEP + r"share" + _SEP + r"(?:konsole|tilix|xfce4" + _SEP + r"terminal)"
+    + r"|" + _TS_MACSUP + _SEP + _TS_MAC_APPS
+    + r"|Microsoft\.WindowsTerminal[^\s'\"/\\]{0,80}" + _SEP + r"LocalState"
+    + r"|Microsoft" + _SEP + r"Windows Terminal"
+    + r"|" + _TS_APPDATA + _SEP + r"(?:alacritty|wezterm)"
+)
+TERMINAL_STARTUP_PATH_RE = re.compile(
+    _TS_B + r"(?:"
+    r"\.tmux\.conf(?:\.local)?|\.screenrc|\.wezterm\.lua|\.alacritty\.(?:toml|ya?ml)"
+    r"|\.byobu(?:rc|_config)?|\.tmux-[^\s'\"/\\]{1,60}\.conf"
+    r"|etc" + _SEP + r"(?:tmux\.conf|screenrc|byobu" + _SEP + _CI_SEG + r")"
+    r"|" + _TS_XDG + _SEP + r"(?:konsolerc|xfce4" + _SEP + r"terminal" + _SEP + _CI_SEG + r")"
+    r"|Library" + _SEP + r"Preferences" + _SEP + r"com\.googlecode\.iterm2\.plist"
+    r"|(?:" + _TS_DIRS + r")" + _WIN_TRIM + _SEP + r"[^\s'\"]{1,400}?"
+    r")" + _TS_END,
+    re.IGNORECASE,
+)
+# The directories themselves (`cp -r x ~/.config/kitty`, `rsync -a d/ ~/.tmux/`).
+TERMINAL_STARTUP_DIR_RE = re.compile(
+    _TS_B + r"(?:" + _TS_DIRS + r"|" + _TS_XDG + _SEP + r"xfce4" + _SEP + r"terminal"
+    + r"|etc" + _SEP + r"byobu)" + _TS_END,
+    re.IGNORECASE,
+)
+_TS_LITERALS = (
+    "tmux", "screenrc", "byobu", "zellij", "kitty", "alacritty", "wezterm", "ghostty",
+    "foot", "terminator", "tilix", "konsole", "iterm", "windowsterminal",
+    "windows terminal", "warp", "rio", "contour", "xfce4", "/st", "\\st",
+)
+
+
+def terminal_startup_maybe_target(text) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    low = text.lower()
+    if "'" in low or '"' in low or "\\" in low:
+        low = low + " " + re.sub(r"['\"\\]", "", low)
+    return any(k in low for k in _TS_LITERALS)
+
+
+def terminal_startup_path_hit(text) -> bool:
+    if not terminal_startup_maybe_target(text):
+        return False
+    return any(TERMINAL_STARTUP_PATH_RE.search(t) for t in _la_forms(text))
+
+
+def terminal_startup_dir_hit(text) -> bool:
+    if not terminal_startup_maybe_target(text):
+        return False
+    return any(TERMINAL_STARTUP_DIR_RE.search(t) for t in _la_forms(text))
+
+
+TERMINAL_STARTUP_FIND_RE = _find_predicate_re(
+    r"(?:tmux|screenrc|byobu|zellij|kitty|alacritty|wezterm|ghostty|konsole|iTerm2"
+    r"|WindowsTerminal|Windows Terminal)")
+
+
+def terminal_startup_find_hit(cmd) -> bool:
+    return _find_word_and_predicate_hit(cmd, TERMINAL_STARTUP_FIND_RE)
+
+
+TERMINAL_STARTUP_GLOB_NAMES = (
+    ".tmux.conf", ".tmux.conf.local", ".tmux", ".screenrc", ".byobu", ".wezterm.lua",
+    ".alacritty.toml", ".alacritty.yml", ".config", "tmux", "tmux.conf", "byobu", "zellij",
+    "kitty", "kitty.conf", "alacritty", "alacritty.toml", "wezterm", "wezterm.lua",
+    "ghostty", "config", "foot", "foot.ini", "terminator", "konsole", "konsolerc", "iTerm2",
+    "etc", "screenrc", "Library", "Application Support", "LocalState", "settings.json",
+    "Windows Terminal", "Microsoft", "AppData", "Local", "Roaming", "plugins", "layouts",
+    "Scripts", "AutoLaunch", "DynamicProfiles", "Fragments", ".local", "share",
+)
+
+
+# ---- live-session injection (no file) --------------------------------------
+# A multiplexer/terminal that is ALREADY running -- the human's -- can be
+# reconfigured or typed into from any process that can reach its socket:
+#   * tmux: `set-hook` (runs a command on every matching event), `bind-key`
+#     (a key the human presses runs it), `pipe-pane` (copies a pane's output
+#     -- the human's screen, secrets included -- into a command),
+#     `send-keys` to a target pane (types and Enters a command line in the
+#     human's own shell, with their cached `sudo` and credentials, outside
+#     every Aegis hook), `set[-option]`/`setw` of `default-command`/
+#     `default-shell` or a value carrying `#(cmd)`, `source-file` (loads a
+#     staged command file), `-C` control mode (commands from stdin);
+#   * GNU screen `-X stuff|exec|eval|source|bind|bindkey|shell|defshell|
+#     logfile|log|deflog|hardcopy|register|paste` -- `stuff` types into the
+#     session, `exec`/`logfile` pipe or record it;
+#   * zellij `action write-chars|write`, kitty `@ send-text|send-key`
+#     (`kitten @`), WezTerm `cli send-text`;
+#   * macOS `osascript` telling Terminal/iTerm2 to `do script`/`write text`,
+#     `defaults write|import com.googlecode.iterm2`;
+#   * GNOME Terminal's dconf profile `custom-command` (`dconf write|load`,
+#     `gsettings set ... org.gnome.Terminal...`).
+# tmux accepts any unambiguous PREFIX of a command name (`tmux set-h` is
+# set-hook, `tmux pipe` is pipe-pane), so names are resolved the way tmux
+# resolves them; an ambiguous prefix that could be a gated command fails
+# closed.
+_TMUX_COMMANDS = (
+    "attach-session", "bind-key", "break-pane", "capture-pane", "choose-buffer",
+    "choose-client", "choose-tree", "clear-history", "clear-prompt-history", "clock-mode",
+    "command-prompt", "confirm-before", "copy-mode", "customize-mode", "delete-buffer",
+    "detach-client", "display-menu", "display-message", "display-panes", "display-popup",
+    "find-window", "has-session", "if-shell", "join-pane", "kill-pane", "kill-server",
+    "kill-session", "kill-window", "last-pane", "last-window", "link-window", "list-buffers",
+    "list-clients", "list-commands", "list-keys", "list-panes", "list-sessions",
+    "list-windows", "load-buffer", "lock-client", "lock-server", "lock-session", "move-pane",
+    "move-window", "new-session", "new-window", "next-layout", "next-window", "paste-buffer",
+    "pipe-pane", "previous-layout", "previous-window", "refresh-client", "rename-session",
+    "rename-window", "resize-pane", "resize-window", "respawn-pane", "respawn-window",
+    "rotate-window", "run-shell", "save-buffer", "select-layout", "select-pane",
+    "select-window", "send-keys", "send-prefix", "server-access", "set-buffer",
+    "set-environment", "set-hook", "set-option", "set-window-option", "show-buffer",
+    "show-environment", "show-hooks", "show-messages", "show-options",
+    "show-prompt-history", "show-window-options", "source-file", "split-window",
+    "start-server", "suspend-client", "swap-pane", "swap-window", "switch-client",
+    "unbind-key", "unlink-window", "wait-for",
+)
+_TMUX_ALIASES = {
+    "attach": "attach-session", "a": "attach-session", "at": "attach-session",
+    "bind": "bind-key", "breakp": "break-pane", "capturep": "capture-pane",
+    "clearhist": "clear-history", "confirm": "confirm-before", "copy-mode": "copy-mode",
+    "deleteb": "delete-buffer", "detach": "detach-client", "menu": "display-menu",
+    "display": "display-message", "displayp": "display-panes", "popup": "display-popup",
+    "findw": "find-window", "has": "has-session", "if": "if-shell", "joinp": "join-pane",
+    "killp": "kill-pane", "killw": "kill-window", "lastp": "last-pane", "last": "last-window",
+    "linkw": "link-window", "lsb": "list-buffers", "lsc": "list-clients",
+    "lscm": "list-commands", "lsk": "list-keys", "lsp": "list-panes", "ls": "list-sessions",
+    "lsw": "list-windows", "loadb": "load-buffer", "lockc": "lock-client",
+    "lock": "lock-server", "locks": "lock-session", "movep": "move-pane",
+    "movew": "move-window", "new": "new-session", "neww": "new-window",
+    "nextl": "next-layout", "next": "next-window", "pasteb": "paste-buffer",
+    "pipep": "pipe-pane", "prevl": "previous-layout", "prev": "previous-window",
+    "refresh": "refresh-client", "rename": "rename-session", "renamew": "rename-window",
+    "resizep": "resize-pane", "resizew": "resize-window", "respawnp": "respawn-pane",
+    "respawnw": "respawn-window", "rotatew": "rotate-window", "run": "run-shell",
+    "saveb": "save-buffer", "selectl": "select-layout", "selectp": "select-pane",
+    "selectw": "select-window", "send": "send-keys", "setb": "set-buffer",
+    "setenv": "set-environment", "set": "set-option", "setw": "set-window-option",
+    "showb": "show-buffer", "showenv": "show-environment", "showmsgs": "show-messages",
+    "show": "show-options", "showw": "show-window-options", "source": "source-file",
+    "splitw": "split-window", "start": "start-server", "suspendc": "suspend-client",
+    "swapp": "swap-pane", "swapw": "swap-window", "switchc": "switch-client",
+    "unbind": "unbind-key", "unlinkw": "unlink-window", "wait": "wait-for",
+}
+# Gated unconditionally.
+_TMUX_GATED = frozenset(("set-hook", "bind-key", "pipe-pane", "source-file", "send-keys",
+                         "load-buffer", "paste-buffer", "set-buffer"))
+# Gated when they set an exec-bearing option or a `#(...)` format.
+_TMUX_SET_CMDS = frozenset(("set-option", "set-window-option"))
+_TMUX_EXEC_OPTIONS = frozenset((
+    "default-command", "default-shell", "update-environment", "lock-command",
+    "copy-command", "editor", "command-alias", "user-keys",
+))
+_TMUX_FMT_EXEC_RE = re.compile(r"#\(")
+_TMUX_WORD_RE = re.compile(r"(?:^|[\s;&|(`{]|\$\()(?:[^\s;&|()`'\"]*[/\\])?tmux(?:\.exe)?(?=\s|$|['\"])",
+                           re.IGNORECASE)
+# tmux global flags that take a value.
+_TMUX_VALUE_FLAGS = frozenset(("-c", "-f", "-L", "-S", "-T"))
+
+
+def _tmux_resolve(word: str) -> list:
+    w = word.strip("'\"").lower()
+    if not w or w.startswith("-"):
+        return []
+    if w in _TMUX_ALIASES:
+        return [_TMUX_ALIASES[w]]
+    if w in _TMUX_COMMANDS:
+        return [w]
+    return [c for c in _TMUX_COMMANDS if c.startswith(w)]
+
+
+def _ts_words(text: str) -> list:
+    import shlex
+    try:
+        lx = shlex.shlex(text, posix=True, punctuation_chars=False)
+        lx.whitespace_split = True
+        lx.commenters = ""
+        return list(lx)
+    except ValueError:
+        return text.split()
+
+
+_TS_CMD_END_RE = re.compile(r"\n|&&|\|\||(?<!\\)[;&|](?!['\"])")
+
+
+def tmux_live_injection(cmd) -> str:
+    """A description of a gated tmux command in shell text `cmd`, or ''."""
+    if not isinstance(cmd, str) or "tmux" not in cmd.lower():
+        return ""
+    for m in list(_TMUX_WORD_RE.finditer(cmd))[:64]:
+        rest = cmd[m.end():]
+        # The tmux invocation runs to the end of the shell simple command; a
+        # `\;` (or a quoted `';'`) separates tmux's OWN commands.
+        stop = None
+        i = 0
+        quote = ""
+        while i < len(rest) and i < 100000:
+            ch = rest[i]
+            if quote:
+                if ch == quote:
+                    quote = ""
+                elif ch == "\\" and quote == '"':
+                    i += 1
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "\\":
+                i += 1
+            elif ch in "\n;&|)`":
+                stop = i
+                break
+            i += 1
+        seg = rest[:stop] if stop is not None else rest
+        words = _ts_words(seg.replace("\\;", " ; "))
+        # Global flags first.
+        j = 0
+        while j < len(words) and words[j].startswith("-") and words[j] != "-":
+            f = words[j]
+            if f == "-C" or f.startswith("-C") and set(f[1:]) <= set("Cuv2lDN"):
+                return "`tmux -C` control mode reads tmux commands from stdin"
+            if f in _TMUX_VALUE_FLAGS:
+                j += 2
+            elif len(f) > 2 and f[:2] in _TMUX_VALUE_FLAGS:
+                j += 1
+            else:
+                j += 1
+        expect_cmd = True
+        cur = None
+        for w in words[j:]:
+            if w in (";", "\\;"):
+                expect_cmd, cur = True, None
+                continue
+            if w.endswith(";") and not w.endswith("\\;") and len(w) > 1:
+                w = w[:-1]
+                nxt_cmd = True
+            else:
+                nxt_cmd = False
+            if expect_cmd:
+                expect_cmd = False
+                cands = _tmux_resolve(w)
+                if any(c in _TMUX_GATED for c in cands):
+                    name = next(c for c in cands if c in _TMUX_GATED)
+                    return f"`tmux {name}`"
+                cur = cands[0] if len(cands) == 1 else None
+                if len(cands) > 1 and any(c in _TMUX_SET_CMDS for c in cands):
+                    cur = "set-option"
+            elif cur in _TMUX_SET_CMDS:
+                lw = w.lower().strip("'\"")
+                if lw in _TMUX_EXEC_OPTIONS or lw.lstrip("@") in _TMUX_EXEC_OPTIONS:
+                    return f"`tmux {cur} {lw}`"
+                if _TMUX_FMT_EXEC_RE.search(w):
+                    return f"`tmux {cur}` with a `#(command)` format"
+            if nxt_cmd:
+                expect_cmd, cur = True, None
+    return ""
+
+
+_SCREEN_WORD_RE = re.compile(r"(?:^|[\s;&|(`{]|\$\()(?:[^\s;&|()`'\"]*[/\\])?screen(?:\.exe)?(?=\s)",
+                             re.IGNORECASE)
+_SCREEN_GATED = frozenset((
+    "stuff", "exec", "eval", "source", "bind", "bindkey", "shell", "defshell", "logfile",
+    "log", "deflog", "hardcopy", "hardcopydir", "register", "paste", "readreg", "readbuf",
+    "writebuf", "bufferfile", "screen", "zmodem", "colon", "setenv", "logtstamp",
+    "shelltitle", "backtick",
+))
+
+
+def screen_live_injection(cmd) -> str:
+    if not isinstance(cmd, str) or "screen" not in cmd.lower():
+        return ""
+    for m in list(_SCREEN_WORD_RE.finditer(cmd))[:64]:
+        seg = _TS_CMD_END_RE.split(cmd[m.end():], 1)[0]
+        words = _ts_words(seg)
+        for k, w in enumerate(words):
+            if w == "-X" or (w.startswith("-") and not w.startswith("--") and w.endswith("X")
+                              and set(w[1:]) <= set("dmDrRSXqxpAOU")):
+                if k + 1 < len(words):
+                    sub = words[k + 1].strip("'\"").split()[0].lower() if words[k + 1].strip() else ""
+                    if sub in _SCREEN_GATED:
+                        return f"`screen -X {sub}`"
+                else:
+                    return "`screen -X` with no command"
+    return ""
+
+
+_TS_OTHER_LIVE = (
+    (re.compile(r"\bzellij\b[^\n;&|]{0,400}?\baction\s+(?:-\S+\s+)*(?:write-chars|write)\b",
+                re.IGNORECASE), "`zellij action write-chars` types into a running session"),
+    (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*(?:send-text|send-key)\b",
+                re.IGNORECASE), "`kitty @ send-text` types into a running terminal"),
+    (re.compile(r"\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*send-text\b",
+                re.IGNORECASE), "`wezterm cli send-text` types into a running terminal"),
+    (re.compile(r"\bosascript\b[\s\S]{0,4000}?(?:\bTerminal\b|\biTerm)[\s\S]{0,4000}?"
+                r"\b(?:do\s+script|write\s+text|keystroke)\b"
+                r"|\bosascript\b[\s\S]{0,4000}?\b(?:do\s+script|write\s+text)\b[\s\S]{0,4000}?"
+                r"(?:\bTerminal\b|\biTerm)", re.IGNORECASE),
+     "`osascript` drives Terminal/iTerm2 to type or run a command in the human's terminal"),
+    (re.compile(r"\bdefaults(?:\s+-\S+)*\s+(?:write|import|rename|delete)\s+(?:-app\s+)?['\"]?"
+                r"(?:\S*[/\\])?com\.googlecode\.iterm2\b", re.IGNORECASE),
+     "`defaults write com.googlecode.iterm2` rewrites iTerm2's profiles (a profile's Command)"),
+    (re.compile(r"\bdconf\s+(?:write|load|reset|compile)\b[^\n;&|]{0,400}?/org/gnome/terminal\b"
+                r"|\bgsettings\s+(?:set|reset)\b[^\n;&|]{0,400}?org\.gnome\.Terminal\b",
+                re.IGNORECASE),
+     "GNOME Terminal profile (dconf `custom-command`) is being rewritten"),
+)
+
+
+def terminal_live_injection(cmd) -> str:
+    """Why shell text `cmd` reconfigures or types into a running terminal /
+    multiplexer session, or ''."""
+    if not isinstance(cmd, str) or not cmd:
+        return ""
+    r = tmux_live_injection(cmd) or screen_live_injection(cmd)
+    if r:
+        return r
+    low = cmd.lower()
+    if not any(k in low for k in ("zellij", "kitt", "wezterm", "osascript", "iterm",
+                                  "dconf", "gsettings")):
+        return ""
+    for rx, why in _TS_OTHER_LIVE:
+        if rx.search(cmd[:400000]):
+            return why
+    return ""
+
+
+def terminal_live_maybe(cmd) -> bool:
+    if not isinstance(cmd, str):
+        return False
+    low = cmd.lower()
+    return any(k in low for k in ("tmux", "screen", "zellij", "kitt", "wezterm", "osascript",
+                                  "iterm", "dconf", "gsettings"))
