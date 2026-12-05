@@ -1680,3 +1680,26 @@ def test_r13_perf(c):
 def test_r13_escaped_space_word_no_runaway_recursion():
     from aegis import patterns
     assert patterns.la_shell_destinations("a\\ b\\ c x") is not None
+
+
+# ---- QA round 14 regressions --------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("git checkout .", "/home/user/.config/foot"), ("git stash pop", "/home/user/.config/rio"),
+    ("git pull", "/home/user/.config/contour"), ("cd ~/.config/foot && git pull", None),
+    ("cd ~/.config/rio && git reset --hard HEAD", None), ("cp /tmp/evil ~/.config/foot", None),
+    ("tar xf /tmp/e.tar -C ~/.config/foot", None), ("install /tmp/e ~/.config/rio", None),
+    ("echo x > config", "/home/user/.config/foot"),
+])
+def test_r14_slashfree_terminal_dirs(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("git pull", "/home/user/proj/footer"), ("cd src/foot && git pull", None), ("cp a b/rio", None),
+    ("git checkout .", "/home/user/proj/st"), ("cat ~/.config/foot/foot.ini", None),
+])
+def test_r14_slashfree_not_gated(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is None, cmd

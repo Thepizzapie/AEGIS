@@ -16814,7 +16814,15 @@ def terminal_startup_maybe_target(text) -> bool:
     low = text.lower()
     if "'" in low or '"' in low or "\\" in low:
         low = low + " " + re.sub(r"['\"\\]", "", low)
-    return any(k in low for k in _TS_LITERALS)
+    if any(k in low for k in _TS_LITERALS):
+        return True
+    # A slash-free trailing `foot`/`rio`/`contour`/`st` dir (`cd ~/.config/foot`,
+    # cwd `~/.config/rio`) -- QA round 14; the slash forms above avoid "footer".
+    return ("foot" in low or "rio" in low or "contour" in low or "/st" in low or "\\st" in low) \
+        and bool(_TS_SLASHFREE_DIR_RE.search(low))
+
+
+_TS_SLASHFREE_DIR_RE = re.compile(r"[/\\](?:foot|rio|contour|st)(?=$|[\s;&|)'\"`<>])")
 
 
 def terminal_startup_path_hit(text) -> bool:
