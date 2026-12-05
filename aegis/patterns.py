@@ -16846,15 +16846,29 @@ _TS_LITERALS = (
 )
 
 
+_TS_LITERALS_RE = re.compile("|".join(re.escape(k) for k in _TS_LITERALS))
+
+
 def terminal_startup_maybe_target(text) -> bool:
     if not isinstance(text, str) or not text:
         return False
+    if len(text) <= 4096:
+        return _ts_maybe_target_cached(text)   # QA round 18 perf: called per destination
+    return _ts_maybe_target_impl(text)
+
+
+@functools.lru_cache(maxsize=4096)
+def _ts_maybe_target_cached(text: str) -> bool:
+    return _ts_maybe_target_impl(text)
+
+
+def _ts_maybe_target_impl(text: str) -> bool:
     low = text.lower()
     if "'" in low or '"' in low or "\\" in low:
         low = low + " " + re.sub(r"['\"\\]", "", low)
     if "\\\n" in text or "$(" in text or "`" in text:
         low = low + " " + ts_join_empties(text.lower().replace("\\\n", ""))   # QA round 17
-    if any(k in low for k in _TS_LITERALS):
+    if _TS_LITERALS_RE.search(low):
         return True
     # A slash-free trailing `foot`/`rio`/`contour`/`st` dir (`cd ~/.config/foot`,
     # cwd `~/.config/rio`) -- QA round 14; the slash forms above avoid "footer".
@@ -17085,14 +17099,46 @@ def _ts_union_hits(rx, cmd: str, sk: str) -> list:
         # a 400KB heredoc whose body is blanked).
         if needle is not None and not needle.search(src):
             continue
-        for m in rx.finditer(src):
-            if m.end() not in seen:
-                seen.add(m.end())
-                out.append(_TsHit(m, src is sk))
-                if len(out) > 4 * _TS_MAX_INVOCATIONS + 4:
-                    break
+        for a, b in (_ts_needle_spans(needle, src) if needle is not None else [(0, len(src))]):
+            for m in rx.finditer(src, a, b):
+                if m.end() not in seen:
+                    seen.add(m.end())
+                    out.append(_TsHit(m, src is sk))
+                    if len(out) > 4 * _TS_MAX_INVOCATIONS + 4:
+                        break
+            if len(out) > 4 * _TS_MAX_INVOCATIONS + 4:
+                break
     out.sort(key=lambda h: h.start())
     return out
+
+
+_TS_CMD_SEPS = "\n;&|(`{!"
+
+
+def _ts_needle_spans(needle, src: str) -> list:
+    """Scan windows for a command-position regex: a match ends at a tool word
+    and starts after the LAST separator before it (its prefix -- assignments,
+    wrappers, a path -- holds no unquoted separator; quotes are masked in the
+    skeletons), so each window runs from that separator to just past the
+    tool word. Windows are merged and each backward search stops at the
+    previous window, so the total work is linear (QA round 18 perf: every
+    rendering was scanned end to end at ~15 us/char)."""
+    spans = []
+    lo = 0
+    n = len(src)
+    for nm in needle.finditer(src):
+        i = nm.start()
+        a = max(src.rfind(ch, lo, i) for ch in _TS_CMD_SEPS)
+        a = lo if a < 0 else a               # no separator since the last window: merge
+        b = min(n, nm.end() + 12)
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+        lo = max(lo, i)
+        if len(spans) > 4096:
+            return [(0, n)]                  # degenerate: one full scan
+    return [(x, y) for x, y in spans]
 
 
 def ts_skeleton(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> str:
@@ -17997,13 +18043,20 @@ _TS_CALL_CTX_RE = re.compile(
 # `do shell script ".."`. A leading `"sh", "-c",` argv pair is skipped.
 _TS_CODE_STR_RE = re.compile(
     r"(?:(?:\b(?:os\.)?(?:system|popen)|\bsubprocess\.\w{1,20}|\bcommands\.\w{1,20}|\bsp\.\w{1,20}"
-    r"|\bexec(?:Sync|File|FileSync)?|\bspawn(?:Sync)?|\bshell_exec|\bpassthru|\bproc_open|\bexeca"
+    r"|\bexec(?:Sync|File|FileSync|[vl]p?e?)?|\bos\.exec\w{0,4}|\bspawn(?:Sync)?|\bshell_exec|\bpassthru"
+    r"|\bproc_open|\bexeca"
     r"|\bcheck_output|\bcheck_call|\bgetoutput|\bgetstatusoutput|\bPopen|\bCommand"
     r"|\[[\"'](?:exec|spawn)\w{0,8}[\"']\])\s*\(\s*\[?\s*"
-    r"(?:[\"'](?:[^\"'\s]*/)?(?:ba|z|da|k)?sh[\"']\s*,\s*\[?\s*[\"']-\w*c[\"']\s*,\s*)?"
-    r"|\bsystem\s+(?=[\"'])|do\s+shell\s+script\s+)"
-    # Python/JS string prefixes (QA round 17: `os.system(f"..")`, `r".."`)
-    r"(?:[fFrRbBuU]{1,2}(?=['\"]))?(['\"`])")
+    r"(?:(?:[\"'](?:[^\"'\s]*/)?(?:ba|z|da|k)?sh[\"']\s*,\s*\[?\s*){1,2}[\"']-\w*c[\"']\s*,\s*)?"
+    r"|\bsystem\s+(?=\\?[\"'])|do\s+shell\s+script\s+"
+    # vim/nvim/ex `-c '!cmd'`, `--cmd ':!cmd'`, `+'!cmd'` (QA round 18)
+    r"|(?:^|\s)(?:-c|--cmd|\+)\s*(?=[\"']:?!))"
+    # Python/JS string prefixes (QA round 17: `os.system(f"..")`, `r".."`);
+    # a backslash-escaped quote inside a double-quoted program (QA round 18:
+    # `awk "BEGIN{system(\"..\")}"`)
+    r"(?:[fFrRbBuU]{1,2}(?=['\"]))?\\?(['\"`])")
+# expect `spawn cmd ...` (QA round 18)
+_TS_SPAWN_RE = re.compile(r"\bspawn\s+([^\n;\"'}\]]{1,4000})")
 # Strings run by a SHELL, found on the quote-masked skeleton so text inside
 # another quoted string never counts: `sh -c '..'`, `eval '..'`,
 # `bash <<< '..'`.
@@ -18014,7 +18067,8 @@ _TS_SHELL_STR_RE = re.compile(
 _TS_GIT_ALIAS_STR_RE = re.compile(
     r"(?:alias\.[\w.-]{1,64}(?:=|[ \t]+)(?=['\"]!)|-c[ \t]+(?=['\"]alias\.))(['\"])")
 # Ruby/Perl `%x(..)`, `qx{..}` bodies
-_TS_QX_RE = re.compile(r"(?:%x|\bqx)\s*([({\[<|!/])")
+# (also Perl `q{}`/`qq{}`, Ruby `%{}`/`%q{}`/`%Q{}` -- QA round 18)
+_TS_QX_RE = re.compile(r"(?:%[xqQ]?|\bqq?|\bqx)\s*([({\[<|!/])")
 # Code that runs a VARIABLE or computed string as a command: every string
 # literal may be the command (QA round 17: `c="tmux ..."; run(c, shell=True)`,
 # aliased `execSync`, ruby/perl backticks)
@@ -18028,6 +18082,36 @@ _TS_SHELL_PIPE_RE = re.compile(
     r"\|[ \t]*(?:sudo[ \t]+(?:-[^\s;&|]{0,40}[ \t]+){0,6})?(?:[^\s;&|/]{0,200}/){0,16}"
     r"(?:ba|z|da|k)?sh(?=$|[\s;&|)])(?![ \t]+-\w*c\b)")
 _TS_CS_BUDGET = [0, False]
+_TS_HEREDOC_BODY_RE = re.compile(
+    r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,63})\1[^\n]*\n(.*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|\Z)", re.DOTALL)
+
+
+def ts_heredoc_bodies(cmd: str) -> list:
+    """Raw heredoc bodies of `cmd` (bounded)."""
+    if "<<" not in cmd:
+        return []
+    c = cmd[:400000]
+    out = []
+    for m in list(_TS_HEREDOC_BODY_RE.finditer(c))[:32]:
+        head = c[c.rfind("\n", 0, m.start()) + 1:m.start()]
+        if _TS_DOC_TARGET_RE.search(head):
+            continue                     # written to documentation (never run)
+        out.append(m.group(3)[:400000])
+    return out
+
+
+_TS_DOC_TARGET_RE = re.compile(
+    r">>?[ \t]*['\"]?[^\s;&|'\"]*\.(?:md|markdown|txt|rst|adoc|html?|org|tex|csv|log)\b"
+    r"|\btee\b[^\n;&|]*\.(?:md|markdown|txt|rst|adoc|html?|org|tex|csv|log)\b", re.IGNORECASE)
+
+
+# A file written by the command may be RUN indirectly (QA round 18):
+# `find -exec sh {}`, `xargs sh`, a git hook then `git commit`, a package.json
+# script then `npm test`, `make`, `eval "$(cat f)"`, `source`, `./f`.
+TS_INDIRECT_RUN_RE = re.compile(
+    r"-exec(?:dir)?\b|\bxargs\b|\.git/hooks|\bcore\.hooksPath|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|start|t|exec)\b"
+    r"|\bnpx\b|\b(?:make|just|rake|task)\b|\beval\b|\bsource\b|(?:^|[;&|\s(])\.\s|\b(?:ba|z|da|k)?sh\b"
+    r"|(?:^|[;&|\s(])\./|\bchmod\b|\bcrontab\b|\bsystemctl\b")
 _TS_CS_CACHE = {}
 
 
@@ -18086,6 +18170,11 @@ def _ts_code_string_hit(cmd: str, _depth: int) -> str:
             starts += [m.start() + _seg0 + 1 for m in
                        list(re.finditer(r"['\"]", sk[_seg0 + 1:_pm.start()]))[:64]]
     starts += [m.start(1) for m in list(_TS_GIT_ALIAS_STR_RE.finditer(c))[:16]]
+    for _sm in list(_TS_SPAWN_RE.finditer(c if interp else ""))[:16]:
+        if terminal_live_maybe(_sm.group(1)):
+            r = terminal_live_injection(_sm.group(1), _depth + 1)
+            if r:
+                return r + " (inside a string run as a command)"
     for _qm in list(_TS_QX_RE.finditer(c if interp else ""))[:64]:
         _op = _qm.group(1)
         _cl = {"(": ")", "{": "}", "[": "]", "<": ">"}.get(_op, _op)
@@ -18100,18 +18189,26 @@ def _ts_code_string_hit(cmd: str, _depth: int) -> str:
     for q in sorted(set(starts)):
         if q <= done_to:
             continue
-        e = _ts_quoted_end(c, q)
+        if q > 0 and c[q - 1] == "\\" and c[q] == '"':
+            e = c.find('\\"', q + 1)       # `\"..\"` inside a double-quoted program
+            e = (e + 1) if e >= 0 else -1
+        else:
+            e = _ts_quoted_end(c, q)
         if e < 0:
             e = len(c)
         done_to = e
         body = c[q + 1:e]
+        if q > 0 and c[q - 1] == "\\" and body.endswith("\\"):
+            body = body[:-1]
         if c[q:q + 3] in ('"""', "'''"):
             body = c[q + 3:e - 2]
         body = re.sub(r"^alias\.[\w.-]{1,64}=", "", body)     # `-c 'alias.x=!cmd'`
         if c[q] == '"':
             body = re.sub(r"\\([\"\\$`])", r"\1", body)
+        if body.startswith(":!"):
+            body = body[1:]                   # vim `:!cmd`
         if body.startswith("!"):
-            body = body[1:]                   # git alias `!cmd`
+            body = body[1:]                   # git alias / vim `!cmd`
         if not body.strip() or not terminal_live_maybe(body):
             continue
         if len(body) > 100000:

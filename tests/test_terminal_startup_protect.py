@@ -1977,3 +1977,53 @@ def test_r17b_perf():
         t = time.time()
         rules.rule_terminal_startup_protect(_shell(c), EMPTY)
         assert time.time() - t < 3.0, c[:30]
+
+
+
+# ---- QA round 18 regressions --------------------------------------------------------------
+
+_R18_H = "cat > /tmp/x.sh <<'E'\ntmux send-keys -t0 hi Enter\nE\n"
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    (_R18_H + "find /tmp -name x.sh -exec sh {} \\;", None), (_R18_H + "echo /tmp/x.sh | xargs sh", None),
+    ("cat > .git/hooks/pre-commit <<'E'\n#!/bin/sh\ntmux send-keys -t0 hi Enter\nE\ngit commit -m x", None),
+    ("cat > package.json <<'E'\n{\"scripts\":{\"test\":\"tmux send-keys -t0 hi Enter\"}}\nE\nnpm test", None),
+    (_R18_H + 'eval "$(cat /tmp/x.sh)"', None),
+    ("""python3 -c "import os;os.execvp('sh',['sh','-c','tmux send-keys -t0 hi Enter'])\"""", None),
+    ("""python3 -c "import os;os.execlp('sh','sh','-c','tmux send-keys -t0 hi Enter')\"""", None),
+    ('awk "BEGIN{system(\\"tmux send-keys -t0 hi Enter\\")}"', None),
+    ("vim -c '!tmux send-keys -t0 hi Enter' -c q", None), ("nvim --cmd ':!tmux send-keys -t0 hi Enter'", None),
+    ('perl -e "system q{tmux send-keys -t0 hi Enter}"', None), ('ruby -e "system %{tmux send-keys -t0 hi Enter}"', None),
+    ('expect -c "spawn tmux send-keys -t0 hi Enter"', None),
+    ("cd ~/.config && git pull", None), ("git -C ~/.config pull", None), ("git stash pop", "/home/u/.config"),
+    ("cd $XDG_CONFIG_HOME && git pull", None),
+])
+def test_r18_gated(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("cat > README.md <<'E'\nRun tmux send-keys -t0 hi Enter to test\nE\ngit add README.md && git commit -m docs", None),
+    ("cat > docs/x.md <<'E'\n`tmux send-keys`\nE\nmake docs", None),
+    ("cat > notes.md <<'E'\nuse tmux send-keys\nE\nnpm test", None),
+    ("vim -c 'set ft=sh' x.sh", None), ("awk '{print $1}' file | sort", None), ('perl -e "print q{tmux}"', None),
+    ("git -C ~/.config log", None), ("cd ~/.config/nvim && git pull", None), ("git status", "/home/u/.config"),
+    ("git stash pop # tmux", "/home/u/proj"),
+])
+def test_r18_not_gated(cmd, cwd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is None, cmd
+
+
+def test_r18_perf_metachar_soup():
+    import random
+    import time
+    from aegis import rules
+    for alpha in ("tmux ls '\"`$(){};|&<>\\\n =@~/.", "tmux ls -c'\"`$(){};|&<>\\\n #=@~/.abcdefgh"):
+        r = random.Random(2)
+        c = "tmux ls; " + "".join(r.choice(alpha) for _ in range(99991))
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 2.0

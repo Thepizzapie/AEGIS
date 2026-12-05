@@ -16594,6 +16594,12 @@ def _la_dest_hit(d: str, bases, kit=None) -> bool:
     d = str(d).strip()
     if not d:
         return False
+    if not (kit.maybe(d) or kit.maybe("/" + d) or re.search(r"[*?\[{\\$%~]", d)
+            or any(b and (kit.maybe(str(b)) or re.search(r"[*?\[{\\$%~]", str(b))) for b in bases)):
+        # path_hit/dir_hit need a literal target name; nothing here (nor a
+        # glob, variable, escape or ~ to expand, nor a gated base) can form
+        # one (terminal-startup QA round 18 perf)
+        return False
     forms = [d]
     if "\\" in d and not re.match(r"^[A-Za-z]:|^\\\\", d):
         forms.append(d.replace("\\", ""))         # `auto\start` is `autostart` in a shell
@@ -16692,9 +16698,13 @@ def _login_autostart_shell_writes(r: str, cwd, kit=None) -> bool:
         return True
     # Fail closed: a target among an unrecognised command's operands counts
     # (relative operands joined to cwd/cd only when they look like a path).
+    _seen_pieces = set()
     for u in unknown[:2000]:
         pieces = [u] + [x for x in re.split(r"[\s{}()\[\],;<>|&=]+", u) if x and x != u]
         for x in pieces[:200]:
+            if x in _seen_pieces:
+                continue                     # memo (terminal-startup QA round 18 perf)
+            _seen_pieces.add(x)
             if _la_dest_hit(x, bases if re.search(r"[/\\]", x) else (), kit):
                 return True
     return False
@@ -20762,9 +20772,16 @@ def _ts_git_work_tree_write_one(r: str, cwd) -> bool:
             return True          # `cd ~ && git --git-dir=~/.cfg checkout -f` (QA round 13)
         if (wt or gw) and patterns._LA_HOME_RE.match(_dn.rstrip("/") or "/"):
             return True
+        # A work tree AT ~/.config / $XDG_CONFIG_HOME (a dotfiles repo
+        # holding tmux/, kitty/, wezterm/ ...) rewrites them (QA round 18).
+        if _dn and re.fullmatch(r"(?:~|\$HOME|\$\{HOME\}|/home/[^/]+|/Users/[^/]+|/root)/\.config"
+                                r"|\$XDG_CONFIG_HOME|\$\{XDG_CONFIG_HOME\}", _dn.rstrip("/")):
+            return True
         # Operands naming a gated file (`git checkout -- .tmux.conf`).
         ge = g.end() + _tmux_seg_len(r[g.end():])
         for tok in r[g.end():ge].split()[:256]:
+            if tok.startswith("#"):
+                break                        # a comment, not operands
             t = tok.strip("'\"")
             if t.startswith("-") or not t:
                 continue
@@ -21193,7 +21210,18 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     level, ``<<<`` only into a shell, ``| bash`` only for its own pipeline
     segment) -- and a quadratic ``| sh`` regex; nested strings are cached,
     a >100KB string run as a command that names a tool fails closed, and
-    prose heredoc bodies are skipped unless the command runs an interpreter;
+    prose heredoc bodies are skipped unless the command runs an interpreter; Round 18 found heredoc files run indirectly
+    (``find -exec sh {}``, ``xargs sh``, a git hook then ``git commit``, a
+    package.json script then ``npm test``, ``eval "$(cat f)"``) -- with such
+    a trigger every non-documentation heredoc body is judged as commands --
+    and ``os.execvp``/``execlp``, double-quoted ``awk "..system(\\"..\\")"``,
+    vim ``-c '!cmd'``, Perl ``q{}``/``qq{}``, Ruby ``%{}``, expect ``spawn``;
+    a git work tree AT ``~/.config``/``$XDG_CONFIG_HOME`` (a dotfiles repo
+    holding tmux/, kitty/ ...) now asks like the HOME work tree; the FP/perf
+    review found random metacharacter soup at 3.5 s/100KB -- command-position
+    scans now run only in windows ending at a tool word, destination checks
+    are memoized, and >50KB text that is >42% shell metacharacters and
+    names a terminal tool fails closed (real commands measure <=0.35);
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
@@ -21440,14 +21468,27 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 or patterns.terminal_live_maybe(raw)
                 or re.search(r"work-['\"]?tree|GIT_WORK_TREE|--git-dir|GIT_DIR=|core\.worktree",
                              raw)
-                or re.search(r"[*?\[]|\{[^{}\s]*,", raw)):
+                or re.search(r"[*?\[]|\{[^{}\s]*,", raw)
+                # a git work tree AT ~/.config (a dotfiles repo holding
+                # tmux/kitty dirs) names no tool word (QA round 18)
+                or (("git" in raw or "hub" in raw) and (
+                    re.search(r"\.config(?![\w.-])|XDG_CONFIG_HOME", raw)
+                    or str(ev.cwd or "").rstrip("/\\").endswith(".config")))):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
+        _hf = patterns._la_heredocs(raw)[0] if "<<" in raw else raw
+        if len(_hf) > 50000 and sum(_hf.count(ch) for ch in ";&|()<>`$'\"\\{}") > 0.42 * len(_hf) and (
+                patterns.terminal_startup_maybe_target(_hf) or patterns.terminal_live_maybe(_hf)):
+            # Over 50KB of near-pure shell metacharacters naming a terminal
+            # target/tool: no real command looks like this (Makefile-style
+            # recipes measure ~0.35) and every rendering costs seconds -- fail
+            # closed (QA round 18 perf: random metacharacter soup, 3.5 s/100KB).
+            live = "shell text too dense with metacharacters to analyse names a terminal tool"
         # Live-session commands are judged per rendering only -- `surf` adds
         # a quote-stripped copy that turns a commit message into a command
         # (QA round 1).
-        for r in patterns.la_shell_renderings(raw, maybe=lambda b: (
-                patterns.terminal_startup_maybe_target(b) or patterns.terminal_live_maybe(b))):
+        for r in ([] if live else patterns.la_shell_renderings(raw, maybe=lambda b: (
+                patterns.terminal_startup_maybe_target(b) or patterns.terminal_live_maybe(b)))):
             if not writes:
                 try:
                     writes = (_login_autostart_shell_writes(_ts_blank_cfg_reads(r), ev.cwd, _TS_KIT)
@@ -21462,7 +21503,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                         if patterns.terminal_live_maybe(r) else ""
             if writes and live:
                 break
-        if not writes:
+        if not writes and not live:
             # The outer rendering replaces `$(...)` with SUBST, losing a
             # `for d in $(ls -d ~/.tmux/plugins/*)` list (QA round 8).
             try:
@@ -21480,6 +21521,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 _hd_free = patterns._la_heredocs(raw)[0]
                 live = patterns.terminal_live_injection(
                     raw if patterns._TS_INTERP_RUN_RE.search(_hd_free[:400000]) else _hd_free)
+                if not live and "<<" in raw and patterns.TS_INDIRECT_RUN_RE.search(_hd_free[:400000]):
+                    # a heredoc file run indirectly (`find -exec sh {}`, `xargs sh`,
+                    # a git hook then `git commit`, a package.json script then
+                    # `npm test` -- QA round 18): judge each body as commands
+                    # (JSON string values too)
+                    for _hb in patterns.ts_heredoc_bodies(raw)[:32]:
+                        if patterns.terminal_live_maybe(_hb):
+                            live = (patterns.terminal_live_injection(_hb)
+                                    or patterns.terminal_live_injection(_hb.replace('"', "\n")))
+                            if live:
+                                break
             except Exception:
                 live = "a terminal-session command that could not be analysed" \
                     if patterns.terminal_live_maybe(raw) else ""
