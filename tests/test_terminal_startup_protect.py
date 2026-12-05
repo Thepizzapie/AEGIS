@@ -241,7 +241,8 @@ LIVE_GATED = [
     "tmux set -g default-shell /tmp/evil",
     "tmux new -d \\; set-hook -g x y",
     "tmux -S /tmp/tmux-1000/default set-hook -g x y",
-    "tmux -L work send-keys -t 0 id Enter",
+    "tmux -L default send-keys -t 0 id Enter",
+    "tmux -S /tmp/tmux-1000/default send-keys -t 0 id Enter",
     "/usr/bin/tmux send-keys -t 0 id Enter",
     "tmux set-h -g x 'run y'",
     "tmux -C attach < cmds.txt",
@@ -610,3 +611,87 @@ def test_r2_split_quoted_other_tools(cmd):
 ])
 def test_r2_wrapper_runs(cmd):
     assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+# ---- QA round 2 (FP/design) regressions ---------------------------------------
+
+R2B_ALLOWED_SHELL = [
+    # shell-command arguments of tmux are shell, not tmux command lists
+    "tmux new-session -d -s api 'source .venv/bin/activate && uvicorn app:app --reload'",
+    "tmux new-window 'source ~/.nvm/nvm.sh; nvm use; npm start'",
+    "tmux new-session -d 'set -a; source .env; set +a; ./run'",
+    "tmux new-window -n deps 'echo pip install -r requirements.txt'",
+    "tmux run-shell 'echo pip list'",
+    "tmux new-window 'paste -sd, file.txt'",
+    "tmux new-window 'bind -x foo'",
+    "tmux display-popup -E 'source venv/bin/activate && python'",
+    "tmux run-shell -b 'source ./scripts/env.sh && make'",
+    "tmux if-shell 'source x' 'display hi'",
+    # the agent's own session / a private server
+    "tmux new-session -d -s dev && tmux send-keys -t dev 'npm run dev' C-m",
+    "tmux new -d -s dev; tmux send-keys -t dev:0.1 'pytest' Enter",
+    "tmux -L agent new-session -d -s t && tmux -L agent send-keys -t t 'pytest' Enter",
+    # reads
+    "git -C ~/.config/kitty status",
+    "git -C ~/.tmux/plugins/tpm log -1",
+    "zip -r b.zip ~/.config/wezterm",
+    "docker run -v ~/.config/kitty:/cfg:ro alpine ls /cfg",
+    "cp ~/.tmux.conf{,.bak}",
+]
+
+
+@pytest.mark.parametrize("cmd", R2B_ALLOWED_SHELL)
+def test_r2b_shell_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+R2B_GATED_SHELL = [
+    "tmux new-window 'tmux send-keys -t 0 ls Enter'",
+    "tmux new-window -t 1 'sh -c \"tmux set-hook -g a b\"'",
+    "tmux run -C 'send-keys -t0 x'",
+    "tmux new -d -s dev && tmux send-keys -t main x Enter",
+    "tmux -L $X send-keys -t0 x",
+    "cd ~/.config/tmux && git pull",
+    "git -C ~/.tmux/plugins/tpm pull",
+    "git -C ~/.config/kitty status > ~/.config/kitty/kitty.conf",
+    "cp x ~/.config/{" + ",".join(f"a{i}" for i in range(20)) + ",kitty}/{x,y}",
+]
+
+
+@pytest.mark.parametrize("cmd", R2B_GATED_SHELL)
+def test_r2b_shell_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_r2b_git_pull_in_gated_cwd():
+    assert _hit(evaluate(_shell("git pull", cwd="/home/u/.config/kitty"), EMPTY))
+    assert evaluate(_shell("git pull", cwd="/home/u/proj"), EMPTY).rule != RULE
+
+
+def test_r2b_login_autostart_brace_cap_fixed_too():
+    alts = ",".join(f"a{i}" for i in range(20))
+    d = evaluate(_shell("cp x ~/.config/{" + alts + ",autostart}/{x,y}"), EMPTY)
+    assert d.rule == "login-autostart-protect"
+
+
+def test_r2b_mcp_generic_terminal_runner_not_gated():
+    assert evaluate(_mcp("mcp__shell__run_terminal_command", command="npm test"), EMPTY).rule != RULE
+    assert evaluate(_mcp("mcp__ide__run_in_terminal", command="npm test"), EMPTY).rule != RULE
+    assert _hit(evaluate(_mcp("mcp__terminal__send_text", text="x"), EMPTY))
+
+
+def test_r2b_mcp_program_string_args():
+    assert _hit(evaluate(_mcp("mcp__shell__exec", program="tmux",
+                              args="send-keys -t0 x Enter"), EMPTY))
+
+
+def test_r2b_source_reload_reason_is_live():
+    d = evaluate(_shell("tmux source ~/.config/tmux/tmux.conf"), EMPTY)
+    assert _hit(d) and "source-file" in d.message
+
+
+def test_r2b_osascript_perf():
+    import time
+    t = time.time()
+    evaluate(_shell("osascript -e 'x'\n" + "Terminal\n" * 1666), EMPTY)
+    assert time.time() - t < 1.0

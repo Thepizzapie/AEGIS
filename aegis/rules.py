@@ -20376,11 +20376,50 @@ _TS_CFG_FLAG_RE = re.compile(
     r"(?:--config(?:-file)?|-c))(?:=|\s+)(\S+)", re.IGNORECASE)
 
 
+_TS_GIT_READ_RE = re.compile(
+    r"(\bgit\s+(?:-c\s+\S+\s+)*-C)\s+(\S+)(?=(?:\s+-c\s+\S+)*\s+(?:--no-pager\s+)?"
+    r"(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog|describe|grep|branch\s+(?:-[avr]+|--list)"
+    r"|remote\s+-v|config\s+--get|cat-file|ls-tree|whatchanged|reflog)(?:\s|$))", re.IGNORECASE)
+_TS_ZIP_RE = re.compile(r"(\bzip\s+(?:-[A-Za-z0-9]+\s+)*\S+\.zip)((?:\s+[^\s;&|<>]+){1,200})",
+                        re.IGNORECASE)
+_TS_DOCKER_RO_RE = re.compile(r"((?:-v|--volume)(?:=|\s+))([^\s:;&|]+)(:[^\s:;&|]+:ro\b)")
+_TS_TMUX_SOURCE_RE = re.compile(
+    r"(\b(?:tmux|byobu)\b[^\n;&|]{0,400}?\bsource(?:-file|-fil|-fi|-f)?\b(?:\s+-[nqvF]+)*)\s+(\S+)",
+    re.IGNORECASE)
+# `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
+# work tree -- plugin/config code -- into a gated directory (QA round 2).
+_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash|cherry-pick|revert|clone|submodule|fetch\s+.*--update-head-ok)"
+_TS_GIT_C_WRITE_RE = re.compile(r"\bgit\s+(?:-c\s+\S+\s+)*-C\s+(\S+)\s+(?:-c\s+\S+\s+)*" + _TS_GIT_WRITE_SUBS + r"\b",
+                                re.IGNORECASE)
+_TS_GIT_WRITE_RE = re.compile(r"(?:^|[;&|(\n]|&&)\s*(?:sudo\s+)?git\s+(?:-c\s+\S+\s+)*" + _TS_GIT_WRITE_SUBS + r"\b",
+                              re.IGNORECASE)
+
+
+def _ts_git_work_tree_write(r: str, cwd) -> bool:
+    for m in list(_TS_GIT_C_WRITE_RE.finditer(r[:400000]))[:64]:
+        d = m.group(1).strip("'\"")
+        if _ts_any_hit(d) or _terminal_startup_rel_hit(d, cwd):
+            return True
+    if not _TS_GIT_WRITE_RE.search(r[:400000]):
+        return False
+    dirs = [m.group(1) for m in list(patterns._LA_CD_RE.finditer(r[:400000]))[:16]]
+    if cwd:
+        dirs.append(str(cwd))
+    return any(_ts_any_hit(d.strip("'\"")) or _ts_any_hit(d.strip("'\"").rstrip("/\\") + "/x")
+               for d in dirs)
+
+
 def _ts_blank_cfg_reads(r: str) -> str:
-    if not re.search(r"tmux|byobu|kitty|alacritty|wezterm|ghostty", r, re.IGNORECASE):
+    if not re.search(r"tmux|byobu|kitty|alacritty|wezterm|ghostty|git|zip|-v|--volume", r,
+                     re.IGNORECASE):
         return r
-    return _TS_CFG_FLAG_RE.sub(lambda m: (m.group(1) + " CFG") if m.group(1) else (m.group(3) + " CFG"),
-                               r[:400000])
+    r = r[:400000]
+    r = _TS_CFG_FLAG_RE.sub(lambda m: (m.group(1) + " CFG") if m.group(1) else (m.group(3) + " CFG"), r)
+    r = _TS_GIT_READ_RE.sub(lambda m: m.group(1) + " CFG", r)
+    r = _TS_ZIP_RE.sub(lambda m: m.group(1) + " CFG", r)
+    r = _TS_DOCKER_RO_RE.sub(lambda m: m.group(1) + "CFG" + m.group(3), r)
+    r = _TS_TMUX_SOURCE_RE.sub(lambda m: m.group(1) + " CFG", r)
+    return r
 
 
 # Terminal-control MCP servers whose send/type/run tools drive a running
@@ -20467,8 +20506,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``ydotool``, AutoHotkey), and terminals not listed above (Hyper's
     ``.hyper.js``, Tabby, Termius) are out of scope. Running a command
     immediately inside a NEW tmux window/pane (``tmux new-window 'cmd'``,
-    ``run-shell``, ``display-popup``) is not gated here: it runs now, in
-    plain sight of every other guard, exactly like running it directly.
+    ``run-shell``, ``display-popup``) is not gated by itself: it runs
+    now, in plain sight of every other guard, exactly like running it
+    directly -- but that shell command IS judged as shell (``tmux
+    new-window 'tmux send-keys ...'`` asks). ``send-keys`` to a session
+    created earlier in the same command (``tmux new -d -s dev && tmux
+    send-keys -t dev ...``) or on a private ``-L <name>`` server is the
+    agent's own and passes.
     Accepted false ASKs: ``tmux source-file ~/.tmux.conf`` (a reload),
     ``tmux send-keys`` driving the agent's own helper pane, and writes to an
     in-repo dotfiles tree (``~/dotfiles/.tmux.conf`` is very often the
@@ -20503,7 +20547,23 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     loops (the cap now needs a real path hit); a terminal reading its own
     config (``tmux -f``, ``kitty --config``), ``shellcheck``/``xdg-open``,
     GitHub/memory MCP tools, screen ``hardcopy``, and ``allow: [null]``
-    acting as the regex ``None``.
+    acting as the regex ``None``. Round 2 found command-position evasions
+    (a quoted/split command word ``"tmux"``/``t'm'ux``, a leading
+    ``VAR=value``, wrappers with option values -- ``sudo -u root``, ``env
+    -u X`` -- and ``eval``/``coproc``/``taskset``/``flock``/``find -exec``/
+    ``ssh host``, runs of repeated wrappers), tmux SHELL-command arguments
+    (``new-window``/``new-session``/``run-shell``/``display-popup``/the
+    first ``if-shell`` operand) mis-parsed as tmux commands (``source
+    .venv/bin/activate`` read as ``source-file`` -- a false ASK -- and
+    ``new-window 'tmux send-keys ...'`` missed), ``send-keys`` to the
+    agent's own just-created session or private ``-L`` server, generic
+    ``run_terminal_command`` MCP runners, osascript regex cost, ``git -C
+    <dir> status``/``zip``/``docker -v ...:ro`` reads, ``cd <gated dir> &&
+    git pull`` as a missed write, and a shared-analyzer fail-open: ``cp``'s
+    brace-expanded destination was dropped past 16 alternatives (fixed for
+    login-autostart too). Also accepted false ASKs: config-named files in
+    test fixtures, fake temporary homes and a repo root (``.tmux.conf``
+    anywhere is gated, since the live file is often a symlink into a repo).
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20555,8 +20615,11 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                          if isinstance(src.get(k), str) and src.get(k)), None)
             if prog:
                 av = next((src[k] for k in ("args", "arguments", "argv", "params")
-                           if isinstance(src.get(k), (list, tuple))), [])
-                cmds.append(" ".join(shlex.quote(str(x)) for x in [prog] + list(av)[:256]))
+                           if isinstance(src.get(k), (list, tuple, str))), [])
+                if isinstance(av, str):
+                    cmds.append(shlex.quote(prog) + " " + av[:200000])
+                else:
+                    cmds.append(" ".join(shlex.quote(str(x)) for x in [prog] + list(av)[:256]))
         for c in list(dict.fromkeys(cmds))[:64]:
             sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
                              args={"command": c}, cwd=ev.cwd)
@@ -20568,10 +20631,14 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         _parts = str(ev.tool or "").split("__")
         _srvw = _http_rc_words(_parts[1]) if len(_parts) >= 3 else set()
         _toolw = _http_rc_words(_parts[-1])
-        if ((_srvw | _toolw) & _TS_MCP_MUX_WORDS and _toolw & _TS_MCP_INJECT_WORDS
-                and not _http_rc_mcp_read_only(ev)
-                and not (_srvw & {"terminal"} and not (_toolw & {"send", "keys", "text", "type",
-                                                                   "paste", "stuff", "inject"}))):
+        _mux = (_srvw | _toolw) & (_TS_MCP_MUX_WORDS - {"terminal"})
+        _strong = _toolw & {"send", "keys", "text", "type", "paste", "stuff", "inject"}
+        if (((_mux and _toolw & _TS_MCP_INJECT_WORDS)
+                # a generic `terminal` runner (`run_terminal_command{npm test}`,
+                # `run_in_terminal`) is the agent's own shell, judged above;
+                # only its send/type/paste tools drive a session (QA round 2).
+                or ((_srvw | _toolw) & {"terminal"} and _strong))
+                and not _http_rc_mcp_read_only(ev)):
             # A tmux/screen/kitty/... MCP server's send/type/execute tool
             # drives a RUNNING session (a generic `terminal` server's
             # run_command is the agent's own shell, judged above).
@@ -20666,7 +20733,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                 patterns.terminal_startup_maybe_target(b) or patterns.terminal_live_maybe(b))):
             if not writes:
                 try:
-                    writes = _login_autostart_shell_writes(_ts_blank_cfg_reads(r), ev.cwd, _TS_KIT)
+                    writes = (_login_autostart_shell_writes(_ts_blank_cfg_reads(r), ev.cwd, _TS_KIT)
+                              or _ts_git_work_tree_write(r, ev.cwd))
                 except Exception:
                     writes = _ts_any_hit(r)                 # fail closed
             if not live:
@@ -20690,7 +20758,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")
                 or _terminal_startup_allowed_by_policy(cfg, raw)):
             return None
-        if writes:
+        if writes and not live:
             reason = ("A shell command writes a terminal emulator / multiplexer "
                       "startup config (tmux/screen/kitty/WezTerm/Alacritty/"
                       "Ghostty/Windows Terminal/iTerm2...) -- it runs "

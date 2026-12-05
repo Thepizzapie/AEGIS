@@ -12658,7 +12658,12 @@ def la_shell_destinations(cmd: str, cmd_hit=None, home_only=None, readonly_extra
         if name in _LA_COPY_CMDS and ops and "{" in ops[-1] and "," in ops[-1]:
             # `cp f{,.bak}` expands to `cp f f.bak`: only the LAST
             # alternative is the destination (QA round 6).
-            ops = ops[:-1] + la_brace_expand(ops[-1], 16)
+            # The REAL last word is computed directly: the capped expansion
+            # dropped it once a brace had > 16 alternatives or the product
+            # passed the cap (QA round 2 of terminal-startup-protect).
+            last = la_brace_last(ops[-1])
+            exp = [x for x in la_brace_expand(ops[-1], 16) if x != last]
+            ops = ops[:-1] + exp + [last]
             args = [a for a in args if a.startswith("-")] + ops
         if name in _LA_CD_CMDS:
             if ops:
@@ -12999,6 +13004,22 @@ def la_glob_candidates(path: str, cap: int = 64, names=None) -> list:
     if not re.search(r"[*?\[]", "".join(out)):
         return out
     return _la_glob_resolve(out, cap, names)
+
+
+def la_brace_last(word: str) -> str:
+    """The LAST word bash's brace expansion of `word` produces (innermost
+    groups first: `{a,{b,c}}` -> `c`), with no alternative cap."""
+    w = word
+    for _ in range(256):
+        m = None
+        for m_ in _LA_BRACE_RE.finditer(w):
+            if "," in m_.group(1):
+                m = m_
+                break
+        if m is None:
+            break
+        w = w[:m.start()] + m.group(1).rsplit(",", 1)[1] + w[m.end():]
+    return w
 
 
 def la_brace_expand(path: str, cap: int = 64) -> list:
@@ -17001,11 +17022,26 @@ _TS_WRAP_RUN_RE = re.compile(
 # tmux global flags that take a value.
 _TMUX_VALUE_FLAGS = frozenset(("-c", "-f", "-L", "-S", "-T"))
 # tmux commands whose string arguments are themselves tmux commands.
-_TMUX_NESTING = frozenset(("if-shell", "confirm-before", "display-menu", "command-prompt",
-                           "bind-key", "run-shell", "display-popup", "choose-tree",
+# tmux commands whose string arguments are themselves TMUX command lists.
+_TMUX_NESTING = frozenset(("confirm-before", "display-menu", "command-prompt", "choose-tree",
                            "choose-client", "choose-buffer", "set-hook", "set-option",
-                           "set-window-option", "new-session", "new-window", "split-window",
-                           "respawn-pane", "respawn-window"))
+                           "set-window-option", "bind-key"))
+# ...and those whose positional arguments are SHELL commands (QA round 2:
+# `tmux new-window 'source .venv/bin/activate && ...'` is a shell `source`,
+# not `source-file`). `if-shell`: first positional is shell, the rest tmux;
+# `run-shell -C` runs a tmux command instead.
+_TMUX_SHELL_ARG = frozenset(("new-session", "new-window", "split-window", "respawn-pane",
+                             "respawn-window", "run-shell", "display-popup", "pipe-pane"))
+# Flags of those commands that take a value (so the value is not a command).
+_TMUX_ARG_VALUE_FLAGS = frozenset(("-t", "-c", "-n", "-s", "-e", "-x", "-y", "-w", "-h", "-l",
+                                   "-T", "-S", "-p", "-F", "-d", "-b", "-B", "-X", "-f", "-H",
+                                   "-s", "-k"))
+_TMUX_BOOL_FLAGS = {
+    "if-shell": set("bF"), "run-shell": set("bCE"), "new-session": set("AdDEPX"),
+    "new-window": set("abdkPS"), "split-window": set("bdfhIvPZ"),
+    "respawn-pane": set("k"), "respawn-window": set("k"),
+    "display-popup": set("BCEkN"),
+}
 _TS_MAX_INVOCATIONS = 64
 
 
@@ -17108,6 +17144,9 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
     expect_cmd = True
     cur = None
     nargs = 0
+    npos = 0
+    skip_val = False
+    run_c = False
     for w in words[:20000]:
         if w in (";", "\\;"):
             expect_cmd, cur = True, None
@@ -17116,7 +17155,7 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
         if w.endswith(";") and not w.endswith("\\;") and len(w) > 1:
             w, nxt_cmd = w[:-1], True
         if expect_cmd:
-            expect_cmd, nargs = False, 0
+            expect_cmd, nargs, npos, skip_val, run_c = False, 0, 0, False, False
             if w.startswith("$") or "$(" in w or "`" in w:
                 return "a tmux command whose name is computed at run time"
             cands = _tmux_resolve(w)
@@ -17140,9 +17179,43 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
             if cur == "set-environment" and not w.startswith("-"):
                 if _TS_EXEC_ENV_RE.match(w.strip("'\"")):
                     return f"`tmux set-environment {w.strip()[:40]}` (inherited by every new pane's shell)"
-            if cur in _TMUX_NESTING and re.search(r"\s", w.strip()) and not w.startswith("-"):
+            if cur in _TMUX_SHELL_ARG or cur == "if-shell":
+                # Flag / flag-value / positional bookkeeping.
+                if skip_val:
+                    skip_val = False
+                    w_is_pos = False
+                elif w.startswith("-") and len(w) > 1 and w != "--":
+                    letters = w[1:]
+                    bools = _TMUX_BOOL_FLAGS.get(cur, set())
+                    if cur == "run-shell" and "C" in letters:
+                        run_c = True
+                    # `-t0` glued value, or a value-taking last letter.
+                    last = letters[-1:]
+                    if last and last not in bools and len(letters) == 1 and "-" + last in _TMUX_ARG_VALUE_FLAGS:
+                        skip_val = True
+                    w_is_pos = False
+                else:
+                    w_is_pos = True
+                if w_is_pos:
+                    npos += 1
+                    tmux_list = (cur == "if-shell" and npos >= 2) or (cur == "run-shell" and run_c)
+                    if tmux_list:
+                        inner = _tmux_check_commands(_ts_words(w.replace("\\;", " ; ")), depth + 1)
+                        if inner:
+                            return inner + " (nested in `tmux " + cur + "`)"
+                    elif depth < 4 and len(w) < 200000:
+                        # A shell command run by the tmux server: judge it as shell.
+                        try:
+                            rends = la_shell_renderings(w)[:16]
+                        except Exception:
+                            rends = [w]
+                        for rr in [w] + [x for x in rends if x != w]:
+                            inner = terminal_live_injection(rr, depth + 1)
+                            if inner:
+                                return inner + " (run by `tmux " + cur + "`)"
+            elif cur in _TMUX_NESTING and re.search(r"\s", w.strip()) and not w.startswith("-"):
                 # A quoted argument that is itself a tmux command list
-                # (`if-shell true 'send-keys -t0 x Enter'` -- QA round 1).
+                # (`confirm-before 'send-keys -t0 x Enter'` -- QA round 1).
                 inner = _tmux_check_commands(_ts_words(w.replace("\\;", " ; ")), depth + 1)
                 if inner:
                     return inner + " (nested in `tmux " + cur + "`)"
@@ -17156,6 +17229,29 @@ def _tmux_check_commands(words: list, depth: int = 0) -> str:
     return ""
 
 
+_TMUX_NEWSESS_RE = re.compile(
+    r"\btmux\b[^\n;&|]{0,400}?\bnew(?:-session|-sessio|-sessi|-sess|-ses|-se|-s)?\b"
+    r"[^\n;&|]{0,400}?\s-s\s*['\"]?([\w.-]{1,64})")
+
+
+def _tmux_own_session_target(words: list, cmd: str) -> bool:
+    """`tmux new-session -d -s dev && tmux send-keys -t dev ...`: the target
+    is a session this same command created (QA round 2) -- the agent's own,
+    not the human's."""
+    created = set(_TMUX_NEWSESS_RE.findall(cmd[:200000]))
+    if not created:
+        return False
+    targets = []
+    for k, w in enumerate(words):
+        if w == "-t" and k + 1 < len(words):
+            targets.append(words[k + 1])
+        elif w.startswith("-t") and len(w) > 2:
+            targets.append(w[2:])
+    if not targets:
+        return False
+    return all(re.split(r"[:.]", t.lstrip("="), maxsplit=1)[0] in created for t in targets)
+
+
 def _tmux_one(cmd: str) -> str:
     sk = ts_skeleton(cmd)
     hits = list(_TMUX_WORD_RE.finditer(sk))
@@ -17166,15 +17262,27 @@ def _tmux_one(cmd: str) -> str:
         seg = rest[:_tmux_seg_end(rest)]
         words = _ts_words(seg.replace("\\;", " ; "))
         j = 0
+        sock = None
         while j < len(words) and words[j].startswith("-") and words[j] != "-":
             f = words[j]
             if re.fullmatch(r"-[2CDNluvV]*C[2CDNluvV]*", f):
                 return "`tmux -C` control mode reads tmux commands from stdin"
+            if f in ("-L", "-S") and j + 1 < len(words):
+                sock = (f, words[j + 1])
+            elif f[:2] in ("-L", "-S") and len(f) > 2:
+                sock = (f[:2], f[2:])
             if f in _TMUX_VALUE_FLAGS:
                 j += 2
             else:
                 j += 1
+        if sock and sock[0] == "-L" and sock[1] not in ("default", ""):
+            # A PRIVATE server (`tmux -L agent ...`) is not the human's:
+            # only a socket-name shape, never a `$VAR` (QA round 2).
+            if re.fullmatch(r"[\w.-]{1,64}", sock[1]):
+                continue
         r = _tmux_check_commands(words[j:])
+        if r and r in ("`tmux send-keys`",) and _tmux_own_session_target(words[j:], cmd):
+            r = ""
         if r:
             return r
         if j >= len(words) and re.search(r"\bxargs\b", m.group(0)):
@@ -17276,10 +17384,9 @@ _TS_OTHER_LIVE = (
      "`kitty @ send-text`/`action`/`load-config` drives a running terminal"),
     (re.compile(r"\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*send-text\b",
                 re.IGNORECASE), "`wezterm cli send-text` types into a running terminal"),
-    (re.compile(r"\bosascript\b[\s\S]{0,20000}?(?:\bTerminal\b|\biTerm)[\s\S]{0,20000}?"
-                r"(?:\bdo\s*script\b|\bdoScript\b|\bwrite\s+text\b|\.write\s*\(|\bkeystroke\b)"
-                r"|\bosascript\b[\s\S]{0,20000}?(?:\bdo\s*script\b|\bdoScript\b|\bwrite\s+text\b)"
-                r"[\s\S]{0,20000}?(?:\bTerminal\b|\biTerm)", re.IGNORECASE),
+    (re.compile(r"\bosascript\b(?=[\s\S]{0,8000}?(?:\bTerminal\b|\biTerm))"
+                r"(?=[\s\S]{0,8000}?(?:\bdo\s*script\b|\bdoScript\b|\bwrite\s+text\b|\.write\s*\("
+                r"|\bkeystroke\b))", re.IGNORECASE),
      "`osascript` drives Terminal/iTerm2 to type or run a command in the human's terminal"),
     (re.compile(r"\bdefaults(?:\s+-\S+)*\s+(?:write|import|rename|delete)\s+(?:-app\s+)?['\"]?"
                 r"(?:\S*[/\\])?com\.(?:googlecode\.iterm2|apple\.Terminal)\b", re.IGNORECASE),
@@ -17299,10 +17406,10 @@ _TS_OTHER_WORD_RE = re.compile(
     re.IGNORECASE | re.MULTILINE)
 
 
-def terminal_live_injection(cmd) -> str:
+def terminal_live_injection(cmd, _depth: int = 0) -> str:
     """Why shell text `cmd` reconfigures or types into a running terminal /
     multiplexer session, or ''."""
-    if not isinstance(cmd, str) or not cmd:
+    if not isinstance(cmd, str) or not cmd or _depth > 4:
         return ""
     r = tmux_live_injection(cmd) or screen_live_injection(cmd)
     if r:
