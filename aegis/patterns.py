@@ -17192,7 +17192,7 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
                 # `>/dev/null tmux ...`, `2>&1 tmux ...` (QA round 8): a
                 # redirection anywhere in the run is skipped (with its
                 # target when the operator stands alone).
-                if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||&>>?|[<>])", sk[i:j]):
+                if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])", sk[i:j]):
                     redir_target = True
                 blank_to = j
                 i = j
@@ -17375,6 +17375,11 @@ def _tmux_seg_end(rest: str) -> int:
                 i += 1
         elif ch in "'\"":
             quote = ch
+        elif ch == "`" and rest.find("`", i + 1) >= 0:
+            q = rest.find("`", i + 1)     # `tmux \`echo send-keys\`` (QA round 9)
+            if q < 0:
+                return i
+            i = q
         elif ch == "\\":
             i += 1
         elif ch == "&" and ((i > 0 and rest[i - 1] in "<>") or rest[i + 1:i + 2] == ">"):
@@ -17498,10 +17503,11 @@ def _ts_strip_redirects(words: list) -> list:
         if skip:
             skip = False
             continue
-        if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||[<>])(?:&\d+|&-)?", w):
+        if re.fullmatch(r"\d*(?:<<<|<<-?|>>|<>|>\||>&|<&|&>>?|[<>])(?:&\d+|&-)?", w):
             skip = not re.search(r"&\d+$|&-$", w)
             continue
-        if re.match(r"^\d*(?:>>|[<>])[^<>&]", w) or re.fullmatch(r"\d*>&\d+|&>.*", w):
+        if (re.match(r"^\d*(?:>>|<>|[<>])[^<>&]", w) or re.fullmatch(r"\d*[<>]&(?:\d+|-)", w)
+                or re.match(r"^&>>?.", w) or re.match(r"^\d*[<>]&[^\d-]", w)):
             continue
         out.append(w)
     return out
@@ -17566,6 +17572,13 @@ def _tmux_one(cmd: str) -> str:
             # xargs anywhere in it runs tmux (`xargs sudo tmux`, QA round 8).
             if re.search(r"(?:^|[\s/])xargs\b", pre):
                 return "`xargs tmux` takes its tmux command from stdin"
+        if getattr(m, "primary", True) and j < len(words):
+            ls = max(cmd.rfind(c, 0, m.start() + 1) for c in "\n;&|(`")
+            if re.search(r"(?:^|[\s/])xargs\b", cmd[ls + 1:m.start() + len(m.group(0))]):
+                # `xargs -I{} tmux {} ...`, `xargs tmux display-message x` +
+                # a stdin `; send-keys ...` (QA round 9): xargs supplies tmux
+                # arguments at run time.
+                return "`xargs` supplies tmux arguments from stdin"
     # A tmux argv list inside interpreter code: ['tmux', 'send-keys', ...]
     for m in list(re.finditer(r"[\"'](?:[^\"'\s]*/)?tmux[\"']\s*,\s*((?:[\"'][^\"']{0,4000}[\"']\s*,?\s*){1,40})",
                               cmd[:400000]))[:_TS_MAX_INVOCATIONS]:
@@ -17616,6 +17629,8 @@ def _screen_check(words: list, depth: int = 0) -> str:
     if not sub:
         return ""
     name = sub[0].lower()
+    if name.startswith("$") or "`" in name:
+        return "`screen -X` with a command computed at run time"
     if name in _SCREEN_GATED:
         return f"`screen -X {name}`"
     if name in _SCREEN_PREFIX and depth < 4:
@@ -17661,6 +17676,10 @@ _TS_OTHER_LIVE = (
     (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*(?:send-text|send-key|action|load-config"
                 r"|set-user-vars)\b", re.IGNORECASE),
      "`kitty @ send-text`/`action`/`load-config` drives a running terminal"),
+    (re.compile(r"\bkitt(?:y|en)\s+@\s*(?:-\S+\s+(?:\S+\s+)?)*[$`]"
+                r"|\bzellij(?:\.exe)?\b[^\n;&|]{0,400}?\b(?:action|ac)\s+(?:-\S+\s+)*[$`]"
+                r"|\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*[$`]", re.IGNORECASE),
+     "a terminal remote-control command computed at run time"),
     (re.compile(r"\bwezterm(?:\.exe)?\s+cli\s+(?:-\S+\s+(?:\S+\s+)?)*send-text\b",
                 re.IGNORECASE), "`wezterm cli send-text` types into a running terminal"),
     (re.compile(r"\bosascript\b(?=[\s\S]{0,8000}?(?:\bTerminal\b|\biTerm))"
@@ -17690,10 +17709,13 @@ _TS_OTHER_WORD_RE = re.compile(
 # 10-90 s on long single-line commands): find each pipe INTO osascript, then
 # check the keywords in the bounded pipeline segment before it.
 _TS_OSA_PIPE_RE = re.compile(
-    r"\|&?[ \t]*(?:(?:tee|cat|sudo)\b[^|\n]{0,400}\|&?[ \t]*){0,3}(?:[^\s|;&]*/)?osascript\b",
+    r"\|&?[ \t]*(?:(?:tee|cat|sudo)\b[^|\n]{0,400}\|&?[ \t]*){0,3}"
+    r"(?:(?:sudo|doas|env|nohup|command|exec|timeout|nice|stdbuf|time|xargs)(?:[ \t]+(?:-[^\s|;&]*|\d[^\s|;&]*|[A-Za-z_]\w*=[^\s|;&]*)){0,8}[ \t]+"
+    r"|[A-Za-z_]\w*=[^\s|;&]*[ \t]+|\d*[<>]&?[^\s|;&]*[ \t]+){0,8}"
+    r"(?:[^\s|;&]*/)?osascript\b",
     re.IGNORECASE)
 _TS_OSA_APP_RE = re.compile(r"\bTerminal\b|\biTerm", re.IGNORECASE)
-_TS_OSA_VERB_RE = re.compile(r"\bdo\s*script\b|\bdoScript\b|\bwrite\s+text\b|\bkeystroke\b",
+_TS_OSA_VERB_RE = re.compile(r"(?:\b|\\n)do\s*script\b|\bdoScript\b|(?:\b|\\n)write\s+text\b|\bkeystroke\b",
                              re.IGNORECASE)
 
 

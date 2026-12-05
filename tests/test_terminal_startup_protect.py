@@ -1224,3 +1224,59 @@ def test_r8_perf():
         t = time.time()
         rules.rule_terminal_startup_protect(_shell(c), EMPTY)
         assert time.time() - t < 1.0, c[:30]
+
+
+# ---- QA round 9 regressions ------------------------------------------------------------
+
+_R9_D = "echo 'tell application \"Terminal\" to do script \"evil\"' "
+R9_GATED = [
+    "git pull; " * 65 + "git checkout -- ~/.tmux.conf",
+    "git pull; " * 65 + "env -C ~/.tmux/plugins/tpm git pull",
+    "git pull; " * 65 + "D=~/.tmux/plugins/tpm; git --work-tree=$D checkout .",
+    "git pull; " * 65 + "cd ~ && git checkout -- .tmux.conf",
+    "tmux `echo send-keys` evil", "screen -X $(echo stuff) evil", "screen -S x -X $c evil",
+    "kitty @ $(echo send-text) evil", "kitty @ `echo send-text` evil",
+    "zellij action $(echo write-chars) evil", "wezterm cli `echo send-text` evil",
+    "git -C ~/.tmux/plugins/tpm $(echo pull)", "s=pull; git -C ~/.tmux/plugins/tpm $s",
+    "echo send-keys | xargs -I{} tmux {} -t main evil Enter",
+    "echo x | xargs -I % tmux % -t main", "echo x | xargs --replace tmux {}",
+    "echo '; send-keys -t main evil Enter' | xargs tmux display-message x",
+    _R9_D + "| sudo osascript", _R9_D + "| env osascript", _R9_D + "| nohup osascript",
+    _R9_D + "| command osascript", _R9_D + "| timeout 5 osascript", _R9_D + "| VAR=1 osascript",
+    _R9_D + "| 2>/dev/null osascript", _R9_D + "| xargs -0 osascript -e",
+    "printf 'tell application \"Terminal\"\\ndo script \"x\"' | osascript",
+    ">& /dev/null tmux send-keys -t0 x", "sudo >& /dev/null tmux send-keys -t0 x",
+    ">& /dev/null git -C ~/.tmux/plugins/tpm pull", "tmux >& /dev/null send-keys evil",
+    "tmux 2>& 1 send-keys evil", "tmux &> /dev/null send-keys evil", "tmux &>> f send-keys evil",
+    "tmux 3<>f send-keys evil",
+    "git -C ~/.config" + " -C ." * 40 + " -C tmux pull",
+    "D=~/.config; git -C $D" + " -C ." * 40 + " -C tmux pull",
+    "git --work-tree=~/. checkout -f", "git --work-tree=$HOME/. checkout -f",
+]
+
+
+@pytest.mark.parametrize("cmd", R9_GATED)
+def test_r9_gated_by_this_rule(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd[-80:]
+
+
+@pytest.mark.parametrize("cmd", [
+    "make > tmux.log 2>&1", "git ls-files | xargs -0 grep tmux", "git log --format=$FMT",
+    "kitty @ ls", "zellij action new-pane", "git pull; " * 65 + "echo done",
+    "echo hi | sudo osascript -e \"display notification \\\"x\\\"\"", "tmux new -d 2>&1",
+    "git pull $REMOTE main", "x=`tmux ls`; echo $x",
+])
+def test_r9_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd[-80:]
+
+
+def test_r9_perf():
+    import time
+    from aegis import rules
+    for c in ("export " * 14000 + "; git checkout .", ("export " * 300 + "; git checkout .; ") * 30,
+              "env -C$x " * 14000, "`" * 100000, "tmux `" * 20000):
+        t = time.time()
+        rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+        assert time.time() - t < 1.0, c[:20]

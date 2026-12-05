@@ -20409,7 +20409,7 @@ _TS_TMUX_SOURCE_RE = re.compile(
     re.IGNORECASE)
 # `cd <gated dir> && git pull` / `git -C <gated dir> pull`: git writes the
 # work tree -- plugin/config code -- into a gated directory (QA round 2).
-_TS_GIT_WRITE_SUBS = r"(?:pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash(?![ \t]+(?:list|show)\b)|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree(?![ \t]+(?:list|prune|lock|unlock)\b)|fetch[^\n;&|]{0,400}--update-head-ok)"
+_TS_GIT_WRITE_SUBS = r"(?:\$[\w{(]|`|pull|checkout|switch|reset|restore|merge|rebase|am|apply|stash(?![ \t]+(?:list|show)\b)|cherry-pick|revert|clone|submodule|mv|read-tree|checkout-index|worktree(?![ \t]+(?:list|prune|lock|unlock)\b)|fetch[^\n;&|]{0,400}--update-head-ok)"
 # One linear-time pattern for a work-tree-writing git command (QA round 4:
 # `\s*` after a newline alternative rescanned every blank line -- 28s on a
 # 30000-newline input; wrapper/global-option spellings were missed).
@@ -20530,11 +20530,24 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         return False
     cds = list(_TS_CD_RE.finditer(r))
     if len(gits) > 64 or len(cds) > 256:
-        # Past the caps: fail CLOSED when any cd/-C target is gated (QA round 5).
-        return any(_ts_any_hit(c.group(1).strip("'\"")) for c in cds) or bool(
-            re.search(r"\bgit\b[^\n;&|]*-C", r)) or _ts_any_hit(str(cwd or ""))
+        # Past the caps: fail CLOSED when any cd/-C target, path token,
+        # work-tree setting or chdir flag could reach a gated dir (QA rounds
+        # 5, 9).
+        if (re.search(r"work-tree|GIT_WORK_TREE|\s(?:-D|-C|--chdir|--working-directory)\b", r)
+                or _ts_any_hit(str(cwd or ""))):
+            return True
+        return any(_ts_any_hit(t) or _ts_any_hit(t.rstrip("/\\") + "/x") or _ts_any_hit("/" + t)
+                   for t in (x.strip("'\"") for x in list(re.findall(r"[^\s;&|()`'\"]+", r))[:20000]
+                             if patterns.terminal_startup_maybe_target(x)))
     depth = _ts_paren_depths(sk)
     vals = _ts_var_values(r) if "$" in r else {}
+    # `export [..] GIT_WORK_TREE=<dir>` statements, found in ONE linear pass
+    # (QA round 9: a per-git backwards search was quadratic).
+    _exports = []
+    for _e in list(re.finditer(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s|;|$)", r))[:256]:
+        _st = max(r.rfind(ch, 0, _e.start()) for ch in "\n;&|(`")
+        if re.match(r"[ \t]*(?:export|declare[ \t]+-[a-z]*x[a-z]*)\b", r[_st + 1:_e.start()]):
+            _exports.append(_e)
     for g in gits:
         _ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
         _pre = r[_ls + 1:g.end()]
@@ -20561,12 +20574,18 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
         glob = g.group("glob") or ""
         _cops = list(re.finditer(r"-C[ \t]*(\S+)", glob))
         if len(_cops) > 32:
-            # Past the -C cap: fail closed if any operand is gated by itself
-            # (QA round 8: joins were quadratic on long -C chains).
-            if any(_ts_any_hit(x) or _ts_any_hit(x.rstrip("/\\") + "/x")
-                   for m in _cops for x in _ts_expand(m.group(1), vals)[:4]):
+            # Past the -C cap: join ALL operands (cheap) and check the final
+            # dir plus each operand alone (QA rounds 8-9).
+            _dd = d
+            for m in _cops:
+                _xs = _ts_expand(m.group(1), vals)[:4]
+                if any(_ts_any_hit(x) or _ts_any_hit(x.rstrip("/\\") + "/x") for x in _xs):
+                    return True
+                _dd = _ts_join(_dd, _xs[0])[:4096]
+            if _dd and (_ts_any_hit(_dd) or _ts_any_hit(_dd.rstrip("/\\") + "/x")):
                 return True
-            _cops = _cops[-32:]
+            _cops = []
+            d = _dd
         for m in _cops:
             _cv = _ts_expand(m.group(1), vals)[:16]
             if any(_ts_any_hit(_ts_join(d, x)) or _ts_any_hit(_ts_join(d, x).rstrip("/\\") + "/x")
@@ -20582,9 +20601,9 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
             d = _ts_join(d, _wv[0])
         # `GIT_WORK_TREE=<dir> git checkout .` in the same simple command
         ls = max(r.rfind(ch, 0, g.start() + 1) for ch in "\n;&|(`")
-        gw = (re.search(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s)", r[ls + 1:g.end()])
-              or re.search(r"\bexport[ \t][^;\n&|]*?\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s|;|$)",
-                           r[:g.start()]))
+        gw = re.search(r"\bGIT_WORK_TREE=(['\"]?)(\S+?)\1(?=\s)", r[ls + 1:g.end()])
+        if not gw:
+            gw = next((e for e in reversed(_exports) if e.start() < g.start()), None)
         if gw:
             _gv = _ts_expand(gw.group(2), vals)[:16]
             if any(_ts_any_hit(_ts_join(d, x)) or _ts_any_hit(_ts_join(d, x).rstrip("/\\") + "/x")
@@ -20596,7 +20615,8 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
             return True
         # An explicit work tree at HOME (the bare-repo dotfiles pattern)
         # rewrites every tracked dotfile, terminal configs included.
-        if (wt or gw) and patterns._LA_HOME_RE.match(d.strip("'\"").rstrip("/\\") or "/"):
+        _dn = posixpath.normpath(d.strip("'\"").replace("\\", "/")) if d else ""
+        if (wt or gw) and patterns._LA_HOME_RE.match(_dn.rstrip("/") or "/"):
             return True
         # Operands naming a gated file (`git checkout -- .tmux.conf`).
         ge = g.end() + _tmux_seg_len(r[g.end():])
@@ -20890,7 +20910,18 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     round-7 piped-osascript regex took 10-90 s on long single-line commands
     (now a linear pipe scan with a bounded keyword check). False ASKs:
     dotted keys outside a file-ish parent (``trailers``, ``paths``) are not
-    file content.
+    file content. Round 9 (35805-probe live matrix and 20456-probe git
+    matrix: no misses) found the round-8 ``export ... GIT_WORK_TREE=``
+    search was quadratic (10 s, then ALLOW, on 10KB -- now one linear
+    pass); past the 64-git-write cap the fallback ignored gated operands,
+    work-tree settings and chdir flags (now any of those, or any gated path
+    token, fails closed); subcommands computed at run time (``tmux $(echo
+    send-keys)``, ``screen -X $(..)``, ``kitty @ $(..)``, ``git -C <gated>
+    $s``) now ask; ``xargs`` feeding tmux any arguments asks; piped
+    osascript through wrappers (``| sudo osascript``) and a literal ``\n``
+    before ``do script``; spaced ``>&``/``&>``/``<>`` redirections; the
+    ``-C`` cap kept only the last 32 operands (now joins all); ``.`` in a
+    HOME work tree is normalized.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
