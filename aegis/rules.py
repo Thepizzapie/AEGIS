@@ -20424,9 +20424,11 @@ _TS_GIT_ANY_WRITE_RE = re.compile(
     # token (QA round 9: 36-105 s on runs of `{`, `{a=`, `(a=`).
     r"(?:^|(?<=[;&|(\n`])|(?<=\{)(?=[ \t]))[ \t]*"
     r"(?:(?:sudo|doas|command|builtin|env|exec|nohup|time|nice|then|do|else|if|!)(?:[ \t]+-[^\s;&|]*){0,4}[ \t]+"
-    r"|[A-Za-z_]\w*=(?:[^\s;&|{(`$]|\$\w*|\$\{[^}\s]{0,256}\}|\$\(\([^)\s]{0,256}\)\)"
+    # `\$\w*+` is POSSESSIVE: `$NAME` cannot be split between the two
+    # alternatives (QA round 11: exponential on `PATH=$A/x:$B/y:...`).
+    r"|[A-Za-z_]\w*=(?:[^\s;&|{(`$]|\$\w*+|\$\{[^}\s]{0,256}\}|\$\(\([^)\s]{0,256}\)\)"
     r"|\$\([^()\s]{0,256}\))*[ \t]+){0,8}"
-    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*|\$\{\w{1,64}\}){0,1024}/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
+    r"(?:(?:[^\s;&|()`'\"{$]|\$\w*+|\$\{\w{1,64}\}){0,1024}/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
@@ -20579,12 +20581,33 @@ def _ts_git_work_tree_write(r: str, cwd) -> bool:
     # A work-tree write whose target is a run-time value (`xargs -I{} git -C
     # {} pull`, `while read d; do git -C "$d" pull`) fed from a listing of a
     # gated dir (QA round 10): fail closed when the command names one.
-    if any(re.search(r"(?:-C|--work-tree)[ =\t]*['\"]?(?:\$|\{\}|%)", g.group(0)) or
-           re.search(r"\bxargs\b", r) for g in gits):
-        for t in list(re.findall(r"[~/$][^\s;&|()`'\"<>]*", r))[:4000]:
-            t2 = re.sub(r"[*?]|\[[^\]]*\]", "x", t.strip("'\""))
-            if _ts_any_hit(t2) or _ts_any_hit(t2.rstrip("/\\") + "/x"):
-                return True
+    for g in gits[:64]:
+        rt = re.search(r"(?:-C|--work-tree)[ =\t]*['\"]?(\$\{?(\w+)\}?|\{\}|%)", g.group(0))
+        if not rt:
+            continue
+        if rt.group(2) and rt.group(2) in vals:
+            continue                  # resolved: judged by the -C/--work-tree checks below
+        # The source that produces the run-time value: the loop/xargs head
+        # before this git (back to the separator before `for`/`while`/
+        # `until`/`xargs` and the pipeline feeding it) and a `done < <(...)`
+        # process substitution after it (QA rounds 10-11).
+        regions = []
+        _gw = g.start() + re.search(r"(?:[^\s/]*/)?(?:git|hub)\b", g.group(0)).start()
+        back = r[max(0, _gw - 4000):_gw]
+        kws = list(re.finditer(r"\b(?:while|for|until|xargs)\b", back))
+        if kws:
+            ks = max(0, _gw - 4000) + kws[-1].start()
+            st = max(sk.rfind(ch, 0, ks) for ch in ";\n")
+            # include the pipeline feeding the loop/xargs (`ls ... | xargs`)
+            regions.append(sk[st + 1:_gw])
+        dn = re.search(r"\bdone\b[^;\n&|]{0,200}<[ \t]*<\(([^)]{0,2000})\)", r[g.end():g.end() + 4000])
+        if dn:
+            regions.append(dn.group(1))
+        for reg in regions:
+            for t in list(re.findall(r"[~/$][^\s;&|()`'\"<>]*", reg))[:2000]:
+                t2 = re.sub(r"[*?]|\[[^\]]*\]", "x", t.strip("'\""))
+                if _ts_any_hit(t2) or _ts_any_hit(t2.rstrip("/\\") + "/x"):
+                    return True
     # `export [..] GIT_WORK_TREE=<dir>` statements, found in ONE linear pass
     # (QA round 9: a per-git backwards search was quadratic).
     _exports = []
@@ -20989,7 +21012,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     OPEN (now a capped linear assignment scan). False ASKs fixed: one-arg-
     per-call ``xargs -n1|-L1|-I`` into a non-gated tmux subcommand
     (``tmux ls -F '#S' | xargs -n1 tmux kill-session -t``) and ``kitty @
-    --to $SOCK``/``wezterm cli --class $C`` option values.
+    --to $SOCK``/``wezterm cli --class $C`` option values. Round 11 found
+    the round-10 ``$NAME`` alternatives in the git-write regex backtracked
+    exponentially on ordinary ``PATH=$A/x:$B/y:...`` lines (4 s to an
+    unbounded hang -- the variable-name alternative is now possessive), and the round-10
+    run-time-target fail-closed fired on unrelated config reads anywhere in
+    a command with ``xargs`` or a ``git -C "$var"`` (now only for an
+    UNRESOLVED variable or an xargs placeholder, and only from the loop /
+    xargs SOURCE text); the osascript variable lookup is one linear map per
+    command. Accepted: a notification whose own text mentions Terminal and
+    a "do script" phrase asks.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")

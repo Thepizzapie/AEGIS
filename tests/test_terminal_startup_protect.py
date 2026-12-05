@@ -1409,3 +1409,52 @@ def test_r10_mcp_slash_and_dotted_ids_not_gated():
     from aegis import rules
     assert rules.rule_terminal_startup_protect(
         _mcp("mcp__vsc__run", command="workbench.action.files.save", arguments=["x"]), EMPTY) is None
+
+
+# ---- QA round 11 regressions -------------------------------------------------------------
+
+@pytest.mark.parametrize("c", [
+    "LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDNN_HOME/lib:$TENSORRT_HOME/lib:$NCCL_HOME/lib:"
+    "$MKL_ROOT/lib:$X_HOME/lib:$LD_LIBRARY_PATH python train.py configs/*.yaml && git log -1",
+    "PATH=$HOME/.local/bin:$HOME/bin:$CARGO_HOME/bin:$GOPATH/bin:$PYENV_ROOT/shims:"
+    "$NVM_DIR/current/bin:$JAVA_HOME/bin:$PATH ls *.md; git log -1",
+    "$ROOT/$BUILD_DIR/$TARGET/$CONFIG/$ARCH_NAME/$PLATFORM/$VARIANT/$FLAVOR/bin/tool src/*.c; git log -1",
+    "a=" + "$b" * 3000 + " git -C ~/.tmux/plugins/tpm pull",
+    "$a" * 3000 + " git -C ~/.tmux/plugins/tpm pull",
+    "x" * 100000 + "\n" + "".join(f"echo $v{i} | osascript -e 'display notification \"x\"'\n"
+                                  for i in range(64)),
+])
+def test_r11_no_backtracking(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 1.0, c[:30]
+
+
+@pytest.mark.parametrize("cmd", [
+    'REPO=$HOME/work/api; git -C "$REPO" pull && cat ~/.tmux.conf',
+    'git ls-files -z "*.orig" | xargs -0 rm -f; git checkout main; '
+    'git commit -am "docs: explain ~/.tmux.conf setup"',
+    'git diff --name-only | xargs npx prettier --write; git stash pop; echo "remember to reload ~/.tmux.conf"',
+    'for d in ~/code/*; do git -C "$d" pull -q; done; grep font ~/.config/alacritty/alacritty.toml',
+    "ls -d ~/src/*/ | xargs -I{} git -C {} pull; cp ~/.tmux.conf ~/backup/",
+    "git pull && cat ~/.tmux.conf | grep bind | xargs echo",
+    "$a$b make",
+])
+def test_r11_reads_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls -d ~/.tmux/plugins/* | xargs -I{} git -C {} pull",
+    "ls -d ~/.tmux/plugins/* | while read d; do git -C \"$d\" pull; done",
+    "while read d; do git -C \"$d\" pull; done < <(ls -d ~/.tmux/plugins/*)",
+    "$a$b$c git -C ~/.tmux/plugins/tpm pull",
+    "N=$((N+1)) git -C ~/.tmux/plugins/tpm pull",
+    "${HOME}/bin/git -C ~/.tmux/plugins/tpm pull",
+])
+def test_r11_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd

@@ -17181,7 +17181,7 @@ def ts_blank_wrappers(text: str, sk: str, orig=None) -> str:
             low = tok.lower()
             base = low.rsplit("/", 1)[-1]
             _ub = re.sub(r"['\"\\]", "", orig[i:j].lower()).rsplit("/", 1)[-1]
-            _is_var = bool(re.match(r'^"?\$(?:\{[^}\s]{1,200}\}|\w+)"?$', orig[i:j]))
+            _is_var = bool(re.match(r'^"?(?:\$(?:\{[^}\s]{1,200}\}|\w+))+"?$', orig[i:j]))
             if first and (_TS_REDIR_TOK_RE.match(sk[i:j]) or _is_var):
                 pass
             elif first and not (base in _TS_WRAP0_WORDS or base in _TS_WRAP1_WORDS
@@ -17739,8 +17739,13 @@ _TS_OSA_VERB_RE = re.compile(r"(?:\b|\\n)do\s*script\b|\bdoScript\b|(?:\b|\\n)wr
                              re.IGNORECASE)
 
 
+_TS_OSA_ASSIGN_RE = re.compile(
+    r"(?:^|(?<=[\s;&|(]))([A-Za-z_]\w{0,63})=('[^'\n]{0,8000}'|\"(?:[^\"\\\n]|\\.){0,8000}\"|[^\s;&|()]{0,8000})")
+
+
 def _ts_osa_pipe_hit(cmd: str) -> bool:
     sk = None
+    assigns = None
     for m in list(_TS_OSA_PIPE_RE.finditer(cmd))[:64]:
         if sk is None:
             sk = ts_skeleton(cmd, _mask_only=True)
@@ -17768,10 +17773,16 @@ def _ts_osa_pipe_hit(cmd: str) -> bool:
         seg = cmd[lo:m.start()]
         # `S='...do script...'; echo "$S" | osascript`: add the values of
         # variables the pipeline references.
-        for vn in list(dict.fromkeys(re.findall(r"\$\{?(\w+)", seg)))[:16]:
-            for va in re.finditer(r"(?:^|[\s;&|(])" + re.escape(vn) + r"=('[^']{0,8000}'|\"(?:[^\"\\]|\\.){0,8000}\"|\S{0,8000})",
-                                  cmd[:m.start()]):
-                seg += " " + va.group(1)
+        refs = list(dict.fromkeys(re.findall(r"\$\{?(\w+)", seg)))[:16]
+        if refs:
+            if assigns is None:
+                assigns = {}
+                for va in list(_TS_OSA_ASSIGN_RE.finditer(cmd))[:4096]:
+                    assigns.setdefault(va.group(1), []).append((va.start(), va.group(2)))
+            for vn in refs:
+                for pos, val in assigns.get(vn, [])[:16]:
+                    if pos < m.start():
+                        seg += " " + val
         if _TS_OSA_APP_RE.search(seg) and _TS_OSA_VERB_RE.search(seg):
             return True
     return False
