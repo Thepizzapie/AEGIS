@@ -16925,10 +16925,27 @@ _TS_EXEC_ENV_RE = re.compile(
 # SKELETON of the command in which quoted strings, comments and heredoc
 # bodies are blanked out; `bash -c '...'`/`$(...)`/heredoc-to-shell bodies
 # are judged as their own renderings).
-_TS_CMDPOS = (r"(?:^|(?<=[\n;&|(`{!])|(?<=\$\())[ \t]*"
-              r"(?:(?:sudo|doas|exec|nohup|command|builtin|env|xargs|time|nice|timeout|then|do"
-              r"|else|elif|if|while|until|watch|stdbuf|setsid|unbuffer|chronic|caffeinate)"
-              r"(?:[ \t]+(?:-[^\s]*|[A-Za-z_]\w*=[^\s]*|\d+(?:\.\d+)?[smhd]?))*[ \t]+)*"
+_TS_WORD = r"[^\s;&|()`]+"
+# An option, optionally with ONE value (`sudo -u root`, `env -u X`, `exec -a
+# foo`, `strace -o /dev/null`), an assignment, or a duration/count -- QA
+# round 2. Backtracking keeps `sudo -E tmux` from eating `tmux` as a value.
+_TS_OPTS = (r"(?:[ \t]+(?:-[^\s;&|()`]*(?:[ \t]+(?!-)" + _TS_WORD + r")?"
+            r"|[A-Za-z_]\w*=[^\s;&|()`]*|\d+(?:\.\d+)?[smhd]?)){0,8}")
+_TS_WRAP0 = (r"(?:sudo|doas|exec|nohup|command|builtin|env|xargs|time|nice|timeout|then|do"
+             r"|else|elif|if|while|until|watch|stdbuf|setsid|unbuffer|chronic|caffeinate"
+             r"|eval|coproc|ionice|strace|ltrace|busybox|parallel|torsocks|proxychains4?"
+             r"|nsenter|unshare|firejail|systemd-run|run0|pkexec|faketime|catchsegv|dbus-run-session"
+             r"|script)")
+# Wrappers that take one positional before the command (cpu mask, priority,
+# lock file, ssh host).
+_TS_WRAP1 = r"(?:taskset|chrt|flock|ssh|lockrun|cgexec)"
+_TS_CMDPOS = (r"(?:(?:^|(?<=[\n;&|(`{!])|(?<=\$\())[ \t]*"
+              r"|(?<=[ \t])-(?:exec|execdir|ok|okdir)[ \t]+)"
+              # leading assignments: `x=1 tmux ...` (QA round 2)
+              r"(?:[A-Za-z_]\w*=(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s;&|()`]*)[ \t]+){0,16}"
+              r"(?:(?:" + _TS_WRAP0 + _TS_OPTS
+              + r"|" + _TS_WRAP1 + _TS_OPTS + r"[ \t]+(?!-)" + _TS_WORD + _TS_OPTS
+              + r")[ \t]+){0,4}"
               r"(?:[^\s;&|()`'\"]*[/\\])?")
 # The tmux binary under its own name, `byobu` (passes subcommands to tmux)
 # or `byobu-tmux` -- QA round 1. `$(which tmux)` is normalized first.
@@ -16969,7 +16986,18 @@ def ts_skeleton(cmd: str) -> str:
         for i in rng:
             if out[i] != "\n":
                 out[i] = " "
-    return "".join(out)
+    res = "".join(out)
+    # `eval eval eval ... tmux` / `sudo sudo ... tmux`: a run of bare
+    # wrapper words is blanked down to its last one, so the bounded wrapper
+    # count in `_TS_CMDPOS` cannot be exhausted (QA round 2).
+    return _TS_WRAP_RUN_RE.sub(lambda m: " " * (len(m.group(0)) - len(m.group(1))) + m.group(1), res)
+
+
+_TS_WRAP_RUN_RE = re.compile(
+    r"(?<![\w-])(?:(?:eval|exec|command|builtin|nohup|coproc|time|busybox|sudo|doas|env|nice"
+    r"|setsid|stdbuf|unbuffer|chronic|caffeinate|xargs|then|do|else|if|while|until|!)[ \t]+){2,}"
+    r"((?:eval|exec|command|builtin|nohup|coproc|time|busybox|sudo|doas|env|nice"
+    r"|setsid|stdbuf|unbuffer|chronic|caffeinate|xargs|then|do|else|if|while|until|!)[ \t]+)")
 # tmux global flags that take a value.
 _TMUX_VALUE_FLAGS = frozenset(("-c", "-f", "-L", "-S", "-T"))
 # tmux commands whose string arguments are themselves tmux commands.
@@ -17013,11 +17041,29 @@ _TS_ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])(?:export\s+|local\s+|readonly\s+)?([
                            r"(?:'([^']*)'|\"([^\"$`\\]*)\"|([^\s;&|()'\"`$\\]*))")
 
 
+_TS_QWORD_RE = re.compile(
+    r"(?<![^\s;&|()`{!=])(?=[\w./-]*['\"$])((?:[\w./-]|\$'[\w./-]*'|'[\w./-]*'|\"[\w./-]*\")+)"
+    r"(?=[\s;&|()`]|$)")
+
+
+def _ts_dequote_words(cmd: str) -> str:
+    if "'" not in cmd and '"' not in cmd:
+        return cmd
+
+    def _d(m):
+        w = m.group(1)
+        return re.sub(r"\$'([^']*)'|'([^']*)'|\"([^\"]*)\"",
+                      lambda q: q.group(1) or q.group(2) or q.group(3) or "", w)
+    return _TS_QWORD_RE.sub(_d, cmd[:400000])
+
+
 def _ts_normalize(cmd: str) -> list:
-    """Renderings of `cmd` with `$(which X)` collapsed and single-assignment
-    literal variables substituted (`T=tmux; $T send-keys ...`)."""
+    """Renderings of `cmd` with `$(which X)` collapsed, whitespace-free quoted
+    words dequoted, and single-assignment literal variables substituted
+    (`T=tmux; $T send-keys ...`)."""
     out = [cmd]
     c = _TS_WHICH_RE.sub(lambda m: m.group(1) or m.group(2), cmd)
+    c = _ts_dequote_words(c)
     if "\\" in c:
         out.append(c.replace("\\\n", " ").replace("\\", "") if "\\;" not in c else c)
     if "$" in c and "=" in c:
@@ -17150,8 +17196,8 @@ def tmux_live_injection(cmd) -> str:
     """A description of a gated tmux command in shell text `cmd`, or ''."""
     if not isinstance(cmd, str):
         return ""
-    low = cmd.lower()
-    if "tmux" not in low and "byobu" not in low and "mux" not in low.replace("\\", ""):
+    low = re.sub(r"[\\'\"$]", "", cmd.lower())
+    if "tmux" not in low and "byobu" not in low:
         return ""
     for c in _ts_normalize(cmd):
         r = _tmux_one(c)
@@ -17213,7 +17259,7 @@ def _screen_one(cmd: str) -> str:
 
 
 def screen_live_injection(cmd) -> str:
-    if not isinstance(cmd, str) or "screen" not in cmd.lower():
+    if not isinstance(cmd, str) or "screen" not in re.sub(r"[\\'\"$]", "", cmd.lower()):
         return ""
     for c in _ts_normalize(cmd):
         r = _screen_one(c)
@@ -17261,7 +17307,7 @@ def terminal_live_injection(cmd) -> str:
     r = tmux_live_injection(cmd) or screen_live_injection(cmd)
     if r:
         return r
-    low = cmd.lower()
+    low = re.sub(r"[\\'\"$]", "", cmd.lower())
     if not any(k in low for k in ("zellij", "kitt", "wezterm", "osascript", "iterm",
                                   "dconf", "gsettings", "apple.terminal")):
         return ""
@@ -17280,7 +17326,7 @@ def terminal_live_injection(cmd) -> str:
 def terminal_live_maybe(cmd) -> bool:
     if not isinstance(cmd, str):
         return False
-    low = cmd.lower().replace("\\", "")
+    low = re.sub(r"[\\'\"$]", "", cmd.lower())
     return any(k in low for k in ("tmux", "screen", "zellij", "kitt", "wezterm", "osascript",
                                   "iterm", "dconf", "gsettings", "byobu", "apple.terminal"))
 

@@ -538,3 +538,75 @@ def test_r1_perf_repeated_words():
     t = time.time()
     evaluate(_shell("echo " + "tmux x " * 14285), EMPTY)
     assert time.time() - t < 2.0
+
+
+# ---- QA round 2 regressions -----------------------------------------------------
+
+R2_GATED_SHELL = [
+    "\"tmux\" send-keys -t0 evil Enter",
+    "$'tmux' send-keys -t0 evil Enter",
+    "t'm'ux send-keys -t0 evil Enter",
+    "t\"\"mux send-keys -t0 evil Enter",
+    "x=1 tmux send-keys -t0 evil Enter",
+    "FOO=bar BAZ='a b' tmux send-keys -t0 evil Enter",
+    "eval tmux send-keys -t0 evil Enter",
+    "coproc tmux send-keys -t0 evil Enter",
+    "sudo -u root tmux send-keys -t0 evil Enter",
+    "env -u X tmux send-keys -t0 evil Enter",
+    "exec -a foo tmux send-keys -t0 evil Enter",
+    "ionice -c3 tmux send-keys -t0 evil Enter",
+    "taskset 1 tmux send-keys -t0 evil Enter",
+    "chrt 1 tmux send-keys -t0 evil Enter",
+    "flock /tmp/l tmux send-keys -t0 evil Enter",
+    "strace -o /dev/null tmux send-keys -t0 evil Enter",
+    "busybox tmux send-keys -t0 evil Enter",
+    "parallel tmux send-keys -t0 ::: x",
+    "find . -maxdepth 0 -exec tmux send-keys -t0 evil Enter \\;",
+    "ssh localhost tmux send-keys -t0 evil Enter",
+    "\"screen\" -S s -X stuff evil",
+    "x=1 screen -S s -X stuff evil",
+    "sudo -u bob kitty @ send-text evil",
+    "env -u X zellij action write-chars evil",
+    "'osascript' -e 'tell application \"Terminal\" to do script \"evil\"'",
+]
+
+
+@pytest.mark.parametrize("cmd", R2_GATED_SHELL)
+def test_r2_shell_gated(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action != Action.ALLOW, cmd
+
+
+R2_ALLOWED_SHELL = [
+    "sudo apt install tmux",
+    "brew install tmux screen kitty",
+    "echo 'tmux' > notes.txt",
+    "git commit -m 'tmux'",
+    "echo a # x; tmux send-keys -t0 evil Enter",
+    "env FOO=1 make test",
+    "ssh host 'uptime'",
+]
+
+
+@pytest.mark.parametrize("cmd", R2_ALLOWED_SHELL)
+def test_r2_shell_not_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "s'c'reen -S s -X stuff evil",
+    "k'i'tty @ send-text evil",
+    "o\"s\"ascript -e 'tell application \"Terminal\" to do script \"evil\"'",
+    "w'e'zterm cli send-text evil",
+])
+def test_r2_split_quoted_other_tools(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "eval eval eval eval eval eval tmux send-keys -t0 evil Enter",
+    "sudo env nice eval command exec time tmux send-keys -t0 evil Enter",
+    "eval " * 5000 + "tmux send-keys -t0 evil Enter",
+])
+def test_r2_wrapper_runs(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW
