@@ -17720,8 +17720,15 @@ _TS_OSA_VERB_RE = re.compile(r"(?:\b|\\n)do\s*script\b|\bdoScript\b|(?:\b|\\n)wr
 
 
 def _ts_osa_pipe_hit(cmd: str) -> bool:
+    sk = None
     for m in list(_TS_OSA_PIPE_RE.finditer(cmd))[:64]:
-        lo = max(cmd.rfind("\n", 0, m.start()) + 1, m.start() - 8000, 0)
+        if sk is None:
+            sk = ts_skeleton(cmd, _mask_only=True)
+        # the pipeline feeding osascript only: back to the last `;`/`&&`/
+        # `||`/newline outside quotes (QA round 9 false ASK).
+        cut = max(sk.rfind(";", 0, m.start()), sk.rfind("&&", 0, m.start()) + 1,
+                  sk.rfind("||", 0, m.start()) + 1, sk.rfind("\n", 0, m.start()))
+        lo = max(cut + 1, m.start() - 8000, 0)
         seg = cmd[lo:m.start()]
         if _TS_OSA_APP_RE.search(seg) and _TS_OSA_VERB_RE.search(seg):
             return True

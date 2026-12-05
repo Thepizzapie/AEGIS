@@ -20418,10 +20418,13 @@ _TS_GIT_GLOBAL_RE = (r"(?P<glob>(?:[ \t]+(?:-c[ \t]+\S+|-C[ \t]*\S+|--no-pager|-
                      r"|--bare|--no-replace-objects|--literal-pathspecs|--no-optional-locks"
                      r"|--exec-path(?:=\S+)?))*)")
 _TS_GIT_ANY_WRITE_RE = re.compile(
-    r"(?:^|(?<=[;&|(\n{`]))[ \t]*"
+    # `{` starts a command only before whitespace; VAR= values and the path
+    # prefix exclude `{(\`` -- every start used to scan to the end of the
+    # token (QA round 9: 36-105 s on runs of `{`, `{a=`, `(a=`).
+    r"(?:^|(?<=[;&|(\n`])|(?<=\{)(?=[ \t]))[ \t]*"
     r"(?:(?:sudo|doas|command|builtin|env|exec|nohup|time|nice|then|do|else|if|!)(?:[ \t]+-[^\s;&|]*){0,4}[ \t]+"
-    r"|[A-Za-z_]\w*=[^\s;&|]*[ \t]+){0,8}"
-    r"(?:[^\s;&|()`'\"]*/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
+    r"|[A-Za-z_]\w*=[^\s;&|{(`]*[ \t]+){0,8}"
+    r"(?:[^\s;&|()`'\"{]{0,1024}/)?(?:git|hub)" + _TS_GIT_GLOBAL_RE + r"[ \t]+" + _TS_GIT_WRITE_SUBS + r"\b",
     0)  # case-SENSITIVE: `-c`/`-C`, `-p`/`-P` must not both match (QA round 4 perf)
 
 
@@ -20450,19 +20453,28 @@ def _ts_filename_keyed_content(v, _d: int = 0, _filey: bool = False) -> bool:
 
 # `for d in a b c; do` loop variables (QA round 7 #1: the TPM update loop
 # `for d in ~/.tmux/plugins/*; do git -C "$d" pull; done`).
-_TS_FOR_RE = re.compile(r"\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([^;\n]{0,4000}?)[ \t]*(?:;|\n)[ \t\n]*do\b")
+_TS_FOR_RE = re.compile(r"\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+")
 _TS_VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
 
 
 def _ts_var_values(r: str) -> dict:
     vals = {}
-    try:
-        for k, v in patterns.la_var_map(r).items():
-            vals.setdefault(k, []).extend(v if isinstance(v, (list, tuple)) else [v])
-    except Exception:
-        pass
+    if len(r) <= 60000:                    # shared map is costly on huge text (QA round 9)
+        try:
+            for k, v in patterns.la_var_map(r).items():
+                vals.setdefault(k, []).extend(v if isinstance(v, (list, tuple)) else [v])
+        except Exception:
+            pass
     for m in list(_TS_FOR_RE.finditer(r))[:32]:
-        items = [x.strip("'\"()") for x in m.group(2).split()][:64]
+        _end = len(r)
+        for _sep in (";", "\n"):
+            _q = r.find(_sep, m.end(), m.end() + 4000)
+            if 0 <= _q < _end:
+                _end = _q
+        if _end == len(r) or not re.match(r"[ \t\n;]*do\b", r[_end + 1:_end + 64] if _end < len(r) else ""):
+            if not re.match(r"[;\n][ \t\n]*do\b", r[_end:_end + 64]):
+                continue
+        items = [x.strip("'\"()") for x in r[m.end():_end].split()][:64]
         items = [y for x in items if not x.startswith("-") and x not in ("$(ls", "ls", "find", "echo")
                  for y in patterns.la_brace_expand(x.lstrip("$("), 16)][:128]
         # a glob item stands for any entry of its directory
@@ -20645,7 +20657,7 @@ def _ts_blank_cfg_reads(r: str) -> str:
     # writes; work-tree writes are `_ts_git_work_tree_write`'s (QA round 5).
     r = _TS_GIT_ANY_C_RE.sub(lambda m: m.group(1) + " CFG", r)
     r = _TS_ZIP_RE.sub(lambda m: m.group(1) + " CFG", r)
-    r = _TS_DOCKER_RO_RE.sub(lambda m: m.group(1) + "CFG" + m.group(3), r)
+    r = _TS_DOCKER_RO_RE.sub(lambda m: m.group(1) + "CFG:CFG:ro", r)
     r = _TS_TMUX_SOURCE_RE.sub(lambda m: m.group(1) + " CFG", r)
     r = _TS_TMUX_SET_RE.sub(lambda m: m.group(1) + " CFG", r)
     return r
@@ -20921,7 +20933,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     osascript through wrappers (``| sudo osascript``) and a literal ``\n``
     before ``do script``; spaced ``>&``/``&>``/``<>`` redirections; the
     ``-C`` cap kept only the last 32 operands (now joins all); ``.`` in a
-    HOME work tree is normalized.
+    HOME work tree is normalized. The round-9 performance review found the
+    git-write regex quadratic on runs of ``{``/``{a=``/``(a=``/``${x}``
+    (36-105 s; ``{`` now starts a command only before whitespace and VAR=
+    values / path prefixes exclude ``{(```), the raw-text git pass now runs
+    on heredoc-stripped text, the for-list scan is bounded and the shared
+    variable map is skipped on > 60KB text. False ASKs fixed: slash-command
+    MCP prose (``{command: "/review", arguments: "..."}``), same-path
+    read-only docker mounts, and osascript keywords from an EARLIER command
+    on the line (only the pipeline feeding osascript counts). Note: past 32
+    ``-C`` operands every operand is still joined; the chain asks if any
+    operand alone or the final directory is gated.
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -20984,7 +21006,10 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                     cmds.append(" ".join(shlex.quote(str(x)) for x in [prog] + list(av)[:256]))
             for ck in ("command", "cmd"):
                 cv = src.get(ck)
-                if isinstance(cv, str) and cv.strip():
+                if (isinstance(cv, str) and cv.strip()
+                        # not a slash command / dotted command id (QA round 9)
+                        and not re.fullmatch(r"/[\w:-]+", cv.strip())
+                        and not re.fullmatch(r"[A-Za-z][\w-]*(?:\.[A-Za-z][\w-]*)+", cv.strip())):
                     for ak in ("arguments", "params", "parameters", "argv"):
                         av = src.get(ak)
                         if isinstance(av, (list, tuple)):
@@ -21168,7 +21193,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             # The outer rendering replaces `$(...)` with SUBST, losing a
             # `for d in $(ls -d ~/.tmux/plugins/*)` list (QA round 8).
             try:
-                writes = _ts_git_work_tree_write(raw, ev.cwd)
+                writes = _ts_git_work_tree_write(patterns._la_heredocs(raw)[0], ev.cwd)
             except Exception:
                 writes = _ts_any_hit(raw)
         if not live:

@@ -1280,3 +1280,47 @@ def test_r9_perf():
         t = time.time()
         rules.rule_terminal_startup_protect(_shell(c), EMPTY)
         assert time.time() - t < 1.0, c[:20]
+
+
+# ---- QA round 9 (FP/perf review) regressions ---------------------------------------------
+
+@pytest.mark.parametrize("c", [
+    "{" * 100000 + "; git pull *", "{/" * 50000 + "; git pull *", "{a=" * 33000 + "; git pull *",
+    "(a=" * 33000 + "\ngit pull *", "`a=" * 33000 + "\ngit pull *", "${x}" * 25000 + "; git pull *",
+    "for d in " + " ".join("{a,b,c,d}" for _ in range(10000)) + "; do git -C $d pull; done",
+    "git pull *; cat > x <<'EOF'\n" + "{" * 100000 + "\nEOF",
+    "{" * 100000 + " git --work-tree=. status", "for d in " * 11000 + "\ngit --work-tree=$D checkout",
+])
+def test_r9b_perf(c):
+    import time
+    from aegis import rules
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 1.0, c[:20]
+
+
+@pytest.mark.parametrize("cmd", [
+    'for d in ~/.tmux/plugins/*\ndo git -C "$d" pull\ndone',
+    "cat <<EOF\nx\nEOF\ngit -C ~/.config/tmux pull",
+])
+def test_r9b_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker run -v ~/.tmux.conf:/root/.tmux.conf:ro img",
+    "docker run -v $HOME/.config/kitty:/root/.config/kitty:ro img",
+    "pytest -k \"terminal and keystroke\" tests/; echo finished | osascript -e 'display notification \"x\"'",
+    "git commit -m \"Support iTerm write text\" && echo hi | osascript -e 'display notification \"x\"'",
+])
+def test_r9b_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_r9b_mcp_slash_command_prose():
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(
+        _mcp("mcp__slash__run", command="/review", arguments="check ~/.tmux.conf for issues"),
+        EMPTY) is None
