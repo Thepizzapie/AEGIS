@@ -21145,6 +21145,15 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``$X bind a b``, ``$X source ./app.conf`` pass); the perf review found
     a quadratic glob-word regex and an unbounded recursion in the shared
     shell analyzer on a backslash-escaped spaced word (both linear now).
+    Round 14 found slash-free ``foot``/``rio``/``contour`` config dirs (a
+    bare ``cd ~/.config/foot && git pull`` or that cwd) skipped by the
+    literal prefilter; variable words before ``-C``/``-X``/``-S`` asking on
+    ``$MAKE -C sub``, ``$PSQL -X``, ``$OBJCOPY -S a b`` (control mode now
+    needs a tmux command or flag after ``-C``, screen ``-X`` a gated screen
+    command, generic flags a tmux command word); ``tee FILE <<EOF`` prose
+    read as code, and a heredoc over scan_surface's 20KB cut read as shell;
+    and the per-family command-position scans now skip a skeleton with no
+    tool word (9 s -> 1 s on a 399K-character heredoc).
     """
     cfg = getattr(policy, "terminal_startup", None) or {}
     raw_mode = cfg.get("mode", "ask")

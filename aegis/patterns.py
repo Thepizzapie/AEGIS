@@ -12337,7 +12337,11 @@ def _la_heredocs(cmd: str):
                         written.append((target, body))
                     if var:
                         stored.append((var, body))
-                    if (not term or name in _LA_CODE_SINKS or name not in _LA_PROSE_SINKS
+                    # `tee FILE <<EOF` with nothing piped after it only stores
+                    # the text (terminal-startup QA round 14); its targets are
+                    # still judged via `written`.
+                    _sink_code = name in _LA_CODE_SINKS and not (name == "tee" and not piped)
+                    if (not term or _sink_code or name not in _LA_PROSE_SINKS
                             or any(x not in _LA_PROSE_SINKS for x in piped)):
                         code.append(body)
                         if name in _LA_INTERP or name.startswith("python"):
@@ -12902,7 +12906,11 @@ def la_shell_renderings(raw: str, _depth: int = 0, maybe=None):
         for b_ in subs:
             out.extend(la_shell_renderings(b_, _depth + 1, maybe))
     seen = {re.sub(r"[\s'\"$\\\\]", "", x) for x in out + [raw]}
-    for r in _n.scan_surface(raw, sep="\x1e").split("\x1e")[1:]:
+    # Past scan_surface's 20KB cut an open heredoc's body would read as shell
+    # (prose operands judged as writes): scan the heredoc-free text instead
+    # (terminal-startup QA round 14). Bodies fed to code are in `code`.
+    _surf_src = stripped if (len(raw) > 20000 and stripped != raw) else raw
+    for r in _n.scan_surface(_surf_src, sep="\x1e").split("\x1e")[1:]:
         if not r.strip() or r in out:
             continue
         k = re.sub(r"[\s'\"$\\\\]", "", r)
@@ -17038,7 +17046,13 @@ def _ts_union_hits(rx, cmd: str, sk: str) -> list:
     starts) -- a tokenizer mistake can then only ADD hits (QA round 6)."""
     alt = ts_skeleton(cmd, _no_blank=True)
     seen, out = set(), []
+    needle = _TS_UNION_NEEDLES.get(rx.pattern)
     for src in (sk, alt):
+        # Every match ends in a literal tool word: skip a skeleton without
+        # one (QA round 14 perf: 2 full scans x 4 families per rendering on
+        # a 400KB heredoc whose body is blanked).
+        if needle is not None and not needle.search(src):
+            continue
         for m in rx.finditer(src):
             if m.end() not in seen:
                 seen.add(m.end())
@@ -17429,6 +17443,7 @@ def _ts_drop_resolved_varwords(c: str) -> str:
                   "RESOLVED", c)
 
 
+_TMUX_EXACT_NAMES = frozenset(tuple(_TMUX_COMMANDS) + tuple(_TMUX_ALIASES))
 _TS_VARWORD_FULL = frozenset((
     "send-keys", "set-hook", "pipe-pane", "pipep", "bind-key", "source-file", "load-buffer",
     "loadb", "paste-buffer", "pasteb", "set-buffer", "setb", "set-option", "set-window-option",
@@ -17459,21 +17474,34 @@ def _ts_var_cmdword_sub(m) -> str:
     while k < len(rest) and rest[k].startswith("-") and k < 12:
         k += 2 if rest[k] in ("-f", "-T", "-L", "-S", "-c") else 1
     first = rest[k].lower() if k < len(rest) else ""
-    if "-X" in rest[:6]:
-        return m.group(1) + "screen"          # `$S -S x -X stuff ...` (QA round 13)
+    # conventional program variables and literal non-terminal defaults
+    # (QA round 12 false ASKs)
+    known = vname.upper() in _TS_KNOWN_PROG_VARS
+    if ":-" in var or ":=" in var:
+        dflt = re.search(r":[-=]([^}]*)\}", var)
+        if dflt and re.fullmatch(r"[\w./+-]+", dflt.group(1)) and not re.search(
+                r"tmux|byobu|kitty|kitten|wezterm|zellij|screen", dflt.group(1), re.IGNORECASE):
+            known = True
+    if "-X" in rest[:6] and not known:
+        xi = rest.index("-X")
+        xw = rest[xi + 1].strip("'\"").lower() if xi + 1 < len(rest) else ""
+        if xw in _SCREEN_GATED or xw in _SCREEN_PREFIX:
+            return m.group(1) + "screen"      # `$S -S x -X stuff ...` (QA round 13)
+    # tmux control mode: `$T -C [attach|new|-flags]` -- not `$MAKE -C sub`,
+    # `$GIT -C repo log`, `$TAR -C out` (QA round 14)
+    ctl = (nxt_raw in ("-C", "-CC") and not known
+           and (len(rest) < 2 or rest[1].startswith("-") or rest[1].lower() in _TMUX_EXACT_NAMES))
     full = (nxt in _TS_VARWORD_FULL or first in _TS_VARWORD_FULL
-            or (k < len(rest) and "\\;" in rest[k:k + 8])
-            or nxt_raw in ("-C", "-CC"))
+            or (k < len(rest) and "\\;" in rest[k:k + 8]) or ctl)
     if not full:
-        # ambiguous words: conventional program variables and literal
-        # non-terminal defaults are exempt (QA round 12 false ASKs)
-        if ":-" in var or ":=" in var:
-            dflt = re.search(r":[-=]([^}]*)\}", var)
-            if dflt and re.fullmatch(r"[\w./+-]+", dflt.group(1)) and not re.search(
-                    r"tmux|byobu|kitty|kitten|wezterm|zellij|screen", dflt.group(1), re.IGNORECASE):
-                return m.group(0)
-        if vname.upper() in _TS_KNOWN_PROG_VARS:
+        if known or nxt_raw in ("-C", "-CC", "-X"):
             return m.group(0)
+        if nxt.startswith("-") and nxt in _TS_VARWORD_TMUX_NEXT:
+            # `$T -S sock send ...`: judge the command word past the flags
+            # (QA round 14: `$OBJCOPY -S a b` asked)
+            if first not in _TS_VARWORD_AMBIG:
+                return m.group(0)
+            nxt, rest = first, rest[k:]
     if nxt.startswith("@"):
         return m.group(1) + "kitty"
     if nxt == "cli":
@@ -17965,6 +17993,11 @@ _TS_RC_TOOLS = {
 }
 _TS_RC_WORD_RE = re.compile(_TS_CMDPOS + r"(?P<tool>kitty|kitten|wezterm|zellij)(?:\.exe)?(?=\s)",
                             re.IGNORECASE | re.MULTILINE)
+_TS_UNION_NEEDLES = {
+    _TMUX_WORD_RE.pattern: re.compile(r"tmux|byobu", re.IGNORECASE),
+    _SCREEN_WORD_RE.pattern: re.compile(r"screen", re.IGNORECASE),
+    _TS_RC_WORD_RE.pattern: re.compile(r"kitt|wezterm|zellij", re.IGNORECASE),
+}
 _TS_REDIR_WORD_RE = re.compile(r"^\d*(?:<<<|<<-?|>>|<>|>\||&>>?|>&|<&|[<>])")
 
 
@@ -18056,6 +18089,10 @@ _TS_OTHER_LIVE = (
 _TS_OTHER_WORD_RE = re.compile(
     _TS_CMDPOS + r"(?=(?:zellij|kitty|kitten|wezterm|osascript|defaults|dconf|gsettings)\b)",
     re.IGNORECASE | re.MULTILINE)
+
+
+_TS_UNION_NEEDLES[_TS_OTHER_WORD_RE.pattern] = re.compile(
+    r"zellij|kitt|wezterm|osascript|defaults|dconf|gsettings", re.IGNORECASE)
 
 
 # `... | [tee f |] osascript` with a Terminal/iTerm2 `do script` in the text

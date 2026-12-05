@@ -1703,3 +1703,39 @@ def test_r14_slashfree_terminal_dirs(cmd, cwd):
 def test_r14_slashfree_not_gated(cmd, cwd):
     from aegis import rules
     assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "$MAKE -C sub", '"$GIT" -C "$dir" status', "$GIT -C repo log", "$NINJA -C build",
+    "$TAR -C out -xf a.tar", '"${MAKE:-make}" -C src', "${CC} -C x.c", '"$1" -C dir',
+    "$(MAKE) -C sub all", 'for r in a b; do "$GIT" -C "$r" fetch; done',
+    "GIT=${GIT:-git}; $GIT -C repo status", "$MYSQL -X", "$JAVA -X", "$PSQL -c 'select 1' -X",
+    "$BUN run -X", "$OBJCOPY -S a b",
+    "tee notes.md <<EOF\nSee ~/.tmux.conf for details.\nEOF",
+    "cat > /home/u/proj/tool.py <<'EOF'\n" + 'CONF = "~/.config/kitty/kitty.conf"\n'
+    + "def f(x):\n    return x + 1\n\n" * 1000 + "EOF",
+])
+def test_r14_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is None, cmd[:60]
+
+
+@pytest.mark.parametrize("cmd", [
+    "$T -C attach", "$T -CC", "$T -C new -s x", "$T -S /tmp/s -X stuff x", "$S -X stuff x",
+    "$T -S sock send-keys x", "$T -L x send -t 0 x Enter", "$T -2 set -g default-command x",
+    "tee ~/.tmux.conf <<EOF\nset -g x\nEOF", "tee x <<EOF | sh\ntmux send-keys -t 0 x Enter\nEOF",
+    "tee notes <<EOF\n$(tmux send-keys -t 0 x Enter)\nEOF",
+])
+def test_r14_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_r14_perf_big_heredoc():
+    import time
+    from pathlib import Path
+    from aegis import rules
+    src = Path(rules.__file__).read_text()[:399000].replace("aegis-allow", "x")
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell("cat > x.py <<'EOF'\n" + src + "\nEOF"), EMPTY)
+    assert time.time() - t < 3.0
