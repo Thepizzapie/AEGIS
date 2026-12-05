@@ -21365,7 +21365,14 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     assignment (masked before the command-position scan); and resource /
     privilege / container-host wrappers (``prlimit``, ``setpriv``,
     ``numactl``, ``fakeroot``, ``rlwrap``, ``flatpak-spawn --host``,
-    ``toolbox run``, ``doppler run``, ``perf stat`` ...);
+    ``toolbox run``, ``doppler run``, ``perf stat`` ...); the round-19
+    FP/perf review found the round-18 indirect-run check judging source and
+    test files as shell (``make test`` after writing a Python test with a
+    tmux string; ``xargs grep``) -- only shell scripts, Makefiles, git hooks
+    and package.json bodies are judged, and only ``-exec sh``/``xargs sh``
+    count as runners -- and soup naming osascript/screen recursing through
+    hundreds of renderings (nested analyses are now bounded per call --
+    64 calls / 300KB -- failing closed past the bound);
     and the per-family command-position scans now skip a skeleton with no
     tool word (9 s -> 1 s on a 399K-character heredoc).
     """
@@ -21626,6 +21633,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                     or _TS_HOMEISH_RE.fullmatch(str(ev.cwd or "").rstrip("/") or "-")))):
             return None                   # cheap exit (shared perf budget)
         writes, live = False, ""
+        patterns.ts_live_budget_scope(True)          # one nested-work budget per call
         _hf = patterns._la_heredocs(raw)[0] if "<<" in raw else raw
         if len(_hf) > 50000 and sum(_hf.count(ch) for ch in ";&|()<>`$'\"\\{}") > 0.42 * len(_hf) and (
                 patterns.terminal_startup_maybe_target(_hf) or patterns.terminal_live_maybe(_hf)):
@@ -21677,15 +21685,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
                     # a git hook then `git commit`, a package.json script then
                     # `npm test` -- QA round 18): judge each body as commands
                     # (JSON string values too)
-                    for _hb in patterns.ts_heredoc_bodies(raw)[:32]:
+                    for _kind, _hb in patterns.ts_heredoc_bodies(raw)[:32]:
                         if patterns.terminal_live_maybe(_hb):
-                            live = (patterns.terminal_live_injection(_hb)
-                                    or patterns.terminal_live_injection(_hb.replace('"', "\n")))
+                            live = patterns.terminal_live_injection(
+                                _hb.replace('"', "\n") if _kind == "json" else _hb)
                             if live:
                                 break
             except Exception:
                 live = "a terminal-session command that could not be analysed" \
                     if patterns.terminal_live_maybe(raw) else ""
+        patterns.ts_live_budget_scope(False)
         if not (writes or live):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")

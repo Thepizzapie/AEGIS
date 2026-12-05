@@ -2065,3 +2065,53 @@ def test_r19_gated(cmd, cwd):
 def test_r19_not_gated(cmd, cwd):
     from aegis import rules
     assert rules.rule_terminal_startup_protect(_shell(cmd, cwd=cwd), EMPTY) is None, cmd
+
+
+_R19B_F = ["cat > tests/test_cli.py <<'EOF'\nassert helper.build('dev') == \"tmux send-keys -t dev\"\nEOF\nmake test",
+     "cat > tests/test_cli.py <<'EOF'\n\"\"\"The helper wraps `tmux send-keys` so users can script panes.\"\"\"\nEOF\nmake test",
+     "cat > src/cmds.py <<'EOF'\nREADME = \"Run tmux source-file ~/.tmux.conf after edits\"\nEOF\nmake",
+     "cat > tests/test_cli.py <<'EOF'\nassert helper.build('dev') == \"tmux send-keys -t dev\"\nEOF\nfind . -type f | xargs grep -n TODO",
+     "cat > src/x.test.js <<'EOF'\nexpect(f()).toBe(\"tmux send-keys -t dev Enter\")\nEOF\nnpm test",
+     "cat > x_test.go <<'EOF'\nwant := \"tmux send-keys -t dev\"\nEOF\ngo test ./..."]
+_R19B_G = ["cat > /tmp/x.sh <<'E'\ntmux send-keys -t0 hi Enter\nE\nfind /tmp -name x.sh -exec sh {} \\;",
+     "cat > /tmp/x.sh <<'E'\ntmux send-keys -t0 hi Enter\nE\necho /tmp/x.sh | xargs sh",
+     "cat > .git/hooks/pre-commit <<'E'\n#!/bin/sh\ntmux send-keys -t0 hi Enter\nE\ngit commit -m x",
+     "cat > package.json <<'E'\n{\"scripts\":{\"test\":\"tmux send-keys -t0 hi Enter\"}}\nE\nnpm test",
+     "cat > Makefile <<'E'\nall:\n\ttmux send-keys -t0 hi Enter\nE\nmake",
+     "cat > /tmp/x.sh <<'E'\ntmux send-keys -t0 hi Enter\nE\neval \"$(cat /tmp/x.sh)\""]
+
+
+@pytest.mark.parametrize("cmd", _R19B_F)
+def test_r19b_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", _R19B_G)
+def test_r19b_gated(cmd):
+    from aegis import rules
+    assert rules.rule_terminal_startup_protect(_shell(cmd, cwd="/home/u/proj"), EMPTY) is not None, cmd
+
+
+def _r19_soup(tw, dens, n, seed=2):
+    import random
+    import string
+    rnd = random.Random(seed)
+    meta = "|&;<>()$`\\\"' \t\n*?[]#~=%{}"
+    out, total = [], 0
+    while total < n:
+        x = (" " + tw + " " if rnd.random() < 0.01 else
+             (rnd.choice(meta) if rnd.random() < dens else rnd.choice(string.ascii_lowercase)))
+        out.append(x)
+        total += len(x)
+    return "".join(out)
+
+
+@pytest.mark.parametrize("tw,dens", [("osascript", 0.41), ("screen", 0.2), ("git", 0.3)])
+def test_r19b_perf_soup(tw, dens):
+    import time
+    from aegis import rules
+    c = _r19_soup(tw, dens, 100000)
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(c), EMPTY)
+    assert time.time() - t < 3.0

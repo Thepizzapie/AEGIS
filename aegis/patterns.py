@@ -17147,7 +17147,7 @@ def ts_skeleton(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> 
     return _ts_skeleton_cached(cmd, _mask_only, _no_blank)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=256)
 def _ts_skeleton_cached(cmd: str, _mask_only: bool = False, _no_blank: bool = False) -> str:
     """`cmd` with heredoc bodies, quoted-string contents, comments and
     escaped characters blanked to spaces -- SAME LENGTH, so an offset found
@@ -18095,7 +18095,7 @@ _TS_CODE_ALL_RE = re.compile(
 _TS_SHELL_PIPE_RE = re.compile(
     r"\|[ \t]*(?:sudo[ \t]+(?:-[^\s;&|]{0,40}[ \t]+){0,6})?(?:[^\s;&|/]{0,200}/){0,16}"
     r"(?:ba|z|da|k)?sh(?=$|[\s;&|)])(?![ \t]+-\w*c\b)")
-_TS_CS_BUDGET = [0, False]
+_TS_CS_BUDGET = [0, False, 0, False, 0]
 _TS_HEREDOC_BODY_RE = re.compile(
     r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,63})\1[^\n]*\n(.*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|\Z)", re.DOTALL)
 
@@ -18110,8 +18110,22 @@ def ts_heredoc_bodies(cmd: str) -> list:
         head = c[c.rfind("\n", 0, m.start()) + 1:m.start()]
         if _TS_DOC_TARGET_RE.search(head):
             continue                     # written to documentation (never run)
-        out.append(m.group(3)[:400000])
+        tm = _TS_HD_TARGET_RE.search(head)
+        tgt = (tm.group(1) or "") if tm else ""
+        base = tgt.rsplit("/", 1)[-1].lower()
+        if base == "package.json":
+            out.append(("json", m.group(3)[:400000]))
+        elif (not tgt or "." not in base or re.search(r"\.(?:sh|bash|zsh|ksh|command|mk|make)$", base)
+              or base in ("makefile", "gnumakefile", "justfile") or "/hooks/" in tgt
+              or tgt.startswith(".git/hooks")):
+            # a shell script / Makefile / git hook: its lines are commands
+            # (QA round 19 FP: source files for other languages are not --
+            # their interpreters are judged by the interpreter/argv checks)
+            out.append(("sh", m.group(3)[:400000]))
     return out
+
+
+_TS_HD_TARGET_RE = re.compile(r"(?:>>?|\btee(?:[ \t]+-a)?)[ \t]*['\"]?([^\s;&|'\"<>]+)")
 
 
 _TS_DOC_TARGET_RE = re.compile(
@@ -18123,7 +18137,7 @@ _TS_DOC_TARGET_RE = re.compile(
 # `find -exec sh {}`, `xargs sh`, a git hook then `git commit`, a package.json
 # script then `npm test`, `make`, `eval "$(cat f)"`, `source`, `./f`.
 TS_INDIRECT_RUN_RE = re.compile(
-    r"-exec(?:dir)?\b|\bxargs\b|\.git/hooks|\bcore\.hooksPath|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|start|t|exec)\b"
+    r"-exec(?:dir)?[ \t]+(?:\S*/)?(?:ba|z|da|k)?sh\b|\bxargs[ \t]+(?:-\S+[ \t]+){0,8}(?:\S*/)?(?:ba|z|da|k)?sh\b|\.git/hooks|\bcore\.hooksPath|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|start|t|exec)\b"
     r"|\bnpx\b|\b(?:make|just|rake|task)\b|\beval\b|\bsource\b|(?:^|[;&|\s(])\.\s|\b(?:ba|z|da|k)?sh\b"
     r"|(?:^|[;&|\s(])\./|\bchmod\b|\bcrontab\b|\bsystemctl\b")
 _TS_CS_CACHE = {}
@@ -18166,6 +18180,8 @@ def _ts_code_string_hit(cmd: str, _depth: int) -> str:
     if _depth == 0:
         _TS_CS_BUDGET[0] = 1200000             # total body text analysed (QA round 17 perf)
         _TS_CS_BUDGET[1] = interp              # nested bodies inherit the interpreter context
+        if not _TS_CS_BUDGET[3]:
+            _TS_CS_BUDGET[2] = 0               # nested analyses (per call unless rule-scoped)
     else:
         interp = interp or bool(_TS_CS_BUDGET[1])
     sk = ts_skeleton(c, _mask_only=True) if any(ch in c for ch in "'\"`") else c
@@ -18521,11 +18537,28 @@ _TS_VAR_CMD_TMUX_RE = re.compile(
     r"paste-buffer|set-buffer)(?=[\s;&|)]|$)")
 
 
+def ts_live_budget_scope(active: bool) -> None:
+    """Make the nested-analysis budget span one whole rule evaluation."""
+    _TS_CS_BUDGET[3] = active
+    _TS_CS_BUDGET[2] = 0
+    _TS_CS_BUDGET[4] = 0
+
+
 def terminal_live_injection(cmd, _depth: int = 0) -> str:
     """Why shell text `cmd` reconfigures or types into a running terminal /
     multiplexer session, or ''."""
     if not isinstance(cmd, str) or not cmd or _depth > 4:
         return ""
+    if _depth > 0:
+        _TS_CS_BUDGET[2] += 1
+        _TS_CS_BUDGET[4] += len(cmd)
+        if (_TS_CS_BUDGET[2] > 64 or _TS_CS_BUDGET[4] > 300000) and terminal_live_maybe(cmd):
+            # bounded nested work (QA round 19 perf: metacharacter soup
+            # recursed through hundreds of renderings) -- fail closed
+            return "too many nested terminal-control renderings to analyse"
+    elif not _TS_CS_BUDGET[3]:
+        _TS_CS_BUDGET[2] = 0
+        _TS_CS_BUDGET[4] = 0
     if _depth == 0 and ("\\\n" in cmd or "$(" in cmd or "`" in cmd or '""' in cmd or "''" in cmd):
         # a command word split by a continuation or an empty substitution
         # (`t\<newline>mux`, `t$()mux`, `t`:`mux` -- QA round 17)
