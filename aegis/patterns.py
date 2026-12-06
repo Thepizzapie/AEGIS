@@ -2283,8 +2283,8 @@ FISH_FUNCSAVE_RE = re.compile(
     _FISH_CMD_POS + r"(?:funcsave\b|alias\s[^;&|\n]{0,200}?"
     r"(?:--save\b|(?<!\S)-s\b)"
     # persistent PATH prepend: same "shadow git" effect as functions/git.fish
-    r"|fish_add_path\b|set\s[^;&|\n]{0,200}?(?<!\S)-(?-i:[a-zA-Z]*U[a-zA-Z]*)\s+"
-    r"fish_(?:user_paths|function_path|complete_path)\b)",
+    r"|fish_add_path\b|set\s(?=[^;&|\n]{0,200}?(?<!\S)(?:-(?-i:[a-zA-Z]*U)|--universal\b))"
+    r"[^;&|\n]{0,200}?(?<!\S)fish_(?:user_paths|function_path|complete_path)\b)",
     re.IGNORECASE,
 )
 FISH_WORD_RE = re.compile(r"\bfish\b", re.IGNORECASE)

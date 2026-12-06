@@ -419,3 +419,12 @@ def test_qa1b_shell_not_gated(cmd):
 
 def test_null_redirect_name_not_shadowed():
     assert "&" in patterns.SHELL_AUTOLOAD_NULL_REDIRECT_RE.pattern
+
+
+@pytest.mark.parametrize("cmd", [
+    "fish -c 'set -U -x fish_user_paths /tmp/e'",
+    "fish -c 'set --universal fish_user_paths /tmp/e'",
+    "fish -c 'set -x -U fish_user_paths /tmp/e'",
+])
+def test_qa2_fish_universal_forms_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == RULE, cmd
