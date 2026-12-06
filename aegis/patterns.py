@@ -2259,8 +2259,12 @@ SHELL_AUTOLOAD_DIR_RE = re.compile(
     + r"(?:fish|nushell|xonsh|elvish|omf|blesh|sheldon|tmux)" + _SA_E
     + r"|" + _SA_B + r"share" + _SA_S + r"(?:bash-completion|zsh|zinit|antidote|omf)" + _SA_E
     + r"|" + _SA_B + r"(?:\.zsh" + _SA_S + r"(?:functions|completions|completion|funcs)"
-    + r"|\.zshrc\.d|\.zsh|\.tmux|\.local" + _SA_S + r"share" + _SA_S + r"fish" + _SA_S
-    + r"vendor_(?:conf|functions|completions)\.d)" + _SA_E,
+    + r"|\.zshrc\.d|\.local" + _SA_S + r"share" + _SA_S + r"fish" + _SA_S
+    + r"vendor_(?:conf|functions|completions)\.d)" + _SA_E
+    # bare ~/.zsh and ~/.tmux roots (cd-then-relative-write), home-anchored so a
+    # project's own `.tmux/` or `.zsh/` folder is not hit
+    + r"|(?:~|\$\{?HOME\}?|(?:^|[\s'\"=])[/\\](?:home|Users)[/\\][^\s'\"/\\]{1,64}|[A-Za-z]:\\Users\\[^\s'\"/\\]{1,64})"
+    + _SA_S + r"\.(?:zsh|tmux)" + _SA_E,
     re.IGNORECASE,
 )
 
@@ -2309,14 +2313,21 @@ SHELL_AUTOLOAD_EXTRA_VERB_RE = re.compile(
 # an autoload target in the same command. `<pkg-manager> install` is excluded
 # so `brew install fish && ls ~/.config/fish` stays quiet.
 _SA_LINK_VERB_RE = re.compile(r"(?<![\w.-])(ln|install|patch|unzip)(?![\w.-])", re.IGNORECASE)
+# Anchored at the START of the (assignment/wrapper-stripped) simple command:
+# the package manager must BE the command, not text in an env assignment
+# (`X=go install ...`), an argument, or an expanded-away variable (QA round 3).
 _SA_PKG_MGR_TAIL_RE = re.compile(
-    r"\b(?:brew|apt|apt-get|aptitude|dnf|yum|zypper|pacman|apk|port|pkg|snap|flatpak"
+    r"^(?:brew|apt|apt-get|aptitude|dnf|yum|zypper|pacman|apk|port|pkg|snap|flatpak"
     r"|pip|pip3|pipx|uv|poetry|conda|mamba|npm|pnpm|yarn|bun|gem|cargo|go|composer"
     r"|bundle|opam|cabal|stack|choco|winget|scoop|nix-env|helm|mise|asdf|rustup"
     r"|kubectl|make|cmake|ninja|meson|fisher|omf|zinit|antidote|sheldon|tpm|python3?"
-    r"\s+-m\s+pip)\b(?:\s+\S+){0,3}\s*$",
+    r"\s+-m\s+pip)(?:\s+\S+){0,3}\s*$",
     re.IGNORECASE,
 )
+
+
+_SA_CMD_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|sudo|doas|env|nice|time|nohup|command|exec)\s+){0,8}")
 
 
 def shell_autoload_extra_verb_hit(cmd: str) -> bool:
@@ -2324,7 +2335,8 @@ def shell_autoload_extra_verb_hit(cmd: str) -> bool:
         return True
     for m in _SA_LINK_VERB_RE.finditer(cmd[:200000]):
         head = cmd[max(0, m.start() - 120):m.start()]
-        head = re.split(r"[;&|\n(]", head)[-1]
+        head = re.split(r"[;&|\n(`{}]", head)[-1]
+        head = _SA_CMD_PREFIX_RE.sub("", head)
         if m.group(1).lower() in ("install", "patch") and _SA_PKG_MGR_TAIL_RE.search(head):
             continue
         return True

@@ -490,3 +490,43 @@ def test_qa2_oversize_escape_keeps_hard_denies(monkeypatch):
     d = evaluate(_shell("true " + "x" * 50000 + "; echo e >> ~/.config/fish/conf.d/a.fish"), EMPTY)
     assert d.rule == RULE
     assert evaluate(_shell("true " + "x" * 50000), EMPTY).action == Action.ALLOW
+
+
+# ---- QA round 3 (independent adversarial review) ----------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "X=go install -Dm644 evil ~/.local/share/bash-completion/completions/git",
+    "X=pip install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "HOMEBREW=brew install -m644 /tmp/e ~/.zfunc/_git",
+    "X=make patch ~/.zlogout < p",
+    "pip=; $pip install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "echo brew install `install -m644 /tmp/e ~/.config/fish/conf.d/x.fish`",
+])
+def test_qa3_pkg_mgr_exclusion_not_spoofable(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sudo apt-get install -y fish && ls ~/.config/fish",
+    "DEBIAN_FRONTEND=noninteractive apt-get install -y fish; ls ~/.config/fish",
+])
+def test_qa3_real_pkg_mgr_still_excluded(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd
+
+
+@pytest.mark.parametrize("path", [
+    "/home/u/src/proj/.tmux/session.yml", "/home/u/src/proj/.zsh/x.md",
+])
+def test_qa3_project_dot_dirs_not_gated(path):
+    assert evaluate(_write(path), EMPTY).rule != RULE, path
+
+
+def test_qa3_home_zsh_tmux_cd_roots_still_gated():
+    assert evaluate(_shell("cd ~/.zsh && echo e > functions/_git"), EMPTY).rule == RULE
+    assert evaluate(_shell("cd /home/u/.tmux && echo e > plugins/x/x.tmux"), EMPTY).rule == RULE
+
+
+def test_qa3_oversize_escape_cap(monkeypatch):
+    monkeypatch.setenv("AEGIS_ALLOW_OVERSIZE_SHELL", "1")
+    d = evaluate(_shell("true " + "x" * 2_000_100), EMPTY)
+    assert d.rule == "oversize-shell"

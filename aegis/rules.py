@@ -2602,7 +2602,8 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
         wcmd = patterns.SHELL_AUTOLOAD_NULL_REDIRECT_RE.sub(" ", cmd)
         touches_target = names_target and bool(
             patterns.WRITE_REDIRECT_RE.search(wcmd)
-            or patterns.shell_autoload_extra_verb_hit(cmd)
+            or patterns.shell_autoload_extra_verb_hit(
+                normalize.scan_surface(_cmd(ev), sep="\n"))
             or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
             or patterns.DESTRUCTIVE_DELETE_RE.search(cmd)
             or patterns.INPLACE_WRITE_RE.search(cmd)
@@ -2633,6 +2634,9 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 # ---- oversized shell command: fail closed past the scan window --------------
 _OVERSIZE_CHUNK_OVERLAP = 4000
+# Above this even the escape gates (chunk rescan ~20s/MB would risk the hook
+# timing out, which Claude Code treats as non-blocking -- QA round 3).
+_OVERSIZE_ESCAPE_CAP = 2_000_000
 
 
 def _oversize_chunk_scan(ev: Event, policy) -> Optional[Decision]:
@@ -2692,7 +2696,7 @@ def rule_oversize_shell(ev: Event, policy=None) -> Optional[Decision]:
         return None
     if n <= normalize._MAX:
         return None
-    if os.environ.get("AEGIS_ALLOW_OVERSIZE_SHELL"):
+    if os.environ.get("AEGIS_ALLOW_OVERSIZE_SHELL") and n <= _OVERSIZE_ESCAPE_CAP:
         # The human lifted the length gate, NOT every other guard: re-run the
         # core rules over overlapping in-window chunks so a DENY past the
         # window (`<21k>; rm -rf ~`) still fires.
