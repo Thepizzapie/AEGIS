@@ -2480,7 +2480,10 @@ def rule_shell_persist_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 # ---- shell autoload / startup-fragment persistence: escapable with human confirm --
 def _shell_autoload_allowed_by_policy(cfg: dict, text: str) -> bool:
-    for pat in (cfg.get("allow") or []):
+    allow = cfg.get("allow") or []
+    if isinstance(allow, str):      # a bare string must not iterate per-char
+        allow = [allow]
+    for pat in allow:
         try:
             if re.search(str(pat), text, re.IGNORECASE):
                 return True
@@ -2556,7 +2559,17 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         p = _path(ev)
-        if not (p and patterns.SHELL_AUTOLOAD_PATH_RE.search(p)):
+        # Also match the lexically normalised form, so `fish/x/../conf.d/a.fish`
+        # cannot hide the parent segment the patterns require.
+        forms = [p] if p else []
+        if p:
+            try:
+                n = posixpath.normpath(p.replace("\\", "/"))
+                if n != p:
+                    forms.append(n)
+            except Exception:
+                pass
+        if not any(patterns.SHELL_AUTOLOAD_PATH_RE.search(f) for f in forms):
             return None
         if os.environ.get("AEGIS_ALLOW_SHELL_AUTOLOAD") or _shell_autoload_allowed_by_policy(cfg, p):
             return None
@@ -2574,11 +2587,17 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     if _is_shell(ev):
         cmd = _shell_scan(ev)
+        # `..`-collapsed rendering too (same reason as the Edit/Write branch).
+        dd = re.sub(r"[/\\]+[^\s'\"/\\]{1,200}[/\\]+\.\.(?=[/\\])", "", cmd[:40000])
+        if dd != cmd:
+            cmd = cmd + "\n" + dd
         names_target = bool(patterns.SHELL_AUTOLOAD_PATH_RE.search(cmd)
                             or patterns.SHELL_AUTOLOAD_DIR_RE.search(cmd)
                             or patterns.shell_autoload_find_hit(cmd))
+        wcmd = patterns.SHELL_AUTOLOAD_NULL_REDIRECT_RE.sub(" ", cmd)
         touches_target = names_target and bool(
-            patterns.WRITE_REDIRECT_RE.search(cmd)
+            patterns.WRITE_REDIRECT_RE.search(wcmd)
+            or patterns.SHELL_AUTOLOAD_EXTRA_VERB_RE.search(cmd)
             or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
             or patterns.DESTRUCTIVE_DELETE_RE.search(cmd)
             or patterns.INPLACE_WRITE_RE.search(cmd)
@@ -2605,6 +2624,46 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         return would
     return None
+
+
+# ---- oversized shell command: fail closed past the scan window --------------
+def rule_oversize_shell(ev: Event, policy=None) -> Optional[Decision]:
+    """ASK on a shell command longer than ``normalize._MAX`` characters.
+
+    ``normalize.scan_surface`` (the scan surface EVERY shell guard in this file
+    matches against) truncates its input to ``_MAX`` characters so no regex
+    ever runs unbounded. Without this rule, anything past that point was
+    simply never inspected: ``'true ' + 'x'*20001 + '; rm -rf ~'`` -- or a
+    ``curl | sh``, or an ``>> ~/.bashrc`` -- evaluated to ALLOW (QA finding,
+    adversarial review of shell-autoload-protect). Scanning the head and tail
+    windows instead would just move the blind spot to the middle, so the
+    command is gated as a whole instead.
+
+    Runs last in ``_CORE_RULES``: any guard that already DENYs on the visible
+    head still wins. Config (``policy.oversize_shell``): ``mode``
+    (ask|deny|off, default ask). Escape: ``AEGIS_ALLOW_OVERSIZE_SHELL=1`` set
+    by the human before launch; no in-band comment escape (the escape text
+    itself could sit past the scanned window)."""
+    if not _is_shell(ev):
+        return None
+    cfg = getattr(policy, "oversize_shell", None) or {}
+    raw_mode = cfg.get("mode", "ask") if isinstance(cfg, dict) else "ask"
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    if os.environ.get("AEGIS_ALLOW_OVERSIZE_SHELL"):
+        return None
+    try:
+        n = len(_cmd(ev))
+    except Exception:
+        return None
+    if n <= normalize._MAX:
+        return None
+    return Decision(Action.DENY if mode == "deny" else Action.ASK, "oversize-shell",
+                    f"Shell command is {n} characters, beyond the {normalize._MAX}-"
+                    "character window Aegis's shell guards inspect -- anything "
+                    "past it would run unchecked. Split it, or have a human set "
+                    "AEGIS_ALLOW_OVERSIZE_SHELL=1.")
 
 
 # ---- direnv .envrc / direnvrc auto-exec-on-cd protection: escapable with human confirm --
@@ -20533,6 +20592,8 @@ _CORE_RULES = (
     # content-specific guard above (git_template's GIT_TEMPLATE_DIR in a fish
     # conf.d file, agent_rules' hidden-char DENY, ...) reports first.
     rule_shell_autoload_protect,
+    # Fail-closed ASK past the shell scan window; last so any DENY wins.
+    rule_oversize_shell,
 )
 
 # Core PreToolUse/shell guards first, then the lifecycle-hook rules that cover the

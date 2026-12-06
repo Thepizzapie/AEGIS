@@ -156,6 +156,21 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/dotfiles/gh/config\.yml$']
 
+# Shell autoload / startup fragments (shell-autoload-protect): fish conf.d/
+# functions/completions, .zlogout, oh-my-zsh/prezto/zinit/bash-it trees,
+# bash-completion + zsh fpath dirs, nushell/xonsh/elvish rc, starship.toml,
+# tmux/screen rc -- each sourced automatically on the next terminal, prompt,
+# command lookup or <TAB>. Human escapes: AEGIS_ALLOW_SHELL_AUTOLOAD=1 or a
+# trailing '# aegis-allow'.
+#   shell_autoload:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['bash-completion/completions/mytool$']
+#
+# Shell commands longer than the 20,000-char scan window every shell guard
+# inspects are gated as a whole (oversize-shell). Escape: AEGIS_ALLOW_OVERSIZE_SHELL=1.
+#   oversize_shell:
+#     mode: ask            # deny | ask (default) | off
+
 default_action: allow
 on_error: allow
 

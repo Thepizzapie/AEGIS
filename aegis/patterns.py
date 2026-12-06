@@ -2180,11 +2180,11 @@ _SA_E = _SHELL_RC_END
 _SA_TREE = r"(?:" + _SA_S + _CI_SEG + r"){1,16}" + _SA_E
 _SA_FRAMEWORK_DIRS = (
     r"\.oh-my-zsh|\.oh-my-bash|\.bash_it|\.zprezto|\.zim|\.zinit|\.zplug"
-    r"|\.antigen|\.antidote|\.zsh-snap|\.zsh_plugins"
+    r"|\.antigen|\.antidote|\.zsh-snap|\.zsh_plugins|\.zgen|\.zgenom|\.zcomet"
 )
 _SA_FRAMEWORK_VARS = (
     r"\$\{?(?:ZSH_CUSTOM|ZSH|OSH_CUSTOM|OSH|BASH_IT_CUSTOM|BASH_IT|ZIM_HOME"
-    r"|ZDOTDIR_FRAMEWORK|ZINIT_HOME|ZPLUG_HOME|ANTIDOTE_HOME)\}?"
+    r"|ZINIT_HOME|ZPLUG_HOME|ANTIDOTE_HOME)\}?"
 )
 _SA_FISH_DIRVARS = (
     r"\$\{?__fish_(?:config|user_data|sysconf|data|vendor_[a-z]+)_dir\}?"
@@ -2197,7 +2197,7 @@ SHELL_AUTOLOAD_PATH_RE = re.compile(
     + _CI_SEG + _SA_E
     # zsh / bash logout + bash-completion entry points
     + r"|" + _SA_B + r"\.(?:zlogout|bash_completion|blerc|xonshrc|zpreztorc|zimrc"
-    + r"|p10k\.zsh|zsh_plugins\.(?:txt|zsh)|tmux\.conf|screenrc)" + _SA_E
+    + r"|p10k\.zsh|zsh_plugins\.(?:txt|zsh)|tmux\.conf(?:\.local)?|screenrc)" + _SA_E
     + r"|" + _SA_B + r"etc" + _SA_S + r"(?:zsh" + _SA_S + r")?zlogout" + _SA_E
     + r"|" + _SA_B + r"etc" + _SA_S + r"(?:bash\.bash_logout|bash_completion"
     + r"|tmux\.conf|screenrc|xonshrc|xonsh" + _SA_S + r"xonshrc)" + _SA_E
@@ -2207,12 +2207,23 @@ SHELL_AUTOLOAD_PATH_RE = re.compile(
     # zsh fpath autoload dirs
     + r"|" + _SA_B + r"(?:site-functions|vendor-completions|vendor-functions|\.zfunc)"
     + _SA_S + _CI_SEG + _SA_E
-    + r"|" + _SA_B + r"zsh" + _SA_S + r"(?:[0-9][0-9.]{0,20}" + _SA_S + r")?functions"
-    + _SA_TREE
+    + r"|" + _SA_B + r"share" + _SA_S + r"zsh" + _SA_S + r"(?:[0-9][0-9.]{0,20}" + _SA_S
+    + r")?functions" + _SA_TREE
+    + r"|" + _SA_B + r"\.zsh" + _SA_S + r"(?:functions|completions|completion|funcs)" + _SA_TREE
+    + r"|" + _SA_B + r"\.zshrc\.d" + _SA_S + _CI_SEG + _SA_E
+    # fish universal variables (fish_user_paths / fish_function_path live here)
+    + r"|" + _SA_B + r"fish" + _SA_S + r"fish_variables" + _SA_E
     # framework trees (oh-my-zsh, oh-my-bash, bash-it, prezto, zim, zinit, ...)
     + r"|" + _SA_B + r"(?:" + _SA_FRAMEWORK_DIRS + r")" + _SA_TREE
     # XDG-located framework homes (~/.local/share/zinit, ~/.config/blesh, ...)
-    + r"|" + _SA_B + r"(?:zinit|antidote|blesh)" + _SA_TREE
+    + r"|" + _SA_B + r"(?:share|\.config|\.cache)" + _SA_S
+    + r"(?:zinit|antidote|blesh|omf|zgenom|zcomet|sheldon|tmux" + _SA_S + r"plugins)"
+    + _SA_TREE
+    # TPM: every installed plugin's *.tmux runs on each tmux server start
+    + r"|" + _SA_B + r"\.tmux" + _SA_S + r"plugins" + _SA_TREE
+    # Fedora/RHEL stock ~/.bashrc sources every file in ~/.bashrc.d/
+    + r"|" + _SA_B + r"\.bashrc\.d" + _SA_S + _CI_SEG + _SA_E
+    + r"|" + _SA_B + r"\.config" + _SA_S + r"omf" + _SA_S + _CI_SEG + _SA_E
     + r"|" + _SA_FRAMEWORK_VARS + _SA_TREE
     # nushell / xonsh / elvish / starship / tmux
     + r"|" + _SA_B + r"nushell" + _SA_S + r"(?:(?:config|env|login)\.nu" + _SA_E
@@ -2236,7 +2247,17 @@ SHELL_AUTOLOAD_DIR_RE = re.compile(
     + r"|" + _SA_FRAMEWORK_DIRS + r")" + r"(?:" + _SA_S + _CI_SEG + r"){0,3}" + _SA_E
     + r"|" + _SA_FRAMEWORK_VARS + r"(?:" + _SA_S + _CI_SEG + r"){0,3}" + _SA_E
     + r"|" + _SA_B + r"nushell" + _SA_S + r"(?:vendor" + _SA_S + r")?autoload" + _SA_E
-    + r"|" + _SA_B + r"xonsh" + _SA_S + r"rc\.d" + _SA_E,
+    + r"|" + _SA_B + r"xonsh" + _SA_S + r"rc\.d" + _SA_E
+    + r"|" + _SA_B + r"\.bashrc\.d" + _SA_E
+    + r"|" + _SA_B + r"\.?tmux" + _SA_S + r"plugins" + r"(?:" + _SA_S + _CI_SEG + r"){0,3}" + _SA_E
+    # The shell's own config/data root itself (`cd ~/.config/fish && echo >
+    # conf.d/x.fish`, `tar -C ~/.config/fish`, `rsync evil/ ~/.config/fish/`):
+    # only with a config/share/etc parent so a repo dir named `fish` is not hit.
+    + r"|" + _SA_B + r"(?:\.config|etc)" + _SA_S
+    + r"(?:fish|nushell|xonsh|elvish|omf|blesh|sheldon|tmux)" + _SA_E
+    + r"|" + _SA_B + r"share" + _SA_S + r"(?:bash-completion|zsh|zinit|antidote|omf)" + _SA_E
+    + r"|" + _SA_B + r"(?:\.zsh" + _SA_S + r"(?:functions|completions|completion|funcs)"
+    + r"|\.zshrc\.d)" + _SA_E,
     re.IGNORECASE,
 )
 
@@ -2256,14 +2277,35 @@ SHELL_AUTOLOAD_FIND_RE = _find_predicate_re(
 # after `function git; ...; end` shadows git in every future fish), and
 # `alias --save`/`alias -s` does the same via funcsave. Only meaningful when the
 # command actually reaches fish, so callers require a `fish` word too.
-_FISH_CMD_POS = (r"(?:^|[;&|(\n'\"]|\b(?:and|or|begin|not|command|builtin"
-                 r"|then|else|do)\s)\s*")
+_FISH_CMD_POS = (r"(?:^|[;&|(\n'\"]|\bfish\s+-c\s+|\b(?:and|or|begin|not|command"
+                 r"|builtin|then|else|do)\s)\s*")
 FISH_FUNCSAVE_RE = re.compile(
     _FISH_CMD_POS + r"(?:funcsave\b|alias\s[^;&|\n]{0,200}?"
-    r"(?:--save\b|(?<!\S)-s\b))",
+    r"(?:--save\b|(?<!\S)-s\b)"
+    # persistent PATH prepend: same "shadow git" effect as functions/git.fish
+    r"|fish_add_path\b|set\s[^;&|\n]{0,200}?(?<!\S)-(?-i:[a-zA-Z]*U[a-zA-Z]*)\s+"
+    r"fish_(?:user_paths|function_path|complete_path)\b)",
     re.IGNORECASE,
 )
 FISH_WORD_RE = re.compile(r"\bfish\b", re.IGNORECASE)
+
+# Write forms that matter more for autoload fragments than for a top-level rc:
+# the fragment usually does not exist yet, so a plain (unforced) `ln -s` works;
+# `install -Dm644` is THE idiomatic way to drop a completion file; `git clone`
+# into a missing autoload dir fills it; `patch`/`git apply` edit in place.
+SHELL_AUTOLOAD_EXTRA_VERB_RE = re.compile(
+    r"(?:^|[;&|(\n'\"`]|\b(?:sudo|doas|then|do|exec|command|env)\s)\s*(?:ln|install|patch|unzip)\s"
+    r"|\bgit\b[^;&|\n]{0,200}?\b(?:clone|apply|am)\b"
+    r"|\b(?:wget|curl)\b[^;&|\n]{0,400}?(?<!\S)-(?:[a-zA-Z]*[oO]|-output\b|-output-document\b)",
+    re.IGNORECASE,
+)
+
+# Redirects that write nowhere (`2>/dev/null`, `>&2`, `2>&1`) -- stripped
+# before WRITE_REDIRECT_RE so `ls ~/.oh-my-zsh 2>/dev/null` is not a "write".
+SHELL_AUTOLOAD_NULL_REDIRECT_RE = re.compile(
+    r"[0-9&]?>{1,2}\s*(?:/dev/null\b|&\s*[0-9-])|\b(?:out-null|\$null)\b",
+    re.IGNORECASE,
+)
 
 
 def shell_autoload_find_hit(cmd: str) -> bool:

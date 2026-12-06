@@ -608,7 +608,11 @@ def test_registered_after_the_hard_deny_shell_guards():
                       "rule_git_template_protect", "rule_permission_grant_protect_ask",
                       "rule_rust_toolchain_protect",
                       # ASK by default; path-independent shell CLI check.
-                      "rule_gh_cli_config_protect"}
+                      "rule_gh_cli_config_protect",
+                      # Path/any-write ASK; last so content guards report first.
+                      "rule_shell_autoload_protect",
+                      # Length-only ASK; matches no rules-file content at all.
+                      "rule_oversize_shell"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

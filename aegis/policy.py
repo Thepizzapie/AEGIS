@@ -208,6 +208,9 @@ class Policy:
     # xonsh/elvish rc, starship.toml, tmux/screen rc. See
     # rules.rule_shell_autoload_protect.
     shell_autoload: dict = field(default_factory=dict)
+    # Oversized shell command (beyond normalize._MAX scan window): {mode:
+    # ask|deny|off}. See rules.rule_oversize_shell.
+    oversize_shell: dict = field(default_factory=dict)
     # direnv .envrc / global direnvrc auto-exec-on-cd protection: {mode:
     # deny|ask|monitor|off, allow: [regex on path/command]}. Empty ->
     # defaults (mode=ask) apply. Covers a project .envrc (any nesting depth)
