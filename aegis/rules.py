@@ -2478,6 +2478,135 @@ def rule_shell_persist_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- shell autoload / startup-fragment persistence: escapable with human confirm --
+def _shell_autoload_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block planting/altering a file a shell (or shell framework) sources
+    AUTOMATICALLY on its own, beyond the single top-level rc file
+    ``rule_shell_persist_protect`` already gates.
+
+    Threat model: an agent (prompt-injected or otherwise) wants code to run
+    later, with the human's full privileges, without touching ``~/.bashrc``
+    (which is gated). Every modern interactive shell auto-sources fragment
+    files that are just as powerful and far less watched:
+
+    - fish ``conf.d/*.fish`` (every startup), ``functions/<cmd>.fish``
+      (autoloaded when ``<cmd>`` is typed -- ``functions/git.fish`` silently
+      shadows ``git``), ``completions/<cmd>.fish`` (first <TAB>), the
+      ``/etc/fish`` and ``vendor_*.d`` equivalents, and fish's own
+      ``funcsave``/``alias --save`` verbs that write them;
+    - zsh ``.zlogout``/``/etc/zlogout``, oh-my-zsh (``~/.oh-my-zsh/**``,
+      ``$ZSH_CUSTOM/*.zsh``), prezto/zim/zinit/antigen/zplug/antidote trees,
+      ``.zpreztorc``/``.zimrc``/``.p10k.zsh``/``.zsh_plugins.txt``, and fpath
+      autoload dirs (``site-functions``, ``vendor-completions``, ``~/.zfunc``);
+    - bash-completion (``/etc/bash_completion.d/*`` and ``~/.bash_completion``
+      sourced eagerly at start; ``<data>/bash-completion/completions/<cmd>``
+      lazy-loaded on <TAB>), ``/etc/bash.bash_logout``, oh-my-bash, bash-it,
+      ble.sh's ``~/.blerc``;
+    - nushell ``config.nu``/``env.nu``/``login.nu`` + ``autoload/``, xonsh
+      ``.xonshrc``/``rc.xsh``/``rc.d/`` (Python), elvish ``rc.elv``,
+      starship's ``~/.config/starship.toml`` (``[custom.*] command`` runs on
+      every prompt), and ``.tmux.conf``/``.screenrc`` (``run-shell``,
+      ``set-hook``, ``default-command`` on every server start).
+
+    No git/CI/session trigger is needed: the next new terminal, prompt, or
+    <TAB> runs the planted code. Prior to this guard every one of these paths
+    evaluated to ALLOW through Edit, Write, MCP file tools, and shell writes.
+
+    Detection mirrors ``rule_shell_persist_protect`` exactly (same write-verb
+    set, same archive/sync bare-directory and ``find``-predicate fallbacks,
+    same fetch-to-file backstop registration) over a disjoint path surface,
+    so the two never double-report.
+
+    Config (``policy.shell_autoload``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command that skip the gate,
+    e.g. a trusted dotfile manager). Default ``ask`` because installing a
+    completion or an oh-my-zsh plugin is routine, sanctioned dev work.
+
+    Escapable only by a human: a trailing ``# aegis-allow`` on the shell form,
+    or ``AEGIS_ALLOW_SHELL_AUTOLOAD=1`` set before launch. A spawned agent
+    cannot do either for itself.
+
+    Honest scope / known gaps: a path-string denylist like every sibling.
+    Locations relocated by an env var whose VALUE is unknown here
+    (``$ZDOTDIR``, ``$XDG_CONFIG_HOME``, ``$STARSHIP_CONFIG``, a custom fish
+    ``$fish_function_path``, zsh ``fpath+=(~/anything)``) are covered only
+    when the literal path still carries a recognised parent segment; a path
+    computed indirectly across variables/loops is missed (shared class);
+    a write-verb anywhere alongside a matched path gates, so a read
+    redirected elsewhere can cost one unnecessary confirmation (the accepted
+    safe direction). Plugin managers that DOWNLOAD code into these trees
+    (``omz plugin``, ``fisher install``, ``zinit load``) are not themselves
+    gated here -- that is install-review/egress territory."""
+    cfg = getattr(policy, "shell_autoload", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        if not (p and patterns.SHELL_AUTOLOAD_PATH_RE.search(p)):
+            return None
+        if os.environ.get("AEGIS_ALLOW_SHELL_AUTOLOAD") or _shell_autoload_allowed_by_policy(cfg, p):
+            return None
+        would = Decision(action, "shell-autoload-protect",
+                         f"Shell autoload/startup fragment '{p}' is being "
+                         "written -- the shell (or its framework) sources it "
+                         "automatically, with the human's full privileges, on "
+                         "the next new terminal, prompt, command lookup, or "
+                         "<TAB>. Review the change, then confirm with "
+                         "AEGIS_ALLOW_SHELL_AUTOLOAD=1; a spawned agent cannot.")
+        if mode == "monitor":
+            _record_monitor(ev, would, "shell-autoload-protect-monitor")
+            return None
+        return would
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        names_target = bool(patterns.SHELL_AUTOLOAD_PATH_RE.search(cmd)
+                            or patterns.SHELL_AUTOLOAD_DIR_RE.search(cmd)
+                            or patterns.shell_autoload_find_hit(cmd))
+        touches_target = names_target and bool(
+            patterns.WRITE_REDIRECT_RE.search(cmd)
+            or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
+            or patterns.DESTRUCTIVE_DELETE_RE.search(cmd)
+            or patterns.INPLACE_WRITE_RE.search(cmd)
+            or patterns.FORCED_LINK_WRITE_RE.search(cmd)
+            or patterns.ARCHIVE_SYNC_VERB_RE.search(cmd))
+        funcsave = bool(patterns.FISH_WORD_RE.search(cmd)
+                        and patterns.FISH_FUNCSAVE_RE.search(cmd))
+        if not (touches_target or funcsave):
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_SHELL_AUTOLOAD")
+                or _shell_autoload_allowed_by_policy(cfg, _cmd(ev))):
+            return None
+        would = Decision(action, "shell-autoload-protect",
+                         "A shell autoload/startup fragment (fish conf.d/"
+                         "functions, oh-my-zsh/bash-completion trees, "
+                         ".zlogout, nushell/xonsh/elvish rc, starship, tmux) "
+                         "is being modified from a shell -- it runs "
+                         "automatically the next time the human opens a "
+                         "terminal, renders a prompt, or types the shadowed "
+                         "command. A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_SHELL_AUTOLOAD=1; a spawned agent cannot.")
+        if mode == "monitor":
+            _record_monitor(ev, would, "shell-autoload-protect-monitor")
+            return None
+        return would
+    return None
+
+
 # ---- direnv .envrc / direnvrc auto-exec-on-cd protection: escapable with human confirm --
 def _direnv_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
@@ -11228,6 +11357,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.SKILL_PATH_RE, "a Claude Code Skill definition"),
     (patterns.SHELL_RC_PATH_RE, "a shell startup/profile file"),
     (patterns.SSH_PERSIST_PATH_RE, "an SSH persistence target"),
+    (patterns.SHELL_AUTOLOAD_PATH_RE, "a shell autoload/startup fragment (fish conf.d, oh-my-zsh, bash-completion, ...)"),
     (patterns.DIRENV_PATH_RE, "a direnv .envrc/direnvrc"),
     (patterns.PACKAGE_SCRIPTS_PATH_RE, "a package manifest (package.json/composer.json)"),
     (patterns.REGISTRY_CONFIG_PATH_RE, "a package-registry config"),
@@ -20323,6 +20453,7 @@ _CORE_RULES = (
     rule_agent_def_protect,
     rule_skills_protect,
     rule_shell_persist_protect,
+    rule_shell_autoload_protect,
     rule_direnv_protect,
     rule_package_manifest_protect,
     rule_pnpmfile_exec_protect,
