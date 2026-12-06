@@ -554,3 +554,34 @@ def test_qa4_verb_helper_bounded_time():
         t = time.time()
         patterns.shell_autoload_extra_verb_hit(payload)
         assert time.time() - t < 1.0
+
+
+# ---- QA round 5: shlex-vs-bash head parsing ---------------------------------------
+_T5 = " -m644 /tmp/e ~/.config/fish/conf.d/x.fish"
+
+
+@pytest.mark.parametrize("cmd", [
+    "X='a;brew' install" + _T5,           # separator inside quotes
+    "X='a; brew x' install" + _T5,
+    "X=$'a\\x3b brew' install" + _T5,      # ANSI-C quoting
+    "X=1 # brew\ninstall" + _T5,           # comment then newline
+    "brew\\ install" + _T5,                # escaped space: one word, not brew
+    "X=a\\ brew install" + _T5,            # bash: X='a brew', runs install
+    "{brew,x} install" + _T5,              # brace expansion
+    'X="a\\" brew" install' + _T5,
+    "X=$(brew) install" + _T5,
+    "brew x;install" + _T5,
+    "brew x || install" + _T5,
+])
+def test_qa5_head_parsing_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [   # brew itself really runs in bash for each
+    "brew \\\ninstall" + _T5,
+    "X='\"' brew install" + _T5,
+    "X=a'b' brew install" + _T5,
+    "brew\tinstall" + _T5,
+])
+def test_qa5_head_parsing_real_pkg_mgr(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule != RULE, cmd

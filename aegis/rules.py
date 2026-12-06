@@ -2549,7 +2549,27 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
     redirected elsewhere can cost one unnecessary confirmation (the accepted
     safe direction). Plugin managers that DOWNLOAD code into these trees
     (``omz plugin``, ``fisher install``, ``zinit load``) are not themselves
-    gated here -- that is install-review/egress territory."""
+    gated here -- that is install-review/egress territory. Also disclosed:
+    a two-step ``cd ~/.config && cd fish && ...``; ``cd ~/.local/share/fish``
+    (the bare root also holds fish_history, so it is not a cd root); shell
+    glob/brace/backslash spellings of the path (shared with every guard);
+    ``ln``/``install``/``patch`` anywhere plus a target anywhere ASKs even
+    when the verb is only text (``grep install ~/.oh-my-zsh``) -- the safe
+    direction.
+
+    QA history (two independent reviewers, five rounds): round 1 found the
+    engine-wide 20k ``scan_surface`` truncation bypass (closed by
+    ``rule_oversize_shell``), Fedora ``~/.bashrc.d``, TPM plugins, unforced
+    ``ln -s``/``install``/``git clone`` into new fragment dirs, parent-dir
+    ``cd``/``tar -C`` writes, ``..`` hiding, a shadowed ``NULL_REDIRECT_RE``
+    name and missing skills.py docs; round 2 found >200-char filenames
+    escaping the per-segment bound (closed by also matching the parent
+    directory) and prefixed verbs (``/bin/ln``, ``nice ln``); rounds 3-4
+    found the package-manager exclusion spoofable via ``X=go install``, an
+    empty ``$pip``, backticks, a quoted assignment value and a 120-char
+    look-back window -- closed by a shlex-tokenised, fail-closed head check
+    (``patterns._sa_is_pkg_mgr_head``); round 5 confirmed, and the
+    shlex-vs-bash parsing cases are pinned in the tests."""
     cfg = getattr(policy, "shell_autoload", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
