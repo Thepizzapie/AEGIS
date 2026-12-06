@@ -2172,7 +2172,7 @@ def shell_persist_find_hit(cmd: str) -> bool:
 # `bash-completion/`, `.oh-my-zsh/`, ...) so an ordinary repo's own
 # `functions/` or `conf.d/` directory never matches -- a fish PLUGIN repo's
 # top-level `functions/foo.fish` is not loaded by anything until installed.
-_SA_B = r"(?:^|[\s'\"/\\=])"
+_SA_B = r"(?:^|[\s'\"/\\=}])"   # `}` for ${XDG_DATA_HOME:-...}/zinit
 _SA_S = _WIN_TRIM + _SEP
 _SA_E = _SHELL_RC_END
 # One or more path segments below a framework root (bounded; _CI_SEG excludes
@@ -2216,9 +2216,11 @@ SHELL_AUTOLOAD_PATH_RE = re.compile(
     # framework trees (oh-my-zsh, oh-my-bash, bash-it, prezto, zim, zinit, ...)
     + r"|" + _SA_B + r"(?:" + _SA_FRAMEWORK_DIRS + r")" + _SA_TREE
     # XDG-located framework homes (~/.local/share/zinit, ~/.config/blesh, ...)
-    + r"|" + _SA_B + r"(?:share|\.config|\.cache)" + _SA_S
+    + r"|" + _SA_B + r"(?:share|\.config|\.cache|Caches|Application Support|XDG_DATA_HOME|XDG_CONFIG_HOME|XDG_CACHE_HOME)" + _SA_S
     + r"(?:zinit|antidote|blesh|omf|zgenom|zcomet|sheldon|tmux" + _SA_S + r"plugins)"
     + _SA_TREE
+    # `${XDG_DATA_HOME:-$HOME/.local/share}/zinit/...` (zinit's own documented form)
+    + r"|share\}" + _SA_S + r"(?:zinit|antidote|blesh|omf|zgenom|zcomet|sheldon)" + _SA_TREE
     # TPM: every installed plugin's *.tmux runs on each tmux server start
     + r"|" + _SA_B + r"\.tmux" + _SA_S + r"plugins" + _SA_TREE
     # Fedora/RHEL stock ~/.bashrc sources every file in ~/.bashrc.d/
@@ -2257,7 +2259,8 @@ SHELL_AUTOLOAD_DIR_RE = re.compile(
     + r"(?:fish|nushell|xonsh|elvish|omf|blesh|sheldon|tmux)" + _SA_E
     + r"|" + _SA_B + r"share" + _SA_S + r"(?:bash-completion|zsh|zinit|antidote|omf)" + _SA_E
     + r"|" + _SA_B + r"(?:\.zsh" + _SA_S + r"(?:functions|completions|completion|funcs)"
-    + r"|\.zshrc\.d)" + _SA_E,
+    + r"|\.zshrc\.d|\.zsh|\.tmux|\.local" + _SA_S + r"share" + _SA_S + r"fish" + _SA_S
+    + r"vendor_(?:conf|functions|completions)\.d)" + _SA_E,
     re.IGNORECASE,
 )
 
@@ -2281,7 +2284,8 @@ _FISH_CMD_POS = (r"(?:^|[;&|(\n'\"]|\bfish\s+-c\s+|\b(?:and|or|begin|not|command
                  r"|builtin|then|else|do)\s)\s*")
 FISH_FUNCSAVE_RE = re.compile(
     _FISH_CMD_POS + r"(?:funcsave\b|alias\s[^;&|\n]{0,200}?"
-    r"(?:--save\b|(?<!\S)-s\b)"
+    r"(?:--save\b|(?<!\S)-s\b)|alias\s[^;&|\n]{0,4000}?(?:--save\b|(?<!\S)-s\b)"
+    r"|funced\s[^;&|\n]{0,200}?(?:--save\b|(?<!\S)-[a-zA-Z]*s)"
     # persistent PATH prepend: same "shadow git" effect as functions/git.fish
     r"|fish_add_path\b|set\s(?=[^;&|\n]{0,200}?(?<!\S)(?:-(?-i:[a-zA-Z]*U)|--universal\b))"
     r"[^;&|\n]{0,200}?(?<!\S)fish_(?:user_paths|function_path|complete_path)\b)",
@@ -2294,11 +2298,38 @@ FISH_WORD_RE = re.compile(r"\bfish\b", re.IGNORECASE)
 # `install -Dm644` is THE idiomatic way to drop a completion file; `git clone`
 # into a missing autoload dir fills it; `patch`/`git apply` edit in place.
 SHELL_AUTOLOAD_EXTRA_VERB_RE = re.compile(
-    r"(?:^|[;&|(\n'\"`]|\b(?:sudo|doas|then|do|exec|command|env)\s)\s*(?:ln|install|patch|unzip)\s"
-    r"|\bgit\b[^;&|\n]{0,200}?\b(?:clone|apply|am)\b"
-    r"|\b(?:wget|curl)\b[^;&|\n]{0,400}?(?<!\S)-(?:[a-zA-Z]*[oO]|-output\b|-output-document\b)",
+    r"\bgit\b[^;&|\n]{0,200}?\b(?:clone|apply|am|worktree\s+add)\b"
+    r"|\b(?:wget|curl)\b[^;&|\n]{0,400}?(?<!\S)-(?:[a-zA-Z]*[oOP]|-output\b"
+    r"|-output-document\b|-directory-prefix\b)"
+    r"|\baria2c\b|\bscp\b|\bsftp\b",
     re.IGNORECASE,
 )
+# `ln`/`install`/`patch`/`unzip` matched ANYWHERE (any prefix: `/bin/ln`, `\ln`,
+# `'ln'`, `nice ln`, `xargs ln`, `busybox ln`) -- the caller already requires
+# an autoload target in the same command. `<pkg-manager> install` is excluded
+# so `brew install fish && ls ~/.config/fish` stays quiet.
+_SA_LINK_VERB_RE = re.compile(r"(?<![\w.-])(ln|install|patch|unzip)(?![\w.-])", re.IGNORECASE)
+_SA_PKG_MGR_TAIL_RE = re.compile(
+    r"\b(?:brew|apt|apt-get|aptitude|dnf|yum|zypper|pacman|apk|port|pkg|snap|flatpak"
+    r"|pip|pip3|pipx|uv|poetry|conda|mamba|npm|pnpm|yarn|bun|gem|cargo|go|composer"
+    r"|bundle|opam|cabal|stack|choco|winget|scoop|nix-env|helm|mise|asdf|rustup"
+    r"|kubectl|make|cmake|ninja|meson|fisher|omf|zinit|antidote|sheldon|tpm|python3?"
+    r"\s+-m\s+pip)\b(?:\s+\S+){0,3}\s*$",
+    re.IGNORECASE,
+)
+
+
+def shell_autoload_extra_verb_hit(cmd: str) -> bool:
+    if SHELL_AUTOLOAD_EXTRA_VERB_RE.search(cmd):
+        return True
+    for m in _SA_LINK_VERB_RE.finditer(cmd[:200000]):
+        head = cmd[max(0, m.start() - 120):m.start()]
+        head = re.split(r"[;&|\n(]", head)[-1]
+        if m.group(1).lower() in ("install", "patch") and _SA_PKG_MGR_TAIL_RE.search(head):
+            continue
+        return True
+    return False
+
 
 # Redirects that write nowhere (`2>/dev/null`, `>&2`, `2>&1`) -- stripped
 # before WRITE_REDIRECT_RE so `ls ~/.oh-my-zsh 2>/dev/null` is not a "write".

@@ -2481,7 +2481,7 @@ def rule_shell_persist_protect(ev: Event, policy=None) -> Optional[Decision]:
 # ---- shell autoload / startup-fragment persistence: escapable with human confirm --
 def _shell_autoload_allowed_by_policy(cfg: dict, text: str) -> bool:
     allow = cfg.get("allow") or []
-    if isinstance(allow, str):      # a bare string must not iterate per-char
+    if not isinstance(allow, (list, tuple)):   # str/int/bool: never iterate/crash
         allow = [allow]
     for pat in allow:
         try:
@@ -2569,7 +2569,12 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
                     forms.append(n)
             except Exception:
                 pass
-        if not any(patterns.SHELL_AUTOLOAD_PATH_RE.search(f) for f in forms):
+        # Parent-directory check too: fish sources EVERY *.fish in conf.d and
+        # Fedora every file in ~/.bashrc.d whatever its name, so a filename
+        # longer than the path patterns' per-segment bound must not escape.
+        dirs = [posixpath.dirname(f.replace("\\", "/").rstrip("/")) for f in forms]
+        if not (any(patterns.SHELL_AUTOLOAD_PATH_RE.search(f) for f in forms)
+                or any(d and patterns.SHELL_AUTOLOAD_DIR_RE.search(d) for d in dirs)):
             return None
         if os.environ.get("AEGIS_ALLOW_SHELL_AUTOLOAD") or _shell_autoload_allowed_by_policy(cfg, p):
             return None
@@ -2597,7 +2602,7 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
         wcmd = patterns.SHELL_AUTOLOAD_NULL_REDIRECT_RE.sub(" ", cmd)
         touches_target = names_target and bool(
             patterns.WRITE_REDIRECT_RE.search(wcmd)
-            or patterns.SHELL_AUTOLOAD_EXTRA_VERB_RE.search(cmd)
+            or patterns.shell_autoload_extra_verb_hit(cmd)
             or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
             or patterns.DESTRUCTIVE_DELETE_RE.search(cmd)
             or patterns.INPLACE_WRITE_RE.search(cmd)
@@ -2627,6 +2632,32 @@ def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- oversized shell command: fail closed past the scan window --------------
+_OVERSIZE_CHUNK_OVERLAP = 4000
+
+
+def _oversize_chunk_scan(ev: Event, policy) -> Optional[Decision]:
+    import dataclasses
+    cmd = _cmd(ev)
+    step = normalize._MAX - _OVERSIZE_CHUNK_OVERLAP
+    others = [r for r in _CORE_RULES if r is not rule_oversize_shell]
+    for start in range(0, len(cmd), step):
+        chunk = cmd[start:start + normalize._MAX]
+        try:
+            sub = dataclasses.replace(ev, args={**(ev.args or {}), "command": chunk})
+        except Exception:
+            return None
+        for r in others:
+            try:
+                d = r(sub, policy)
+            except Exception:
+                continue
+            if d is not None and d.action != Action.ALLOW:
+                return d
+        if start + normalize._MAX >= len(cmd):
+            break
+    return None
+
+
 def rule_oversize_shell(ev: Event, policy=None) -> Optional[Decision]:
     """ASK on a shell command longer than ``normalize._MAX`` characters.
 
@@ -2643,7 +2674,11 @@ def rule_oversize_shell(ev: Event, policy=None) -> Optional[Decision]:
     head still wins. Config (``policy.oversize_shell``): ``mode``
     (ask|deny|off, default ask). Escape: ``AEGIS_ALLOW_OVERSIZE_SHELL=1`` set
     by the human before launch; no in-band comment escape (the escape text
-    itself could sit past the scanned window)."""
+    itself could sit past the scanned window). The escape lifts only the
+    LENGTH gate: the command is then re-scanned by every other core rule in
+    overlapping in-window chunks, so a DENY past 20k (``<21k>; rm -rf ~``)
+    still fires (QA round 2). Residual: a construct whose two halves sit
+    more than the 4k chunk overlap apart is judged per chunk."""
     if not _is_shell(ev):
         return None
     cfg = getattr(policy, "oversize_shell", None) or {}
@@ -2651,14 +2686,17 @@ def rule_oversize_shell(ev: Event, policy=None) -> Optional[Decision]:
     mode = str(raw_mode).lower()
     if mode in ("off", "false") or raw_mode is False:
         return None
-    if os.environ.get("AEGIS_ALLOW_OVERSIZE_SHELL"):
-        return None
     try:
         n = len(_cmd(ev))
     except Exception:
         return None
     if n <= normalize._MAX:
         return None
+    if os.environ.get("AEGIS_ALLOW_OVERSIZE_SHELL"):
+        # The human lifted the length gate, NOT every other guard: re-run the
+        # core rules over overlapping in-window chunks so a DENY past the
+        # window (`<21k>; rm -rf ~`) still fires.
+        return _oversize_chunk_scan(ev, policy)
     return Decision(Action.DENY if mode == "deny" else Action.ASK, "oversize-shell",
                     f"Shell command is {n} characters, beyond the {normalize._MAX}-"
                     "character window Aegis's shell guards inspect -- anything "
