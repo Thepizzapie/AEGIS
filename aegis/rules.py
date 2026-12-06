@@ -20453,7 +20453,6 @@ _CORE_RULES = (
     rule_agent_def_protect,
     rule_skills_protect,
     rule_shell_persist_protect,
-    rule_shell_autoload_protect,
     rule_direnv_protect,
     rule_package_manifest_protect,
     rule_pnpmfile_exec_protect,
@@ -20530,6 +20529,10 @@ _CORE_RULES = (
     rule_claude_plugin_protect_ask,
     # Same early-DENY / tail-ASK split as claude-plugin-protect.
     rule_permission_grant_protect_ask,
+    # Path/any-write ASK over shell autoload fragments. Last, so every
+    # content-specific guard above (git_template's GIT_TEMPLATE_DIR in a fish
+    # conf.d file, agent_rules' hidden-char DENY, ...) reports first.
+    rule_shell_autoload_protect,
 )
 
 # Core PreToolUse/shell guards first, then the lifecycle-hook rules that cover the

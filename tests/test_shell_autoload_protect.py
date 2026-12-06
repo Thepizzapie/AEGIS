@@ -198,7 +198,10 @@ def test_shell_reads_not_gated(cmd):
 
 
 def test_find_predicate_indirection_gated():
+    # rm form is pre-empted by the stronger destructive-delete DENY
     d = evaluate(_shell("find ~ -path '*fish/conf.d*' -exec rm {} +"), EMPTY)
+    assert d.action == Action.DENY
+    d = evaluate(_shell("find ~ -path '*fish/conf.d*' -exec sed -i 's/a/b/' {} +"), EMPTY)
     assert d.rule == RULE
 
 
