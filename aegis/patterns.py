@@ -7,6 +7,7 @@ import fnmatch
 import os
 import functools
 import re
+import shlex
 import unicodedata
 
 # Explicit, recorded override: append '# aegis-allow' (or --aegis-allow) to an
@@ -2263,7 +2264,7 @@ SHELL_AUTOLOAD_DIR_RE = re.compile(
     + r"vendor_(?:conf|functions|completions)\.d)" + _SA_E
     # bare ~/.zsh and ~/.tmux roots (cd-then-relative-write), home-anchored so a
     # project's own `.tmux/` or `.zsh/` folder is not hit
-    + r"|(?:~|\$\{?HOME\}?|(?:^|[\s'\"=])[/\\](?:home|Users)[/\\][^\s'\"/\\]{1,64}|[A-Za-z]:\\Users\\[^\s'\"/\\]{1,64})"
+    + r"|(?:~|\$\{?HOME\}?|(?:^|[\s'\"=])[/\\](?:(?:home|Users)[/\\][^\s'\"/\\]{1,64}|root)|[A-Za-z]:\\Users\\[^\s'\"/\\]{1,64})"
     + _SA_S + r"\.(?:zsh|tmux)" + _SA_E,
     re.IGNORECASE,
 )
@@ -2313,33 +2314,54 @@ SHELL_AUTOLOAD_EXTRA_VERB_RE = re.compile(
 # an autoload target in the same command. `<pkg-manager> install` is excluded
 # so `brew install fish && ls ~/.config/fish` stays quiet.
 _SA_LINK_VERB_RE = re.compile(r"(?<![\w.-])(ln|install|patch|unzip)(?![\w.-])", re.IGNORECASE)
-# Anchored at the START of the (assignment/wrapper-stripped) simple command:
-# the package manager must BE the command, not text in an env assignment
-# (`X=go install ...`), an argument, or an expanded-away variable (QA round 3).
-_SA_PKG_MGR_TAIL_RE = re.compile(
-    r"^(?:brew|apt|apt-get|aptitude|dnf|yum|zypper|pacman|apk|port|pkg|snap|flatpak"
-    r"|pip|pip3|pipx|uv|poetry|conda|mamba|npm|pnpm|yarn|bun|gem|cargo|go|composer"
-    r"|bundle|opam|cabal|stack|choco|winget|scoop|nix-env|helm|mise|asdf|rustup"
-    r"|kubectl|make|cmake|ninja|meson|fisher|omf|zinit|antidote|sheldon|tpm|python3?"
-    r"\s+-m\s+pip)(?:\s+\S+){0,3}\s*$",
-    re.IGNORECASE,
-)
 
 
-_SA_CMD_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|sudo|doas|env|nice|time|nohup|command|exec)\s+){0,8}")
+_SA_PKG_MGRS = frozenset((
+    "brew apt apt-get aptitude dnf yum zypper pacman apk port pkg snap flatpak "
+    "pip pip3 pipx uv poetry conda mamba npm pnpm yarn bun gem cargo go composer "
+    "bundle opam cabal stack choco winget scoop nix-env helm mise asdf rustup "
+    "kubectl make cmake ninja meson fisher omf zinit antidote sheldon tpm").split())
+_SA_WRAPPERS = frozenset("sudo doas env nice time nohup command exec".split())
+_SA_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SA_HEAD_MAX = 4000
+
+
+def _sa_is_pkg_mgr_head(head: str) -> bool:
+    """True only if ``head`` (the text from the start of the simple command up
+    to the verb) PROVABLY is ``<package-manager> [<=3 args>]``. Fail closed:
+    any doubt (unbalanced quotes, unparseable, empty) means "not excluded".
+    Tokenised with shlex so a quoted assignment value (``X='a brew x'
+    install``) is one token, not a package-manager word (QA round 4)."""
+    try:
+        toks = shlex.split(head, posix=True)
+    except ValueError:
+        return False
+    while toks and (_SA_ASSIGN_RE.match(toks[0]) or toks[0] in _SA_WRAPPERS):
+        toks.pop(0)
+    if not toks:
+        return False
+    first = toks[0]
+    if first in ("python", "python3") and toks[1:3] == ["-m", "pip"]:
+        return len(toks) <= 6
+    return first in _SA_PKG_MGRS and len(toks) <= 4
 
 
 def shell_autoload_extra_verb_hit(cmd: str) -> bool:
     if SHELL_AUTOLOAD_EXTRA_VERB_RE.search(cmd):
         return True
-    for m in _SA_LINK_VERB_RE.finditer(cmd[:200000]):
-        head = cmd[max(0, m.start() - 120):m.start()]
-        head = re.split(r"[;&|\n(`{}]", head)[-1]
-        head = _SA_CMD_PREFIX_RE.sub("", head)
-        if m.group(1).lower() in ("install", "patch") and _SA_PKG_MGR_TAIL_RE.search(head):
-            continue
-        return True
+    for n, m in enumerate(_SA_LINK_VERB_RE.finditer(cmd[:200000])):
+        if n >= 64 or m.group(1).lower() not in ("install", "patch"):
+            return True     # fail closed past a small budget of exclusions
+        lo = max(0, m.start() - _SA_HEAD_MAX - 1)
+        window = cmd[lo:m.start()]
+        cut = max(window.rfind(c) for c in ";&|\n(`{}")
+        if cut < 0 and lo > 0:
+            return True     # simple-command start not in view: fail closed
+        head = window[cut + 1:]
+        # Fail closed: only exclude when the WHOLE simple-command head is in
+        # view (no fixed look-back window an attacker can pad past).
+        if len(head) > _SA_HEAD_MAX or not _sa_is_pkg_mgr_head(head):
+            return True
     return False
 
 

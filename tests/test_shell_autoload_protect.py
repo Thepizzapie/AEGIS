@@ -530,3 +530,27 @@ def test_qa3_oversize_escape_cap(monkeypatch):
     monkeypatch.setenv("AEGIS_ALLOW_OVERSIZE_SHELL", "1")
     d = evaluate(_shell("true " + "x" * 2_000_100), EMPTY)
     assert d.rule == "oversize-shell"
+
+
+# ---- QA round 4 (independent adversarial review) ----------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "X='a brew x' install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "X='a pip x y' install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "X=$'a brew x' install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "X='a brew x' patch ~/.zlogout < p",
+    "X=" + "q" * 20 + "brew Y=" + "a" * 112 + " install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "X=" + "q" * 5000 + " install -m644 /tmp/e ~/.config/fish/conf.d/x.fish",
+    "cd /root/.zsh && echo e > functions/_git",
+    "cd /root/.tmux && echo e > plugins/x/x.tmux",
+])
+def test_qa4_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).rule == RULE, cmd
+
+
+def test_qa4_verb_helper_bounded_time():
+    for payload in ("brew install " * 20000, "a" * 199000 + " install",
+                    ("X=1 brew install x; " * 8000), "'" + "brew install " * 10000):
+        t = time.time()
+        patterns.shell_autoload_extra_verb_hit(payload)
+        assert time.time() - t < 1.0
