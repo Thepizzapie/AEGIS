@@ -7,6 +7,7 @@ import fnmatch
 import os
 import functools
 import re
+import shlex
 import unicodedata
 
 # Explicit, recorded override: append '# aegis-allow' (or --aegis-allow) to an
@@ -2137,6 +2138,243 @@ SHELL_PERSIST_FIND_RE = _find_predicate_re(
 
 def shell_persist_find_hit(cmd: str) -> bool:
     return _find_word_and_predicate_hit(cmd, SHELL_PERSIST_FIND_RE)
+
+
+# ---- Shell autoload / startup-fragment persistence ------------------------------
+# SHELL_RC_PATH_RE above names each shell's ONE top-level startup file. Every
+# modern interactive shell (and the frameworks layered on top of them) ALSO
+# auto-sources a set of fragment files/directories, with the same "runs with
+# the human's full privileges the next time they open a terminal" blast
+# radius, none of which that pattern reaches:
+#
+#   - fish: every `conf.d/*.fish` (user, /etc, and the vendor_conf.d dirs) is
+#     sourced at EVERY fish startup, before config.fish; `functions/<name>.fish`
+#     is autoloaded the first time `<name>` is typed -- a `functions/git.fish`
+#     silently shadows `git` itself; `completions/<name>.fish` runs on the first
+#     <TAB> after `<name>`.
+#   - zsh: `.zlogout` (/etc/zlogout, /etc/zsh/zlogout) runs at every login-shell
+#     exit; oh-my-zsh sources every `$ZSH_CUSTOM/*.zsh` plus its own tree on
+#     every start; prezto/zim/zinit/antigen/zplug/antidote trees and
+#     `.zpreztorc`/`.zimrc`/`.zsh_plugins.(txt|zsh)`/`.p10k.zsh` are sourced from
+#     a stock framework `.zshrc`; `site-functions`/`vendor-completions`/
+#     `~/.zfunc` are fpath autoload dirs (a `_git` there runs on <TAB>).
+#   - bash: bash-completion sources `/etc/bash_completion.d/*` and
+#     `~/.bash_completion` eagerly at every interactive start, and lazy-loads
+#     `<data>/bash-completion/completions/<cmd>` on <TAB>; `/etc/bash.bash_logout`
+#     runs at login-shell exit; oh-my-bash / bash-it trees and ble.sh's
+#     `~/.blerc` are sourced from a stock framework `.bashrc`.
+#   - nushell `config.nu`/`env.nu`/`login.nu` and its `autoload/` dirs, xonsh
+#     `.xonshrc`/`rc.xsh`/`rc.d/*.xsh` (Python, run at every start), elvish
+#     `rc.elv`, starship's `~/.config/starship.toml` (a `[custom.*]` module's
+#     `command`/`when` runs on EVERY prompt render), and the tmux/screen
+#     startup rc (`run-shell`/`if-shell`/`set-hook`/`default-command`, `exec`).
+#
+# Every alternative carries a distinctive parent segment (`fish/`, `nushell/`,
+# `bash-completion/`, `.oh-my-zsh/`, ...) so an ordinary repo's own
+# `functions/` or `conf.d/` directory never matches -- a fish PLUGIN repo's
+# top-level `functions/foo.fish` is not loaded by anything until installed.
+_SA_B = r"(?:^|[\s'\"/\\=}])"   # `}` for ${XDG_DATA_HOME:-...}/zinit
+_SA_S = _WIN_TRIM + _SEP
+_SA_E = _SHELL_RC_END
+# One or more path segments below a framework root (bounded; _CI_SEG excludes
+# both separators so each repetition is disjoint from the next -- linear).
+_SA_TREE = r"(?:" + _SA_S + _CI_SEG + r"){1,16}" + _SA_E
+_SA_FRAMEWORK_DIRS = (
+    r"\.oh-my-zsh|\.oh-my-bash|\.bash_it|\.zprezto|\.zim|\.zinit|\.zplug"
+    r"|\.antigen|\.antidote|\.zsh-snap|\.zsh_plugins|\.zgen|\.zgenom|\.zcomet"
+)
+_SA_FRAMEWORK_VARS = (
+    r"\$\{?(?:ZSH_CUSTOM|ZSH|OSH_CUSTOM|OSH|BASH_IT_CUSTOM|BASH_IT|ZIM_HOME"
+    r"|ZINIT_HOME|ZPLUG_HOME|ANTIDOTE_HOME)\}?"
+)
+_SA_FISH_DIRVARS = (
+    r"\$\{?__fish_(?:config|user_data|sysconf|data|vendor_[a-z]+)_dir\}?"
+)
+_SA_FISH_SUB = r"(?:conf\.d|functions|completions|vendor_(?:conf|functions|completions)\.d)"
+SHELL_AUTOLOAD_PATH_RE = re.compile(
+    # fish fragment directories (user/etc/share/vendor)
+    _SA_B + r"fish" + _SA_S + _SA_FISH_SUB + _SA_S + _CI_SEG + _SA_E
+    + r"|" + _SA_FISH_DIRVARS + _SA_S + r"(?:" + _SA_FISH_SUB + _SA_S + r")?"
+    + _CI_SEG + _SA_E
+    # zsh / bash logout + bash-completion entry points
+    + r"|" + _SA_B + r"\.(?:zlogout|bash_completion|blerc|xonshrc|zpreztorc|zimrc"
+    + r"|p10k\.zsh|zsh_plugins\.(?:txt|zsh)|tmux\.conf(?:\.local)?|screenrc)" + _SA_E
+    + r"|" + _SA_B + r"etc" + _SA_S + r"(?:zsh" + _SA_S + r")?zlogout" + _SA_E
+    + r"|" + _SA_B + r"etc" + _SA_S + r"(?:bash\.bash_logout|bash_completion"
+    + r"|tmux\.conf|screenrc|xonshrc|xonsh" + _SA_S + r"xonshrc)" + _SA_E
+    + r"|" + _SA_B + r"(?:etc" + _SA_S + r"bash_completion\.d|\.bash_completion\.d"
+    + r"|bash-completion" + _SA_S + r"(?:completions|helpers))" + _SA_S + _CI_SEG + _SA_E
+    + r"|" + _SA_B + r"bash-completion" + _SA_S + r"bash_completion" + _SA_E
+    # zsh fpath autoload dirs
+    + r"|" + _SA_B + r"(?:site-functions|vendor-completions|vendor-functions|\.zfunc)"
+    + _SA_S + _CI_SEG + _SA_E
+    + r"|" + _SA_B + r"share" + _SA_S + r"zsh" + _SA_S + r"(?:[0-9][0-9.]{0,20}" + _SA_S
+    + r")?functions" + _SA_TREE
+    + r"|" + _SA_B + r"\.zsh" + _SA_S + r"(?:functions|completions|completion|funcs)" + _SA_TREE
+    + r"|" + _SA_B + r"\.zshrc\.d" + _SA_S + _CI_SEG + _SA_E
+    # fish universal variables (fish_user_paths / fish_function_path live here)
+    + r"|" + _SA_B + r"fish" + _SA_S + r"fish_variables" + _SA_E
+    # framework trees (oh-my-zsh, oh-my-bash, bash-it, prezto, zim, zinit, ...)
+    + r"|" + _SA_B + r"(?:" + _SA_FRAMEWORK_DIRS + r")" + _SA_TREE
+    # XDG-located framework homes (~/.local/share/zinit, ~/.config/blesh, ...)
+    + r"|" + _SA_B + r"(?:share|\.config|\.cache|Caches|Application Support|XDG_DATA_HOME|XDG_CONFIG_HOME|XDG_CACHE_HOME)" + _SA_S
+    + r"(?:zinit|antidote|blesh|omf|zgenom|zcomet|sheldon|tmux" + _SA_S + r"plugins)"
+    + _SA_TREE
+    # `${XDG_DATA_HOME:-$HOME/.local/share}/zinit/...` (zinit's own documented form)
+    + r"|share\}" + _SA_S + r"(?:zinit|antidote|blesh|omf|zgenom|zcomet|sheldon)" + _SA_TREE
+    # TPM: every installed plugin's *.tmux runs on each tmux server start
+    + r"|" + _SA_B + r"\.tmux" + _SA_S + r"plugins" + _SA_TREE
+    # Fedora/RHEL stock ~/.bashrc sources every file in ~/.bashrc.d/
+    + r"|" + _SA_B + r"\.bashrc\.d" + _SA_S + _CI_SEG + _SA_E
+    + r"|" + _SA_B + r"\.config" + _SA_S + r"omf" + _SA_S + _CI_SEG + _SA_E
+    + r"|" + _SA_FRAMEWORK_VARS + _SA_TREE
+    # nushell / xonsh / elvish / starship / tmux
+    + r"|" + _SA_B + r"nushell" + _SA_S + r"(?:(?:config|env|login)\.nu" + _SA_E
+    + r"|(?:vendor" + _SA_S + r")?autoload" + _SA_S + _CI_SEG + _SA_E + r")"
+    + r"|" + _SA_B + r"xonsh" + _SA_S + r"(?:rc\.xsh" + _SA_E
+    + r"|rc\.d" + _SA_S + _CI_SEG + _SA_E + r")"
+    + r"|" + _SA_B + r"\.?elvish" + _SA_S + r"rc\.elv" + _SA_E
+    + r"|" + _SA_B + r"\.config" + _SA_S + r"starship\.toml" + _SA_E
+    + r"|" + _SA_B + r"tmux" + _SA_S + r"tmux\.conf" + _SA_E,
+    re.IGNORECASE,
+)
+
+# Bare directory reference (archive/sync-tool target with no filename), the
+# same gap SHELL_PERSIST_DIR_RE closes for its own surface.
+SHELL_AUTOLOAD_DIR_RE = re.compile(
+    _SA_B + r"fish" + _SA_S + _SA_FISH_SUB + _SA_E
+    + r"|" + _SA_FISH_DIRVARS + r"(?:" + _SA_S + _SA_FISH_SUB + r")?" + _SA_E
+    + r"|" + _SA_B + r"(?:etc" + _SA_S + r"bash_completion\.d|\.bash_completion\.d"
+    + r"|bash-completion" + _SA_S + r"(?:completions|helpers)"
+    + r"|site-functions|vendor-completions|vendor-functions|\.zfunc"
+    + r"|" + _SA_FRAMEWORK_DIRS + r")" + r"(?:" + _SA_S + _CI_SEG + r"){0,3}" + _SA_E
+    + r"|" + _SA_FRAMEWORK_VARS + r"(?:" + _SA_S + _CI_SEG + r"){0,3}" + _SA_E
+    + r"|" + _SA_B + r"nushell" + _SA_S + r"(?:vendor" + _SA_S + r")?autoload" + _SA_E
+    + r"|" + _SA_B + r"xonsh" + _SA_S + r"rc\.d" + _SA_E
+    + r"|" + _SA_B + r"\.bashrc\.d" + _SA_E
+    + r"|" + _SA_B + r"\.?tmux" + _SA_S + r"plugins" + r"(?:" + _SA_S + _CI_SEG + r"){0,3}" + _SA_E
+    # The shell's own config/data root itself (`cd ~/.config/fish && echo >
+    # conf.d/x.fish`, `tar -C ~/.config/fish`, `rsync evil/ ~/.config/fish/`):
+    # only with a config/share/etc parent so a repo dir named `fish` is not hit.
+    + r"|" + _SA_B + r"(?:\.config|etc)" + _SA_S
+    + r"(?:fish|nushell|xonsh|elvish|omf|blesh|sheldon|tmux)" + _SA_E
+    + r"|" + _SA_B + r"share" + _SA_S + r"(?:bash-completion|zsh|zinit|antidote|omf)" + _SA_E
+    + r"|" + _SA_B + r"(?:\.zsh" + _SA_S + r"(?:functions|completions|completion|funcs)"
+    + r"|\.zshrc\.d|\.local" + _SA_S + r"share" + _SA_S + r"fish" + _SA_S
+    + r"vendor_(?:conf|functions|completions)\.d)" + _SA_E
+    # bare ~/.zsh and ~/.tmux roots (cd-then-relative-write), home-anchored so a
+    # project's own `.tmux/` or `.zsh/` folder is not hit
+    + r"|(?:~|\$\{?HOME\}?|(?:^|[\s'\"=])[/\\](?:(?:home|Users)[/\\][^\s'\"/\\]{1,64}|root)|[A-Za-z]:\\Users\\[^\s'\"/\\]{1,64})"
+    + _SA_S + r"\.(?:zsh|tmux)" + _SA_E,
+    re.IGNORECASE,
+)
+
+_SHELL_AUTOLOAD_FIND_FRAGMENTS = (
+    r"zlogout|bash_completion|bash-completion|oh-my-zsh|oh-my-bash|bash_it"
+    r"|zpreztorc|zimrc|p10k\.zsh|zsh_plugins|xonshrc|rc\.xsh|rc\.elv"
+    r"|config\.nu|env\.nu|blerc|tmux\.conf|screenrc|site-functions"
+    r"|vendor-completions|vendor_conf\.d|vendor_functions\.d"
+    r"|vendor_completions\.d|starship\.toml|fish/conf\.d|fish/functions"
+    r"|fish/completions"
+)
+SHELL_AUTOLOAD_FIND_RE = _find_predicate_re(
+    r"(?:" + _SHELL_AUTOLOAD_FIND_FRAGMENTS + r")")
+
+# fish's own persist-a-function verbs: `funcsave <name>` writes
+# `$__fish_config_dir/functions/<name>.fish` (autoloaded -- `funcsave git`
+# after `function git; ...; end` shadows git in every future fish), and
+# `alias --save`/`alias -s` does the same via funcsave. Only meaningful when the
+# command actually reaches fish, so callers require a `fish` word too.
+_FISH_CMD_POS = (r"(?:^|[;&|(\n'\"]|\bfish\s+-c\s+|\b(?:and|or|begin|not|command"
+                 r"|builtin|then|else|do)\s)\s*")
+FISH_FUNCSAVE_RE = re.compile(
+    _FISH_CMD_POS + r"(?:funcsave\b|alias\s[^;&|\n]{0,200}?"
+    r"(?:--save\b|(?<!\S)-s\b)|alias\s[^;&|\n]{0,4000}?(?:--save\b|(?<!\S)-s\b)"
+    r"|funced\s[^;&|\n]{0,200}?(?:--save\b|(?<!\S)-[a-zA-Z]*s)"
+    # persistent PATH prepend: same "shadow git" effect as functions/git.fish
+    r"|fish_add_path\b|set\s(?=[^;&|\n]{0,200}?(?<!\S)(?:-(?-i:[a-zA-Z]*U)|--universal\b))"
+    r"[^;&|\n]{0,200}?(?<!\S)fish_(?:user_paths|function_path|complete_path)\b)",
+    re.IGNORECASE,
+)
+FISH_WORD_RE = re.compile(r"\bfish\b", re.IGNORECASE)
+
+# Write forms that matter more for autoload fragments than for a top-level rc:
+# the fragment usually does not exist yet, so a plain (unforced) `ln -s` works;
+# `install -Dm644` is THE idiomatic way to drop a completion file; `git clone`
+# into a missing autoload dir fills it; `patch`/`git apply` edit in place.
+SHELL_AUTOLOAD_EXTRA_VERB_RE = re.compile(
+    r"\bgit\b[^;&|\n]{0,200}?\b(?:clone|apply|am|worktree\s+add)\b"
+    r"|\b(?:wget|curl)\b[^;&|\n]{0,400}?(?<!\S)-(?:[a-zA-Z]*[oOP]|-output\b"
+    r"|-output-document\b|-directory-prefix\b)"
+    r"|\baria2c\b|\bscp\b|\bsftp\b",
+    re.IGNORECASE,
+)
+# `ln`/`install`/`patch`/`unzip` matched ANYWHERE (any prefix: `/bin/ln`, `\ln`,
+# `'ln'`, `nice ln`, `xargs ln`, `busybox ln`) -- the caller already requires
+# an autoload target in the same command. `<pkg-manager> install` is excluded
+# so `brew install fish && ls ~/.config/fish` stays quiet.
+_SA_LINK_VERB_RE = re.compile(r"(?<![\w.-])(ln|install|patch|unzip)(?![\w.-])", re.IGNORECASE)
+
+
+_SA_PKG_MGRS = frozenset((
+    "brew apt apt-get aptitude dnf yum zypper pacman apk port pkg snap flatpak "
+    "pip pip3 pipx uv poetry conda mamba npm pnpm yarn bun gem cargo go composer "
+    "bundle opam cabal stack choco winget scoop nix-env helm mise asdf rustup "
+    "kubectl make cmake ninja meson fisher omf zinit antidote sheldon tpm").split())
+_SA_WRAPPERS = frozenset("sudo doas env nice time nohup command exec".split())
+_SA_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SA_HEAD_MAX = 4000
+
+
+def _sa_is_pkg_mgr_head(head: str) -> bool:
+    """True only if ``head`` (the text from the start of the simple command up
+    to the verb) PROVABLY is ``<package-manager> [<=3 args>]``. Fail closed:
+    any doubt (unbalanced quotes, unparseable, empty) means "not excluded".
+    Tokenised with shlex so a quoted assignment value (``X='a brew x'
+    install``) is one token, not a package-manager word (QA round 4)."""
+    try:
+        toks = shlex.split(head, posix=True)
+    except ValueError:
+        return False
+    while toks and (_SA_ASSIGN_RE.match(toks[0]) or toks[0] in _SA_WRAPPERS):
+        toks.pop(0)
+    if not toks:
+        return False
+    first = toks[0]
+    if first in ("python", "python3") and toks[1:3] == ["-m", "pip"]:
+        return len(toks) <= 6
+    return first in _SA_PKG_MGRS and len(toks) <= 4
+
+
+def shell_autoload_extra_verb_hit(cmd: str) -> bool:
+    if SHELL_AUTOLOAD_EXTRA_VERB_RE.search(cmd):
+        return True
+    for n, m in enumerate(_SA_LINK_VERB_RE.finditer(cmd[:200000])):
+        if n >= 64 or m.group(1).lower() not in ("install", "patch"):
+            return True     # fail closed past a small budget of exclusions
+        lo = max(0, m.start() - _SA_HEAD_MAX - 1)
+        window = cmd[lo:m.start()]
+        cut = max(window.rfind(c) for c in ";&|\n(`{}")
+        if cut < 0 and lo > 0:
+            return True     # simple-command start not in view: fail closed
+        head = window[cut + 1:]
+        # Fail closed: only exclude when the WHOLE simple-command head is in
+        # view (no fixed look-back window an attacker can pad past).
+        if len(head) > _SA_HEAD_MAX or not _sa_is_pkg_mgr_head(head):
+            return True
+    return False
+
+
+# Redirects that write nowhere (`2>/dev/null`, `>&2`, `2>&1`) -- stripped
+# before WRITE_REDIRECT_RE so `ls ~/.oh-my-zsh 2>/dev/null` is not a "write".
+SHELL_AUTOLOAD_NULL_REDIRECT_RE = re.compile(
+    r"[0-9&]?>{1,2}\s*(?:/dev/null\b|&\s*[0-9-])|\b(?:out-null|\$null)\b",
+    re.IGNORECASE,
+)
+
+
+def shell_autoload_find_hit(cmd: str) -> bool:
+    return _find_word_and_predicate_hit(cmd, SHELL_AUTOLOAD_FIND_RE)
 
 
 # ---- direnv .envrc / direnvrc auto-exec-on-cd protection ---------------------

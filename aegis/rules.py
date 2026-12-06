@@ -2478,6 +2478,256 @@ def rule_shell_persist_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- shell autoload / startup-fragment persistence: escapable with human confirm --
+def _shell_autoload_allowed_by_policy(cfg: dict, text: str) -> bool:
+    allow = cfg.get("allow") or []
+    if not isinstance(allow, (list, tuple)):   # str/int/bool: never iterate/crash
+        allow = [allow]
+    for pat in allow:
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def rule_shell_autoload_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block planting/altering a file a shell (or shell framework) sources
+    AUTOMATICALLY on its own, beyond the single top-level rc file
+    ``rule_shell_persist_protect`` already gates.
+
+    Threat model: an agent (prompt-injected or otherwise) wants code to run
+    later, with the human's full privileges, without touching ``~/.bashrc``
+    (which is gated). Every modern interactive shell auto-sources fragment
+    files that are just as powerful and far less watched:
+
+    - fish ``conf.d/*.fish`` (every startup), ``functions/<cmd>.fish``
+      (autoloaded when ``<cmd>`` is typed -- ``functions/git.fish`` silently
+      shadows ``git``), ``completions/<cmd>.fish`` (first <TAB>), the
+      ``/etc/fish`` and ``vendor_*.d`` equivalents, and fish's own
+      ``funcsave``/``alias --save`` verbs that write them;
+    - zsh ``.zlogout``/``/etc/zlogout``, oh-my-zsh (``~/.oh-my-zsh/**``,
+      ``$ZSH_CUSTOM/*.zsh``), prezto/zim/zinit/antigen/zplug/antidote trees,
+      ``.zpreztorc``/``.zimrc``/``.p10k.zsh``/``.zsh_plugins.txt``, and fpath
+      autoload dirs (``site-functions``, ``vendor-completions``, ``~/.zfunc``);
+    - bash-completion (``/etc/bash_completion.d/*`` and ``~/.bash_completion``
+      sourced eagerly at start; ``<data>/bash-completion/completions/<cmd>``
+      lazy-loaded on <TAB>), ``/etc/bash.bash_logout``, oh-my-bash, bash-it,
+      ble.sh's ``~/.blerc``;
+    - nushell ``config.nu``/``env.nu``/``login.nu`` + ``autoload/``, xonsh
+      ``.xonshrc``/``rc.xsh``/``rc.d/`` (Python), elvish ``rc.elv``,
+      starship's ``~/.config/starship.toml`` (``[custom.*] command`` runs on
+      every prompt), and ``.tmux.conf``/``.screenrc`` (``run-shell``,
+      ``set-hook``, ``default-command`` on every server start).
+
+    No git/CI/session trigger is needed: the next new terminal, prompt, or
+    <TAB> runs the planted code. Prior to this guard every one of these paths
+    evaluated to ALLOW through Edit, Write, MCP file tools, and shell writes.
+
+    Detection mirrors ``rule_shell_persist_protect`` exactly (same write-verb
+    set, same archive/sync bare-directory and ``find``-predicate fallbacks,
+    same fetch-to-file backstop registration) over a disjoint path surface,
+    so the two never double-report.
+
+    Config (``policy.shell_autoload``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command that skip the gate,
+    e.g. a trusted dotfile manager). Default ``ask`` because installing a
+    completion or an oh-my-zsh plugin is routine, sanctioned dev work.
+
+    Escapable only by a human: a trailing ``# aegis-allow`` on the shell form,
+    or ``AEGIS_ALLOW_SHELL_AUTOLOAD=1`` set before launch. A spawned agent
+    cannot do either for itself.
+
+    Honest scope / known gaps: a path-string denylist like every sibling.
+    Locations relocated by an env var whose VALUE is unknown here
+    (``$ZDOTDIR``, ``$XDG_CONFIG_HOME``, ``$STARSHIP_CONFIG``, a custom fish
+    ``$fish_function_path``, zsh ``fpath+=(~/anything)``) are covered only
+    when the literal path still carries a recognised parent segment; a path
+    computed indirectly across variables/loops is missed (shared class);
+    a write-verb anywhere alongside a matched path gates, so a read
+    redirected elsewhere can cost one unnecessary confirmation (the accepted
+    safe direction). Plugin managers that DOWNLOAD code into these trees
+    (``omz plugin``, ``fisher install``, ``zinit load``) are not themselves
+    gated here -- that is install-review/egress territory. Also disclosed:
+    a two-step ``cd ~/.config && cd fish && ...``; ``cd ~/.local/share/fish``
+    (the bare root also holds fish_history, so it is not a cd root); shell
+    glob/brace/backslash spellings of the path (shared with every guard);
+    ``ln``/``install``/``patch`` anywhere plus a target anywhere ASKs even
+    when the verb is only text (``grep install ~/.oh-my-zsh``) -- the safe
+    direction.
+
+    QA history (two independent reviewers, five rounds): round 1 found the
+    engine-wide 20k ``scan_surface`` truncation bypass (closed by
+    ``rule_oversize_shell``), Fedora ``~/.bashrc.d``, TPM plugins, unforced
+    ``ln -s``/``install``/``git clone`` into new fragment dirs, parent-dir
+    ``cd``/``tar -C`` writes, ``..`` hiding, a shadowed ``NULL_REDIRECT_RE``
+    name and missing skills.py docs; round 2 found >200-char filenames
+    escaping the per-segment bound (closed by also matching the parent
+    directory) and prefixed verbs (``/bin/ln``, ``nice ln``); rounds 3-4
+    found the package-manager exclusion spoofable via ``X=go install``, an
+    empty ``$pip``, backticks, a quoted assignment value and a 120-char
+    look-back window -- closed by a shlex-tokenised, fail-closed head check
+    (``patterns._sa_is_pkg_mgr_head``); round 5 confirmed, and the
+    shlex-vs-bash parsing cases are pinned in the tests."""
+    cfg = getattr(policy, "shell_autoload", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        # Also match the lexically normalised form, so `fish/x/../conf.d/a.fish`
+        # cannot hide the parent segment the patterns require.
+        forms = [p] if p else []
+        if p:
+            try:
+                n = posixpath.normpath(p.replace("\\", "/"))
+                if n != p:
+                    forms.append(n)
+            except Exception:
+                pass
+        # Parent-directory check too: fish sources EVERY *.fish in conf.d and
+        # Fedora every file in ~/.bashrc.d whatever its name, so a filename
+        # longer than the path patterns' per-segment bound must not escape.
+        dirs = [posixpath.dirname(f.replace("\\", "/").rstrip("/")) for f in forms]
+        if not (any(patterns.SHELL_AUTOLOAD_PATH_RE.search(f) for f in forms)
+                or any(d and patterns.SHELL_AUTOLOAD_DIR_RE.search(d) for d in dirs)):
+            return None
+        if os.environ.get("AEGIS_ALLOW_SHELL_AUTOLOAD") or _shell_autoload_allowed_by_policy(cfg, p):
+            return None
+        would = Decision(action, "shell-autoload-protect",
+                         f"Shell autoload/startup fragment '{p}' is being "
+                         "written -- the shell (or its framework) sources it "
+                         "automatically, with the human's full privileges, on "
+                         "the next new terminal, prompt, command lookup, or "
+                         "<TAB>. Review the change, then confirm with "
+                         "AEGIS_ALLOW_SHELL_AUTOLOAD=1; a spawned agent cannot.")
+        if mode == "monitor":
+            _record_monitor(ev, would, "shell-autoload-protect-monitor")
+            return None
+        return would
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        # `..`-collapsed rendering too (same reason as the Edit/Write branch).
+        dd = re.sub(r"[/\\]+[^\s'\"/\\]{1,200}[/\\]+\.\.(?=[/\\])", "", cmd[:40000])
+        if dd != cmd:
+            cmd = cmd + "\n" + dd
+        names_target = bool(patterns.SHELL_AUTOLOAD_PATH_RE.search(cmd)
+                            or patterns.SHELL_AUTOLOAD_DIR_RE.search(cmd)
+                            or patterns.shell_autoload_find_hit(cmd))
+        wcmd = patterns.SHELL_AUTOLOAD_NULL_REDIRECT_RE.sub(" ", cmd)
+        touches_target = names_target and bool(
+            patterns.WRITE_REDIRECT_RE.search(wcmd)
+            or patterns.shell_autoload_extra_verb_hit(
+                normalize.scan_surface(_cmd(ev), sep="\n"))
+            or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
+            or patterns.DESTRUCTIVE_DELETE_RE.search(cmd)
+            or patterns.INPLACE_WRITE_RE.search(cmd)
+            or patterns.FORCED_LINK_WRITE_RE.search(cmd)
+            or patterns.ARCHIVE_SYNC_VERB_RE.search(cmd))
+        funcsave = bool(patterns.FISH_WORD_RE.search(cmd)
+                        and patterns.FISH_FUNCSAVE_RE.search(cmd))
+        if not (touches_target or funcsave):
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_SHELL_AUTOLOAD")
+                or _shell_autoload_allowed_by_policy(cfg, _cmd(ev))):
+            return None
+        would = Decision(action, "shell-autoload-protect",
+                         "A shell autoload/startup fragment (fish conf.d/"
+                         "functions, oh-my-zsh/bash-completion trees, "
+                         ".zlogout, nushell/xonsh/elvish rc, starship, tmux) "
+                         "is being modified from a shell -- it runs "
+                         "automatically the next time the human opens a "
+                         "terminal, renders a prompt, or types the shadowed "
+                         "command. A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_SHELL_AUTOLOAD=1; a spawned agent cannot.")
+        if mode == "monitor":
+            _record_monitor(ev, would, "shell-autoload-protect-monitor")
+            return None
+        return would
+    return None
+
+
+# ---- oversized shell command: fail closed past the scan window --------------
+_OVERSIZE_CHUNK_OVERLAP = 4000
+# Above this even the escape gates (chunk rescan ~20s/MB would risk the hook
+# timing out, which Claude Code treats as non-blocking -- QA round 3).
+_OVERSIZE_ESCAPE_CAP = 2_000_000
+
+
+def _oversize_chunk_scan(ev: Event, policy) -> Optional[Decision]:
+    import dataclasses
+    cmd = _cmd(ev)
+    step = normalize._MAX - _OVERSIZE_CHUNK_OVERLAP
+    others = [r for r in _CORE_RULES if r is not rule_oversize_shell]
+    for start in range(0, len(cmd), step):
+        chunk = cmd[start:start + normalize._MAX]
+        try:
+            sub = dataclasses.replace(ev, args={**(ev.args or {}), "command": chunk})
+        except Exception:
+            return None
+        for r in others:
+            try:
+                d = r(sub, policy)
+            except Exception:
+                continue
+            if d is not None and d.action != Action.ALLOW:
+                return d
+        if start + normalize._MAX >= len(cmd):
+            break
+    return None
+
+
+def rule_oversize_shell(ev: Event, policy=None) -> Optional[Decision]:
+    """ASK on a shell command longer than ``normalize._MAX`` characters.
+
+    ``normalize.scan_surface`` (the scan surface EVERY shell guard in this file
+    matches against) truncates its input to ``_MAX`` characters so no regex
+    ever runs unbounded. Without this rule, anything past that point was
+    simply never inspected: ``'true ' + 'x'*20001 + '; rm -rf ~'`` -- or a
+    ``curl | sh``, or an ``>> ~/.bashrc`` -- evaluated to ALLOW (QA finding,
+    adversarial review of shell-autoload-protect). Scanning the head and tail
+    windows instead would just move the blind spot to the middle, so the
+    command is gated as a whole instead.
+
+    Runs last in ``_CORE_RULES``: any guard that already DENYs on the visible
+    head still wins. Config (``policy.oversize_shell``): ``mode``
+    (ask|deny|off, default ask). Escape: ``AEGIS_ALLOW_OVERSIZE_SHELL=1`` set
+    by the human before launch; no in-band comment escape (the escape text
+    itself could sit past the scanned window). The escape lifts only the
+    LENGTH gate: the command is then re-scanned by every other core rule in
+    overlapping in-window chunks, so a DENY past 20k (``<21k>; rm -rf ~``)
+    still fires (QA round 2). Residual: a construct whose two halves sit
+    more than the 4k chunk overlap apart is judged per chunk."""
+    if not _is_shell(ev):
+        return None
+    cfg = getattr(policy, "oversize_shell", None) or {}
+    raw_mode = cfg.get("mode", "ask") if isinstance(cfg, dict) else "ask"
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    try:
+        n = len(_cmd(ev))
+    except Exception:
+        return None
+    if n <= normalize._MAX:
+        return None
+    if os.environ.get("AEGIS_ALLOW_OVERSIZE_SHELL") and n <= _OVERSIZE_ESCAPE_CAP:
+        # The human lifted the length gate, NOT every other guard: re-run the
+        # core rules over overlapping in-window chunks so a DENY past the
+        # window (`<21k>; rm -rf ~`) still fires.
+        return _oversize_chunk_scan(ev, policy)
+    return Decision(Action.DENY if mode == "deny" else Action.ASK, "oversize-shell",
+                    f"Shell command is {n} characters, beyond the {normalize._MAX}-"
+                    "character window Aegis's shell guards inspect -- anything "
+                    "past it would run unchecked. Split it, or have a human set "
+                    "AEGIS_ALLOW_OVERSIZE_SHELL=1.")
+
+
 # ---- direnv .envrc / direnvrc auto-exec-on-cd protection: escapable with human confirm --
 def _direnv_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
@@ -11228,6 +11478,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.SKILL_PATH_RE, "a Claude Code Skill definition"),
     (patterns.SHELL_RC_PATH_RE, "a shell startup/profile file"),
     (patterns.SSH_PERSIST_PATH_RE, "an SSH persistence target"),
+    (patterns.SHELL_AUTOLOAD_PATH_RE, "a shell autoload/startup fragment (fish conf.d, oh-my-zsh, bash-completion, ...)"),
     (patterns.DIRENV_PATH_RE, "a direnv .envrc/direnvrc"),
     (patterns.PACKAGE_SCRIPTS_PATH_RE, "a package manifest (package.json/composer.json)"),
     (patterns.REGISTRY_CONFIG_PATH_RE, "a package-registry config"),
@@ -20399,6 +20650,12 @@ _CORE_RULES = (
     rule_claude_plugin_protect_ask,
     # Same early-DENY / tail-ASK split as claude-plugin-protect.
     rule_permission_grant_protect_ask,
+    # Path/any-write ASK over shell autoload fragments. Last, so every
+    # content-specific guard above (git_template's GIT_TEMPLATE_DIR in a fish
+    # conf.d file, agent_rules' hidden-char DENY, ...) reports first.
+    rule_shell_autoload_protect,
+    # Fail-closed ASK past the shell scan window; last so any DENY wins.
+    rule_oversize_shell,
 )
 
 # Core PreToolUse/shell guards first, then the lifecycle-hook rules that cover the

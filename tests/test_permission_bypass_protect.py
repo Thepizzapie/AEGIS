@@ -424,7 +424,7 @@ def test_perf_no_redos_on_jq_comment_padding_near_normalize_cap():
     assert _gated(d)
 
 
-def test_shell_filler_before_signal_past_normalize_cap_not_gated_disclosed_gap():
+def test_shell_filler_before_signal_past_normalize_cap_now_gated_by_oversize_shell():
     """QA follow-up verification finding: filler placed BEFORE the signal
     (rather than after, where the unbounded window above holds regardless of
     length) is truncated away by `normalize.scan_surface`'s own shared
@@ -440,7 +440,8 @@ def test_shell_filler_before_signal_past_normalize_cap_not_gated_disclosed_gap()
            '\'.permissions.defaultMode = "bypassPermissions"\' | '
            "sponge .claude/settings.local.json")
     d = evaluate(_shell(cmd), EMPTY)
-    assert not _gated(d)  # disclosed gap, not a passing security property
+    # Formerly a disclosed gap; closed engine-wide by rules.rule_oversize_shell.
+    assert _gated(d) and d.rule == "oversize-shell"
 
 
 def test_shell_gojq_drop_in_gated():

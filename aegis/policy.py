@@ -201,6 +201,16 @@ class Policy:
     # /etc/profile.d/*.sh/a PowerShell $PROFILE and ~/.ssh/authorized_keys/
     # ~/.ssh/config/sshd_config/ssh_config. See rules.rule_shell_persist_protect.
     shell_persist: dict = field(default_factory=dict)
+    # Shell autoload / startup-fragment protection: {mode: deny|ask|monitor|
+    # off, allow: [regex on path/command]}. Empty -> defaults (mode=ask).
+    # Covers fish conf.d/functions/completions, .zlogout, oh-my-zsh/prezto/
+    # zinit/bash-it trees, bash-completion dirs, zsh fpath dirs, nushell/
+    # xonsh/elvish rc, starship.toml, tmux/screen rc. See
+    # rules.rule_shell_autoload_protect.
+    shell_autoload: dict = field(default_factory=dict)
+    # Oversized shell command (beyond normalize._MAX scan window): {mode:
+    # ask|deny|off}. See rules.rule_oversize_shell.
+    oversize_shell: dict = field(default_factory=dict)
     # direnv .envrc / global direnvrc auto-exec-on-cd protection: {mode:
     # deny|ask|monitor|off, allow: [regex on path/command]}. Empty ->
     # defaults (mode=ask) apply. Covers a project .envrc (any nesting depth)
