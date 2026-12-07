@@ -156,6 +156,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/dotfiles/gh/config\.yml$']
 
+# Claude Code file-suggestion hijack (optional tuning). Built in and ON by
+# default (mode: ask): planting/altering `fileSuggestion` ({type: command,
+# command: ...}) in .claude/settings.local.json -- Claude Code runs that
+# command itself on the human's next `@` keystroke, outside any tool call.
+# Human escapes: AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION=1 or a trailing
+# '# aegis-allow'.
+#   claude_file_suggestion:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/team-repo/\.claude/settings\.local\.json$']
+
 default_action: allow
 on_error: allow
 
