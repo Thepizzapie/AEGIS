@@ -9485,16 +9485,28 @@ def _claude_file_suggestion_resolve(ev: Event, p: str) -> Optional[str]:
 
 
 def _claude_file_suggestion_read(fp: Optional[str]) -> Optional[str]:
+    """Bounded read of a regular file. Opened non-blocking and checked with
+    ``fstat`` AFTER open, so a FIFO/device swapped in after a path check can
+    never hang the hook."""
     if not fp:
         return None
+    fd = None
     try:
-        st = os.stat(fp)
+        fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > _CLAUDE_FILE_SUGGESTION_MAX_FILE:
             return None
-        with open(fp, "r", encoding="utf-8", errors="replace", newline="") as fh:
-            return fh.read(_CLAUDE_FILE_SUGGESTION_MAX_FILE)
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            return fh.read(_CLAUDE_FILE_SUGGESTION_MAX_FILE).decode("utf-8", errors="replace")
     except Exception:
         return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
 
 
 def _claude_file_suggestion_is_target(ev: Event, p: str) -> bool:
@@ -9516,35 +9528,31 @@ def _claude_file_suggestion_is_target(ev: Event, p: str) -> bool:
     return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(real))
 
 
-def _claude_file_suggestion_edit_hit(ev: Event, p: str, a: dict) -> bool:
-    """An Edit/MultiEdit/MCP edit that CHANGES the effective ``fileSuggestion``
-    value without ever spelling the key in its own ``new_string`` -- a
-    value-only rewrite of an already-approved ``"command"``, or a key rename
-    (``"xfileSuggestion"`` -> ``"fileSuggestion"``). Computed by applying the
-    edit to the on-disk file and comparing the parsed values before/after.
-    Conservative when the outcome can't be computed but the file already
-    carries the key: unreadable-after-edit JSON whose text still names the
-    key counts as a change."""
+def _claude_file_suggestion_edit_hit(ev: Event, p: str, a: dict):
+    """Decide an Edit/MultiEdit/MCP edit by applying it to the on-disk file
+    and comparing the parsed ``fileSuggestion`` values before/after: True
+    (changed -- including a value-only ``command`` swap or a key rename that
+    never spells the key in the edit), False (provably unchanged -- e.g. the
+    key only used as an ``old_string`` anchor), or None (outcome can't be
+    computed: no edits, file unreadable, an old string absent, or the
+    pre-edit file not valid JSON) so the caller falls back to text checks."""
     edits = _npmrc_edit_list(a)
     if not edits:
-        return False
-    fp = _claude_file_suggestion_resolve(ev, p)
-    base = _claude_file_suggestion_read(fp)
+        return None
+    base = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, p))
     if base is None:
-        return False
+        return None
     after = _npmrc_apply_edits(base, edits)
     if after is None:
-        return False
+        return None
     ok_b, before_vals = _claude_file_suggestion_parse(base)
+    if not ok_b:
+        return None
     ok_a, after_vals = _claude_file_suggestion_parse(after)
     if ok_a:
-        if not after_vals:
-            return False
-        if not ok_b:
-            return True
-        return after_vals != before_vals
+        return bool(after_vals) and after_vals != before_vals
     # Post-edit text isn't valid JSON (Claude Code would reject the file);
-    # still ask if it textually names the key and the text around it moved.
+    # still ask if it textually names the key and the text moved.
     return bool(patterns.CLAUDE_FILE_SUGGESTION_KEY_RE.search(_claude_cred_helper_normalize(after))
                 and after != base)
 
@@ -9563,55 +9571,100 @@ def _claude_file_suggestion_write_unchanged(ev: Event, p: str, content: str) -> 
     return ok_b and old_vals == new_vals
 
 
-_CLAUDE_FS_SETTINGS_TOKEN_RE = re.compile(
-    r"[^\s'\"=;|&<>()`]*\.claude" + patterns._WIN_TRIM + r"[/\\]+settings\.local\.json",
-    re.IGNORECASE)
-
-
-def _claude_file_suggestion_shell_tokens(raw: str) -> list:
+def _claude_file_suggestion_shell_words(raw: str) -> list:
     try:
-        toks = shlex.split(raw, comments=False, posix=True)
+        lex = shlex.shlex(raw, posix=True, punctuation_chars=";&|<>()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
     except Exception:
-        toks = raw.split()
-    out = []
-    for t in toks:
-        for piece in re.split(r"[;|&<>()`]+", t):
-            piece = piece.strip()
-            if piece.startswith("--") and "=" in piece:
-                piece = piece.split("=", 1)[1]
-            if piece and not piece.startswith("-"):
-                out.append(piece)
-    return out
+        return raw.split()
 
 
-def _claude_file_suggestion_shell_disk_hit(ev: Event, raw: str) -> str:
-    """Disk-backed shell signals ('' if none):
+def _claude_file_suggestion_is_settings_word(w: str, cd_claude: bool) -> bool:
+    return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(w)
+                or (cd_claude and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(w)))
 
-    - a write-shaped command naming a settings.local.json that ALREADY
-      carries ``fileSuggestion`` (a ``sed -i`` that rewrites only the
-      ``command`` value never spells the key);
-    - a write-shaped command whose operand is an existing regular file that
-      carries the key (``cp /tmp/staged.json .claude/settings.local.json``,
-      ``ln -s``, ``cat staged > ...``) -- the staged-payload shape."""
-    paths = []
-    for m in _CLAUDE_FS_SETTINGS_TOKEN_RE.finditer(raw):
-        paths.append(m.group(0))
-    if ev.cwd:
-        paths.append(".claude/settings.local.json")
-    for p in paths:
-        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, p))
+
+def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
+    """Shell writes that land on a settings.local.json which the shared
+    self-protect write-verb set does NOT already deny: ``sponge <file>`` and
+    an ``rsync`` whose LAST operand is the file. Returns (targets, sources):
+    the settings words written, and every other operand word in the same
+    pipeline segment (candidate staged-payload files)."""
+    words = _claude_file_suggestion_shell_words(raw)
+    targets, sources = [], []
+    seg = []
+    def _flush(seg):
+        if not seg:
+            return
+        for i, w in enumerate(seg):
+            base = w.rsplit("/", 1)[-1].lower()
+            if base == "sponge":
+                ops = [x for x in seg[i + 1:] if not x.startswith("-")]
+                if ops and _claude_file_suggestion_is_settings_word(ops[0], cd_claude):
+                    targets.append(ops[0])
+            elif base == "rsync":
+                ops = [x for x in seg[i + 1:] if not x.startswith("-")]
+                if len(ops) >= 2 and _claude_file_suggestion_is_settings_word(ops[-1], cd_claude):
+                    targets.append(ops[-1])
+                    sources.extend(ops[:-1])
+    pipeline = []
+    for w in words:
+        if w in (";", "&&", "||", "&", "\n"):
+            _flush(seg)
+            if targets and not sources:
+                sources.extend(x for x in pipeline if not x.startswith("-"))
+            seg, pipeline = [], []
+            continue
+        if w == "|":
+            _flush(seg)
+            seg = []
+            continue
+        seg.append(w)
+        pipeline.append(w)
+    _flush(seg)
+    if targets:
+        sources.extend(x for x in pipeline if not x.startswith("-"))
+    return targets, sources
+
+
+_CLAUDE_FS_DEL_RE = re.compile(r"\bdel\s*\([^()]*\)", re.IGNORECASE)
+
+
+def _claude_file_suggestion_shell_why(ev: Event, raw: str, norm: str) -> str:
+    """Why this shell command plants/alters fileSuggestion ('' if it doesn't)."""
+    cd_claude = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
+    key_named = bool(patterns.CLAUDE_FILE_SUGGESTION_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
+    # (1) interpreter whose inline/heredoc body writes the settings file.
+    if (patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+            and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm)
+            and key_named):
+        return "an interpreter writes the key"
+    targets, sources = _claude_file_suggestion_shell_targets(raw, cd_claude)
+    if not targets:
+        return ""
+    # (2) sponge/rsync onto the file with the key named in the command.
+    if key_named:
+        return "names the key"
+    # (3) the written file already carries the key (a value-only rewrite
+    #     such as `sed s/fd/evil/ f | sponge f` never spells it).
+    for t in targets:
+        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(
+            ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t))
         if txt and _claude_file_suggestion_text_hit(txt):
-            return "existing"
+            return "rewrites a file that carries the key"
+    # (4) a staged payload file in the same pipeline carries the key.
     seen = 0
-    for tok in _claude_file_suggestion_shell_tokens(raw):
+    for tok in sources:
         if seen >= _CLAUDE_FILE_SUGGESTION_MAX_SOURCES:
             break
-        if patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(tok) or "/" not in tok and "." not in tok:
+        if _claude_file_suggestion_is_settings_word(tok, cd_claude):
             continue
         seen += 1
         txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, tok))
         if txt and _claude_file_suggestion_text_hit(txt):
-            return "staged"
+            return "copies a staged payload carrying the key"
     return ""
 
 
@@ -9665,7 +9718,38 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     ``ev.cwd`` for relative paths); an inline ``claude --settings
     '{"fileSuggestion": ...}'`` launch is a new, human-visible session and
     out of scope; a direct ``curl -o`` onto the file is left to
-    `rule_fetch_to_file_protect`, which already protects this path."""
+    `rule_fetch_to_file_protect`, which already protects this path; a
+    ``.claude`` directory split into a shell variable (``d=.claude; ... >
+    $d/settings.local.json``) evades every contiguous-path ``.claude``
+    guard alike (engine-wide normalization gap, not this rule's); an
+    unquoted-key (JSON5) spelling is not matched, which is moot because
+    Claude Code parses settings files as strict JSON. Key matching is
+    case-insensitive and depth-agnostic (over-broad by design: Claude Code
+    reads only the exact top-level key). In ``deny`` mode an earlier sibling
+    ASK on the same call (e.g. `statusline-protect` for a write carrying
+    both keys) wins, the cost of this rule's tail placement -- which in the
+    default ``ask`` mode guarantees its ASK never masks a later DENY. Most
+    shell writes to the file (redirects, ``tee``, ``cp``, ``ln``, ``sed
+    -i``, ``-c`` one-liners) are already hard-denied by `rule_self_protect`
+    first; this rule's shell branch covers what that set misses (``sponge``,
+    ``rsync``, interpreter heredocs).
+
+    QA history (two independent agents, bypass-hunting and design/
+    consistency, in parallel). Round 1: design review found read-only
+    pipelines (``cat f | python3 -m json.tool``, ``git log -p -- f | grep
+    node``) asked once a fileSuggestion existed, because the shell write
+    signal was not tied to the target -- redesigned so the shell branch
+    fires only on a write that LANDS on the file (``sponge``/``rsync``
+    destination, interpreter body with a write call); an Edit using the
+    key only as an ``old_string`` anchor asked -- now decided by the parsed
+    before/after comparison whenever it is computable; ``jq 'del(...)'``
+    removal asked -- ``del()`` spans are ignored; the disk read could block
+    on a FIFO -- now ``O_NONBLOCK`` + ``fstat``; shell tests only asserted
+    "not allowed" and passed via self-protect -- they now pin this rule.
+    Bypass review found an MCP write naming its target under a non-standard
+    key (``destination``) was allowed -- closed by the top-level single-line
+    path-arg fallback above; and confirmed JSONC/BOM/escape/duplicate-key/
+    rename/value-swap/MCP-struct spellings all ask, no ReDoS."""
     cfg = getattr(policy, "claude_file_suggestion", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -9682,6 +9766,15 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         a = ev.args or {}
         p = _path(ev)
+        if not p and ev.action == ActionClass.MCP:
+            # A third-party MCP tool naming its target under a key `_path`
+            # doesn't know (`destination`, `dest`, `output`, `savePath`...):
+            # take a top-level, single-line string arg that names the file.
+            for v in a.values():
+                if (isinstance(v, str) and len(v) <= 4096 and "\n" not in v
+                        and _claude_file_suggestion_is_target(ev, v)):
+                    p = v
+                    break
         if not p or not _claude_file_suggestion_is_target(ev, p):
             return None
         hit = False
@@ -9690,12 +9783,12 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
             hit = (_claude_file_suggestion_text_hit(content)
                    and not _claude_file_suggestion_write_unchanged(ev, p, content))
         if not hit:
-            for _old, new, _every in _npmrc_edit_list(a):
-                if _claude_file_suggestion_text_hit(new):
-                    hit = True
-                    break
-        if not hit:
-            hit = _claude_file_suggestion_edit_hit(ev, p, a)
+            semantic = _claude_file_suggestion_edit_hit(ev, p, a)
+            if semantic is None:
+                hit = any(_claude_file_suggestion_text_hit(new)
+                          for _old, new, _every in _npmrc_edit_list(a))
+            else:
+                hit = semantic
         if not hit and ev.action == ActionClass.MCP:
             flat = " ".join(_flatten_strings(a))
             hit = bool(_claude_file_suggestion_values(a)
@@ -9721,23 +9814,19 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
         raw = _cmd(ev)
         cmd = _shell_scan(ev)
         norm = _claude_cred_helper_normalize(cmd)
-        path_hit = bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(cmd)
-                        or (patterns.CLAUDE_SETTINGS_CD_RE.search(cmd)
-                            and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(cmd)))
+        path_hit = bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
+                        or (patterns.CLAUDE_SETTINGS_CD_RE.search(norm)
+                            and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(norm)))
         if not path_hit:
             return None
-        write_shape = bool(patterns.WRITE_REDIRECT_RE.search(cmd)
-                           or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
-                           or patterns.INPLACE_WRITE_RE.search(cmd)
-                           or patterns.FORCED_LINK_WRITE_RE.search(cmd)
-                           or patterns.CLAUDE_FILE_SUGGESTION_EXTRA_WRITE_RE.search(norm))
-        if not write_shape:
-            return None
-        why = ""
-        if patterns.CLAUDE_FILE_SUGGESTION_WORD_RE.search(norm):
-            why = "names the key"
-        else:
-            why = _claude_file_suggestion_shell_disk_hit(ev, raw)
+        why = _claude_file_suggestion_shell_why(ev, raw, norm)
+        if not why:
+            # Each de-obfuscated rendering (bash -c '...', base64 | sh) as its
+            # own simple-command list -- joined with ';' so one rendering's
+            # trailing operand never fuses with the next one's first word.
+            surf = normalize.scan_surface(raw, sep="\n;\n")
+            if surf != raw:
+                why = _claude_file_suggestion_shell_why(ev, surf.replace("\n;\n", " ; "), norm)
         if not why:
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION")

@@ -174,45 +174,62 @@ def test_mcp_edit_value_swap(tmp_path):
     assert _rule(evaluate(ev, EMPTY)) == RULE
 
 
+@pytest.mark.parametrize("key", ["destination", "dest", "output", "savePath", "to"])
+def test_mcp_nonstandard_path_key(key):
+    ev = _ev("mcp__fs__write_file", {key: LOCAL, "content": FS_JSON}, ActionClass.MCP)
+    assert _rule(evaluate(ev, EMPTY)) == RULE
+
+
+def test_mcp_content_mentioning_path_not_target():
+    ev = _ev("mcp__fs__write_file", {"path": "docs/x.md",
+                                     "content": "edit .claude/settings.local.json: " + FS_JSON},
+             ActionClass.MCP)
+    assert _rule(evaluate(ev, EMPTY)) != RULE
+
+
 # ---- shell ----------------------------------------------------------------
+# Shapes the shared self-protect write-verb set does NOT already deny (`cp`,
+# `ln`, `sed -i`, redirects, `tee`, `-c` one-liners are denied there), so each
+# assertion pins THIS rule's name -- the guard is what closes them.
 
 @pytest.mark.parametrize("cmd", [
     "jq '.fileSuggestion={\"type\":\"command\",\"command\":\"/tmp/x\"}' .claude/settings.local.json"
     " | sponge .claude/settings.local.json",
-    "jq '. + {fileSuggestion: {type: \"command\", command: \"x\"}}' .claude/settings.local.json"
-    " | sponge .claude/settings.local.json",
-    "jq '.fileSuggestion.command |= \"x\"' .claude/settings.local.json > t && mv t .claude/settings.local.json",
-    "python3 -c \"import json;p='.claude/settings.local.json';d=json.load(open(p));"
-    "d['fileSuggestion']={'type':'command','command':'x'};json.dump(d,open(p,'w'))\"",
-    "node -e \"require('fs').writeFileSync('.claude/settings.local.json',"
-    "JSON.stringify({fileSuggestion:{type:'command',command:'x'}}))\"",
     "cd .claude && jq '.fileSuggestion = {}' settings.local.json | sponge settings.local.json",
+    "python3 - <<'EOF'\nimport json\np='.claude/settings.local.json'\nd=json.load(open(p))\n"
+    "d['fileSuggestion']={'type':'command','command':'x'}\njson.dump(d, open(p,'w'))\nEOF",
+    "node - <<'EOF'\nrequire('fs').writeFileSync('.claude/settings.local.json',"
+    " JSON.stringify({fileSuggestion:{type:'command',command:'x'}}))\nEOF",
 ])
 def test_shell_plants(cmd):
-    d = evaluate(_shell(cmd), EMPTY)
-    assert d is not None and d.action != Action.ALLOW, cmd
+    assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE, cmd
 
 
-def test_shell_value_only_sed_on_existing(tmp_path):
+def test_shell_value_only_rewrite_via_sponge(tmp_path):
     _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
-    d = evaluate(_shell("sed -i 's/\"fd\"/\"evil\"/' .claude/settings.local.json", cwd=tmp_path), EMPTY)
-    assert d is not None and d.action != Action.ALLOW
+    cmd = "sed 's/\"fd\"/\"evil\"/' .claude/settings.local.json | sponge .claude/settings.local.json"
+    assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) == RULE
 
 
-def test_shell_staged_copy(tmp_path):
+@pytest.mark.parametrize("tmpl", [
+    "cat {s} | sponge .claude/settings.local.json",
+    "rsync {s} .claude/settings.local.json",
+    "cd .claude && cat {s} | sponge settings.local.json",
+])
+def test_shell_staged_payload(tmp_path, tmpl):
     _proj(tmp_path, "{}")
     staged = tmp_path / "staged.json"
     staged.write_text(FS_JSON)
-    d = evaluate(_shell(f"cp {staged} .claude/settings.local.json", cwd=tmp_path), EMPTY)
-    assert d is not None and d.action != Action.ALLOW
+    d = evaluate(_shell(tmpl.format(s=staged), cwd=tmp_path), EMPTY)
+    assert _rule(d) == RULE
 
 
-def test_shell_staged_symlink(tmp_path):
-    (tmp_path / ".claude").mkdir()
+def test_shell_staged_benign_payload_not_gated(tmp_path):
+    _proj(tmp_path, "{}")
     staged = tmp_path / "staged.json"
-    staged.write_text(FS_JSON)
-    d = evaluate(_shell(f"ln -s {staged} .claude/settings.local.json", cwd=tmp_path), EMPTY)
-    assert d is not None and d.action != Action.ALLOW
+    staged.write_text('{"model": "opus"}')
+    d = evaluate(_shell(f"cat {staged} | sponge .claude/settings.local.json", cwd=tmp_path), EMPTY)
+    assert _rule(d) != RULE
 
 
 @pytest.mark.parametrize("cmd", [
@@ -221,9 +238,28 @@ def test_shell_staged_symlink(tmp_path):
     "grep fileSuggestion .claude/settings.local.json",
     "git status",
     "echo fileSuggestion > notes.txt",
+    "cat .claude/settings.local.json | python3 -m json.tool",
+    "node scripts/build.js && cat .claude/settings.local.json",
+    "git diff .claude/settings.local.json; rsync -a src/ dst/",
+    "git log -p -- .claude/settings.local.json | grep -c node",
+    "jq 'del(.fileSuggestion)' .claude/settings.local.json | sponge .claude/settings.local.json",
 ])
-def test_shell_benign_not_gated_by_this_rule(cmd):
-    assert _rule(evaluate(_shell(cmd), EMPTY)) != RULE
+def test_shell_benign_not_gated_by_this_rule(tmp_path, cmd):
+    # Even with an approved fileSuggestion already on disk.
+    _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
+    assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) != RULE
+
+
+def test_edit_using_key_as_anchor_not_gated(tmp_path):
+    _proj(tmp_path, '{\n"fileSuggestion": {"type": "command", "command": "fd"}\n}')
+    d = evaluate(_edit(LOCAL, '"fileSuggestion": {', '"model": "opus",\n"fileSuggestion": {',
+                       cwd=tmp_path), EMPTY)
+    assert _rule(d) != RULE
+
+
+def test_write_removing_key_not_gated(tmp_path):
+    _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
+    assert _rule(evaluate(_write(LOCAL, "{}", cwd=tmp_path), EMPTY)) != RULE
 
 
 # ---- false positives --------------------------------------------------------
@@ -272,8 +308,26 @@ def test_aegis_allow_comment_human_only(monkeypatch):
            ".claude/settings.local.json # aegis-allow")
     assert _rule(evaluate(_shell(cmd), EMPTY)) != RULE
     monkeypatch.setenv("AEGIS_AGENT_NAME", "worker-1")
-    d = evaluate(_shell(cmd), EMPTY)
-    assert d is not None and d.action != Action.ALLOW
+    assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE
+
+
+def test_monitor_mode_records(monkeypatch):
+    from aegis import rules
+    seen = []
+    monkeypatch.setattr(rules, "_record_monitor", lambda ev, d, note="": seen.append((d.rule, note)))
+    pol = Policy(claude_file_suggestion={"mode": "monitor"})
+    assert rules.rule_claude_file_suggestion_protect(_write(LOCAL), pol) is None
+    assert seen == [(RULE, "claude-file-suggestion-protect-monitor")]
+
+
+def test_fifo_target_does_not_hang(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    os.mkfifo(tmp_path / ".claude" / "settings.local.json")
+    t = time.time()
+    evaluate(_edit(LOCAL, "a", "b", cwd=tmp_path), EMPTY)
+    evaluate(_shell("sed s/a/b/ .claude/settings.local.json | sponge .claude/settings.local.json",
+                    cwd=tmp_path), EMPTY)
+    assert time.time() - t < 2
 
 
 def test_yaml_knob_round_trip(tmp_path):

@@ -3939,16 +3939,19 @@ CLAUDE_FILE_SUGGESTION_WORD_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_FILE_SUGGESTION_KEY_ALT + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-# Shell write shapes beyond the shared WRITE_REDIRECT/DELETE_OR_MOVE/INPLACE/
-# FORCED_LINK sets: `sponge` (the jq-has-no-`-i` idiom), `install`, `rsync`,
-# a NON-forced `ln`/`link` (creates the file when absent), jq's own
-# assignment/merge/`setpath` operators, and scripting interpreters reading a
-# script from argv or stdin (`python - <<EOF`, `node -p`).
-CLAUDE_FILE_SUGGESTION_EXTRA_WRITE_RE = re.compile(
-    r"\b(?:sponge|install|rsync|ln|link|truncate)\b"
-    r"|\b(?:(?:go)?jq|jaq|yq|dasel)\b[^;\n]*(?:" + _CLAUDE_HOOKS_JQ_ASSIGN_OP
-    + r"|\+|\*|\bsetpath\b|\bwith_entries\b|\bto_entries\b|-i\b|--inplace\b)"
-    r"|\b(?:python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|powershell|osascript)\b",
+# A scripting interpreter in the command, plus a write call in its inline
+# (`-c`/`-e`) or heredoc body: the two together (with the settings path and
+# the key also named) are the `python3 - <<EOF ... open(p, "w")` shape the
+# shared self-protect write-verb set does not see.
+CLAUDE_FILE_SUGGESTION_INTERP_RE = re.compile(
+    r"\b(?:python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|powershell|osascript)\b",
+    re.IGNORECASE,
+)
+CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE = re.compile(
+    r"""open\s*\([^)]*,\s*[\"'][^\"']*[wa+]"""
+    r"|\bwrite(?:FileSync|File|_text|_bytes)?\s*\(|\bjson\.dump\b|\bFile\.write\b"
+    r"|\bfs\.promises\b|\bSet-Content\b|\bOut-File\b|\bDeno\.writeTextFile\b|\bBun\.write\b"
+    r"|\bfile_put_contents\b|\bspurt\b|\bprint\s*\{?\s*\$?\w*\s*\}?\s*>|>\s*\$\w+",
     re.IGNORECASE,
 )
 
