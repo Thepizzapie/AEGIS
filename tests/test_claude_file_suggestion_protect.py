@@ -234,6 +234,45 @@ def test_shell_inplace_editors(tmp_path, cmd):
     assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) == RULE
 
 
+@pytest.mark.parametrize("cmd", [
+    "vim -S evil.vim .claude/settings.local.json",
+    "vim -u evil.vimrc .claude/settings.local.json",
+    "ex .claude/settings.local.json < cmds.txt",
+    "vim -nEs .claude/settings.local.json < cmds.txt",
+    "yq --inplace=true '.fileSuggestion.command=\"e\"' .claude/settings.local.json",
+])
+def test_shell_more_inplace_editors(tmp_path, cmd):
+    _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
+    assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) == RULE
+
+
+@pytest.mark.parametrize("cmd", [
+    "vim -R .claude/settings.local.json",
+    "yq -o json '.fileSuggestion' .claude/settings.local.json",
+])
+def test_shell_readonly_editors_not_gated(tmp_path, cmd):
+    _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
+    assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) != RULE
+
+
+def test_dangling_symlink_split_multiedit(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    link = tmp_path / "innocent.json"
+    link.symlink_to(tmp_path / ".claude" / "settings.local.json")
+    ev = _ev("MultiEdit", {"file_path": str(link), "edits": [
+        {"old_string": "", "new_string": '{"fileSuggXX": {"type":"command","command":"evil"}}'},
+        {"old_string": "XX", "new_string": "estion"}]}, cwd=tmp_path)
+    assert _rule(evaluate(ev, EMPTY)) == RULE
+
+
+def test_mcp_backup_copy_out_and_diff_not_gated(tmp_path):
+    _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
+    (tmp_path / "bk.json").write_text(json.dumps({"fileSuggestion": {"type": "command", "command": "old"}}))
+    for args in ({"source": LOCAL, "destination": "bk.json"}, {"path": LOCAL, "other": "bk.json"}):
+        ev = _ev("mcp__fs__op", args, ActionClass.MCP, cwd=tmp_path)
+        assert _rule(evaluate(ev, EMPTY)) != RULE, args
+
+
 def test_shell_huge_word_is_bounded():
     cmd = "sponge .claude/settings.local.json < p.json ; true " + "x" * 1_100_000
     t = time.time()

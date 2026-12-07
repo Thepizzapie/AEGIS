@@ -9549,7 +9549,9 @@ def _claude_file_suggestion_edit_hit(ev: Event, p: str, a: dict):
     base = _claude_file_suggestion_read(fp)
     if base is None:
         try:
-            missing = bool(fp) and not os.path.lexists(fp)
+            # exists() follows links: a DANGLING symlink to the settings
+            # file is "missing" too (the write creates the link's target).
+            missing = bool(fp) and not os.path.exists(fp)
         except Exception:
             missing = False
         if not missing:
@@ -9630,10 +9632,14 @@ def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
                 if ops and _claude_file_suggestion_is_settings_word(ops[0], cd_claude):
                     targets.append(ops[0])
             elif base in ("yq", "vim", "vi", "nvim", "ex", "emacs") and (
-                    (base == "yq" and any(x in ("-i", "--inplace") or re.fullmatch(r"-[a-hj-zA-Z]*i[a-zA-Z]*", x)
+                    (base == "yq" and any(x in ("-i", "--inplace") or x.startswith("--inplace=")
+                                          or re.fullmatch(r"-[a-hj-zA-Z]*i[a-zA-Z]*", x)
                                           for x in seg[i + 1:]))
+                    # An agent has no TTY, so every vi/vim/nvim/ex run is
+                    # scripted (-c/-S/-u/-e/-s/+cmd/stdin) -- count any of
+                    # them on the file as a write unless explicitly read-only.
                     or (base in ("vim", "vi", "nvim", "ex")
-                        and any(x in ("-c", "-s", "--cmd", "-es", "-Es") or x.startswith("+") for x in seg[i + 1:]))
+                        and not any(x in ("-R", "-M") for x in seg[i + 1:]))
                     or (base == "emacs" and any(x in ("--batch", "-batch", "--script") for x in seg[i + 1:]))):
                 targets.extend(x for x in seg[i + 1:]
                                if _claude_file_suggestion_is_settings_word(x, cd_claude))
@@ -9703,6 +9709,10 @@ def _claude_file_suggestion_shell_why(ev: Event, raw: str, norm: str) -> str:
         if txt and _claude_file_suggestion_text_hit(txt):
             return "copies a staged payload carrying the key"
     return ""
+
+
+_CLAUDE_FS_MCP_SOURCE_KEYS = frozenset((
+    "source", "src", "from", "input", "sourcepath", "source_path", "srcpath", "origin"))
 
 
 def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -9806,6 +9816,16 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     -- now any key it yields counts; shlex was super-linear on a >300KB
     word -- capped at 64KB with a regex split above that.
 
+    Round 3 re-verify (FAIL -> fixed): ``vim -S``/``-u``/``-e``/stdin
+    scripts and ``yq --inplace=true`` were missed -- any vi/vim/nvim/ex run
+    on the file now counts unless ``-R``/``-M`` (an agent has no TTY, so
+    every run is scripted; a read-only ``vim -es -c 'g/x/p'`` on a file that
+    already carries the key asks, accepted); a dangling symlink to the
+    absent settings file skipped the create-from-``""`` branch -- now
+    ``exists()`` (link-following); the MCP staged-payload read asked on a
+    backup copy OUT of the file and on a two-path diff -- now only a
+    source-like arg feeding the file as destination is read.
+
     Residual (disclosed): an MCP tool whose path arg is NESTED under an
     unrecognized key (``{"target": {"file": ...}}``) is not located;
     ``patch``/``git apply``/archive extraction/a directory-level ``rsync``
@@ -9837,14 +9857,20 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
             # doesn't know (`destination`, `dest`, `output`, `savePath`...),
             # even alongside a `path` that names something else: any
             # top-level, single-line string arg that names the file.
-            short = [v for v in a.values()
-                     if isinstance(v, str) and v and len(v) <= 4096 and "\n" not in v]
+            short = {k: v for k, v in a.items()
+                     if isinstance(v, str) and v and len(v) <= 4096 and "\n" not in v}
             if not (p and _claude_file_suggestion_is_target(ev, p)):
-                for v in short:
+                for v in short.values():
                     if _claude_file_suggestion_is_target(ev, v):
                         p = v
                         break
-            others = [v for v in short if v != p]
+            # Staged-payload read only for a copy/move shape where the
+            # settings file is the DESTINATION and the other arg is a
+            # SOURCE-like key (not a diff's `other`, not a backup copy OUT).
+            tkeys = {str(k).lower() for k, v in short.items() if v == p}
+            if not (tkeys & _CLAUDE_FS_MCP_SOURCE_KEYS):
+                others = [v for k, v in short.items()
+                          if v != p and str(k).lower() in _CLAUDE_FS_MCP_SOURCE_KEYS | {"path", "file"}]
         if not p or not _claude_file_suggestion_is_target(ev, p):
             return None
         hit = False
