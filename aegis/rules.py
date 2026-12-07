@@ -9592,7 +9592,7 @@ def _claude_file_suggestion_write_unchanged(ev: Event, p: str, content: str) -> 
 
 
 _CLAUDE_FS_VI_FAMILY_RE = re.compile(
-    r"(?:[gr]?n?vi(?:m|ew|mdiff)?|ex|nvim-qt|g?view|vim\.(?:basic|tiny|nox|gtk3?))", re.IGNORECASE)
+    r"(?:[gre]?n?vi(?:m|ew|mdiff)?|ex|nvim-qt|g?view|vim\.(?:basic|tiny|nox|gtk3?))", re.IGNORECASE)
 _CLAUDE_FS_MAX_SHLEX = 1 << 16
 
 
@@ -9824,7 +9824,10 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     re-verify 2 showed ``-R``/``-M``/``view`` are no carve-out -- ``:w!``
     overrides them -- so ANY vi-family run, gvim/rvim/vimdiff/nvim-qt
     included, counts; a read-only ``vim -es -c 'g/x/p'`` on a file that
-    already carries the key asks, accepted); a dangling symlink to the
+    already carries the key asks, accepted; re-verify 3: VERDICT PASS --
+    no HIGH/MED guard-specific issue left; ``evim`` then added to the
+    vi family; a key spelled only by string concatenation (``"file" +
+    "Suggestion"``) stays a shared, disclosed gap); a dangling symlink to the
     absent settings file skipped the create-from-``""`` branch -- now
     ``exists()`` (link-following); the MCP staged-payload read asked on a
     backup copy OUT of the file and on a two-path diff -- now only a

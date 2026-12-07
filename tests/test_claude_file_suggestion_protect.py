@@ -246,6 +246,7 @@ def test_shell_inplace_editors(tmp_path, cmd):
     "ex -R .claude/settings.local.json < cmds",
     "gvim -c wq .claude/settings.local.json",
     "vimdiff .claude/settings.local.json other.json",
+    "evim .claude/settings.local.json",
 ])
 def test_shell_more_inplace_editors(tmp_path, cmd):
     _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
