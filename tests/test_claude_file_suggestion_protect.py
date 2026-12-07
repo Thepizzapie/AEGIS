@@ -195,6 +195,52 @@ def test_mcp_content_mentioning_path_not_target():
     assert _rule(evaluate(ev, EMPTY)) != RULE
 
 
+def test_multiedit_creating_file_with_split_key(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    ev = _ev("MultiEdit", {"file_path": LOCAL, "edits": [
+        {"old_string": "", "new_string": '{"fileSuggXX": {"type":"command","command":"evil"}}'},
+        {"old_string": "XX", "new_string": "estion"}]}, cwd=tmp_path)
+    assert _rule(evaluate(ev, EMPTY)) == RULE
+
+
+def test_edit_fixing_malformed_file_with_key(tmp_path):
+    _proj(tmp_path, '{"fileSuggestion":{"type":"command","command":"fd"},}')
+    d = evaluate(_edit(LOCAL, '"fd"},}', '"evil"}}', cwd=tmp_path), EMPTY)
+    assert _rule(d) == RULE
+
+
+def test_mcp_secondary_output_arg(tmp_path):
+    ev = _ev("mcp__x__write", {"path": "notes.txt", "output": LOCAL, "content": FS_JSON},
+             ActionClass.MCP)
+    assert _rule(evaluate(ev, EMPTY)) == RULE
+
+
+def test_mcp_copy_from_staged(tmp_path):
+    _proj(tmp_path, "{}")
+    (tmp_path / "p.json").write_text(FS_JSON)
+    ev = _ev("mcp__filesystem__copy_file", {"source": "p.json", "destination": LOCAL},
+             ActionClass.MCP, cwd=tmp_path)
+    assert _rule(evaluate(ev, EMPTY)) == RULE
+
+
+@pytest.mark.parametrize("cmd", [
+    "yq -i '.fileSuggestion.command=\"e\"' .claude/settings.local.json",
+    "yq eval -i '.fileSuggestion = {}' .claude/settings.local.json",
+    "vim -c '%s/fd/evil/|wq' .claude/settings.local.json",
+    "nvim --headless -c '%s/fd/evil/|wq' .claude/settings.local.json",
+])
+def test_shell_inplace_editors(tmp_path, cmd):
+    _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
+    assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) == RULE
+
+
+def test_shell_huge_word_is_bounded():
+    cmd = "sponge .claude/settings.local.json < p.json ; true " + "x" * 1_100_000
+    t = time.time()
+    evaluate(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
+
+
 # ---- shell ----------------------------------------------------------------
 # Shapes the shared self-protect write-verb set does NOT already deny (`cp`,
 # `ln`, `sed -i`, redirects, `tee`, `-c` one-liners are denied there), so each

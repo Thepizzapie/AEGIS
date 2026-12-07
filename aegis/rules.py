@@ -9534,26 +9534,40 @@ def _claude_file_suggestion_is_target(ev: Event, p: str) -> bool:
 
 def _claude_file_suggestion_edit_hit(ev: Event, p: str, a: dict):
     """Decide an Edit/MultiEdit/MCP edit by applying it to the on-disk file
-    and comparing the parsed ``fileSuggestion`` values before/after: True
-    (changed -- including a value-only ``command`` swap or a key rename that
-    never spells the key in the edit), False (provably unchanged -- e.g. the
-    key only used as an ``old_string`` anchor), or None (outcome can't be
-    computed: no edits, file unreadable, an old string absent, or the
-    pre-edit file not valid JSON) so the caller falls back to text checks."""
+    (or to ``""`` when the file is absent -- a MultiEdit that CREATES the
+    file can split the key across its edits) and comparing the parsed
+    ``fileSuggestion`` (key path, value) lists before/after: True (changed
+    -- including a value-only ``command`` swap or a key rename that never
+    spells the key in the edit), False (provably unchanged -- e.g. the key
+    only used as an ``old_string`` anchor), or None (outcome can't be
+    computed: no edits, file unreadable, or an old string absent) so the
+    caller falls back to text checks."""
     edits = _npmrc_edit_list(a)
     if not edits:
         return None
-    base = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, p))
+    fp = _claude_file_suggestion_resolve(ev, p)
+    base = _claude_file_suggestion_read(fp)
     if base is None:
-        return None
+        try:
+            missing = bool(fp) and not os.path.lexists(fp)
+        except Exception:
+            missing = False
+        if not missing:
+            return None
+        base = ""
     after = _npmrc_apply_edits(base, edits)
     if after is None:
         return None
-    ok_b, before_vals = _claude_file_suggestion_parse(base)
-    if not ok_b:
-        return None
+    if base.strip():
+        ok_b, before_vals = _claude_file_suggestion_parse(base)
+    else:
+        ok_b, before_vals = True, []
     ok_a, after_vals = _claude_file_suggestion_parse(after)
     if ok_a:
+        if not ok_b:
+            # A malformed file made valid by this edit: any key it now
+            # carries is new as far as Claude Code is concerned.
+            return bool(after_vals)
         return bool(after_vals) and after_vals != before_vals
     # Post-edit text isn't valid JSON (Claude Code would reject the file);
     # still ask if it textually names the key and the text moved.
@@ -9575,7 +9589,14 @@ def _claude_file_suggestion_write_unchanged(ev: Event, p: str, content: str) -> 
     return ok_b and old_vals == new_vals
 
 
+_CLAUDE_FS_MAX_SHLEX = 1 << 16
+
+
 def _claude_file_suggestion_shell_words(raw: str) -> list:
+    if len(raw) > _CLAUDE_FS_MAX_SHLEX:
+        # shlex is super-linear on huge single words; a plain split keeps the
+        # hook bounded (the operand/target heuristics still apply).
+        return re.findall(r"[;&|<>()]+|[^\s;&|<>()]+", raw)
     try:
         lex = shlex.shlex(raw, posix=True, punctuation_chars=";&|<>()")
         lex.whitespace_split = True
@@ -9608,6 +9629,14 @@ def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
                 ops = [x for x in seg[i + 1:] if not x.startswith("-")]
                 if ops and _claude_file_suggestion_is_settings_word(ops[0], cd_claude):
                     targets.append(ops[0])
+            elif base in ("yq", "vim", "vi", "nvim", "ex", "emacs") and (
+                    (base == "yq" and any(x in ("-i", "--inplace") or re.fullmatch(r"-[a-hj-zA-Z]*i[a-zA-Z]*", x)
+                                          for x in seg[i + 1:]))
+                    or (base in ("vim", "vi", "nvim", "ex")
+                        and any(x in ("-c", "-s", "--cmd", "-es", "-Es") or x.startswith("+") for x in seg[i + 1:]))
+                    or (base == "emacs" and any(x in ("--batch", "-batch", "--script") for x in seg[i + 1:]))):
+                targets.extend(x for x in seg[i + 1:]
+                               if _claude_file_suggestion_is_settings_word(x, cd_claude))
             elif base == "rsync":
                 ops = [x for x in seg[i + 1:] if not x.startswith("-")]
                 # Any operand past the first, not just the last: an option
@@ -9765,8 +9794,27 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     stripped; ``rsync src DST --exclude x`` hid the target -- any operand
     past the first now counts.
 
+    Round 3 (executed sign-off, FAIL -> fixed): a MultiEdit CREATING the
+    file with the key split across edits (``"fileSuggXX"`` then ``XX`` ->
+    ``estion``) was allowed -- an absent file is now edited from ``""`` and
+    the result compared; an MCP call with ``path`` naming another file and
+    ``output`` naming this one was allowed -- every top-level single-line
+    arg is now scanned; an MCP ``copy_file`` from a staged payload was
+    allowed -- other path args are read for the key; ``yq -i`` and ``vim/
+    nvim -c``/``emacs --batch`` in-place edits were not write shapes -- now
+    targets; an edit that makes a malformed file valid skipped the compare
+    -- now any key it yields counts; shlex was super-linear on a >300KB
+    word -- capped at 64KB with a regex split above that.
+
     Residual (disclosed): an MCP tool whose path arg is NESTED under an
-    unrecognized key (``{"target": {"file": ...}}``) is not located."""
+    unrecognized key (``{"target": {"file": ...}}``) is not located;
+    ``patch``/``git apply``/archive extraction/a directory-level ``rsync``
+    onto ``.claude/`` (the filename never appears) are not seen -- shared
+    with every sibling guard; the shared shell normalizer truncates at
+    20000 chars (``normalize._MAX``), so a command padded past that hides
+    its tail from every shell guard alike; and an interpreter heredoc that
+    names the key and the settings path but writes a DIFFERENT file still
+    asks (over-broad, accepted: it is rare and only an ASK)."""
     cfg = getattr(policy, "claude_file_suggestion", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -9783,15 +9831,20 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         a = ev.args or {}
         p = _path(ev)
-        if not p and ev.action == ActionClass.MCP:
+        others = []
+        if ev.action == ActionClass.MCP:
             # A third-party MCP tool naming its target under a key `_path`
-            # doesn't know (`destination`, `dest`, `output`, `savePath`...):
-            # take a top-level, single-line string arg that names the file.
-            for v in a.values():
-                if (isinstance(v, str) and len(v) <= 4096 and "\n" not in v
-                        and _claude_file_suggestion_is_target(ev, v)):
-                    p = v
-                    break
+            # doesn't know (`destination`, `dest`, `output`, `savePath`...),
+            # even alongside a `path` that names something else: any
+            # top-level, single-line string arg that names the file.
+            short = [v for v in a.values()
+                     if isinstance(v, str) and v and len(v) <= 4096 and "\n" not in v]
+            if not (p and _claude_file_suggestion_is_target(ev, p)):
+                for v in short:
+                    if _claude_file_suggestion_is_target(ev, v):
+                        p = v
+                        break
+            others = [v for v in short if v != p]
         if not p or not _claude_file_suggestion_is_target(ev, p):
             return None
         hit = False
@@ -9802,10 +9855,18 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
         if not hit:
             semantic = _claude_file_suggestion_edit_hit(ev, p, a)
             if semantic is None:
-                hit = any(_claude_file_suggestion_text_hit(new)
-                          for _old, new, _every in _npmrc_edit_list(a))
+                news = [new for _old, new, _every in _npmrc_edit_list(a)]
+                hit = (any(_claude_file_suggestion_text_hit(n) for n in news)
+                       or _claude_file_suggestion_text_hit("".join(news)))
             else:
                 hit = semantic
+        if not hit and ev.action == ActionClass.MCP:
+            # copy_file/move-style tool: a staged source file carrying the key.
+            for v in others[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+                txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, v))
+                if txt and _claude_file_suggestion_text_hit(txt):
+                    hit = True
+                    break
         if not hit and ev.action == ActionClass.MCP:
             flat = " ".join(_flatten_strings(a))
             hit = bool(_claude_file_suggestion_values(a)
