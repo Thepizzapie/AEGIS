@@ -9591,6 +9591,8 @@ def _claude_file_suggestion_write_unchanged(ev: Event, p: str, content: str) -> 
     return ok_b and old_vals == new_vals
 
 
+_CLAUDE_FS_VI_FAMILY_RE = re.compile(
+    r"(?:[gr]?n?vi(?:m|ew|mdiff)?|ex|nvim-qt|g?view|vim\.(?:basic|tiny|nox|gtk3?))", re.IGNORECASE)
 _CLAUDE_FS_MAX_SHLEX = 1 << 16
 
 
@@ -9631,15 +9633,15 @@ def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
                 ops = [x for x in seg[i + 1:] if not x.startswith("-")]
                 if ops and _claude_file_suggestion_is_settings_word(ops[0], cd_claude):
                     targets.append(ops[0])
-            elif base in ("yq", "vim", "vi", "nvim", "ex", "emacs") and (
+            elif (base in ("yq", "emacs") or _CLAUDE_FS_VI_FAMILY_RE.fullmatch(base)) and (
                     (base == "yq" and any(x in ("-i", "--inplace") or x.startswith("--inplace=")
                                           or re.fullmatch(r"-[a-hj-zA-Z]*i[a-zA-Z]*", x)
                                           for x in seg[i + 1:]))
-                    # An agent has no TTY, so every vi/vim/nvim/ex run is
-                    # scripted (-c/-S/-u/-e/-s/+cmd/stdin) -- count any of
-                    # them on the file as a write unless explicitly read-only.
-                    or (base in ("vim", "vi", "nvim", "ex")
-                        and not any(x in ("-R", "-M") for x in seg[i + 1:]))
+                    # An agent has no TTY, so every vi-family run is
+                    # scripted (-c/-S/-u/-e/-s/+cmd/stdin) -- count ANY of
+                    # them on the file as a write. No -R/-M/`view` carve-out:
+                    # `:w!` and `set ma|set write` override both.
+                    or _CLAUDE_FS_VI_FAMILY_RE.fullmatch(base)
                     or (base == "emacs" and any(x in ("--batch", "-batch", "--script") for x in seg[i + 1:]))):
                 targets.extend(x for x in seg[i + 1:]
                                if _claude_file_suggestion_is_settings_word(x, cd_claude))
@@ -9818,8 +9820,10 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
 
     Round 3 re-verify (FAIL -> fixed): ``vim -S``/``-u``/``-e``/stdin
     scripts and ``yq --inplace=true`` were missed -- any vi/vim/nvim/ex run
-    on the file now counts unless ``-R``/``-M`` (an agent has no TTY, so
-    every run is scripted; a read-only ``vim -es -c 'g/x/p'`` on a file that
+    on the file now counts (an agent has no TTY, so every run is scripted;
+    re-verify 2 showed ``-R``/``-M``/``view`` are no carve-out -- ``:w!``
+    overrides them -- so ANY vi-family run, gvim/rvim/vimdiff/nvim-qt
+    included, counts; a read-only ``vim -es -c 'g/x/p'`` on a file that
     already carries the key asks, accepted); a dangling symlink to the
     absent settings file skipped the create-from-``""`` branch -- now
     ``exists()`` (link-following); the MCP staged-payload read asked on a

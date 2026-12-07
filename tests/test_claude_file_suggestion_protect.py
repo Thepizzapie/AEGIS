@@ -240,6 +240,12 @@ def test_shell_inplace_editors(tmp_path, cmd):
     "ex .claude/settings.local.json < cmds.txt",
     "vim -nEs .claude/settings.local.json < cmds.txt",
     "yq --inplace=true '.fileSuggestion.command=\"e\"' .claude/settings.local.json",
+    "vim -R -c '%s/fd/evil/|w!|q' .claude/settings.local.json",
+    "vim -M -c 'set ma|set write|%s/fd/evil/|w!|q' .claude/settings.local.json",
+    "view -c '%s/fd/evil/|w!|q' .claude/settings.local.json",
+    "ex -R .claude/settings.local.json < cmds",
+    "gvim -c wq .claude/settings.local.json",
+    "vimdiff .claude/settings.local.json other.json",
 ])
 def test_shell_more_inplace_editors(tmp_path, cmd):
     _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
@@ -247,8 +253,8 @@ def test_shell_more_inplace_editors(tmp_path, cmd):
 
 
 @pytest.mark.parametrize("cmd", [
-    "vim -R .claude/settings.local.json",
     "yq -o json '.fileSuggestion' .claude/settings.local.json",
+    "yq -P .claude/settings.local.json",
 ])
 def test_shell_readonly_editors_not_gated(tmp_path, cmd):
     _proj(tmp_path, json.dumps({"fileSuggestion": {"type": "command", "command": "fd"}}))
