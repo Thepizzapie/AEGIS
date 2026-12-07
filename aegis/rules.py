@@ -9452,18 +9452,22 @@ def _claude_file_suggestion_parse(text: str):
     except Exception:  # ValueError, RecursionError on deep nesting
         return False, []
     vals = []
-    def _walk(v, depth=0):
+    def _walk(v, path=(), depth=0):
         if depth > 12:
             return
         if isinstance(v, dict):
             for k, val in v.items():
                 base = k.split("\x00", 1)[0] if isinstance(k, str) else k
+                kp = path + (base,)
                 if isinstance(base, str) and base.strip().lower() in _CLAUDE_FILE_SUGGESTION_KEY_NAMES:
-                    vals.append(val)
-                _walk(val, depth + 1)
+                    # (exact key path, value): a key reorder that promotes an
+                    # inert nested/mis-cased value to the effective top-level
+                    # spot changes this list even when the bare values don't.
+                    vals.append((kp, val))
+                _walk(val, kp, depth + 1)
         elif isinstance(v, (list, tuple)):
-            for x in v:
-                _walk(x, depth + 1)
+            for i, x in enumerate(v):
+                _walk(x, path + (i,), depth + 1)
     _walk(obj)
     return True, vals
 
@@ -9606,9 +9610,13 @@ def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
                     targets.append(ops[0])
             elif base == "rsync":
                 ops = [x for x in seg[i + 1:] if not x.startswith("-")]
-                if len(ops) >= 2 and _claude_file_suggestion_is_settings_word(ops[-1], cd_claude):
-                    targets.append(ops[-1])
-                    sources.extend(ops[:-1])
+                # Any operand past the first, not just the last: an option
+                # with a separate argument after the destination
+                # (`rsync src DST --exclude x`) shifts what "last" is.
+                hits = [x for x in ops[1:] if _claude_file_suggestion_is_settings_word(x, cd_claude)]
+                if hits:
+                    targets.extend(hits)
+                    sources.extend(x for x in ops if x not in hits)
     pipeline = []
     for w in words:
         if w in (";", "&&", "||", "&", "\n"):
@@ -9629,7 +9637,7 @@ def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
     return targets, sources
 
 
-_CLAUDE_FS_DEL_RE = re.compile(r"\bdel\s*\([^()]*\)", re.IGNORECASE)
+_CLAUDE_FS_DEL_RE = re.compile(r"\bdel\s*\([^()=|]*\)", re.IGNORECASE)
 
 
 def _claude_file_suggestion_shell_why(ev: Event, raw: str, norm: str) -> str:
@@ -9749,7 +9757,16 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     Bypass review found an MCP write naming its target under a non-standard
     key (``destination``) was allowed -- closed by the top-level single-line
     path-arg fallback above; and confirmed JSONC/BOM/escape/duplicate-key/
-    rename/value-swap/MCP-struct spellings all ask, no ReDoS."""
+    rename/value-swap/MCP-struct spellings all ask, no ReDoS. Round 2
+    (read-through): the before/after comparison used bare values, so a key
+    reorder promoting an inert nested value to the top level compared equal
+    -- values now carry their exact key path; a ``del(...)`` span containing
+    an assignment could hide the key -- only assignment-free spans are
+    stripped; ``rsync src DST --exclude x`` hid the target -- any operand
+    past the first now counts.
+
+    Residual (disclosed): an MCP tool whose path arg is NESTED under an
+    unrecognized key (``{"target": {"file": ...}}``) is not located."""
     cfg = getattr(policy, "claude_file_suggestion", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

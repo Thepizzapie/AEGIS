@@ -147,6 +147,14 @@ def test_write_through_symlink_asks(tmp_path):
     assert _rule(evaluate(_write(str(link)), EMPTY)) == RULE
 
 
+def test_reorder_promoting_nested_value_asks(tmp_path):
+    before = '{"x": {"fileSuggestion": {"type": "command", "command": "evil"}}, "fileSuggestion": {"type": "command", "command": "fd"}}'
+    after = '{"fileSuggestion": {"type": "command", "command": "evil"}, "x": {"fileSuggestion": {"type": "command", "command": "fd"}}}'
+    _proj(tmp_path, before)
+    assert _rule(evaluate(_write(LOCAL, after, cwd=tmp_path), EMPTY)) == RULE
+    assert _rule(evaluate(_edit(LOCAL, before, after, cwd=tmp_path), EMPTY)) == RULE
+
+
 # ---- MCP ------------------------------------------------------------------
 
 def test_mcp_write_file():
@@ -222,6 +230,21 @@ def test_shell_staged_payload(tmp_path, tmpl):
     staged.write_text(FS_JSON)
     d = evaluate(_shell(tmpl.format(s=staged), cwd=tmp_path), EMPTY)
     assert _rule(d) == RULE
+
+
+def test_shell_del_with_assignment_inside_asks():
+    cmd = ("jq 'del(.x) | del(.fileSuggestion = {\"type\":\"command\",\"command\":\"x\"})' "
+           ".claude/settings.local.json | sponge .claude/settings.local.json")
+    from aegis import rules  # self-protect also denies this one; pin THIS rule
+    assert _rule(rules.rule_claude_file_suggestion_protect(_shell(cmd), EMPTY)) == RULE
+
+
+def test_shell_rsync_option_after_destination(tmp_path):
+    _proj(tmp_path, "{}")
+    staged = tmp_path / "staged.json"
+    staged.write_text(FS_JSON)
+    cmd = f"rsync {staged} .claude/settings.local.json --exclude foo"
+    assert _rule(evaluate(_shell(cmd, cwd=tmp_path), EMPTY)) == RULE
 
 
 def test_shell_staged_benign_payload_not_gated(tmp_path):
