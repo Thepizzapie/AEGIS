@@ -9401,6 +9401,560 @@ def rule_claude_cred_helper_protect(ev: Event, policy=None) -> Optional[Decision
     return None
 
 
+def _claude_file_suggestion_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+_CLAUDE_FILE_SUGGESTION_KEY_NAMES = {k.lower() for k in patterns.CLAUDE_FILE_SUGGESTION_KEYS}
+_CLAUDE_FILE_SUGGESTION_MAX_FILE = 1 << 20
+_CLAUDE_FILE_SUGGESTION_MAX_SOURCES = 64
+
+
+def _claude_file_suggestion_values(v, _depth: int = 0, _out=None) -> list:
+    """Every value stored under a ``fileSuggestion`` dict key (case-
+    insensitive, any depth up to 12), in document order -- the semantic view
+    the Edit before/after comparison and the struct-key check both use."""
+    if _out is None:
+        _out = []
+    if _depth > 12:
+        return _out
+    if isinstance(v, dict):
+        for k, val in v.items():
+            if isinstance(k, str) and k.strip().lower() in _CLAUDE_FILE_SUGGESTION_KEY_NAMES:
+                _out.append(val)
+            _claude_file_suggestion_values(val, _depth + 1, _out)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            _claude_file_suggestion_values(x, _depth + 1, _out)
+    return _out
+
+
+def _claude_file_suggestion_parse(text: str):
+    """(parsed_ok, [fileSuggestion values]). Duplicate keys are kept (each
+    occurrence is collected via ``object_pairs_hook``) so a benign first
+    ``fileSuggestion`` cannot mask a hostile last one, which is the one
+    Claude Code's ``JSON.parse`` keeps."""
+    if not isinstance(text, str):
+        return False, []
+    def _pairs(pairs):
+        d = {}
+        for i, (k, val) in enumerate(pairs):
+            d[k if k not in d else f"{k}\x00{i}"] = val
+        return d
+    try:
+        obj = json.loads(text, object_pairs_hook=_pairs)
+    except Exception:  # ValueError, RecursionError on deep nesting
+        return False, []
+    vals = []
+    def _walk(v, path=(), depth=0):
+        if depth > 12:
+            return
+        if isinstance(v, dict):
+            for k, val in v.items():
+                base = k.split("\x00", 1)[0] if isinstance(k, str) else k
+                kp = path + (base,)
+                if isinstance(base, str) and base.strip().lower() in _CLAUDE_FILE_SUGGESTION_KEY_NAMES:
+                    # (exact key path, value): a key reorder that promotes an
+                    # inert nested/mis-cased value to the effective top-level
+                    # spot changes this list even when the bare values don't.
+                    vals.append((kp, val))
+                _walk(val, kp, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                _walk(x, path + (i,), depth + 1)
+    _walk(obj)
+    return True, vals
+
+
+def _claude_file_suggestion_text_hit(text: str) -> bool:
+    """The key in JSON-key position in ``text`` (whitespace-collapsed and
+    ``\\uXXXX``-decoded first), or -- when ``text`` parses as JSON on its
+    own -- present as a real key at any depth."""
+    if not isinstance(text, str) or not text:
+        return False
+    if patterns.CLAUDE_FILE_SUGGESTION_KEY_RE.search(_claude_cred_helper_normalize(text)):
+        return True
+    ok, vals = _claude_file_suggestion_parse(text)
+    return ok and bool(vals)
+
+
+def _claude_file_suggestion_resolve(ev: Event, p: str) -> Optional[str]:
+    return _npmrc_resolve(ev, p)
+
+
+def _claude_file_suggestion_read(fp: Optional[str]) -> Optional[str]:
+    """Bounded read of a regular file. Opened non-blocking and checked with
+    ``fstat`` AFTER open, so a FIFO/device swapped in after a path check can
+    never hang the hook."""
+    if not fp:
+        return None
+    fd = None
+    try:
+        fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _CLAUDE_FILE_SUGGESTION_MAX_FILE:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            return fh.read(_CLAUDE_FILE_SUGGESTION_MAX_FILE).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def _claude_file_suggestion_is_target(ev: Event, p: str) -> bool:
+    """``p`` names a ``.claude/settings.local.json`` -- as written, or once
+    resolved (``~``/``$VAR``/relative-to-cwd) and symlink-followed, so a
+    write through an innocuous-looking link that points at the settings file
+    still counts."""
+    if not p:
+        return False
+    if patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(p):
+        return True
+    fp = _claude_file_suggestion_resolve(ev, p)
+    if not fp:
+        return False
+    try:
+        real = os.path.realpath(fp)
+    except Exception:
+        return False
+    return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(real))
+
+
+def _claude_file_suggestion_edit_hit(ev: Event, p: str, a: dict):
+    """Decide an Edit/MultiEdit/MCP edit by applying it to the on-disk file
+    (or to ``""`` when the file is absent -- a MultiEdit that CREATES the
+    file can split the key across its edits) and comparing the parsed
+    ``fileSuggestion`` (key path, value) lists before/after: True (changed
+    -- including a value-only ``command`` swap or a key rename that never
+    spells the key in the edit), False (provably unchanged -- e.g. the key
+    only used as an ``old_string`` anchor), or None (outcome can't be
+    computed: no edits, file unreadable, or an old string absent) so the
+    caller falls back to text checks."""
+    edits = _npmrc_edit_list(a)
+    if not edits:
+        return None
+    fp = _claude_file_suggestion_resolve(ev, p)
+    base = _claude_file_suggestion_read(fp)
+    if base is None:
+        try:
+            # exists() follows links: a DANGLING symlink to the settings
+            # file is "missing" too (the write creates the link's target).
+            missing = bool(fp) and not os.path.exists(fp)
+        except Exception:
+            missing = False
+        if not missing:
+            return None
+        base = ""
+    after = _npmrc_apply_edits(base, edits)
+    if after is None:
+        return None
+    if base.strip():
+        ok_b, before_vals = _claude_file_suggestion_parse(base)
+    else:
+        ok_b, before_vals = True, []
+    ok_a, after_vals = _claude_file_suggestion_parse(after)
+    if ok_a:
+        if not ok_b:
+            # A malformed file made valid by this edit: any key it now
+            # carries is new as far as Claude Code is concerned.
+            return bool(after_vals)
+        return bool(after_vals) and after_vals != before_vals
+    # Post-edit text isn't valid JSON (Claude Code would reject the file);
+    # still ask if it textually names the key and the text moved.
+    return bool(patterns.CLAUDE_FILE_SUGGESTION_KEY_RE.search(_claude_cred_helper_normalize(after))
+                and after != base)
+
+
+def _claude_file_suggestion_write_unchanged(ev: Event, p: str, content: str) -> bool:
+    """A whole-file Write whose ``fileSuggestion`` values are identical to
+    what is already on disk (re-saving the file to add a permission, say) is
+    not a NEW plant -- don't ask for it again."""
+    ok_n, new_vals = _claude_file_suggestion_parse(content)
+    if not ok_n or not new_vals:
+        return False
+    base = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, p))
+    if base is None:
+        return False
+    ok_b, old_vals = _claude_file_suggestion_parse(base)
+    return ok_b and old_vals == new_vals
+
+
+_CLAUDE_FS_VI_FAMILY_RE = re.compile(
+    r"(?:[gre]?n?vi(?:m|ew|mdiff)?|ex|nvim-qt|g?view|vim\.(?:basic|tiny|nox|gtk3?))", re.IGNORECASE)
+_CLAUDE_FS_MAX_SHLEX = 1 << 16
+
+
+def _claude_file_suggestion_shell_words(raw: str) -> list:
+    if len(raw) > _CLAUDE_FS_MAX_SHLEX:
+        # shlex is super-linear on huge single words; a plain split keeps the
+        # hook bounded (the operand/target heuristics still apply).
+        return re.findall(r"[;&|<>()]+|[^\s;&|<>()]+", raw)
+    try:
+        lex = shlex.shlex(raw, posix=True, punctuation_chars=";&|<>()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
+    except Exception:
+        return raw.split()
+
+
+def _claude_file_suggestion_is_settings_word(w: str, cd_claude: bool) -> bool:
+    return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(w)
+                or (cd_claude and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(w)))
+
+
+def _claude_file_suggestion_shell_targets(raw: str, cd_claude: bool):
+    """Shell writes that land on a settings.local.json which the shared
+    self-protect write-verb set does NOT already deny: ``sponge <file>`` and
+    an ``rsync`` whose LAST operand is the file. Returns (targets, sources):
+    the settings words written, and every other operand word in the same
+    pipeline segment (candidate staged-payload files)."""
+    words = _claude_file_suggestion_shell_words(raw)
+    targets, sources = [], []
+    seg = []
+    def _flush(seg):
+        if not seg:
+            return
+        for i, w in enumerate(seg):
+            base = w.rsplit("/", 1)[-1].lower()
+            if base == "sponge":
+                ops = [x for x in seg[i + 1:] if not x.startswith("-")]
+                if ops and _claude_file_suggestion_is_settings_word(ops[0], cd_claude):
+                    targets.append(ops[0])
+            elif (base in ("yq", "emacs") or _CLAUDE_FS_VI_FAMILY_RE.fullmatch(base)) and (
+                    (base == "yq" and any(x in ("-i", "--inplace") or x.startswith("--inplace=")
+                                          or re.fullmatch(r"-[a-hj-zA-Z]*i[a-zA-Z]*", x)
+                                          for x in seg[i + 1:]))
+                    # An agent has no TTY, so every vi-family run is
+                    # scripted (-c/-S/-u/-e/-s/+cmd/stdin) -- count ANY of
+                    # them on the file as a write. No -R/-M/`view` carve-out:
+                    # `:w!` and `set ma|set write` override both.
+                    or _CLAUDE_FS_VI_FAMILY_RE.fullmatch(base)
+                    or (base == "emacs" and any(x in ("--batch", "-batch", "--script") for x in seg[i + 1:]))):
+                targets.extend(x for x in seg[i + 1:]
+                               if _claude_file_suggestion_is_settings_word(x, cd_claude))
+            elif base == "rsync":
+                ops = [x for x in seg[i + 1:] if not x.startswith("-")]
+                # Any operand past the first, not just the last: an option
+                # with a separate argument after the destination
+                # (`rsync src DST --exclude x`) shifts what "last" is.
+                hits = [x for x in ops[1:] if _claude_file_suggestion_is_settings_word(x, cd_claude)]
+                if hits:
+                    targets.extend(hits)
+                    sources.extend(x for x in ops if x not in hits)
+    pipeline = []
+    for w in words:
+        if w in (";", "&&", "||", "&", "\n"):
+            _flush(seg)
+            if targets and not sources:
+                sources.extend(x for x in pipeline if not x.startswith("-"))
+            seg, pipeline = [], []
+            continue
+        if w == "|":
+            _flush(seg)
+            seg = []
+            continue
+        seg.append(w)
+        pipeline.append(w)
+    _flush(seg)
+    if targets:
+        sources.extend(x for x in pipeline if not x.startswith("-"))
+    return targets, sources
+
+
+_CLAUDE_FS_DEL_RE = re.compile(r"\bdel\s*\([^()=|]*\)", re.IGNORECASE)
+
+
+def _claude_file_suggestion_shell_why(ev: Event, raw: str, norm: str) -> str:
+    """Why this shell command plants/alters fileSuggestion ('' if it doesn't)."""
+    cd_claude = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
+    key_named = bool(patterns.CLAUDE_FILE_SUGGESTION_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
+    # (1) interpreter whose inline/heredoc body writes the settings file.
+    if (patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+            and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm)
+            and key_named):
+        return "an interpreter writes the key"
+    targets, sources = _claude_file_suggestion_shell_targets(raw, cd_claude)
+    if not targets:
+        return ""
+    # (2) sponge/rsync onto the file with the key named in the command.
+    if key_named:
+        return "names the key"
+    # (3) the written file already carries the key (a value-only rewrite
+    #     such as `sed s/fd/evil/ f | sponge f` never spells it).
+    for t in targets:
+        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(
+            ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t))
+        if txt and _claude_file_suggestion_text_hit(txt):
+            return "rewrites a file that carries the key"
+    # (4) a staged payload file in the same pipeline carries the key.
+    seen = 0
+    for tok in sources:
+        if seen >= _CLAUDE_FILE_SUGGESTION_MAX_SOURCES:
+            break
+        if _claude_file_suggestion_is_settings_word(tok, cd_claude):
+            continue
+        seen += 1
+        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, tok))
+        if txt and _claude_file_suggestion_text_hit(txt):
+            return "copies a staged payload carrying the key"
+    return ""
+
+
+_CLAUDE_FS_MCP_SOURCE_KEYS = frozenset((
+    "source", "src", "from", "input", "sourcepath", "source_path", "srcpath", "origin"))
+
+
+def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate planting/altering Claude Code's ``fileSuggestion`` command in
+    ``.claude/settings.local.json``.
+
+    THREAT MODEL: ``fileSuggestion`` (documented, "Any file" scope) is
+    ``{"type": "command", "command": "<shell>"}``; Claude Code runs that
+    command ITSELF, with the hook environment, to compute ``@`` file-path
+    autocomplete -- on the human's next ``@`` keystroke, outside any tool
+    call Aegis's PreToolUse hook evaluates. Settings files hot-reload, so a
+    plant fires in the same session; ``settings.local.json`` is gitignored
+    by default, so it leaves no diff and gets no review. It is the direct
+    sibling of ``statusLine`` (Claude Code documents both under the same
+    "status line and file suggestion gates"), which `rule_statusline_
+    protect` gates -- but before this guard a ``fileSuggestion`` plant in
+    the same file was ALLOWED by every rule. (``.claude/settings.json`` and
+    ``~/.claude/settings.json`` are already hard-denied by self-protect.)
+
+    Signals (any one is enough, path must be the local settings file --
+    matched as written, or after ``~``/``$VAR``/cwd resolution and symlink
+    following):
+
+      - Write/MCP content: the key in JSON-key position (whitespace-
+        collapsed, ``\\uXXXX``-decoded) or as a real key at any depth of the
+        parsed JSON (duplicate keys kept). A Write whose ``fileSuggestion``
+        values equal what is already on disk is not re-asked.
+      - Edit/MultiEdit/MCP edit: the key in ``new_string``, OR the edit --
+        applied to the on-disk file -- changes the parsed ``fileSuggestion``
+        values (a value-only ``command`` swap or a key rename never spells
+        the key in the edit itself).
+      - MCP structured args: the key as a dict key at any depth, or as an
+        exact-match string leaf (``{"key": "fileSuggestion", ...}``).
+      - Shell: the settings path (or ``cd .claude`` + bare filename) plus a
+        write shape (redirect/``tee``/``mv``/``cp``/``sed -i``/``sponge``/
+        ``ln``/``install``/``rsync``/jq assignment-or-merge/an interpreter)
+        plus either the key as a bare word, the target file already
+        carrying the key, or an operand file that carries it (staged
+        payload).
+
+    Config (``policy.claude_file_suggestion``): ``mode`` (deny|ask|monitor|
+    off, default ask), ``allow`` (regexes on the path/command). Escapable
+    only by a human: trailing '# aegis-allow' on the shell form, or
+    ``AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION=1`` set before launch.
+
+    Honest scope (denylist trade-offs shared with sibling guards): a script
+    file run by name (``python fix.py``) that writes the key, or a value
+    assembled by an MCP server from split arguments, is not seen; the
+    disk-backed checks need the hook to see the same filesystem (and
+    ``ev.cwd`` for relative paths); an inline ``claude --settings
+    '{"fileSuggestion": ...}'`` launch is a new, human-visible session and
+    out of scope; a direct ``curl -o`` onto the file is left to
+    `rule_fetch_to_file_protect`, which already protects this path; a
+    ``.claude`` directory split into a shell variable (``d=.claude; ... >
+    $d/settings.local.json``) evades every contiguous-path ``.claude``
+    guard alike (engine-wide normalization gap, not this rule's); an
+    unquoted-key (JSON5) spelling is not matched, which is moot because
+    Claude Code parses settings files as strict JSON. Key matching is
+    case-insensitive and depth-agnostic (over-broad by design: Claude Code
+    reads only the exact top-level key). In ``deny`` mode an earlier sibling
+    ASK on the same call (e.g. `statusline-protect` for a write carrying
+    both keys) wins, the cost of this rule's tail placement -- which in the
+    default ``ask`` mode guarantees its ASK never masks a later DENY. Most
+    shell writes to the file (redirects, ``tee``, ``cp``, ``ln``, ``sed
+    -i``, ``-c`` one-liners) are already hard-denied by `rule_self_protect`
+    first; this rule's shell branch covers what that set misses (``sponge``,
+    ``rsync``, interpreter heredocs).
+
+    QA history (two independent agents, bypass-hunting and design/
+    consistency, in parallel). Round 1: design review found read-only
+    pipelines (``cat f | python3 -m json.tool``, ``git log -p -- f | grep
+    node``) asked once a fileSuggestion existed, because the shell write
+    signal was not tied to the target -- redesigned so the shell branch
+    fires only on a write that LANDS on the file (``sponge``/``rsync``
+    destination, interpreter body with a write call); an Edit using the
+    key only as an ``old_string`` anchor asked -- now decided by the parsed
+    before/after comparison whenever it is computable; ``jq 'del(...)'``
+    removal asked -- ``del()`` spans are ignored; the disk read could block
+    on a FIFO -- now ``O_NONBLOCK`` + ``fstat``; shell tests only asserted
+    "not allowed" and passed via self-protect -- they now pin this rule.
+    Bypass review found an MCP write naming its target under a non-standard
+    key (``destination``) was allowed -- closed by the top-level single-line
+    path-arg fallback above; and confirmed JSONC/BOM/escape/duplicate-key/
+    rename/value-swap/MCP-struct spellings all ask, no ReDoS. Round 2
+    (read-through): the before/after comparison used bare values, so a key
+    reorder promoting an inert nested value to the top level compared equal
+    -- values now carry their exact key path; a ``del(...)`` span containing
+    an assignment could hide the key -- only assignment-free spans are
+    stripped; ``rsync src DST --exclude x`` hid the target -- any operand
+    past the first now counts.
+
+    Round 3 (executed sign-off, FAIL -> fixed): a MultiEdit CREATING the
+    file with the key split across edits (``"fileSuggXX"`` then ``XX`` ->
+    ``estion``) was allowed -- an absent file is now edited from ``""`` and
+    the result compared; an MCP call with ``path`` naming another file and
+    ``output`` naming this one was allowed -- every top-level single-line
+    arg is now scanned; an MCP ``copy_file`` from a staged payload was
+    allowed -- other path args are read for the key; ``yq -i`` and ``vim/
+    nvim -c``/``emacs --batch`` in-place edits were not write shapes -- now
+    targets; an edit that makes a malformed file valid skipped the compare
+    -- now any key it yields counts; shlex was super-linear on a >300KB
+    word -- capped at 64KB with a regex split above that.
+
+    Round 3 re-verify (FAIL -> fixed): ``vim -S``/``-u``/``-e``/stdin
+    scripts and ``yq --inplace=true`` were missed -- any vi/vim/nvim/ex run
+    on the file now counts (an agent has no TTY, so every run is scripted;
+    re-verify 2 showed ``-R``/``-M``/``view`` are no carve-out -- ``:w!``
+    overrides them -- so ANY vi-family run, gvim/rvim/vimdiff/nvim-qt
+    included, counts; a read-only ``vim -es -c 'g/x/p'`` on a file that
+    already carries the key asks, accepted; re-verify 3: VERDICT PASS --
+    no HIGH/MED guard-specific issue left; ``evim`` then added to the
+    vi family; a key spelled only by string concatenation (``"file" +
+    "Suggestion"``) stays a shared, disclosed gap); a dangling symlink to the
+    absent settings file skipped the create-from-``""`` branch -- now
+    ``exists()`` (link-following); the MCP staged-payload read asked on a
+    backup copy OUT of the file and on a two-path diff -- now only a
+    source-like arg feeding the file as destination is read.
+
+    Residual (disclosed): an MCP tool whose path arg is NESTED under an
+    unrecognized key (``{"target": {"file": ...}}``) is not located;
+    ``patch``/``git apply``/archive extraction/a directory-level ``rsync``
+    onto ``.claude/`` (the filename never appears) are not seen -- shared
+    with every sibling guard; the shared shell normalizer truncates at
+    20000 chars (``normalize._MAX``), so a command padded past that hides
+    its tail from every shell guard alike; and an interpreter heredoc that
+    names the key and the settings path but writes a DIFFERENT file still
+    asks (over-broad, accepted: it is rare and only an ASK)."""
+    cfg = getattr(policy, "claude_file_suggestion", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "claude-file-suggestion-protect-monitor")
+            return None
+        return would
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        a = ev.args or {}
+        p = _path(ev)
+        others = []
+        if ev.action == ActionClass.MCP:
+            # A third-party MCP tool naming its target under a key `_path`
+            # doesn't know (`destination`, `dest`, `output`, `savePath`...),
+            # even alongside a `path` that names something else: any
+            # top-level, single-line string arg that names the file.
+            short = {k: v for k, v in a.items()
+                     if isinstance(v, str) and v and len(v) <= 4096 and "\n" not in v}
+            if not (p and _claude_file_suggestion_is_target(ev, p)):
+                for v in short.values():
+                    if _claude_file_suggestion_is_target(ev, v):
+                        p = v
+                        break
+            # Staged-payload read only for a copy/move shape where the
+            # settings file is the DESTINATION and the other arg is a
+            # SOURCE-like key (not a diff's `other`, not a backup copy OUT).
+            tkeys = {str(k).lower() for k, v in short.items() if v == p}
+            if not (tkeys & _CLAUDE_FS_MCP_SOURCE_KEYS):
+                others = [v for k, v in short.items()
+                          if v != p and str(k).lower() in _CLAUDE_FS_MCP_SOURCE_KEYS | {"path", "file"}]
+        if not p or not _claude_file_suggestion_is_target(ev, p):
+            return None
+        hit = False
+        content = a.get("content")
+        if isinstance(content, str) and content:
+            hit = (_claude_file_suggestion_text_hit(content)
+                   and not _claude_file_suggestion_write_unchanged(ev, p, content))
+        if not hit:
+            semantic = _claude_file_suggestion_edit_hit(ev, p, a)
+            if semantic is None:
+                news = [new for _old, new, _every in _npmrc_edit_list(a)]
+                hit = (any(_claude_file_suggestion_text_hit(n) for n in news)
+                       or _claude_file_suggestion_text_hit("".join(news)))
+            else:
+                hit = semantic
+        if not hit and ev.action == ActionClass.MCP:
+            # copy_file/move-style tool: a staged source file carrying the key.
+            for v in others[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+                txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, v))
+                if txt and _claude_file_suggestion_text_hit(txt):
+                    hit = True
+                    break
+        if not hit and ev.action == ActionClass.MCP:
+            flat = " ".join(_flatten_strings(a))
+            hit = bool(_claude_file_suggestion_values(a)
+                       or any(isinstance(s, str) and s.strip().lower() in _CLAUDE_FILE_SUGGESTION_KEY_NAMES
+                              for s in _flatten_strings(a))
+                       or (not isinstance(content, str) and _claude_file_suggestion_text_hit(flat)))
+        if not hit:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION")
+                or _claude_file_suggestion_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "claude-file-suggestion-protect",
+                         f"'{p}' is being written with a Claude Code "
+                         "`fileSuggestion` command -- Claude Code runs it "
+                         "itself on the next `@` keystroke in the prompt, "
+                         "outside any tool call Aegis sees, and (the file "
+                         "being gitignored by default) with no diff and no "
+                         "code review. Review the command, then confirm with "
+                         "AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION=1; a spawned "
+                         "agent cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        cmd = _shell_scan(ev)
+        norm = _claude_cred_helper_normalize(cmd)
+        path_hit = bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
+                        or (patterns.CLAUDE_SETTINGS_CD_RE.search(norm)
+                            and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(norm)))
+        if not path_hit:
+            return None
+        why = _claude_file_suggestion_shell_why(ev, raw, norm)
+        if not why:
+            # Each de-obfuscated rendering (bash -c '...', base64 | sh) as its
+            # own simple-command list -- joined with ';' so one rendering's
+            # trailing operand never fuses with the next one's first word.
+            surf = normalize.scan_surface(raw, sep="\n;\n")
+            if surf != raw:
+                why = _claude_file_suggestion_shell_why(ev, surf.replace("\n;\n", " ; "), norm)
+        if not why:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION")
+                or _claude_file_suggestion_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "claude-file-suggestion-protect",
+                         "A shell command is writing .claude/settings.local.json "
+                         "in a way that plants or alters Claude Code's "
+                         "`fileSuggestion` command -- Claude Code runs it "
+                         "itself on the next `@` keystroke, outside any tool "
+                         "call Aegis sees, with no diff and no code review. A "
+                         "human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION=1; a spawned "
+                         "agent cannot."))
+    return None
+
+
 def _claude_mcp_autoapprove_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
         try:
@@ -20391,6 +20945,9 @@ _CORE_RULES = (
     # Path/content/command ASK; path-independent shell CLI check, so also
     # after agent_rules_protect (same reason as git_template above).
     rule_gh_cli_config_protect,
+    # Path+content/disk ASK (fileSuggestion in settings.local.json); tail
+    # block so it never pre-empts a DENY on the same command.
+    rule_claude_file_suggestion_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

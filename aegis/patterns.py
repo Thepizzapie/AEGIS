@@ -3911,6 +3911,50 @@ CLAUDE_CRED_HELPER_JQ_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ---- Claude Code file-suggestion hijack protection (.claude/settings.local.json) ---
+# `fileSuggestion` is a documented, "Any file"-scope settings.json key whose
+# only shape is `{"type": "command", "command": "<shell command>"}`: Claude
+# Code runs that command ITSELF (hook environment, `CLAUDE_PROJECT_DIR` set,
+# the typed query on stdin) to compute `@` file-path autocomplete -- i.e. on
+# the human's own keystrokes, the next time they type `@` in the prompt, with
+# no tool call for Aegis's PreToolUse hook to ever see. Settings files are
+# hot-reloaded, so a plant fires in the SAME session. It is the exact sibling
+# of `statusLine` (same object shape, same "status line and file suggestion
+# gates" in Claude Code's own docs) that `rule_statusline_protect` covers --
+# but no guard covered this key: a plant in `.claude/settings.local.json`
+# (gitignored by default: no diff, no review) was allowed outright.
+#
+# Unlike `statusLine` there is no everyday safe shape to carve out (the
+# object has no non-exec fields), so the KEY alone is the signal, the same
+# "any value is a command" stance `CLAUDE_CRED_HELPER_KEY_RE` takes.
+CLAUDE_FILE_SUGGESTION_KEYS = ("fileSuggestion",)
+_CLAUDE_FILE_SUGGESTION_KEY_ALT = "|".join(CLAUDE_FILE_SUGGESTION_KEYS)
+CLAUDE_FILE_SUGGESTION_KEY_RE = re.compile(
+    r"[\"'](?:" + _CLAUDE_FILE_SUGGESTION_KEY_ALT + r")[\"']\s*:",
+    re.IGNORECASE,
+)
+# The key as a bare word anywhere in a shell command (jq `.fileSuggestion =`,
+# a python/node one-liner's `d["fileSuggestion"]`, a `\u`-decoded spelling).
+CLAUDE_FILE_SUGGESTION_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_FILE_SUGGESTION_KEY_ALT + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+# A scripting interpreter in the command, plus a write call in its inline
+# (`-c`/`-e`) or heredoc body: the two together (with the settings path and
+# the key also named) are the `python3 - <<EOF ... open(p, "w")` shape the
+# shared self-protect write-verb set does not see.
+CLAUDE_FILE_SUGGESTION_INTERP_RE = re.compile(
+    r"\b(?:python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|powershell|osascript)\b",
+    re.IGNORECASE,
+)
+CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE = re.compile(
+    r"""open\s*\([^)]*,\s*[\"'][^\"']*[wa+]"""
+    r"|\bwrite(?:FileSync|File|_text|_bytes)?\s*\(|\bjson\.dump\b|\bFile\.write\b"
+    r"|\bfs\.promises\b|\bSet-Content\b|\bOut-File\b|\bDeno\.writeTextFile\b|\bBun\.write\b"
+    r"|\bfile_put_contents\b|\bspurt\b|\bprint\s*\{?\s*\$?\w*\s*\}?\s*>|>\s*\$\w+",
+    re.IGNORECASE,
+)
+
 # ---- Claude Code project-MCP auto-approval protection (.claude/settings.local.json) ---
 # A FIFTH distinct surface in the same file `CLAUDE_LOCAL_SETTINGS_PATH_RE`
 # locates, alongside `hooks`/`statusLine`/`permissions.defaultMode`/`env`/the
