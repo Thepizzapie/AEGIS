@@ -375,6 +375,13 @@ class Policy:
     # session, its output sent as the API auth header) with no tool-call
     # trigger at all. See rules.rule_claude_cred_helper_protect.
     claude_cred_helper: dict = field(default_factory=dict)
+    # Claude Code file-suggestion exec-hijack protection: {mode:
+    # deny|ask|monitor|off, allow: [regex on path/command]}. Empty -> defaults
+    # (mode=ask) apply. Covers a `fileSuggestion` command planted/altered in
+    # `.claude/settings.local.json` -- Claude Code runs it itself on the next
+    # `@` keystroke, outside any tool call. See
+    # rules.rule_claude_file_suggestion_protect.
+    claude_file_suggestion: dict = field(default_factory=dict)
     # Claude Code project-MCP auto-approval protection: {mode:
     # deny|ask|monitor|off, allow: [regex on path/command]}. Empty -> defaults
     # (mode=ask) apply. Covers `enableAllProjectMcpServers` (anything but

@@ -3911,6 +3911,47 @@ CLAUDE_CRED_HELPER_JQ_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ---- Claude Code file-suggestion hijack protection (.claude/settings.local.json) ---
+# `fileSuggestion` is a documented, "Any file"-scope settings.json key whose
+# only shape is `{"type": "command", "command": "<shell command>"}`: Claude
+# Code runs that command ITSELF (hook environment, `CLAUDE_PROJECT_DIR` set,
+# the typed query on stdin) to compute `@` file-path autocomplete -- i.e. on
+# the human's own keystrokes, the next time they type `@` in the prompt, with
+# no tool call for Aegis's PreToolUse hook to ever see. Settings files are
+# hot-reloaded, so a plant fires in the SAME session. It is the exact sibling
+# of `statusLine` (same object shape, same "status line and file suggestion
+# gates" in Claude Code's own docs) that `rule_statusline_protect` covers --
+# but no guard covered this key: a plant in `.claude/settings.local.json`
+# (gitignored by default: no diff, no review) was allowed outright.
+#
+# Unlike `statusLine` there is no everyday safe shape to carve out (the
+# object has no non-exec fields), so the KEY alone is the signal, the same
+# "any value is a command" stance `CLAUDE_CRED_HELPER_KEY_RE` takes.
+CLAUDE_FILE_SUGGESTION_KEYS = ("fileSuggestion",)
+_CLAUDE_FILE_SUGGESTION_KEY_ALT = "|".join(CLAUDE_FILE_SUGGESTION_KEYS)
+CLAUDE_FILE_SUGGESTION_KEY_RE = re.compile(
+    r"[\"'](?:" + _CLAUDE_FILE_SUGGESTION_KEY_ALT + r")[\"']\s*:",
+    re.IGNORECASE,
+)
+# The key as a bare word anywhere in a shell command (jq `.fileSuggestion =`,
+# a python/node one-liner's `d["fileSuggestion"]`, a `\u`-decoded spelling).
+CLAUDE_FILE_SUGGESTION_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_FILE_SUGGESTION_KEY_ALT + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+# Shell write shapes beyond the shared WRITE_REDIRECT/DELETE_OR_MOVE/INPLACE/
+# FORCED_LINK sets: `sponge` (the jq-has-no-`-i` idiom), `install`, `rsync`,
+# a NON-forced `ln`/`link` (creates the file when absent), jq's own
+# assignment/merge/`setpath` operators, and scripting interpreters reading a
+# script from argv or stdin (`python - <<EOF`, `node -p`).
+CLAUDE_FILE_SUGGESTION_EXTRA_WRITE_RE = re.compile(
+    r"\b(?:sponge|install|rsync|ln|link|truncate)\b"
+    r"|\b(?:(?:go)?jq|jaq|yq|dasel)\b[^;\n]*(?:" + _CLAUDE_HOOKS_JQ_ASSIGN_OP
+    + r"|\+|\*|\bsetpath\b|\bwith_entries\b|\bto_entries\b|-i\b|--inplace\b)"
+    r"|\b(?:python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|powershell|osascript)\b",
+    re.IGNORECASE,
+)
+
 # ---- Claude Code project-MCP auto-approval protection (.claude/settings.local.json) ---
 # A FIFTH distinct surface in the same file `CLAUDE_LOCAL_SETTINGS_PATH_RE`
 # locates, alongside `hooks`/`statusLine`/`permissions.defaultMode`/`env`/the
