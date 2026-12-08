@@ -9974,6 +9974,17 @@ _CLAUDE_API_REDIRECT_SAFE = {
 }
 
 
+def _car_names_present(text: str) -> bool:
+    """Cheap pre-filter: does any redirect var name occur as a substring
+    (case-insensitive)? Plain ``in`` scans are ~20x faster than the 22-way
+    lookbehind alternation on 200KB inputs, and every regex below is only a
+    refinement of this condition."""
+    if not text:
+        return False
+    low = text.lower()
+    return any(n in low for n in _CLAUDE_API_REDIRECT_NAMES)
+
+
 def _claude_api_redirect_safe_value(key: str, val) -> bool:
     if val is None:
         return True
@@ -10126,8 +10137,9 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     (the redirect/cp/mv/tee/sed -i forms are already hard-denied by
     self-protect for this path)."""
     cd_claude = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
-    named = bool(patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
-    if (patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+    named = bool(_car_names_present(norm)
+                 and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
+    if (named and patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
             and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm)
             and named):
         return "an interpreter writes a redirect var"
@@ -10180,10 +10192,9 @@ def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None
                     return "--settings file carries a redirect var"
             elif _claude_api_redirect_text_hit(arg):
                 return "inline --settings carries a redirect var"
-        if fallback and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
+        if fallback and _car_names_present(norm) and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
             return "--settings built dynamically with a redirect var"
-    if (patterns.CLAUDE_API_REDIRECT_WORD_RE.search(norm)
-            or patterns.CLAUDE_API_REDIRECT_WORD_RE.search(raw)):
+    if _car_names_present(norm) or _car_names_present(raw):
         for text, loose in ((raw, True), (normalize.scan_surface(raw, sep="\n;\n"), False),
                             (raw.replace("\\", ""), False)):
             if _claude_api_redirect_prefix_launch(text, loose):
@@ -10532,7 +10543,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     ``claude`` word, and never when the command word is a known
     non-launcher; npm/pnpm/yarn/bun count only via ``exec``/``dlx``/``x``
     (``npm i -g @anthropic-ai/claude-code`` behind a proxy is an install).
-    Lows closed: ``c\laude``; ``python -c``/``node -e``/``perl -e`` launches.
+    Lows closed: ``c\\laude``; ``python -c``/``node -e``/``perl -e`` launches.
     Lows left (shared with every sibling settings guard): an MCP write that
     splits the target into ``directory`` + ``filename`` args, or names it
     only inside an ``apply_patch`` body; a one-line MCP doc write whose
@@ -10690,13 +10701,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                                 and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(t)))
             if not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 return None
-            why = _claude_api_redirect_shell_why(ev, raw, norm)
-            if not why and full is not norm:
-                why = _claude_api_redirect_shell_why(ev, raw, full)
-            if not why:
+            # `full` is a superset of `norm` when the command was truncated.
+            why = _claude_api_redirect_shell_why(ev, raw, full)
+            if not why and len(raw) <= 20000:
+                # (scan_surface truncates at 20000: for a longer command its
+                # rendering is a prefix of what `full` already covered)
                 surf = normalize.scan_surface(raw, sep="\n;\n")
                 if surf != raw:
-                    why = _claude_api_redirect_shell_why(ev, surf.replace("\n;\n", " ; "), norm)
+                    why = _claude_api_redirect_shell_why(ev, surf.replace("\n;\n", " ; "), full)
         if not why:
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")
