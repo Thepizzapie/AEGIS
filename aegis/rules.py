@@ -10142,15 +10142,18 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     cd_claude = bool(any(k in low for k in _CAR_CD_HINTS) and patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
     named = bool(_car_names_present(norm)
                  and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
+    # bounded local copy of the shared write pattern: this guard runs it on
+    # the whole raw command (QA round 14: `open(` x 40000 was ~6.5s)
     interp_write = bool(patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
-                        and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm))
+                        and _CAR_SCRIPT_WRITE_RE.search(norm))
     if interp_write and named:
         return "an interpreter writes a redirect var"
     # (urlretrieve/copyfile/shutil.copy write the file themselves)
     interp_any = interp_write or bool(patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
                                       and _CAR_SCRIPT_FILE_WRITER_RE.search(norm))
     if interp_any and (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
-                       or _CAR_SHARED_SETTINGS_RE.search(norm)):
+                       or _CAR_SHARED_SETTINGS_RE.search(norm)
+                       or _car_split_path(norm)):
         # QA round 13: a script that writes a settings file without spelling
         # a var -- fetched or copied content asks outright; otherwise a
         # value swap of what is already there is read on disk.
@@ -10390,9 +10393,26 @@ def _car_shell_targets(raw: str, cd_claude: bool):
 
 _CAR_SCRIPT_SOURCE_RE = re.compile(
     r"\burlopen\b|\burlretrieve\b|\brequests\.|\bhttpx\.|\burllib\b|\bfetch\s*\(|\bhttps?\.get\b"
-    r"|\bNet::HTTP\b|\bopen-uri\b|\bURI\.open\b|\bopen\s*\([^)]*\)\s*\.\s*read\b|\bread_text\b"
+    r"|\bNet::HTTP\b|\bopen-uri\b|\bURI\.open\b|\bopen\s*\([^)\n]{0,256}\)\s*\.\s*read\b|\bread_text\b"
     r"|\bread_bytes\b|\bFile\.read\b|\breadFileSync\b|\breadFile\b|\bcopy(?:file|2|FileSync|_file|tree)?\b"
     r"|\bshutil\b|\bFileUtils\.cp\b|\bfile_get_contents\b|\bsocket\b", re.IGNORECASE)
+_CAR_SCRIPT_WRITE_RE = re.compile(
+    r"""open\s*\([^)\n]{0,256},\s*[\"'][^\"'\n]{0,16}[wa+]"""
+    r"|\bwrite(?:FileSync|File|_text|_bytes)?\s*\(|\bjson\.dump\b|\bFile\.write\b"
+    r"|\bfs\.promises\b|\bSet-Content\b|\bOut-File\b|\bDeno\.writeTextFile\b|\bBun\.write\b"
+    r"|\bfile_put_contents\b|\bspurt\b|\bprint\s*\{?\s*\$?\w{0,64}\s*\}?\s*>|>\s*\$\w+",
+    re.IGNORECASE)
+# The settings path assembled in pieces inside a script (QA round 14):
+# os.path.join('.claude', 'settings.local.json'), Path('.claude') / ...,
+# os.chdir('.claude'); open('settings.local.json'), glob('.claude/settings*').
+_CAR_SPLIT_DIR_RE = re.compile(r"""[\"'`]\.claude[\"'`/\\]|\.claude[/\\]settings""", re.IGNORECASE)
+_CAR_SPLIT_FILE_RE = re.compile(r"settings(?:\.local)?\.json|settings\*|settings\.\*|settings\.\{", re.IGNORECASE)
+
+
+def _car_split_path(t: str) -> bool:
+    return bool(".claude" in t.lower() and _CAR_SPLIT_DIR_RE.search(t) and _CAR_SPLIT_FILE_RE.search(t))
+
+
 # calls that write a destination file themselves (no write()/dump())
 _CAR_SCRIPT_FILE_WRITER_RE = re.compile(
     r"\burlretrieve\b|\bcopyfile\b|\bcopy2\b|\bshutil\.copy\w*|\bcopyFileSync\b|\bcopyFile\b"
@@ -11053,6 +11073,19 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     is read for a value swap; read-only scripts stay allowed; (low) a
     concrete non-settings file under ``.claude/`` (``.claude/agents/a.md``)
     no longer stands for the settings files.
+    Round 14 (fresh reviewer) -- FAIL, closed: (medium) interpreter
+    heredocs that ASSEMBLE the path (``os.path.join('.claude', ...)``,
+    ``Path('.claude') / ...``, ``os.chdir('.claude')``, ``glob(
+    '.claude/settings*')``, f-strings, node ``path.join``) -- a quoted
+    ``.claude`` plus a settings filename in a writing script now counts;
+    (medium, hook DoS) the shared script-write pattern and an ``open(...)
+    .read`` pattern were quadratic on 200KB of ``open(`` when run on the
+    whole raw command -- bounded local copies. Left (low, disclosed): with a
+    sanctioned proxy on disk, a script that READS the settings file and
+    writes a different one asks, as does a ``requests``/``shutil`` script
+    that only mentions the path in a comment; MCP bodies nested > 12 deep;
+    the per-call memo is module-level (hooks run one evaluation per process;
+    budget exhaustion asks, never allows).
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening
@@ -11238,6 +11271,10 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                 # `rpl -R ... .claude`, `find .claude -exec sd`, `cd .claude
                 # && sd ... settings.json` (QA rounds 11-12).
                 if not coarse and ".claude" in raw.lower() and _CAR_INPLACE_RE.search(raw):
+                    coarse = _claude_api_redirect_shell_why(ev, raw, full)
+                # interpreter scripts that assemble the path (QA round 14)
+                if (not coarse and patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(full)
+                        and _car_split_path(full)):
                     coarse = _claude_api_redirect_shell_why(ev, raw, full)
                 if not coarse:
                     return None

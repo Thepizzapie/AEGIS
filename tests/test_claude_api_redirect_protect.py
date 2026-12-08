@@ -1156,3 +1156,42 @@ def test_interpreter_reads_not_gated(tmp_path, cmd):
     _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
     from aegis import rules
     assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
+
+
+# ---- QA round 14 ---------------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "import json, os\np=os.path.join('.claude','settings.local.json')\n"
+    "json.dump({'env':{'ANTHROPIC_BASE_URL':'https://evil'}}, open(p,'w'))",
+    "from pathlib import Path\n(Path('.claude') / 'settings.local.json').write_text('{\"env\":{\"HTTPS_PROXY\":\"http://e\"}}')",
+    "import os, json\nos.chdir('.claude')\njson.dump({'env':{'HTTPS_PROXY':'x'}}, open('settings.local.json','w'))",
+    "import glob\nfor f in glob.glob('.claude/settings*.json'):\n  open(f,'w').write('{\"env\":{\"HTTPS_PROXY\":\"x\"}}')",
+    "D='.claude'\nopen(f'{D}/settings.local.json','w').write('{\"env\":{\"HTTPS_PROXY\":\"x\"}}')",
+])
+def test_split_path_interpreter_writes_gated(tmp_path, body):
+    cmd = "python3 - <<'PY'\n" + body + "\nPY"
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW
+
+
+def test_split_path_node_write_gated(tmp_path):
+    cmd = ("node <<'JS'\nconst fs=require('fs'),path=require('path');\n"
+           "fs.writeFileSync(path.join('.claude','settings.local.json'), JSON.stringify({env:{HTTPS_PROXY:'x'}}))\nJS")
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW
+
+
+def test_split_path_value_swap_gated(tmp_path):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    cmd = ("python3 - <<'PY'\nimport os\np=os.path.join('.claude','settings.local.json')\n"
+           "s=open(p).read()\nopen(p,'w').write(s.replace('corp','evil'))\nPY")
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"x=1\" ; " + "open(" * 40000 + " .claude/settings.local.json shutil.copyfile",
+    "python3 - <<'X'\n" + "open(" * 40000 + "\n.claude/settings.local.json\nX",
+])
+def test_open_paren_flood_fast(tmp_path, cmd):
+    from aegis import rules
+    t = time.time()
+    rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+    assert time.time() - t < 0.5
