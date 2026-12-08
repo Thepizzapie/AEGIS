@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fnmatch
 import glob
+import itertools
 import functools
 import json
 import os
@@ -10334,24 +10335,43 @@ def _car_shell_targets(raw: str, cd_claude: bool):
 def _car_expand_globs(ev: Event, srcs: list) -> list:
     """Expand shell globs in local rsync sources (bounded) -- QA round 9:
     ``rsync stage/.claude/* .claude/``."""
-    out = []
+    out, budget = [], _CAR_GLOB_BUDGET
     for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
-        if any(c in sx for c in "*?[") and not _car_is_remote(sx):
+        # Bounded (QA round 10: unbounded globs were a hook DoS): relative
+        # patterns only, at most two wildcard path components, lazily
+        # iterated and capped in total across all sources.
+        wild = [c for c in re.split(r"[/\\]", sx) if any(ch in c for ch in "*?[")]
+        if (wild and not _car_is_remote(sx) and len(wild) <= 2 and budget > 0
+                and not sx.startswith(("/", "~", "$")) and ".." not in sx.split("/")):
             fp = _claude_file_suggestion_resolve(ev, sx)
             try:
-                hits = sorted(glob.glob(fp))[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES] if fp else []
+                hits = list(itertools.islice(glob.iglob(fp), min(budget, 64))) if fp else []
             except Exception:
                 hits = []
+            budget -= len(hits) + 1
             out.extend(hits or [sx])
         else:
             out.append(sx)
     return out
 
 
+_CAR_GLOB_BUDGET = 256
+
+
+def _car_norm_dest(dest: str) -> str:
+    """``.claude/.`` / ``.claude//`` -> ``.claude`` (QA round 10)."""
+    try:
+        return posixpath.normpath(dest.replace("\\", "/")) if dest else dest
+    except Exception:
+        return dest
+
+
 def _car_is_root_dest(ev: Event, dest: str) -> bool:
     """rsync destination is the project root (cwd) or ``$HOME`` -- where a
     synced template's ``.claude/`` becomes live."""
-    if dest.rstrip("/\\") in ("", ".", "$PWD", "${PWD}", "~", "$HOME", "${HOME}"):
+    d = _car_norm_dest(dest).rstrip("/")
+    if d in ("", ".", "$PWD", "${PWD}", "~", "$HOME", "${HOME}", "$(pwd)", "`pwd`",
+             "$(pwd)/.", "$PWD/."):
         return True
     fp = _claude_file_suggestion_resolve(ev, dest)
     try:
@@ -10362,67 +10382,108 @@ def _car_is_root_dest(ev: Event, dest: str) -> bool:
         return False
 
 
+def _car_copy_ops(seg: list, i: int):
+    """(dest, sources) for the rsync/cp at ``seg[i]``, or None. cp counts
+    only when recursive (-r/-R/-a/--recursive/--archive); ``-t DIR`` /
+    ``--target-directory=DIR`` give the destination explicitly."""
+    tool = seg[i].rsplit("/", 1)[-1].lower()
+    ops, j, target, recursive = [], i + 1, None, tool == "rsync"
+    while j < len(seg):
+        y = seg[j]
+        if tool == "rsync" and y in _CAR_RSYNC_ARG_OPTS:
+            j += 2
+            continue
+        if tool == "cp":
+            if y in ("-t", "--target-directory"):
+                target = seg[j + 1] if j + 1 < len(seg) else None
+                j += 2
+                continue
+            if y.startswith("--target-directory="):
+                target = y.split("=", 1)[1]
+            elif y in ("--recursive", "--archive") or (
+                    re.fullmatch(r"-[A-Za-z]+", y) and any(c in y for c in "rRa")):
+                recursive = True
+        if y == "--":
+            ops.extend(seg[j + 1:])
+            break
+        if not y.startswith("-"):
+            ops.append(y)
+        j += 1
+    if not recursive:
+        return None
+    if target is not None:
+        return (target, ops) if ops else None
+    if len(ops) < 2:
+        return None
+    return ops[-1], ops[:-1]
+
+
 def _car_rsync_why(ev: Event, raw: str) -> str:
-    """rsync whose destination is a settings file or the ``.claude/``
-    directory: ask when any source is remote, or a local source (file, or
-    a directory's settings*.json) carries a redirect."""
-    if "rsync" not in raw.lower():
+    """rsync (or recursive cp) whose destination is a settings file, the
+    ``.claude/`` directory, or the project root / ``$HOME`` receiving a
+    ``.claude``-named source or a template dir holding ``.claude/``: ask when
+    a source is remote, or a local source's settings files carry a
+    redirect."""
+    low = raw.lower()
+    if "rsync" not in low and "cp" not in low:
         return ""
+    # `$(pwd)` / `pwd` are the cwd; the tokenizer would split `$(...)`.
+    raw = re.sub(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`", "$PWD", raw)
     words = _claude_file_suggestion_shell_words(raw)[:_CAR_MAX_WORDS]
     seg: list = []
     for w in words + [";"]:
         if w and set(w) <= set(";&|()\n"):
             for i, x in enumerate(seg):
-                if x.rsplit("/", 1)[-1].lower() != "rsync":
+                tool = x.rsplit("/", 1)[-1].lower()
+                if tool not in ("rsync", "cp"):
                     continue
-                ops, j = [], i + 1
-                while j < len(seg):
-                    y = seg[j]
-                    if y in _CAR_RSYNC_ARG_OPTS:
-                        j += 2
-                        continue
-                    if not y.startswith("-"):
-                        ops.append(y)
-                    j += 1
-                if len(ops) < 2:
+                got = _car_copy_ops(seg, i)
+                if not got:
                     break
-                dest, srcs = ops[-1], ops[:-1]
-                srcs = _car_expand_globs(ev, srcs)
-                to_dir = bool(_CAR_CLAUDE_DIR_DEST_RE.search(dest))
+                dest, srcs = got
+                ndest = _car_norm_dest(dest)
+                to_dir = bool(_CAR_CLAUDE_DIR_DEST_RE.search(ndest))
                 to_file = bool(_claude_file_suggestion_is_settings_word(dest, False)
                                or _CAR_SHARED_SETTINGS_RE.search(dest))
-                # QA round 9: a source NAMED `.claude` (no trailing slash
-                # creates/merges <dest>/.claude), or a template dir holding
-                # `.claude/`, synced into the project root / home.
-                named_claude = [sx for sx in srcs
-                                if sx.rstrip("/\\").rsplit("/", 1)[-1].lower() == ".claude"
-                                and not sx.endswith(("/", "\\"))]
                 to_root = _car_is_root_dest(ev, dest)
-                if not (to_dir or to_file or named_claude or to_root):
+                named = lambda sx: (sx.rstrip("/\\").rsplit("/", 1)[-1].lower() == ".claude"
+                                    and not sx.endswith(("/", "\\")))
+                # Destination decided BEFORE any glob work (QA round 10:
+                # `rsync -a /*/*/*/*/*/* ./` globbed the filesystem).
+                if not (to_dir or to_file or to_root or any(named(sx) for sx in srcs)):
                     break
+                srcs = _car_expand_globs(ev, srcs)
+                named_claude = [sx for sx in srcs if named(sx)]
                 if (to_dir or to_file or named_claude) and any(_car_is_remote(sx) for sx in srcs):
-                    return "rsyncs remote content into the settings file/.claude dir"
+                    return f"{tool}s remote content into the settings file/.claude dir"
                 for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
                     fp = _claude_file_suggestion_resolve(ev, sx)
+                    isdir = bool(fp) and os.path.isdir(fp)
                     cands = [fp]
-                    if fp and os.path.isdir(fp) and not (to_dir or to_file):
+                    if isdir and not (to_dir or to_file):
                         base = fp if sx in named_claude else os.path.join(fp, ".claude")
                         cands = [os.path.join(base, n) for n in ("settings.local.json", "settings.json")]
-                    elif fp and os.path.isdir(fp):
+                    elif isdir:
                         cands = [os.path.join(fp, n) for n in ("settings.local.json", "settings.json")]
                         cands += [os.path.join(fp, ".claude", n) for n in ("settings.local.json", "settings.json")]
+                    elif not (to_dir or to_file):
+                        # a plain FILE copied to the root never becomes a
+                        # settings file (QA round 10 false positive)
+                        continue
                     elif to_dir and fp and os.path.basename(fp).lower() not in (
                             "settings.local.json", "settings.json"):
                         continue
                     for c in cands:
                         txt = _claude_file_suggestion_read(c)
                         if txt and _claude_api_redirect_text_hit(txt):
-                            return "rsyncs a staged payload carrying a redirect var"
+                            return f"{tool} copies a staged payload carrying a redirect var"
                 break
             seg = []
             continue
         seg.append(w)
     return ""
+
+
 _CAR_ENV_PATH_RE = re.compile(
     r"(?<![\w$])\.env\b|\[\s*[\"']env[\"']\s*\]|[{,]\s*[\"']?env[\"']?\s*:|\bsetpath\s*\(\s*\[\s*[\"']env",
     re.IGNORECASE)
@@ -10815,6 +10876,17 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     simple command as the settings path (false positive); URL/file-sourced
     AWS credentials and ``CLOUDSDK_CONFIG``; ``sops -d``; perf -- cached
     tokenization, <= ~90ms on ~200KB adversarial shell input.
+    Round 10 (fresh reviewer) -- FAIL, closed: (medium, a hook DoS this
+    guard's round-9 glob expansion introduced) ``rsync -a /*/*/*/*/*/*/* ./``
+    took ~12s -- the destination is now decided before any glob, globs are
+    relative-only, at most two wildcard components, lazily iterated and
+    budget-capped; (medium) the ``cp`` form of the template-into-root copy
+    (``cp -r tmpl/. .``, ``cp -rT``, ``-t DIR``) -- recursive ``cp`` shares
+    the rsync analysis; (low) ``$(pwd)``/```pwd``` as root, ``.claude/.``
+    and ``.claude//`` destinations, a plain FILE copied to the root no
+    longer asks. Left (low, disclosed): an earlier ``cd tmpl && cp -a .
+    ..`` is not tracked; a remote rsync of a whole template dir into the
+    root (``rsync -az host:tmpl/ ./``) is not opened (ordinary pulls).
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -10989,7 +11061,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                     coarse = "a long command writes a redirect var into the settings file"
             if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 # rsync into the `.claude/` directory never names the file
-                coarse = _car_rsync_why(ev, raw) if "rsync" in raw.lower() else ""
+                coarse = _car_rsync_why(ev, raw)
                 if not coarse:
                     return None
             # `full` = whole raw command (whitespace/\u-normalized only);

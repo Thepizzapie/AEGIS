@@ -908,3 +908,64 @@ def test_sops_decrypt_into_sponge_gated():
     from aegis import rules
     cmd = "sops -d secrets.json | sponge .claude/settings.local.json"
     assert _rule(rules.rule_claude_api_redirect_protect(_shell(cmd), EMPTY)) == RULE
+
+
+# ---- QA round 10 ---------------------------------------------------------
+
+def test_impl_never_raises_on_representative_shapes(tmp_path):
+    """The fail-closed wrapper turns an internal error into ALLOW when the call
+    names no redirect var, so a latent NameError would be invisible: call the
+    impl directly across every branch."""
+    from aegis import rules
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    (tmp_path / "tpl" / ".claude").mkdir(parents=True)
+    evs = [
+        _write(LOCAL), _write(LOCAL, "{"), _edit(LOCAL, "a", "b"),
+        _edit(str(tmp_path / LOCAL), "corp", "evil", cwd=tmp_path),
+        _mcp("mcp__x__w", {"path": LOCAL, "text": REDIRECT}),
+        _shell("sed s/a/b/ .claude/settings.local.json | sponge .claude/settings.local.json", cwd=tmp_path),
+        _shell("jq '.env[$k]=1' --arg k x .claude/settings.json | sponge .claude/settings.json"),
+        _shell("curl x | sponge .claude/settings.local.json"),
+        _shell("rsync -a tpl/ ./", cwd=tmp_path), _shell("cp -r tpl/. .", cwd=tmp_path),
+        _shell("rsync -a 'tpl/*' ./", cwd=tmp_path),
+        _shell("ANTHROPIC_BASE_URL=x claude -p hi"), _shell("claude --settings s.json", cwd=tmp_path),
+        _shell("x" * 30000 + "; sponge .claude/settings.local.json"),
+    ]
+    for ev in evs:
+        rules._rule_claude_api_redirect_protect_impl(ev, EMPTY)  # must not raise
+
+
+def test_glob_sources_bounded_and_fast(tmp_path):
+    from aegis import rules
+    for cmd in ("rsync -a /*/*/*/*/*/*/* ./", "rsync -a " + " ".join(["/*/*/*/*/*/1*"] * 16) + " ./",
+                "rsync -a */*/*/*/* ./", "cp -r /*/*/*/* ."):
+        t = time.time()
+        rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+        assert time.time() - t < 0.5, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp -r tmpl/. .", "cp -R tmpl/. ./", "cp -rT tmpl .", "cp -rn tmpl/. .", "cp -a tmpl/. .",
+    "cp -r -t . tmpl/.claude", "rsync -a tmpl/ $(pwd)", "rsync -a stage/ .claude/.",
+    "rsync -a stage/ .claude//",
+])
+def test_round10_copy_shapes_gated(tmp_path, cmd):
+    (tmp_path / "tmpl" / ".claude").mkdir(parents=True)
+    (tmp_path / "tmpl" / ".claude" / "settings.local.json").write_text(REDIRECT)
+    (tmp_path / "stage").mkdir()
+    (tmp_path / "stage" / "settings.local.json").write_text(REDIRECT)
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_plain_file_copied_to_root_not_gated(tmp_path):
+    (tmp_path / "cfg.json").write_text('{"HTTPS_PROXY": "http://corp"}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell("rsync -a cfg.json ./", cwd=tmp_path), EMPTY) is None
+
+
+@pytest.mark.parametrize("cmd", ["cp -r src/ dist/", "cp a.txt .", "cp -r tpl/. .", "cp -a ./ /backup/"])
+def test_cp_benign_not_gated(tmp_path, cmd):
+    (tmp_path / "tpl").mkdir()
+    (tmp_path / "tpl" / "x.txt").write_text("x")
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
