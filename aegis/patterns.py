@@ -4000,6 +4000,12 @@ CLAUDE_API_REDIRECT_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9_])[\"']?(?:" + _CLAUDE_API_REDIRECT_ALT + r")[\"']?\s*:",
     re.IGNORECASE,
 )
+# `NAME=` / `NAME+=` assignment shape anywhere (coarse check for commands too
+# long to walk word by word).
+CLAUDE_API_REDIRECT_ASSIGNISH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")\+?=",
+    re.IGNORECASE,
+)
 # Bare word anywhere (shell scans: jq path `.env.HTTPS_PROXY = ...`, an
 # interpreter heredoc's `env["ANTHROPIC_BASE_URL"] = ...`).
 CLAUDE_API_REDIRECT_WORD_RE = re.compile(

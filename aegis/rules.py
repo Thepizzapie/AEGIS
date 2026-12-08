@@ -9984,7 +9984,10 @@ def _claude_api_redirect_safe_value(key: str, val) -> bool:
         v = val.strip().lower()
         return v == "" or v in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return str(int(val)) in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
+        try:
+            return str(int(val)) in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
+        except (OverflowError, ValueError):  # 1e999 / NaN (QA round 2)
+            return False
     return False
 
 
@@ -10151,14 +10154,15 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     return ""
 
 
-def _claude_api_redirect_cli_why(raw: str, norm: str) -> str:
+def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None) -> str:
     """A nested ``claude`` launch with its model/transport redirected: an
     inline ``--settings`` JSON whose ``env`` carries a redirect var, or a
     ``VAR=value claude`` / ``env VAR=value claude`` / ``export VAR=...;
     claude`` prefix in the same command."""
-    if not patterns.CLAUDE_CLI_TOKEN_RE.search(norm):
+    # Gate on raw too: scan_surface truncates at 20000 chars (QA round 2).
+    if not (patterns.CLAUDE_CLI_TOKEN_RE.search(norm) or patterns.CLAUDE_CLI_TOKEN_RE.search(raw)):
         return ""
-    if "--settings" in norm:
+    if "--settings" in norm or "--settings" in raw:
         args = _claude_mcp_aa_settings_args(raw)
         fallback = args is None or len(args) < raw.count("--settings")
         for arg in args or []:
@@ -10168,21 +10172,47 @@ def _claude_api_redirect_cli_why(raw: str, norm: str) -> str:
                 # a settings FILE (possibly written earlier in this command)
                 if raw.count(arg) > 1:
                     fallback = True
+                # ...or staged by an earlier tool call (QA round 2): read it.
+                txt = _claude_file_suggestion_read(
+                    _claude_file_suggestion_resolve(ev, arg)) if ev is not None else None
+                if txt and _claude_api_redirect_text_hit(txt):
+                    return "--settings file carries a redirect var"
             elif _claude_api_redirect_text_hit(arg):
                 return "inline --settings carries a redirect var"
         if fallback and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
             return "--settings built dynamically with a redirect var"
-    if patterns.CLAUDE_API_REDIRECT_WORD_RE.search(norm):
+    if (patterns.CLAUDE_API_REDIRECT_WORD_RE.search(norm)
+            or patterns.CLAUDE_API_REDIRECT_WORD_RE.search(raw)):
         for text in (raw, normalize.scan_surface(raw, sep="\n;\n")):
             if _claude_api_redirect_prefix_launch(text):
                 return "launches claude with a redirect var in its environment"
     return ""
 
 
+_CAR_MCP_BODY_KEYS = frozenset(("content", "edits", "old_string", "new_string", "oldtext",
+                                "newtext", "replace_all"))
+# Read-only MCP tools (search/read/list...) never write the file (QA round 2
+# false positive: `{"path": L, "pattern": "HTTPS_PROXY"}`).
+_CAR_MCP_READONLY_RE = re.compile(
+    r"__(?:read|get|search|grep|find|list|view|stat|head|tail|cat|diff|query|show)"
+    r"(?:_[a-z_]*)?$", re.IGNORECASE)
 _CAR_PATH_SPLIT_RE = re.compile(r"[./\[\]'\"]+")
-_CAR_ASSIGN_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_CAR_ASSIGN_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.DOTALL)
+# Shell reserved words that can precede a simple command (QA round 2:
+# `{ export V=x; claude; }`, `if ...; then claude`, `! V=x claude`).
+_CAR_RESERVED = frozenset(("{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done",
+                           "while", "until", "time", "coproc", "case", "esac", "in"))
 _CAR_WRAPPERS = frozenset(("sudo", "exec", "nohup", "command", "time", "nice", "setsid",
-                           "stdbuf", "timeout", "doas", "builtin"))
+                           "stdbuf", "timeout", "doas", "builtin", "chrt", "ionice", "taskset",
+                           "unbuffer", "caffeinate", "systemd-run", "runuser"))
+# wrapper options that take a separate argument
+_CAR_WRAPPER_ARG_OPTS = {
+    "sudo": ("-u", "-g", "-U", "-C", "-h", "-p", "-D", "-R", "-T"),
+    "doas": ("-u", "-C"),
+    "timeout": ("-s", "-k", "--signal", "--kill-after"),
+    "exec": ("-a",),
+    "nice": ("-n",),
+}
 _CAR_RUNNERS = frozenset(("npx", "bunx", "pnpx", "dlx", "pnpm", "yarn", "npm", "bun"))
 _CAR_MAX_WORDS = 20000
 
@@ -10193,17 +10223,37 @@ def _car_is_redirect_assign(tok: str) -> bool:
                 and not _claude_api_redirect_safe_value(m.group(1), m.group(2)))
 
 
+def _car_skip_wrapper(words: list, i: int) -> int:
+    """Index past wrapper ``words[i]`` and its options (and a timeout/nice
+    numeric operand)."""
+    name = words[i].rsplit("/", 1)[-1].lower()
+    i += 1
+    takes = _CAR_WRAPPER_ARG_OPTS.get(name, ())
+    while i < len(words) and words[i].startswith("-") and words[i] != "--":
+        i += 2 if words[i] in takes else 1
+    if i < len(words) and words[i] == "--":
+        i += 1
+    if i < len(words) and re.fullmatch(r"[0-9.]+[smhd]?", words[i]):
+        i += 1
+    return i
+
+
+_CAR_CLAUDE_WORD_RE = re.compile(r"(?<![\w.-])claude(?:\.exe)?(?![\w.-])", re.IGNORECASE)
+
+
 def _car_launches_claude(words: list) -> bool:
     """``words`` (after any assignment/``env`` prefix) runs Claude Code: a
     ``claude`` command word, or a package runner fetching
     ``@anthropic-ai/claude-code``."""
     i = 0
-    while i < len(words) and words[i].rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
-        i += 1
-        while i < len(words) and words[i].startswith("-"):
+    while i < len(words):
+        w = words[i]
+        if w in _CAR_RESERVED:
             i += 1
-        if i < len(words) and re.fullmatch(r"[0-9.]+[smhd]?", words[i]):
-            i += 1  # timeout DURATION
+        elif w.rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
+            i = _car_skip_wrapper(words, i)
+        else:
+            break
     if i >= len(words):
         return False
     base = words[i].rsplit("/", 1)[-1].lower()
@@ -10212,10 +10262,11 @@ def _car_launches_claude(words: list) -> bool:
     if base in _CAR_RUNNERS:
         return any("@anthropic-ai/claude-code" in w.lower() for w in words[i + 1:i + 8])
     rest = words[i + 1:]
-    if base in ("bash", "sh", "zsh", "dash", "ksh", "fish") and "-c" in rest[:4]:
-        # the env prefix is inherited by the inner shell's `claude`
-        return any(patterns.CLAUDE_CLI_TOKEN_RE.search(w) and not re.search(r"\.claude\b|claude\.ai", w)
-                   for w in rest)
+    if ((base in ("bash", "sh", "zsh", "dash", "ksh", "fish")
+         and any(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", w) for w in rest[:4]))
+            or base in ("eval", "script", "su")):
+        # the env prefix is inherited by the inner command's `claude`
+        return any(_CAR_CLAUDE_WORD_RE.search(w) for w in rest)
     if base == "xargs":
         return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude-code") for w in rest)
     if base in ("node", "nodejs", "bun", "deno"):
@@ -10232,7 +10283,11 @@ def _claude_api_redirect_prefix_launch(text: str) -> bool:
     after the command word, or on an unrelated command (``HTTPS_PROXY=x npm
     i; claude --version``) do not count."""
     text = text.replace("\r", "\n").replace("\n", " ; ")  # QA round 1: newline separates
-    words = _claude_file_suggestion_shell_words(text)[:_CAR_MAX_WORDS]
+    words = _claude_file_suggestion_shell_words(text)
+    if len(words) > _CAR_MAX_WORDS:
+        # Too long to walk: ask if it could be a redirected launch at all.
+        return bool(patterns.CLAUDE_API_REDIRECT_ASSIGNISH_RE.search(text)
+                    and re.search(r"(?<![\w./-])claude(?![\w.-])", text, re.IGNORECASE))
     exported = False
     assigned: set = set()      # bare `V=x` shell vars (not yet exported)
     export_names: set = set()  # `export V` with no value yet
@@ -10261,16 +10316,10 @@ def _claude_api_redirect_prefix_launch(text: str) -> bool:
                     if seg[i] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
                         i += 1
                     i += 1
-            elif w.rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
-                # sudo/doas/nohup/timeout... may precede `env`/assignments
+            elif w in _CAR_RESERVED:
                 i += 1
-                while i < len(seg) and seg[i].startswith("-"):
-                    if (w.rsplit("/", 1)[-1].lower() in ("sudo", "doas")
-                            and seg[i] in ("-u", "-g", "-U", "-C", "-h", "-p")):
-                        i += 1  # option with a separate argument
-                    i += 1
-                if i < len(seg) and re.fullmatch(r"[0-9.]+[smhd]?", seg[i]):
-                    i += 1  # timeout DURATION / nice N
+            elif w.rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
+                i = _car_skip_wrapper(seg, i)
             else:
                 break
         rest = seg[i:]
@@ -10309,6 +10358,35 @@ def _claude_api_redirect_prefix_launch(text: str) -> bool:
 
 
 def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Fail-closed wrapper (QA round 2: an uncaught error inside a rule makes
+    the engine fail OPEN, and a crafted value -- ``1e999`` -- once raised
+    here). Any unexpected error on a call that touches this guard's surface
+    asks instead of allowing; see `_rule_claude_api_redirect_protect_impl`."""
+    try:
+        return _rule_claude_api_redirect_protect_impl(ev, policy)
+    except Exception:
+        # Engine-wide convention is fail-open (a malformed event must never
+        # brick the agent); fail closed only when the call itself names one
+        # of this guard's variables, i.e. it is plausibly the attack.
+        try:
+            cfg = getattr(policy, "claude_api_redirect", None) or {}
+            mode = str(cfg.get("mode", "ask")).lower()
+            if mode in ("off", "false", "monitor") or cfg.get("mode") is False:
+                return None
+            if not isinstance(ev, Event):
+                return None
+            txt = json.dumps(ev.args, default=str)[: 1 << 22]
+            if not patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_claude_cred_helper_normalize(txt)):
+                return None
+        except Exception:
+            return None
+        return Decision(Action.ASK, "claude-api-redirect-protect",
+                        "Aegis could not fully evaluate this call for a Claude "
+                        "Code API-endpoint/transport redirect; review it, then "
+                        "confirm with AEGIS_ALLOW_CLAUDE_API_REDIRECT=1.")
+
+
+def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[Decision]:
     """Block redirecting Claude Code's OWN model endpoint or transport via the
     ``env`` block of ``.claude/settings.local.json`` (and the equivalent
     nested-launch forms: ``claude --settings '{"env":{...}}'``,
@@ -10384,6 +10462,21 @@ def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decisio
     tracked; ``bash -c``/``xargs``/``node .../claude-code/cli.js`` launches
     recognised; Bedrock bearer token, Foundry resource, ``AWS_CONFIG_FILE``,
     ``AWS_CA_BUNDLE`` and ``SSL_CERT_FILE`` added to the name set.
+    Round 2 (fresh reviewer) -- FAIL, closed: (high) ``1e999``/``NaN``
+    values raised inside the safe-value check and the engine failed OPEN --
+    fixed, plus a fail-closed wrapper that asks on any internal error when
+    the call names one of these vars (fail-open otherwise, the engine-wide
+    convention); (medium) a parseable decoy ``content`` (``"{}"``, or a bare
+    JSON value beside ``key: env.HTTPS_PROXY``) skipped the MCP fallback --
+    the fallback now always runs for MCP, minus the args that produced the
+    computed answer, and skips read-only tools (``*__search_*``...);
+    (medium) reserved words (``{ }``, ``if/then``, ``do``, ``!``) hid the
+    launch/export -- skipped; (medium) >20000-char padding / >20000 words
+    hid the launch -- gates now also run on the raw command, and an
+    over-long command naming both asks; (medium) ``claude --settings
+    file.json`` staged by an earlier call -- the file is now read; (low)
+    ``bash -lc``, ``eval``, ``script -c``, ``exec -a``, ``timeout -s SIG``,
+    ``V+=x`` launches handled.
 
     Honest scope: the var list is a denylist (a future Claude Code endpoint
     variable is not covered until added; ``AWS_PROFILE`` and
@@ -10391,7 +10484,9 @@ def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decisio
     common in legitimate setups and, alone, they only select the human's own
     configured account); dynamic launches (``$(which claude)``, ``$c``,
     ``tmux new '...'``, ``make agent``, ``set -a; . file``, ``env $(cat f)``)
-    are not resolved; an unparseable (JSONC) on-disk file that already holds
+    are not resolved, nor are ``env -S``, backtick substitution, ``set -a``
+    auto-export, or ``read V``; ``(export V=x); claude`` asks although the
+    export is subshell-local (accepted over-approximation); an unparseable (JSONC) on-disk file that already holds
     a proxy makes any unrelated Edit ask, and a key-only Edit fragment with
     no resolvable cwd is judged on its text alone; user-scope
     ``~/.claude/settings.local.json`` is reached by the same suffix match as
@@ -10452,7 +10547,16 @@ def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decisio
                 if txt and _claude_api_redirect_text_hit(txt):
                     hit = True
                     break
-        if not hit and ev.action == ActionClass.MCP and not decided:
+        if not hit and ev.action == ActionClass.MCP and not _CAR_MCP_READONLY_RE.search(ev.tool or ""):
+            # Every MCP call, even one whose `content`/`edits` produced a
+            # computed answer: a decoy `content: "{}"` next to the real body
+            # in `text`/`data` (QA round 2). The args that WERE used for the
+            # computed answer are excluded, so an edit that merely anchors
+            # on (or removes) a var doesn't ask.
+            if decided:
+                a_rest = {k: v for k, v in a.items() if str(k).lower() not in _CAR_MCP_BODY_KEYS}
+            else:
+                a_rest = a
             # Any other MCP shape (QA round 1: `text`/`data`/`contents`/
             # `lines`/`search`+`replace`/`patch` bodies, a `content: ""`
             # decoy next to the real body, {"env": {...}} nested objects,
@@ -10470,12 +10574,16 @@ def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decisio
                 elif isinstance(v, (list, tuple)):
                     return any(_struct(x, d + 1) for x in v)
                 return False
-            flat = [x for x in _flatten_strings(a) if isinstance(x, str)]
-            hit = bool(_struct(a)
-                       or any(([t for t in _CAR_PATH_SPLIT_RE.split(x.strip().lower()) if t] or [""])[-1]
-                              in _CLAUDE_API_REDIRECT_NAMES for x in flat if len(x) <= 4096)
-                       or any(_claude_api_redirect_text_hit(x) for x in flat)
-                       or _claude_api_redirect_text_hit(" ".join(flat)))
+            flat = [x for x in _flatten_strings(a_rest) if isinstance(x, str)]
+            joined = " ".join(flat)
+            # Cheap pre-filter: no redirect name anywhere -> nothing to do.
+            hit = bool(_struct(a_rest))  # names as dict KEYS (not in `flat`)
+            if not hit and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_claude_cred_helper_normalize(joined)):
+                hit = bool(any(([t for t in _CAR_PATH_SPLIT_RE.split(x.strip().lower()) if t] or [""])[-1]
+                                  in _CLAUDE_API_REDIRECT_NAMES for x in flat if len(x) <= 4096)
+                           or any(_claude_api_redirect_text_hit(x) for x in flat
+                                  if x.lstrip()[:1] in ("{", "[") and len(x) <= (1 << 20))
+                           or patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(joined)))
         if not hit:
             return None
         if (os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")
@@ -10498,7 +10606,7 @@ def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decisio
         raw = _cmd(ev)
         cmd = _shell_scan(ev)
         norm = _claude_cred_helper_normalize(cmd)
-        why = _claude_api_redirect_cli_why(raw, norm)
+        why = _claude_api_redirect_cli_why(raw, norm, ev)
         if not why:
             path_hit = bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
                             or (patterns.CLAUDE_SETTINGS_CD_RE.search(norm)
