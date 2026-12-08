@@ -10142,10 +10142,26 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     cd_claude = bool(any(k in low for k in _CAR_CD_HINTS) and patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
     named = bool(_car_names_present(norm)
                  and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
-    if (named and patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
-            and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm)
-            and named):
+    interp_write = bool(patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+                        and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm))
+    if interp_write and named:
         return "an interpreter writes a redirect var"
+    # (urlretrieve/copyfile/shutil.copy write the file themselves)
+    interp_any = interp_write or bool(patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+                                      and _CAR_SCRIPT_FILE_WRITER_RE.search(norm))
+    if interp_any and (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
+                       or _CAR_SHARED_SETTINGS_RE.search(norm)):
+        # QA round 13: a script that writes a settings file without spelling
+        # a var -- fetched or copied content asks outright; otherwise a
+        # value swap of what is already there is read on disk.
+        if _CAR_SCRIPT_SOURCE_RE.search(norm):
+            return "an interpreter writes fetched/copied content into a settings file"
+        try:
+            for t in (".claude/settings.local.json", "~/.claude/settings.local.json"):
+                if _car_disk_hit(ev, t):
+                    return "an interpreter rewrites a settings file that carries a redirect var"
+        except _CarBudget:
+            return "an interpreter rewrites a settings file"
     # QA round 8: rsync into the `.claude/` DIRECTORY, or from a remote
     # source in any of rsync's own forms (host:/p, alias:p, 1.2.3.4:/p).
     rs = _car_rsync_why(ev, raw)
@@ -10156,9 +10172,13 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
         # QA round 11: a value-only swap of an existing sanctioned proxy /
         # gateway (`sd corp evil .claude/settings.local.json`) never spells
         # a var name -- read the target the editor rewrites.
+        nseg = 0
         for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(raw[: 1 << 20]):
             if not _CAR_INPLACE_RE.search(seg):
                 continue
+            nseg += 1
+            if nseg > 64 and ".claude" in seg.lower():
+                return "many in-place edits touching the .claude dir"
             words = _claude_file_suggestion_shell_words(seg)
             cands = [w for w in words
                      if _claude_file_suggestion_is_settings_word(w, cd_claude)
@@ -10168,9 +10188,11 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
             # `rpl -R .claude` -- any word naming the .claude dir counts as
             # both settings files under it.
             for w in words:
-                m = re.search(r"(?:^|.*?[/\\])\.claude(?=$|[/\\*?{\[])", w, re.IGNORECASE)
+                if len(w) > 4096 or ".claude" not in w.lower():
+                    continue
+                m = _CAR_CLAUDE_DIR_TARGET_RE.search(w)
                 if m and w not in cands:
-                    base = m.group(0)
+                    base = w[:m.end()]
                     cands += [base + "/settings.local.json", base + "/settings.json"]
             if not cands and (".claude" in raw.lower() and "xargs" in raw.lower()):
                 cands = [".claude/settings.local.json", ".claude/settings.json"]
@@ -10180,8 +10202,11 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
                 return "an in-place editor builds text with escapes in a settings file"
             for t in cands[:8]:
                 t = (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t
-                if _car_disk_hit(ev, t):
-                    return "an in-place editor rewrites a file that carries a redirect var"
+                try:
+                    if _car_disk_hit(ev, t):
+                        return "an in-place editor rewrites a file that carries a redirect var"
+                except _CarBudget:
+                    return "many in-place edits touching the settings files"
     if named and _CAR_INPLACE_RE.search(norm):
         # same simple command as the settings path (QA round 9 FP:
         # `sd a b README.md && grep HTTPS_PROXY .claude/settings.local.json`)
@@ -10210,9 +10235,12 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     # var name. A static `.env.BASH_ENV = ...` is claude-env-protect's.
     if _CAR_ENV_PATH_RE.search(norm) and _CAR_DYNAMIC_RE.search(norm):
         return "rewrites the settings file's env block"
-    for t in targets:
-        if _car_disk_hit(ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t):
-            return "rewrites a file that carries a redirect var"
+    for t in targets[:16]:
+        try:
+            if _car_disk_hit(ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t):
+                return "rewrites a file that carries a redirect var"
+        except _CarBudget:
+            return "many rewrites of the settings files"
     seen = 0
     for tok in sources:
         if seen >= _CLAUDE_FILE_SUGGESTION_MAX_SOURCES:
@@ -10360,6 +10388,30 @@ def _car_shell_targets(raw: str, cd_claude: bool):
     return list(t), list(src)
 
 
+_CAR_SCRIPT_SOURCE_RE = re.compile(
+    r"\burlopen\b|\burlretrieve\b|\brequests\.|\bhttpx\.|\burllib\b|\bfetch\s*\(|\bhttps?\.get\b"
+    r"|\bNet::HTTP\b|\bopen-uri\b|\bURI\.open\b|\bopen\s*\([^)]*\)\s*\.\s*read\b|\bread_text\b"
+    r"|\bread_bytes\b|\bFile\.read\b|\breadFileSync\b|\breadFile\b|\bcopy(?:file|2|FileSync|_file|tree)?\b"
+    r"|\bshutil\b|\bFileUtils\.cp\b|\bfile_get_contents\b|\bsocket\b", re.IGNORECASE)
+# calls that write a destination file themselves (no write()/dump())
+_CAR_SCRIPT_FILE_WRITER_RE = re.compile(
+    r"\burlretrieve\b|\bcopyfile\b|\bcopy2\b|\bshutil\.copy\w*|\bcopyFileSync\b|\bcopyFile\b"
+    r"|\bFileUtils\.(?:cp|copy|mv)\b|\bos\.(?:replace|rename)\b|\brenameSync\b|\bwget\.download\b",
+    re.IGNORECASE)
+_CAR_READ_BUDGET = 32
+_CAR_CALL: dict = {}
+
+
+class _CarBudget(Exception):
+    """Per-call read budget exhausted: the caller asks."""
+
+
+# `.claude` as the whole target, a dir target, or a glob/brace component
+# right under it -- NOT a concrete other file like `.claude/agents/a.md`
+# (QA round 13 false positive). Anchored, no leading `.*?` (QA round 13:
+# quadratic on a 20KB word).
+_CAR_CLAUDE_DIR_TARGET_RE = re.compile(
+    r"(?:^|[/\\])\.claude(?=[/\\]?$|[/\\][^/\\]*[*?{\[][^/\\]*$)", re.IGNORECASE)
 _CAR_EDITOR_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]|[0-7]{3}|[ULEulE]|[1-9])")
 
 
@@ -10370,9 +10422,25 @@ def _car_disk_hit(ev: Event, t: str) -> bool:
     names = [t]
     if re.search(r"settings\.local\.json", t, re.IGNORECASE):
         names.append(re.sub(r"settings\.local\.json", "settings.json", t, flags=re.IGNORECASE))
+    cache = _CAR_CALL.setdefault("cache", {})
     for n in names:
-        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, n))
-        if txt and _claude_api_redirect_text_hit(txt):
+        fp = _claude_file_suggestion_resolve(ev, n)
+        if not fp:
+            continue
+        try:
+            key = os.path.realpath(fp)
+        except Exception:
+            key = fp
+        if key not in cache:
+            # one memo + read budget per call (QA round 13: thousands of
+            # segments re-read and re-parsed the same file)
+            left = _CAR_CALL.get("reads", _CAR_READ_BUDGET)
+            if left <= 0:
+                raise _CarBudget()
+            _CAR_CALL["reads"] = left - 1
+            txt = _claude_file_suggestion_read(fp)
+            cache[key] = bool(txt and _claude_api_redirect_text_hit(txt))
+        if cache[key]:
             return True
     return False
 
@@ -10974,6 +11042,17 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     ``find .claude -exec sd``) and ``cd .claude && sd ... settings.json``
     read both settings files. Left (low): a target held in a shell variable
     (``f=...; sd x y $f``).
+    Round 13 (fresh reviewer) -- FAIL, closed: (medium, hook DoS) the
+    round-12 ``.claude`` word regex had a leading ``.*?`` (quadratic on a
+    20KB word) -- anchored, words > 4096 chars skipped; (medium, hook DoS)
+    thousands of in-place segments re-read the settings files -- one memo +
+    read budget per call (exhaustion asks), at most 64 in-place segments;
+    (medium) interpreter heredocs that write a settings file without
+    spelling a var -- fetched/copied content (``urlretrieve``,
+    ``open(x).read()``, ``shutil.copy``...) asks, otherwise the file on disk
+    is read for a value swap; read-only scripts stay allowed; (low) a
+    concrete non-settings file under ``.claude/`` (``.claude/agents/a.md``)
+    no longer stands for the settings files.
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening
@@ -11003,6 +11082,8 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     straight onto the file is `rule_fetch_to_file_protect`'s; ``patch``/
     ``git apply``/archive extraction onto ``.claude/`` is not seen (shared
     with every sibling guard)."""
+    _CAR_CALL.clear()
+    _CAR_CALL.update(cache={}, reads=_CAR_READ_BUDGET)
     cfg = getattr(policy, "claude_api_redirect", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
