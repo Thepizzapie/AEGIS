@@ -10189,13 +10189,13 @@ def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None
     return ""
 
 
-_CAR_MCP_BODY_KEYS = frozenset(("content", "edits", "old_string", "new_string", "oldtext",
-                                "newtext", "replace_all"))
 # Read-only MCP tools (search/read/list...) never write the file (QA round 2
 # false positive: `{"path": L, "pattern": "HTTPS_PROXY"}`).
 _CAR_MCP_READONLY_RE = re.compile(
-    r"__(?:read|get|search|grep|find|list|view|stat|head|tail|cat|diff|query|show)"
-    r"(?:_[a-z_]*)?$", re.IGNORECASE)
+    r"__(?!.*(?:write|edit|set|put|update|apply|replace|patch|create|save|append|insert"
+    r"|move|copy|rename|upload|modify|delete|exec|run))"
+    r"(?:read|get|search|grep|find|list|view|stat|head|tail|cat|show)(?:_[a-z]+)*$",
+    re.IGNORECASE)
 _CAR_PATH_SPLIT_RE = re.compile(r"[./\[\]'\"]+")
 _CAR_ASSIGN_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.DOTALL)
 # Shell reserved words that can precede a simple command (QA round 2:
@@ -10287,7 +10287,7 @@ def _claude_api_redirect_prefix_launch(text: str) -> bool:
     if len(words) > _CAR_MAX_WORDS:
         # Too long to walk: ask if it could be a redirected launch at all.
         return bool(patterns.CLAUDE_API_REDIRECT_ASSIGNISH_RE.search(text)
-                    and re.search(r"(?<![\w./-])claude(?![\w.-])", text, re.IGNORECASE))
+                    and re.search(r"(?<![\w.-])claude(?:-code)?(?![\w.])", text, re.IGNORECASE))
     exported = False
     assigned: set = set()      # bare `V=x` shell vars (not yet exported)
     export_names: set = set()  # `export V` with no value yet
@@ -10344,7 +10344,15 @@ def _claude_api_redirect_prefix_launch(text: str) -> bool:
                     and not _claude_api_redirect_safe_value(rest[1], rest[2])):
                 exported = True  # csh: setenv VAR value
             return False
-        return (hit or exported) and _car_launches_claude(rest)
+        if not (hit or exported):
+            return False
+        # QA round 3: wrappers no list enumerates (taskset, strace, flock,
+        # watch, `npx claude`, `npm exec claude`...) -- with a redirect in
+        # this command's own prefix (or exported), any later word of the
+        # SAME simple command whose basename is claude counts.
+        return _car_launches_claude(rest) or any(
+            w.rsplit("/", 1)[-1].lower() in ("claude", "claude.exe", "claude-code")
+            or "@anthropic-ai/claude-code" in w.lower() for w in rest)
 
     seg: list = []
     for w in words + [";"]:
@@ -10477,6 +10485,22 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     file.json`` staged by an earlier call -- the file is now read; (low)
     ``bash -lc``, ``eval``, ``script -c``, ``exec -a``, ``timeout -s SIG``,
     ``V+=x`` launches handled.
+    Round 3 (fresh reviewer) -- FAIL, closed: (high) a decoy ``content``
+    next to real ``edits``/``old_string``/top-level ``oldText`` decided the
+    call from the decoy alone -- every body present is now evaluated, and
+    the MCP fallback skips only the arg keys whose computed answer was
+    used; (high) >20000-char padding hid the settings path/var from the
+    FILE-write branch (round 2 fixed only the launch branch) -- now also
+    scanned on the whole raw command (bounded at 1 MiB); (medium) launch
+    wrappers no list enumerates (``taskset``, ``strace``, ``flock``,
+    ``watch``, ``npx claude``, ``npm exec claude``...) -- with a redirect
+    in the command's own prefix, any later word of the same simple command
+    naming claude counts; (low) the >20000-word coarse path now accepts
+    path-qualified ``claude``/``claude-code``; the read-only MCP name
+    filter is anchored and refuses names carrying write/edit/apply/....
+    Reported upstream, NOT this guard's scope: the shared 20000-char shell
+    scan truncation also lets a padded ``>``/``cp``/``sed -i`` write to a
+    self-protected path through (engine-wide, every guard).
 
     Honest scope: the var list is a denylist (a future Claude Code endpoint
     variable is not covered until added; ``AWS_PROFILE`` and
@@ -10528,19 +10552,27 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
         if not p or not _claude_file_suggestion_is_target(ev, p):
             return None
         hit = False
-        decided = False  # a semantic before/after answer was computed
+        # Every body present is evaluated on its own (QA round 3: a decoy
+        # `content: "{}"` next to real `edits` used to decide the call from
+        # the decoy alone). `used` = arg keys whose computed answer is
+        # trusted, so the MCP fallback below may skip them.
+        used: set = set()
         content = a.get("content")
         if isinstance(content, str) and content:
             hit = _claude_api_redirect_write_hit(ev, p, content)
-            decided = _claude_api_redirect_parse(content)[0]
-        else:
+            if _claude_api_redirect_parse(content)[0]:
+                used.add("content")
+        edit_list = _npmrc_edit_list(a)
+        if not hit and edit_list:
             semantic = _claude_api_redirect_edit_hit(ev, p, a)
             if semantic is None:
-                news = [new for _old, new, _every in _npmrc_edit_list(a)]
+                news = [new for _old, new, _every in edit_list]
                 hit = (any(_claude_api_redirect_text_hit(n) for n in news)
                        or _claude_api_redirect_text_hit("".join(news)))
             else:
-                hit, decided = semantic, True
+                hit = semantic
+                # only the keys `_npmrc_edit_list` actually reads
+                used.update(k for k in ("edits", "old_string", "new_string", "replace_all") if k in a)
         if not hit and ev.action == ActionClass.MCP:
             for v in others[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
                 txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, v))
@@ -10553,10 +10585,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
             # in `text`/`data` (QA round 2). The args that WERE used for the
             # computed answer are excluded, so an edit that merely anchors
             # on (or removes) a var doesn't ask.
-            if decided:
-                a_rest = {k: v for k, v in a.items() if str(k).lower() not in _CAR_MCP_BODY_KEYS}
-            else:
-                a_rest = a
+            a_rest = {k: v for k, v in a.items() if k not in used}
             # Any other MCP shape (QA round 1: `text`/`data`/`contents`/
             # `lines`/`search`+`replace`/`patch` bodies, a `content: ""`
             # decoy next to the real body, {"env": {...}} nested objects,
@@ -10608,12 +10637,19 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
         norm = _claude_cred_helper_normalize(cmd)
         why = _claude_api_redirect_cli_why(raw, norm, ev)
         if not why:
-            path_hit = bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
-                            or (patterns.CLAUDE_SETTINGS_CD_RE.search(norm)
-                                and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(norm)))
-            if not path_hit:
+            # `norm` comes from the shared scan, truncated at 20000 chars;
+            # also scan the whole raw command (QA round 3: padding hid the
+            # settings path and the var name), bounded at 1 MiB.
+            full = _claude_cred_helper_normalize(raw[: 1 << 20]) if len(raw) > 20000 else norm
+            def _path_hit(t):
+                return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(t)
+                            or (patterns.CLAUDE_SETTINGS_CD_RE.search(t)
+                                and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(t)))
+            if not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 return None
             why = _claude_api_redirect_shell_why(ev, raw, norm)
+            if not why and full is not norm:
+                why = _claude_api_redirect_shell_why(ev, raw, full)
             if not why:
                 surf = normalize.scan_surface(raw, sep="\n;\n")
                 if surf != raw:
