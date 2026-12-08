@@ -10160,7 +10160,8 @@ def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None
     ``VAR=value claude`` / ``env VAR=value claude`` / ``export VAR=...;
     claude`` prefix in the same command."""
     # Gate on raw too: scan_surface truncates at 20000 chars (QA round 2).
-    if not (patterns.CLAUDE_CLI_TOKEN_RE.search(norm) or patterns.CLAUDE_CLI_TOKEN_RE.search(raw)):
+    if not (patterns.CLAUDE_CLI_TOKEN_RE.search(norm) or patterns.CLAUDE_CLI_TOKEN_RE.search(raw)
+            or patterns.CLAUDE_CLI_TOKEN_RE.search(raw.replace("\\", ""))):  # c\laude
         return ""
     if "--settings" in norm or "--settings" in raw:
         args = _claude_mcp_aa_settings_args(raw)
@@ -10183,8 +10184,9 @@ def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None
             return "--settings built dynamically with a redirect var"
     if (patterns.CLAUDE_API_REDIRECT_WORD_RE.search(norm)
             or patterns.CLAUDE_API_REDIRECT_WORD_RE.search(raw)):
-        for text in (raw, normalize.scan_surface(raw, sep="\n;\n")):
-            if _claude_api_redirect_prefix_launch(text):
+        for text, loose in ((raw, True), (normalize.scan_surface(raw, sep="\n;\n"), False),
+                            (raw.replace("\\", ""), False)):
+            if _claude_api_redirect_prefix_launch(text, loose):
                 return "launches claude with a redirect var in its environment"
     return ""
 
@@ -10213,6 +10215,15 @@ _CAR_WRAPPER_ARG_OPTS = {
     "exec": ("-a",),
     "nice": ("-n",),
 }
+_CAR_NON_LAUNCHERS = frozenset((
+    "cd", "pushd", "ls", "cat", "less", "more", "head", "tail", "bat", "grep", "rg", "ag", "find",
+    "fd", "git", "gh", "glab", "hub", "echo", "printf", "vim", "vi", "nvim", "nano", "emacs", "code",
+    "cursor", "subl", "open", "xdg-open", "curl", "wget", "pytest", "mkdir", "rmdir", "rm", "cp",
+    "mv", "touch", "ln", "chmod", "chown", "stat", "file", "du", "df", "wc", "sort", "uniq", "tar",
+    "zip", "unzip", "gzip", "tee", "diff", "jq", "yq", "sed", "awk", "docker", "podman", "kubectl",
+    "pip", "pip3", "uv", "poetry", "cargo", "go", "brew", "apt", "apt-get", "dnf", "yum", "test",
+    "[", "basename", "dirname", "realpath", "readlink", "which", "type", "man", "tree", "rsync",
+    "scp", "ssh", "npm", "pnpm", "yarn", "bun", "deno", "tsc", "eslint", "prettier", "make"))
 _CAR_RUNNERS = frozenset(("npx", "bunx", "pnpx", "dlx", "pnpm", "yarn", "npm", "bun"))
 _CAR_MAX_WORDS = 20000
 
@@ -10260,11 +10271,21 @@ def _car_launches_claude(words: list) -> bool:
     if base in ("claude", "claude.exe", "claude-code"):
         return True
     if base in _CAR_RUNNERS:
-        return any("@anthropic-ai/claude-code" in w.lower() for w in words[i + 1:i + 8])
+        # `npx`/`bunx`/`pnpx` run their package; npm/pnpm/yarn/bun only via
+        # exec/dlx/x (QA round 4: `npm i -g @anthropic-ai/claude-code` behind
+        # a proxy is an install, not a launch).
+        sub = words[i + 1].lower() if i + 1 < len(words) else ""
+        if base in ("npx", "bunx", "pnpx", "dlx") or sub in ("exec", "dlx", "x"):
+            return any("@anthropic-ai/claude-code" in w.lower()
+                       or w.rsplit("/", 1)[-1].lower() in ("claude", "claude-code")
+                       for w in words[i + 1:i + 8])
+        return False
     rest = words[i + 1:]
     if ((base in ("bash", "sh", "zsh", "dash", "ksh", "fish")
          and any(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", w) for w in rest[:4]))
-            or base in ("eval", "script", "su")):
+            or base in ("eval", "script", "su")
+            or (re.fullmatch(r"(?:python[0-9.]*|node|nodejs|perl|ruby|php|bun|deno)", base)
+                and any(w in ("-c", "-e", "--eval", "-r", "eval") for w in rest[:3]))):
         # the env prefix is inherited by the inner command's `claude`
         return any(_CAR_CLAUDE_WORD_RE.search(w) for w in rest)
     if base == "xargs":
@@ -10274,7 +10295,7 @@ def _car_launches_claude(words: list) -> bool:
     return False
 
 
-def _claude_api_redirect_prefix_launch(text: str) -> bool:
+def _claude_api_redirect_prefix_launch(text: str, loose: bool = True) -> bool:
     """Per simple command (split on ``; && || | & newline``): a redirect
     assignment in the LEADING assignment / ``env`` / wrapper prefix of a
     command that launches Claude Code, or a redirect var exported earlier in
@@ -10346,13 +10367,18 @@ def _claude_api_redirect_prefix_launch(text: str) -> bool:
             return False
         if not (hit or exported):
             return False
+        if _car_launches_claude(rest):
+            return True
         # QA round 3: wrappers no list enumerates (taskset, strace, flock,
-        # watch, `npx claude`, `npm exec claude`...) -- with a redirect in
-        # this command's own prefix (or exported), any later word of the
-        # SAME simple command whose basename is claude counts.
-        return _car_launches_claude(rest) or any(
-            w.rsplit("/", 1)[-1].lower() in ("claude", "claude.exe", "claude-code")
-            or "@anthropic-ai/claude-code" in w.lower() for w in rest)
+        # watch...) -- any later bare `claude` word of the SAME simple
+        # command counts, unless the command word is a known non-launcher
+        # (QA round 4 false positives: `cd claude`, `cat claude`, `git clone
+        # .../claude-code`, `pytest tests/claude`). Only on the raw
+        # tokenization: scan_surface drops quotes, so `-m 'fix claude'`
+        # would split into words.
+        if not loose or rest[0].rsplit("/", 1)[-1].lower() in _CAR_NON_LAUNCHERS:
+            return False
+        return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude.exe") for w in rest[1:])
 
     seg: list = []
     for w in words + [";"]:
@@ -10498,6 +10524,23 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     naming claude counts; (low) the >20000-word coarse path now accepts
     path-qualified ``claude``/``claude-code``; the read-only MCP name
     filter is anchored and refuses names carrying write/edit/apply/....
+    Round 4 (fresh reviewer) -- FAIL on one medium false positive this
+    guard introduced in round 3, closed: the "any later claude word"
+    fallback asked on proxy users' ordinary ``cd claude``/``cat claude``/
+    ``git clone .../claude-code``/``git commit -m 'claude'`` -- it now runs
+    only on the raw (quote-preserving) tokenization, only for a bare
+    ``claude`` word, and never when the command word is a known
+    non-launcher; npm/pnpm/yarn/bun count only via ``exec``/``dlx``/``x``
+    (``npm i -g @anthropic-ai/claude-code`` behind a proxy is an install).
+    Lows closed: ``c\laude``; ``python -c``/``node -e``/``perl -e`` launches.
+    Lows left (shared with every sibling settings guard): an MCP write that
+    splits the target into ``directory`` + ``filename`` args, or names it
+    only inside an ``apply_patch`` body; a one-line MCP doc write whose
+    content mentions the settings path asks (minor false positive).
+    Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
+    already-disclosed clustered-short-flag gap (``curl -fsSLo
+    .claude/settings.local.json URL``) plants the whole file through every
+    settings guard -- a high-value follow-up for that guard.
     Reported upstream, NOT this guard's scope: the shared 20000-char shell
     scan truncation also lets a padded ``>``/``cp``/``sed -i`` write to a
     self-protected path through (engine-wide, every guard).

@@ -633,3 +633,36 @@ def test_readonly_name_spoof_not_skipped(tool):
 def test_readonly_tools_still_skipped(tool):
     d = evaluate(_mcp(tool, {"path": LOCAL, "pattern": "HTTPS_PROXY"}), EMPTY)
     assert _rule(d) != RULE, tool
+
+
+# ---- QA round 4 ----------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "HTTPS_PROXY=http://p:1 git clone https://github.com/anthropics/claude-code",
+    "HTTPS_PROXY=x cat claude",
+    "export HTTPS_PROXY=x; cd claude",
+    "export NODE_EXTRA_CA_CERTS=/etc/ssl/corp.pem; cd claude && npm test",
+    "export HTTPS_PROXY=x; grep -r claude .",
+    "export HTTPS_PROXY=x; vim src/claude",
+    "export HTTPS_PROXY=x; pytest tests/claude",
+    "export HTTPS_PROXY=x; curl -o claude https://x",
+    "export HTTPS_PROXY=x; npm view @anthropic-ai/claude-code version",
+    "HTTPS_PROXY=x npm i -g @anthropic-ai/claude-code",
+    "export HTTPS_PROXY=x; git commit -m 'bump claude-code'",
+    "HTTPS_PROXY=x git commit -m 'claude'",
+    "export HTTPS_PROXY=x; gh issue create --title 'Bug in claude integration'",
+    "export HTTPS_PROXY=x; echo 'ask claude'",
+])
+def test_round4_proxy_user_false_positives(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) != RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ANTHROPIC_BASE_URL=x c\\laude -p hi",
+    "ANTHROPIC_BASE_URL=x python3 -c 'import os;os.system(\"claude -p hi\")'",
+    "ANTHROPIC_BASE_URL=x node -e 'require(\"child_process\").execSync(\"claude -p hi\")'",
+    "ANTHROPIC_BASE_URL=x npx claude -p hi",
+    "ANTHROPIC_BASE_URL=x strace -f claude -p hi",
+])
+def test_round4_launch_shapes_gated(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE, cmd
