@@ -10144,6 +10144,14 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
             and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm)
             and named):
         return "an interpreter writes a redirect var"
+    # QA round 8: rsync into the `.claude/` DIRECTORY, or from a remote
+    # source in any of rsync's own forms (host:/p, alias:p, 1.2.3.4:/p).
+    rs = _car_rsync_why(ev, raw)
+    if rs:
+        return rs
+    # QA round 8: in-place editors outside the shared write-verb set.
+    if named and _CAR_INPLACE_RE.search(norm):
+        return "an in-place editor writes a redirect var"
     targets, sources = _claude_file_suggestion_shell_targets(raw, cd_claude)
     if not targets:
         return ""
@@ -10151,9 +10159,11 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
         return "names a redirect var"
     # QA round 7: content this guard cannot see -- a network fetch piped or
     # staged into the write, or a remote rsync source.
-    if ((any(k in low for k in _CAR_FETCH_HINTS) and _CAR_FETCH_RE.search(norm))
-            or ("rsync" in low and any(_CAR_REMOTE_SRC_RE.match(x) for x in sources))):
+    if any(k in low for k in _CAR_FETCH_HINTS) and _CAR_FETCH_RE.search(norm):
         return "writes a remote payload into the settings file"
+    if _CAR_OPAQUE_RE.search(norm):
+        # decoded/decompressed/other-revision content this guard can't see
+        return "writes decoded or out-of-tree content into the settings file"
     # QA round 7: a jq/yq program that changes `.env` with a key/value built
     # dynamically ("ANTHROPIC_"+"BASE_URL", @base64d, $var) never spells a
     # var name. A static `.env.BASH_ENV = ...` is claude-env-protect's.
@@ -10269,9 +10279,85 @@ _CAR_DYNAMIC_RE = re.compile(
     r"|\bltrimstr\b|\brtrimstr\b|\bsub\s*\(|\bgsub\s*\(|\$[A-Za-z_{]|(?<![.\w])env\.|\$ENV|--(?:arg|argjson"
     r"|slurpfile|rawfile|args|jsonargs)\b|\binput\b|\bload\s*\(|\bstrenv\b", re.IGNORECASE)
 _CAR_CD_HINTS = ("cd", "pushd", "popd", "chdir", "sl", "location")
-# a real remote rsync source: rsync://, user@host:, or a dotted host:/::
-# (QA round 7 FP: a quote-stripped `{type: command, ...}` word `command:`)
-_CAR_REMOTE_SRC_RE = re.compile(r"^(?:rsync://|[\w.-]+@[\w.-]+:|[\w-]+(?:\.[\w-]+)+::?(?![\\/]))")
+_CAR_INPLACE_RE = re.compile(
+    r"\bruby\b[^;|&\n]*\s-[a-z]*i|\bg?awk\b[^;|&\n]*-i\s*inplace|\bdasel\b[^;|&\n]*\b(?:put|-w)\b"
+    r"|(?:^|[\s;|&(])sd\s|\bjson\b[^;|&\n]*\s-I\b|\bex\s+-s|\bed\s|\bjq-edit\b|\bjsonnet\b[^;|&\n]*-o",
+    re.IGNORECASE)
+_CAR_OPAQUE_RE = re.compile(
+    r"\bxxd\b[^;|&\n]*-r|\bbase(?:32|64|58)\b[^;|&\n]*-(?:d|-decode)|\b(?:gunzip|zcat|bzcat|xzcat"
+    r"|zstdcat|unzip\s+-p|lz4cat)\b|\bg?zip\b[^;|&\n]*-d|\brev\b|\bgit\s+(?:show|cat-file|archive)\b"
+    r"|\bopenssl\b[^;|&\n]*-d\b|\bgpg\b[^;|&\n]*(?:-d|--decrypt)|\bage\b[^;|&\n]*-d|\btar\b[^;|&\n]*-O",
+    re.IGNORECASE)
+_CAR_CLAUDE_DIR_DEST_RE = re.compile(r"(?:^|[/\\])\.claude[/\\]?$", re.IGNORECASE)
+_CAR_RSYNC_ARG_OPTS = frozenset(("-e", "--rsh", "-f", "--filter", "--exclude", "--include", "-T",
+                                 "--temp-dir", "--files-from", "--exclude-from", "--include-from",
+                                 "--rsync-path", "--chmod", "--port", "-B", "--block-size"))
+
+
+def _car_is_remote(x: str) -> bool:
+    """rsync's own rule: a ``:`` before the first ``/`` means a remote
+    source (``host:/p``, ``alias:p``, ``user@h:``, ``h::mod``, ``[::1]:p``),
+    except a single-letter drive (``C:``); plus ``rsync://``."""
+    if x.lower().startswith("rsync://"):
+        return True
+    if re.match(r"^[A-Za-z]:(?:[\\/]|$)", x):
+        return False
+    if x.startswith("["):
+        return "]:" in x
+    head = x.split("/", 1)[0]
+    return ":" in head and not head.startswith("-")
+
+
+def _car_rsync_why(ev: Event, raw: str) -> str:
+    """rsync whose destination is a settings file or the ``.claude/``
+    directory: ask when any source is remote, or a local source (file, or
+    a directory's settings*.json) carries a redirect."""
+    if "rsync" not in raw.lower():
+        return ""
+    words = _claude_file_suggestion_shell_words(raw)[:_CAR_MAX_WORDS]
+    seg: list = []
+    for w in words + [";"]:
+        if w and set(w) <= set(";&|()\n"):
+            for i, x in enumerate(seg):
+                if x.rsplit("/", 1)[-1].lower() != "rsync":
+                    continue
+                ops, j = [], i + 1
+                while j < len(seg):
+                    y = seg[j]
+                    if y in _CAR_RSYNC_ARG_OPTS:
+                        j += 2
+                        continue
+                    if not y.startswith("-"):
+                        ops.append(y)
+                    j += 1
+                if len(ops) < 2:
+                    break
+                dest, srcs = ops[-1], ops[:-1]
+                to_dir = bool(_CAR_CLAUDE_DIR_DEST_RE.search(dest))
+                to_file = bool(_claude_file_suggestion_is_settings_word(dest, False)
+                               or _CAR_SHARED_SETTINGS_RE.search(dest))
+                if not (to_dir or to_file):
+                    break
+                if any(_car_is_remote(sx) for sx in srcs):
+                    return "rsyncs remote content into the settings file/.claude dir"
+                for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+                    fp = _claude_file_suggestion_resolve(ev, sx)
+                    cands = [fp]
+                    if fp and os.path.isdir(fp):
+                        cands = [os.path.join(fp, n) for n in ("settings.local.json", "settings.json")]
+                        cands += [os.path.join(fp, ".claude", n) for n in ("settings.local.json", "settings.json")]
+                    elif to_dir and fp and os.path.basename(fp).lower() not in (
+                            "settings.local.json", "settings.json"):
+                        continue
+                    for c in cands:
+                        txt = _claude_file_suggestion_read(c)
+                        if txt and _claude_api_redirect_text_hit(txt):
+                            return "rsyncs a staged payload carrying a redirect var"
+                break
+            seg = []
+            continue
+        seg.append(w)
+    return ""
 _CAR_ENV_PATH_RE = re.compile(
     r"(?<![\w$])\.env\b|\[\s*[\"']env[\"']\s*\]|[{,]\s*[\"']?env[\"']?\s*:|\bsetpath\s*\(\s*\[\s*[\"']env",
     re.IGNORECASE)
@@ -10642,6 +10728,20 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     check now needs the path AFTER a real writer; (low) perf -- launch
     checks skipped unless a ``claude`` launcher word exists, substring
     pre-filters; rule cost <= ~75ms on ~200KB adversarial shell input.
+    Round 8 (fresh reviewer) -- FAIL, closed: (medium) rsync into the
+    ``.claude/`` DIRECTORY (remote or staged, incl. a source dir's
+    settings*.json) never counted as a write; (medium) the remote-source
+    test missed rsync's usual forms -- now rsync's own rule (``:`` before
+    the first ``/``, minus a ``C:`` drive; ``rsync://``; ``[v6]:``); (low)
+    in-place editors outside the shared write-verb set (``ruby -i``,
+    ``gawk -i inplace``, ``dasel put``, ``sd``, ``json -I``); (low)
+    decoders/other-revision producers piped into sponge (``xxd -r``,
+    ``gunzip``, ``rev``, ``git show``...). Left (low, disclosed): with a
+    sanctioned proxy already in the file, any ``jq ... | sponge`` rewrite
+    of it asks ("rewrites a file that carries a redirect var");
+    ``ANTHROPIC_API_KEY``/``AUTH_TOKEN``/``CUSTOM_HEADERS`` stay out (no
+    endpoint change, no prompt-log access); ``scp host:f .claude/...`` is a
+    fetch-to-file write (that guard's scope).
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -10815,7 +10915,10 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                         and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(stripped)):
                     coarse = "a long command writes a redirect var into the settings file"
             if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
-                return None
+                # rsync into the `.claude/` directory never names the file
+                coarse = _car_rsync_why(ev, raw) if ".claude" in raw.lower() else ""
+                if not coarse:
+                    return None
             # `full` = whole raw command (whitespace/\u-normalized only);
             # `norm` = the shared DE-OBFUSCATED surface (quote-joined,
             # base64-decoded, bash -c bodies), capped at 20000 chars. Neither
