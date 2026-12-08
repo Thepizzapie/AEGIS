@@ -10253,9 +10253,10 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
         if _claude_file_suggestion_is_settings_word(tok, cd_claude):
             continue
         seen += 1
-        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, tok))
-        if txt and _claude_api_redirect_text_hit(txt):
-            return "copies a staged payload carrying a redirect var"
+        for fp in _car_resolve_all(ev, tok, cd_claude):
+            txt = _claude_file_suggestion_read(fp)
+            if txt and _claude_api_redirect_text_hit(txt):
+                return "copies a staged payload carrying a redirect var"
     return ""
 
 
@@ -10468,6 +10469,16 @@ def _car_disk_hit(ev: Event, t: str) -> bool:
     return False
 
 
+def _car_resolve_all(ev: Event, tok: str, cd_claude: bool) -> list:
+    """Paths a relative source may mean: from the cwd, and -- after a
+    ``cd``/``pushd`` into ``.claude`` -- from ``.claude/`` (QA round 17:
+    ``cd .claude && sponge settings.json < ../s.json``)."""
+    out = [_claude_file_suggestion_resolve(ev, tok)]
+    if cd_claude and tok and not tok.startswith(("/", "~", "$")):
+        out.append(_claude_file_suggestion_resolve(ev, os.path.join(".claude", tok)))
+    return [p for p in out if p]
+
+
 def _car_expand_globs(ev: Event, srcs: list, state: Optional[dict] = None) -> list:
     """Expand shell globs in local rsync sources (bounded) -- QA round 9:
     ``rsync stage/.claude/* .claude/``. ``state["glob"]`` is a budget shared
@@ -10569,6 +10580,7 @@ def _car_rsync_why(ev: Event, raw: str) -> str:
     low = raw.lower()
     if "rsync" not in low and "cp" not in low:
         return ""
+    cd_any = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(raw[: 1 << 20]))
     # `$(pwd)` / `pwd` are the cwd; the tokenizer would split `$(...)`.
     raw = re.sub(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`", "$PWD", raw)
     words = _claude_file_suggestion_shell_words(raw)[:_CAR_MAX_WORDS]
@@ -10608,7 +10620,8 @@ def _car_rsync_why(ev: Event, raw: str) -> str:
                 if (to_dir or to_file or named_claude) and any(_car_is_remote(sx) for sx in srcs):
                     return f"{tool}s remote content into the settings file/.claude dir"
                 for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
-                    fp = _claude_file_suggestion_resolve(ev, sx)
+                    alts = _car_resolve_all(ev, sx, cd_any)
+                    fp = next((a for a in alts if os.path.exists(a)), alts[0] if alts else None)
                     isdir = bool(fp) and os.path.isdir(fp)
                     cands = [fp]
                     if isdir and not (to_dir or to_file):
@@ -11112,6 +11125,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     lines (~23s on 175KB) -- bounded. Left (low, shared by every settings
     guard): a helper script written first (Write of a ``.py`` is not gated)
     and then run.
+    Round 17 (fresh reviewer) -- FAIL on one medium, closed: after ``cd``
+    into ``.claude``, a relative staged payload (``sponge settings.json <
+    ../s.json``, ``rsync ../stage/s.json settings.json``) was resolved from
+    the project root -- now tried from both. DoS sweep of ~55 ~200KB
+    shapes: worst 0.25s for this rule. Left (low): with a sanctioned proxy
+    on disk, ``cd .claude; cd ..; jq ... settings.json | sponge
+    settings.json`` (an unrelated root file) asks -- the cd alias is not
+    undone by a later ``cd ..``.
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening

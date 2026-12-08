@@ -1269,3 +1269,27 @@ def test_inplace_regex_linear_on_long_lines(tmp_path, cmd):
     t = time.time()
     rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
     assert time.time() - t < 0.5
+
+
+# ---- QA round 17 ---------------------------------------------------------
+
+@pytest.mark.parametrize("where,cmd", [
+    (".claude/s.json", "cd .claude && sponge settings.json < s.json"),
+    ("s.json", "cd .claude && sponge settings.json < ../s.json"),
+    ("s.json", "cd .claude && cat ../s.json | sponge settings.local.json"),
+    ("stage/s.json", "cd .claude && rsync -a ../stage/s.json settings.json"),
+])
+def test_cd_claude_relative_staged_payload_gated(tmp_path, where, cmd):
+    (tmp_path / ".claude").mkdir()
+    f = tmp_path / where
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(REDIRECT)
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_cd_claude_benign_staged_not_gated(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / "s.json").write_text('{"model": "opus"}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(
+        _shell("cd .claude && sponge settings.json < ../s.json", cwd=tmp_path), EMPTY) is None
