@@ -177,7 +177,11 @@
 # AEGIS_ALLOW_CLAUDE_API_REDIRECT=1 or a trailing '# aegis-allow'.
 #   claude_api_redirect:
 #     mode: ask            # deny | ask (default) | monitor | off
+#     # Skip the gate for a repo whose sanctioned corporate proxy / LLM
+#     # gateway lives in its local settings (matched against the path, or
+#     # the whole command for shell forms):
 #     allow: ['/team-repo/\.claude/settings\.local\.json$']
+#     # Unattended runs that should never redirect the model: mode: deny
 
 default_action: allow
 on_error: allow
