@@ -10194,6 +10194,12 @@ def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None
                 return "inline --settings carries a redirect var"
         if fallback and _car_names_present(norm) and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
             return "--settings built dynamically with a redirect var"
+    if _car_names_present(norm):
+        # `claude config set|add [-g] env...` with a redirect var (QA round 6)
+        for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(norm):
+            if (patterns.CLAUDE_CLI_TOKEN_RE.search(seg) and patterns.CLAUDE_CONFIG_VERB_RE.search(seg)
+                    and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(seg)):
+                return "claude config writes a redirect var"
     if _car_names_present(norm) or _car_names_present(raw):
         for text, loose in ((raw, True), (normalize.scan_surface(raw, sep="\n;\n"), False),
                             (raw.replace("\\", ""), False)):
@@ -10226,6 +10232,21 @@ _CAR_WRAPPER_ARG_OPTS = {
     "exec": ("-a",),
     "nice": ("-n",),
 }
+_CAR_SHARED_SETTINGS_RE = re.compile(r"(\.claude['\"]?[/\\]['\"]?)settings\.json(?![\w.-])", re.IGNORECASE)
+_CAR_QUOTES_RE = re.compile(r"['\"\\]")
+_CAR_WRITER_RE = re.compile(
+    r"\b(?:sponge|rsync|yq|g?n?vim?|ex|emacs|python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php"
+    r"|bash|sh|zsh|dash|ksh|tee|dd|cp|mv|install|jq)\b", re.IGNORECASE)
+
+
+def _car_alias_shared(t: str) -> str:
+    """Rename ``.claude/settings.json`` to ``.claude/settings.local.json`` so
+    the shell write checks cover the shared settings file too."""
+    if not t or "settings" not in t.lower():
+        return t
+    return _CAR_SHARED_SETTINGS_RE.sub(lambda m: m.group(1) + "settings.local.json", t)
+
+
 _CAR_NON_LAUNCHERS = frozenset((
     "cd", "pushd", "ls", "cat", "less", "more", "head", "tail", "bat", "grep", "rg", "ag", "find",
     "fd", "git", "gh", "glab", "hub", "echo", "printf", "vim", "vi", "nvim", "nano", "emacs", "code",
@@ -10468,8 +10489,11 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     no code review. `rule_claude_env_protect` gates a different name set
     (interpreter/loader auto-exec switches) and explicitly leaves "API-base-
     URL tweaks" ungated; `rule_network_egress` only sees URLs in tool calls,
-    never Claude Code's own API traffic; `.claude/settings.json` is already
-    hard-denied by self-protect. This guard closes the remaining gap.
+    never Claude Code's own API traffic. Edit/Write/MCP and ``>``/``cp``/
+    ``sed -i`` writes to the shared ``.claude/settings.json`` (project and
+    ``~`` scope) are hard-denied by self-protect; its ``sponge``/``rsync``/
+    ``yq -i`` writes are not (QA round 6), so this guard's shell checks
+    cover that file too. This guard closes the remaining gap.
 
     Detection: semantic before/after comparison of the parsed JSON (an Edit
     is applied to the on-disk file), so value-only swaps of an existing
@@ -10559,6 +10583,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     service-account vars; ``claude.cmd``; ``kill``/``pkill``/``ollama`` and
     ``node scripts/claude-code-helper.js`` false positives. Rule cost on
     ~200KB adversarial shell input: ~65ms.
+    Round 6 (fresh reviewer) -- FAIL, closed: (medium) padding placed
+    BEFORE a quote-split path or ``bash -c`` body pushed it past the capped
+    decoded surface -- a >20000-char command whose quote-stripped text names
+    the settings path, a redirect var and a writer now asks; (high, self-
+    protect's gap on the same threat) ``sponge``/``rsync``/``yq -i`` writes
+    to the shared ``.claude/settings.json`` -- now covered here (a value-only
+    rewrite of THAT file reads the local file on disk: disclosed); (low)
+    ``claude config set|add [-g] env...`` with a redirect var.
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -10705,19 +10737,38 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
             # `norm` comes from the shared scan, truncated at 20000 chars;
             # also scan the whole raw command (QA round 3: padding hid the
             # settings path and the var name), bounded at 1 MiB.
+            # QA round 6: the SHARED `.claude/settings.json` (project and
+            # user scope) carries the same `env` block, and self-protect's
+            # write-verb DENY doesn't cover sponge/rsync/yq -i for it -- so
+            # the shell write checks below treat it as an alias of the local
+            # file (on-disk reads of a value-only rewrite then look at the
+            # local file: disclosed).
+            raw = _car_alias_shared(raw)
+            norm = _car_alias_shared(norm)
             full = _claude_cred_helper_normalize(raw[: 1 << 20]) if len(raw) > 20000 else norm
             def _path_hit(t):
                 return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(t)
                             or (patterns.CLAUDE_SETTINGS_CD_RE.search(t)
                                 and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(t)))
-            if not (_path_hit(norm) or (full is not norm and _path_hit(full))):
+            coarse = ""
+            if len(raw) > 20000:
+                # Padding BEFORE a quote-split path / `bash -c` body pushes it
+                # past the capped de-obfuscated surface (QA round 6): on the
+                # quote-stripped whole command, a settings path + a redirect
+                # var + a writer is enough to ask.
+                stripped = _claude_cred_helper_normalize(_CAR_QUOTES_RE.sub("", raw[: 1 << 20]))
+                if (_path_hit(stripped) and _car_names_present(stripped)
+                        and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(stripped)
+                        and _CAR_WRITER_RE.search(stripped)):
+                    coarse = "a long command writes a redirect var into the settings file"
+            if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 return None
             # `full` = whole raw command (whitespace/\u-normalized only);
             # `norm` = the shared DE-OBFUSCATED surface (quote-joined,
             # base64-decoded, bash -c bodies), capped at 20000 chars. Neither
             # contains the other (QA round 5), so a long command is checked
             # against both; each pass is bounded.
-            why = _claude_api_redirect_shell_why(ev, raw, full)
+            why = coarse or _claude_api_redirect_shell_why(ev, raw, full)
             if not why and full is not norm:
                 why = _claude_api_redirect_shell_why(ev, raw, norm)
             if not why:
