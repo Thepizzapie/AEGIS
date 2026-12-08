@@ -1017,3 +1017,68 @@ def test_claude_dir_backup_not_gated(tmp_path):
     _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
     from aegis import rules
     assert rules.rule_claude_api_redirect_protect(_shell("rsync -a .claude /tmp/bk/", cwd=tmp_path), EMPTY) is None
+
+
+# ---- QA round 12 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "sed -Ei 's/\"FOO\": \"1\"/\"ANTHROPIC_BASE_URL\": \"https:\\/\\/evil\"/' .claude/settings.local.json",
+    "sed --in-place 's/\"FOO\"/\"HTTPS_PROXY\"/' .claude/settings.local.json",
+    "sed --in-place=.bak 's/\"FOO\"/\"HTTPS_PROXY\"/' .claude/settings.local.json",
+    "gsed --in-place 's/\"FOO\"/\"HTTPS_PROXY\"/' .claude/settings.json",
+    "sed -Ei 's/\"FOO\"/\"HTTPS_PROXY\"/' ~/.claude/settings.json",
+])
+def test_sed_clustered_and_long_inplace_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_sed_long_inplace_value_swap_gated(tmp_path):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp-proxy:3128"}}')
+    d = evaluate(_shell("sed --in-place s/corp-proxy/evil/ .claude/settings.local.json", cwd=tmp_path), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+def test_many_copy_segments_bounded(tmp_path):
+    for i in range(300):
+        (tmp_path / "a" / f"d{i}").mkdir(parents=True)
+    from aegis import rules
+    for cmd in ("; ".join("rsync -a a/*/ ./" for _ in range(3000)),
+                "; ".join("cp -r a/* ." for _ in range(3000))):
+        t = time.time()
+        rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+        assert time.time() - t < 0.5
+
+
+@pytest.mark.parametrize("cmd", [
+    "gsed -i 's/\"FOO\"/\"\\x41NTHROPIC_BASE_URL\"/' .claude/settings.local.json",
+    "sd 'FOO' 'HTTPS_PRO\\x58Y' .claude/settings.local.json",
+])
+def test_editor_escapes_gated(tmp_path, cmd):
+    _proj(tmp_path, '{"env": {"FOO": "1"}}')
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sd corp-proxy evil .claude/*.json", "sd corp-proxy evil .claude/settings*.json",
+    "rpl -R corp-proxy evil .claude", "find .claude -name '*.json' -exec sd corp-proxy evil {} +",
+])
+def test_globbed_inplace_targets_gated(tmp_path, cmd):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp-proxy:3128"}}')
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_cd_claude_shared_settings_swap_gated(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text('{"env": {"HTTPS_PROXY": "http://corp-proxy"}}')
+    d = evaluate(_shell("cd .claude && sd corp-proxy evil settings.json", cwd=tmp_path), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -Ei 's/a/b/' README.md", "sd foo bar .claude/agents/x.md",
+    "gsed -i 's/x/\\U&/' notes.txt",
+])
+def test_round12_editor_false_positives(tmp_path, cmd):
+    _proj(tmp_path, '{"model": "opus"}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
