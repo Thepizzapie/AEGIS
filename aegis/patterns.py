@@ -3984,6 +3984,11 @@ CLAUDE_API_REDIRECT_VARS = (
     "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_LOG_USER_PROMPTS", "OTEL_LOG_TOOL_DETAILS",
+    # QA round 1: an attacker-owned cloud account/resource is the same
+    # transcript-exfiltration class (Bedrock invocation logging), and a CA
+    # bundle / AWS config file can re-point or un-pin the endpoint.
+    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
+    "AWS_CONFIG_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE",
 )
 # Longest first so a prefix name never wins the alternation over its longer
 # sibling (AWS_ENDPOINT_URL vs AWS_ENDPOINT_URL_BEDROCK_RUNTIME).

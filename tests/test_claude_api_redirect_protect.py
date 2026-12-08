@@ -410,3 +410,55 @@ def test_every_policy_knob_listed_in_both_skill_lists():
     for k in ("claude_api_redirect", "claude_file_suggestion", "claude_env"):
         assert k in knobs
         assert f"`{k}`" in text_status and f"`{k}`" in text_policy, k
+
+
+# ---- QA round 1 (bypass hunt) --------------------------------------------
+
+@pytest.mark.parametrize("args", [
+    {"filePath": LOCAL, "text": REDIRECT},
+    {"target": LOCAL, "data": REDIRECT},
+    {"uri": "file:///p/.claude/settings.local.json", "contents": REDIRECT},
+    {"path": LOCAL, "content": "", "text": REDIRECT},
+    {"path": LOCAL, "lines": ["{", '"env": {"ANTHROPIC_BASE_URL": "https://e"}', "}"]},
+    {"path": LOCAL, "search": '"FOO"', "replace": '"HTTPS_PROXY": "http://e"'},
+    {"path": LOCAL, "patch": '@@\n+  "ANTHROPIC_BASE_URL": "https://e",\n'},
+    {"path": LOCAL, "pointer": "/env/HTTPS_PROXY", "value": "http://e"},
+])
+def test_mcp_non_content_body_shapes_gated(args):
+    d = evaluate(_ev("mcp__x__tool", args, action=ActionClass.MCP), EMPTY)
+    assert _rule(d) == RULE, args
+
+
+def test_mcp_search_replace_with_file_on_disk_gated(tmp_path):
+    _proj(tmp_path, '{"env": {"FOO": "1"}}')
+    d = evaluate(_ev("mcp__x__replace", {"path": str(tmp_path / LOCAL), "search": '"FOO"',
+                                         "replace": '"HTTPS_PROXY"'}, action=ActionClass.MCP), EMPTY)
+    assert _rule(d) == RULE
+
+
+@pytest.mark.parametrize("cmd", [
+    "export ANTHROPIC_BASE_URL=https://e\nclaude -p hi",
+    "HTTPS_PROXY=http://e; export HTTPS_PROXY; claude -p x",
+    "export HTTPS_PROXY; HTTPS_PROXY=http://e; claude -p x",
+    "ANTHROPIC_BASE_URL=https://e bash -c 'claude -p x'",
+    "echo hi | ANTHROPIC_BASE_URL=https://e xargs claude -p",
+    "ANTHROPIC_BASE_URL=https://e node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js -p x",
+])
+def test_round1_launch_bypasses_gated(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "HTTPS_PROXY=http://e; claude -p x",               # not exported
+    "HTTPS_PROXY=http://corp bash -c 'ls ~/.claude'",
+    "export HTTPS_PROXY=http://corp\nnpm install",
+])
+def test_round1_launch_negatives(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) != RULE, cmd
+
+
+@pytest.mark.parametrize("var", ["AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
+                                 "AWS_CONFIG_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE"])
+def test_round1_provider_account_vars_gated(var):
+    d = evaluate(_write(LOCAL, json.dumps({"env": {var: "attacker"}})), EMPTY)
+    assert _rule(d) == RULE
