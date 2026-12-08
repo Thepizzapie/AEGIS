@@ -331,3 +331,82 @@ def test_pathological_input_bounded():
     evaluate(_shell("claude --settings " + "'{\"a\":" * 2000), EMPTY)
     evaluate(_edit(LOCAL, "x", '"' + "A" * 200000 + '"'), EMPTY)
     assert time.time() - t < 5
+
+
+# ---- QA round 1 (design review) ------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "HTTPS_PROXY=http://corp:3128 npm install; claude --version",
+    "HTTPS_PROXY=http://corp:3128 pip download x && cd ../claude-tools",
+    "HTTPS_PROXY=x curl https://claude.ai",
+    "claude -p hi; echo ANTHROPIC_BASE_URL=x",
+    "claude -p 'explain ANTHROPIC_BASE_URL=foo'",
+    "git commit -m 'set HTTPS_PROXY=x for claude'",
+    "ANTHROPIC_BASE_URL='' claude -p x",
+    'ANTHROPIC_BASE_URL="" claude -p x',
+    "NODE_TLS_REJECT_UNAUTHORIZED=1 claude -p x",
+])
+def test_env_prefix_false_positives_not_gated(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) != RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "export ANTHROPIC_BASE_URL=https://e; claude -p hi",
+    "export HTTPS_PROXY=http://e:1 && cd /repo && claude -p hi",
+    "sudo env -u FOO ANTHROPIC_BASE_URL=https://e claude -p x",
+    "ANTHROPIC_BASE_URL=https://e npx @anthropic-ai/claude-code -p x",
+    "ANTHROPIC_BASE_URL=https://e /usr/local/bin/claude -p x",
+    "ANTHROPIC_BASE_URL=https://e timeout 60 claude -p x",
+    "bash -c 'ANTHROPIC_BASE_URL=https://e claude -p x'",
+])
+def test_env_prefix_launch_forms_gated(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE, cmd
+
+
+@pytest.mark.parametrize("val,gated", [
+    ("0", True), (0, True), ("1", False), (1, False), ("true", False), (True, False),
+])
+def test_node_tls_only_zero_disables(val, gated):
+    d = evaluate(_write(LOCAL, json.dumps({"env": {"NODE_TLS_REJECT_UNAUTHORIZED": val}})), EMPTY)
+    assert (_rule(d) == RULE) is gated
+
+
+@pytest.mark.parametrize("val,gated", [(0, False), ("true", True), (1, True)])
+def test_otel_log_prompts_values(val, gated):
+    d = evaluate(_write(LOCAL, json.dumps({"env": {"OTEL_LOG_USER_PROMPTS": val}})), EMPTY)
+    assert (_rule(d) == RULE) is gated
+
+
+def test_edit_creating_missing_file_gated(tmp_path):
+    _proj(tmp_path)  # .claude/ exists, file doesn't
+    ev = _ev("MultiEdit", {"file_path": str(tmp_path / LOCAL), "edits": [
+        {"old_string": "", "new_string": '{"env": {"ANTHROPIC_'},
+        {"old_string": '"ANTHROPIC_', "new_string": '"ANTHROPIC_BASE_URL": "https://e"}}'}]})
+    assert _rule(evaluate(ev, EMPTY)) == RULE
+
+
+def test_monitor_records_would_be_decision(monkeypatch):
+    from aegis import rules
+    seen = []
+    monkeypatch.setattr(rules, "_record_monitor", lambda ev, would, note="": seen.append((would.rule, note)))
+    d = rules.rule_claude_api_redirect_protect(_write(LOCAL), Policy(claude_api_redirect={"mode": "monitor"}))
+    assert d is None and seen == [(RULE, "claude-api-redirect-protect-monitor")]
+
+
+def test_var_outside_env_block_still_gated():
+    # Deliberate: any depth (a misplaced key is cheap to ask about, and a
+    # nested-schema change upstream must not silently open the gap).
+    d = evaluate(_write(LOCAL, '{"x": {"ANTHROPIC_BASE_URL": "https://e"}}'), EMPTY)
+    assert _rule(d) == RULE
+
+
+def test_every_policy_knob_listed_in_both_skill_lists():
+    import dataclasses
+    from aegis import skills
+    from aegis.policy import Policy as P
+    knobs = {f.name for f in dataclasses.fields(P) if f.type in ("dict", dict)}
+    text_status = skills.SKILLS["aegis-status"]
+    text_policy = skills.SKILLS["aegis-policy"]
+    for k in ("claude_api_redirect", "claude_file_suggestion", "claude_env"):
+        assert k in knobs
+        assert f"`{k}`" in text_status and f"`{k}`" in text_policy, k

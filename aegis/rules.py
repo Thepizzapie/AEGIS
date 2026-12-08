@@ -9969,7 +9969,6 @@ _CLAUDE_API_REDIRECT_NAMES = {k.lower() for k in patterns.CLAUDE_API_REDIRECT_VA
 # Values that make a name inert or restore the safe default: an empty string
 # (no proxy / no override), TLS verification ON, prompt/tool logging OFF.
 _CLAUDE_API_REDIRECT_SAFE = {
-    "node_tls_reject_unauthorized": {"1"},
     "otel_log_user_prompts": {"0", "false"},
     "otel_log_tool_details": {"0", "false"},
 }
@@ -9978,6 +9977,9 @@ _CLAUDE_API_REDIRECT_SAFE = {
 def _claude_api_redirect_safe_value(key: str, val) -> bool:
     if val is None:
         return True
+    if key.strip().lower() == "node_tls_reject_unauthorized":
+        # Node disables verification only for the exact string "0".
+        return str(val).strip() != "0" and val is not False
     if isinstance(val, str):
         v = val.strip().lower()
         return v == "" or v in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
@@ -10170,13 +10172,106 @@ def _claude_api_redirect_cli_why(raw: str, norm: str) -> str:
                 return "inline --settings carries a redirect var"
         if fallback and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
             return "--settings built dynamically with a redirect var"
-    for m in patterns.CLAUDE_API_REDIRECT_ASSIGN_RE.finditer(norm):
-        val = norm[m.end():m.end() + 1]
-        if val in ("", " ", ";", "&", "|", "\n"):
-            continue  # VAR= (empty) clears it
-        if patterns.CLAUDE_CLI_TOKEN_RE.search(norm[m.end():]):
-            return "launches claude with a redirect var in its environment"
+    if patterns.CLAUDE_API_REDIRECT_WORD_RE.search(norm):
+        for text in (raw, normalize.scan_surface(raw, sep="\n;\n")):
+            if _claude_api_redirect_prefix_launch(text):
+                return "launches claude with a redirect var in its environment"
     return ""
+
+
+_CAR_ASSIGN_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_CAR_WRAPPERS = frozenset(("sudo", "exec", "nohup", "command", "time", "nice", "setsid",
+                           "stdbuf", "timeout", "doas", "builtin"))
+_CAR_RUNNERS = frozenset(("npx", "bunx", "pnpx", "dlx", "pnpm", "yarn", "npm", "bun"))
+_CAR_MAX_WORDS = 20000
+
+
+def _car_is_redirect_assign(tok: str) -> bool:
+    m = _CAR_ASSIGN_TOKEN_RE.fullmatch(tok)
+    return bool(m and m.group(1).lower() in _CLAUDE_API_REDIRECT_NAMES
+                and not _claude_api_redirect_safe_value(m.group(1), m.group(2)))
+
+
+def _car_launches_claude(words: list) -> bool:
+    """``words`` (after any assignment/``env`` prefix) runs Claude Code: a
+    ``claude`` command word, or a package runner fetching
+    ``@anthropic-ai/claude-code``."""
+    i = 0
+    while i < len(words) and words[i].rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 1
+        if i < len(words) and re.fullmatch(r"[0-9.]+[smhd]?", words[i]):
+            i += 1  # timeout DURATION
+    if i >= len(words):
+        return False
+    base = words[i].rsplit("/", 1)[-1].lower()
+    if base in ("claude", "claude.exe", "claude-code"):
+        return True
+    if base in _CAR_RUNNERS:
+        return any("@anthropic-ai/claude-code" in w.lower() for w in words[i + 1:i + 8])
+    return False
+
+
+def _claude_api_redirect_prefix_launch(text: str) -> bool:
+    """Per simple command (split on ``; && || | & newline``): a redirect
+    assignment in the LEADING assignment / ``env`` prefix of a command that
+    launches Claude Code, or an ``export VAR=...`` earlier in the same command
+    line followed by such a launch. Assignments inside quoted arguments, after
+    the command word, or on an unrelated command (``HTTPS_PROXY=x npm i;
+    claude --version``) do not count."""
+    words = _claude_file_suggestion_shell_words(text)[:_CAR_MAX_WORDS]
+    exported = False
+    seg: list = []
+
+    def _seg(seg: list) -> bool:
+        nonlocal exported
+        i, hit = 0, False
+        while i < len(seg):
+            w = seg[i]
+            if _CAR_ASSIGN_TOKEN_RE.fullmatch(w):
+                hit = hit or _car_is_redirect_assign(w)
+                i += 1
+            elif w == "env" or w.endswith("/env"):
+                i += 1
+                while i < len(seg) and seg[i].startswith("-"):
+                    if seg[i] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                        i += 1
+                    i += 1
+            elif w.rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
+                # sudo/doas/nohup/timeout... may precede `env`/assignments
+                i += 1
+                while i < len(seg) and seg[i].startswith("-"):
+                    if (w.rsplit("/", 1)[-1].lower() in ("sudo", "doas")
+                            and seg[i] in ("-u", "-g", "-U", "-C", "-h", "-p")):
+                        i += 1  # option with a separate argument
+                    i += 1
+                if i < len(seg) and re.fullmatch(r"[0-9.]+[smhd]?", seg[i]):
+                    i += 1  # timeout DURATION / nice N
+            else:
+                break
+        rest = seg[i:]
+        if rest and rest[0] in ("export", "declare", "typeset", "readonly", "set", "setenv"):
+            if any(_car_is_redirect_assign(w) for w in rest[1:]):
+                exported = True
+            # csh: setenv VAR value
+            if rest[0] == "setenv" and len(rest) >= 3 and rest[1].lower() in _CLAUDE_API_REDIRECT_NAMES \
+                    and not _claude_api_redirect_safe_value(rest[1], rest[2]):
+                exported = True
+            return False
+        if not rest:
+            # bare `VAR=x` (shell variable, exported only with `set -a`/export later)
+            return False
+        return (hit or exported) and _car_launches_claude(rest)
+
+    for w in words + [";"]:
+        if w and set(w) <= set(";&|()\n"):
+            if _seg(seg):
+                return True
+            seg = []
+            continue
+        seg.append(w)
+    return False
 
 
 def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decision]:

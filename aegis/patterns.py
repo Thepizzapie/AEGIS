@@ -4001,12 +4001,6 @@ CLAUDE_API_REDIRECT_WORD_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-# `VAR=value claude ...` / `env VAR=value claude ...` / `export VAR=...; claude`
-# -- a nested Claude Code launched with its model/transport redirected.
-CLAUDE_API_REDIRECT_ASSIGN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")=",
-    re.IGNORECASE,
-)
 
 # ---- Claude Code project-MCP auto-approval protection (.claude/settings.local.json) ---
 # A FIFTH distinct surface in the same file `CLAUDE_LOCAL_SETTINGS_PATH_RE`
