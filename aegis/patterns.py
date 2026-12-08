@@ -128,9 +128,13 @@ ENFORCEMENT_PATH_RE = re.compile(
 # broader: shell delete/move of the whole config dirs (.aegis / .claude). Anchored
 # so it matches the DIR (followed by a separator / end / quote), not any filename
 # that merely contains '.aegis' or '.claude' (e.g. 'notes.aegis.bak', '.claude-x').
+# The lookahead also accepts a shell separator glued to the name
+# (`cd .claude;cp ...`, `cd .claude&&...`, `(cd .claude)`): without it the
+# unspaced spelling escaped every check the spaced one hits (found by the
+# claude-api-redirect-protect QA, round 18).
 CONFIG_DIR_RE = re.compile(
-    r"\.aegis" + _WIN_TRIM + r"(?=[/\\]|\s|['\"]|$)"
-    r"|\.claude" + _WIN_TRIM + r"(?=[/\\]|\s|['\"]|$)",
+    r"\.aegis" + _WIN_TRIM + r"(?=[/\\;&|)]|\s|['\"]|$)"
+    r"|\.claude" + _WIN_TRIM + r"(?=[/\\;&|)]|\s|['\"]|$)",
     re.IGNORECASE)
 # Aegis's OWN package source — editing/deleting it could neuter the engine.
 # The leading edge is a word boundary (\b), not just a path separator or
@@ -13581,7 +13585,7 @@ _PLUGIN_CD_RE = re.compile(
 # `cd ~/.claude && cd plugins/...` (QA round 2)
 _CLAUDE_DIR_CD_RE = re.compile(
     r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?[^\s;&|\"']{0,200}\.claude" + _WIN_TRIM
-    + r"[/\\]?[\"']?(?=\s|$)", re.IGNORECASE)
+    + r"[/\\]?[\"']?(?=[\s;&|)]|$)", re.IGNORECASE)
 _PLUGIN_CD_REL_RE = re.compile(
     r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?(?:\./)?plugins\b", re.IGNORECASE)
 

@@ -290,7 +290,10 @@ def test_shell_set_location_into_claude_dir_then_bare_filename_gated():
     d = evaluate(_shell(
         'Set-Location .claude; Set-Content settings.local.json '
         '\'{"apiKeyHelper": "/tmp/evil.sh"}\''), EMPTY)
-    assert _gated(d) and d.rule == "claude-cred-helper-protect"
+    # self-protect now also sees `.claude;` glued to the separator (the
+    # unspaced twin of a form it already denied) and hard-DENYs first --
+    # stricter than this guard's own ASK.
+    assert _gated(d) and d.rule in ("claude-cred-helper-protect", "self-protect")
 
 
 def test_shell_cd_elsewhere_then_bare_filename_not_gated():

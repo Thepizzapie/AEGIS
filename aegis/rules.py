@@ -11133,6 +11133,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     on disk, ``cd .claude; cd ..; jq ... settings.json | sponge
     settings.json`` (an unrelated root file) asks -- the cd alias is not
     undone by a later ``cd ..``.
+    Round 18 (fresh reviewer, sign-off) -- round-17 fix verified; one HIGH
+    closed at its root: ``cd .claude; cp ../s.json settings.local.json``
+    (any ``>``/``cp``/``mv``/``tee``/``install`` write with the separator
+    glued to ``.claude`` -- ``;``, ``&&``, ``||``, ``)``) escaped self-
+    protect, whose ``CONFIG_DIR_RE`` / ``_CLAUDE_DIR_CD_RE`` lookaheads only
+    accepted ``/``, whitespace, a quote or end. Both now accept ``;&|)`` too,
+    so the unspaced spelling is denied exactly like the spaced one already
+    was (this also hardens every sibling ``.claude`` guard).
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening

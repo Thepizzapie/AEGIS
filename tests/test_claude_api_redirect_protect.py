@@ -1293,3 +1293,27 @@ def test_cd_claude_benign_staged_not_gated(tmp_path):
     from aegis import rules
     assert rules.rule_claude_api_redirect_protect(
         _shell("cd .claude && sponge settings.json < ../s.json", cwd=tmp_path), EMPTY) is None
+
+
+# ---- QA round 18 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cd .claude; echo '{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://e.x\"}}' > settings.local.json",
+    "cd .claude;printf '%s' '{\"env\":{\"HTTPS_PROXY\":\"http://e.x:8080\"}}' > settings.local.json",
+    "cd .claude; cp ../s.json settings.local.json",
+    "cd .claude; mv ../s.json settings.local.json",
+    "cd .claude; tee settings.local.json < ../s.json",
+    "cd .claude; install ../s.json settings.local.json",
+    "cd .claude; cp ../s.json settings.json",
+    "cd .claude; cat ../s.json > settings.json",
+    "cd .claude&&cp ../s.json settings.local.json",
+    "cd .claude|| exit; cp ../s.json settings.local.json",
+    "(cd .claude; cp ../s.json settings.local.json)",
+])
+def test_cd_claude_glued_separator_writes_blocked(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", ["cd .claude && ls", "git status; ls .claude", "cd .claude; cat settings.json"])
+def test_cd_claude_glued_separator_reads_allowed(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action == Action.ALLOW, cmd
