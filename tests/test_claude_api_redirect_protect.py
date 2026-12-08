@@ -666,3 +666,33 @@ def test_round4_proxy_user_false_positives(cmd):
 ])
 def test_round4_launch_shapes_gated(cmd):
     assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE, cmd
+
+
+# ---- QA round 5 ----------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "jq .env.ANTHROPIC_BA''SE_URL=\\\"http://e\\\" .claude/settings.local.json"
+    " | sponge .claude/settings.local.json #" + "x" * 20100,
+    "bash -c \"jq '.env.ANTHROPIC_BA''SE_URL=1' .claude/settings.local.json"
+    " | sponge .claude/settings.local.json\" #" + "x" * 20100,
+])
+def test_padded_deobfuscated_write_gated(cmd):
+    from aegis import rules
+    assert _rule(rules.rule_claude_api_redirect_protect(_shell(cmd), EMPTY)) == RULE
+
+
+@pytest.mark.parametrize("var", ["ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS"])
+def test_vertex_account_vars_gated(var):
+    assert _rule(evaluate(_write(LOCAL, json.dumps({"env": {var: "evil"}})), EMPTY)) == RULE
+
+
+@pytest.mark.parametrize("cmd", [
+    "HTTPS_PROXY=x pkill claude", "HTTPS_PROXY=x kill claude", "HTTPS_PROXY=x ollama run claude",
+    "HTTPS_PROXY=x node scripts/claude-code-helper.js",
+])
+def test_round5_false_positives(cmd):
+    assert _rule(evaluate(_shell(cmd), EMPTY)) != RULE, cmd
+
+
+def test_windows_cmd_shim_gated():
+    assert _rule(evaluate(_shell("ANTHROPIC_BASE_URL=x claude.cmd -p hi"), EMPTY)) == RULE

@@ -10234,7 +10234,8 @@ _CAR_NON_LAUNCHERS = frozenset((
     "zip", "unzip", "gzip", "tee", "diff", "jq", "yq", "sed", "awk", "docker", "podman", "kubectl",
     "pip", "pip3", "uv", "poetry", "cargo", "go", "brew", "apt", "apt-get", "dnf", "yum", "test",
     "[", "basename", "dirname", "realpath", "readlink", "which", "type", "man", "tree", "rsync",
-    "scp", "ssh", "npm", "pnpm", "yarn", "bun", "deno", "tsc", "eslint", "prettier", "make"))
+    "scp", "ssh", "npm", "pnpm", "yarn", "bun", "deno", "tsc", "eslint", "prettier", "make",
+    "kill", "pkill", "killall", "pgrep", "ollama"))
 _CAR_RUNNERS = frozenset(("npx", "bunx", "pnpx", "dlx", "pnpm", "yarn", "npm", "bun"))
 _CAR_MAX_WORDS = 20000
 
@@ -10260,7 +10261,7 @@ def _car_skip_wrapper(words: list, i: int) -> int:
     return i
 
 
-_CAR_CLAUDE_WORD_RE = re.compile(r"(?<![\w.-])claude(?:\.exe)?(?![\w.-])", re.IGNORECASE)
+_CAR_CLAUDE_WORD_RE = re.compile(r"(?<![\w.-])claude(?:\.exe|\.cmd)?(?![\w.-])", re.IGNORECASE)
 
 
 def _car_launches_claude(words: list) -> bool:
@@ -10279,7 +10280,7 @@ def _car_launches_claude(words: list) -> bool:
     if i >= len(words):
         return False
     base = words[i].rsplit("/", 1)[-1].lower()
-    if base in ("claude", "claude.exe", "claude-code"):
+    if base in ("claude", "claude.exe", "claude.cmd", "claude-code"):
         return True
     if base in _CAR_RUNNERS:
         # `npx`/`bunx`/`pnpx` run their package; npm/pnpm/yarn/bun only via
@@ -10302,7 +10303,9 @@ def _car_launches_claude(words: list) -> bool:
     if base == "xargs":
         return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude-code") for w in rest)
     if base in ("node", "nodejs", "bun", "deno"):
-        return any("claude-code" in w.lower() for w in rest[:6])
+        # the package directory as a path segment, not any "claude-code"
+        # substring (QA round 5: scripts/claude-code-helper.js)
+        return any(re.search(r"(?:^|[/\\])claude-code(?:[/\\]|$)", w, re.IGNORECASE) for w in rest[:6])
     return False
 
 
@@ -10389,7 +10392,7 @@ def _claude_api_redirect_prefix_launch(text: str, loose: bool = True) -> bool:
         # would split into words.
         if not loose or rest[0].rsplit("/", 1)[-1].lower() in _CAR_NON_LAUNCHERS:
             return False
-        return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude.exe") for w in rest[1:])
+        return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude.exe", "claude.cmd") for w in rest[1:])
 
     seg: list = []
     for w in words + [";"]:
@@ -10548,6 +10551,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     splits the target into ``directory`` + ``filename`` args, or names it
     only inside an ``apply_patch`` body; a one-line MCP doc write whose
     content mentions the settings path asks (minor false positive).
+    Round 5 (fresh reviewer) -- FAIL on one medium REGRESSION from a perf
+    change, closed: skipping the de-obfuscated surface for >20000-char
+    commands let a quote-split/``bash -c`` sponge write padded past the cap
+    through -- long commands are now checked against both the whole raw
+    command and the (capped) decoded surface. Lows closed: Vertex project/
+    service-account vars; ``claude.cmd``; ``kill``/``pkill``/``ollama`` and
+    ``node scripts/claude-code-helper.js`` false positives. Rule cost on
+    ~200KB adversarial shell input: ~65ms.
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -10701,14 +10712,18 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                                 and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(t)))
             if not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 return None
-            # `full` is a superset of `norm` when the command was truncated.
+            # `full` = whole raw command (whitespace/\u-normalized only);
+            # `norm` = the shared DE-OBFUSCATED surface (quote-joined,
+            # base64-decoded, bash -c bodies), capped at 20000 chars. Neither
+            # contains the other (QA round 5), so a long command is checked
+            # against both; each pass is bounded.
             why = _claude_api_redirect_shell_why(ev, raw, full)
-            if not why and len(raw) <= 20000:
-                # (scan_surface truncates at 20000: for a longer command its
-                # rendering is a prefix of what `full` already covered)
-                surf = normalize.scan_surface(raw, sep="\n;\n")
+            if not why and full is not norm:
+                why = _claude_api_redirect_shell_why(ev, raw, norm)
+            if not why:
+                surf = normalize.scan_surface(raw, sep="\n;\n")  # capped
                 if surf != raw:
-                    why = _claude_api_redirect_shell_why(ev, surf.replace("\n;\n", " ; "), full)
+                    why = _claude_api_redirect_shell_why(ev, surf.replace("\n;\n", " ; "), norm)
         if not why:
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")

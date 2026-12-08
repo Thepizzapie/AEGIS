@@ -3989,6 +3989,8 @@ CLAUDE_API_REDIRECT_VARS = (
     # bundle / AWS config file can re-point or un-pin the endpoint.
     "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
     "AWS_CONFIG_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE",
+    # QA round 5: the Vertex analog (attacker project + service account).
+    "ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS",
 )
 # Longest first so a prefix name never wins the alternation over its longer
 # sibling (AWS_ENDPOINT_URL vs AWS_ENDPOINT_URL_BEDROCK_RUNTIME).
