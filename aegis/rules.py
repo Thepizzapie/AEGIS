@@ -11,6 +11,7 @@ destructive git/delete are escapable with an explicit '# aegis-allow'.
 from __future__ import annotations
 
 import fnmatch
+import glob
 import functools
 import json
 import os
@@ -10151,8 +10152,17 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
         return rs
     # QA round 8: in-place editors outside the shared write-verb set.
     if named and _CAR_INPLACE_RE.search(norm):
-        return "an in-place editor writes a redirect var"
-    targets, sources = _claude_file_suggestion_shell_targets(raw, cd_claude)
+        # same simple command as the settings path (QA round 9 FP:
+        # `sd a b README.md && grep HTTPS_PROXY .claude/settings.local.json`)
+        # (split `raw`, not `norm`: the shared scan joins its renderings
+        # with a plain space, fusing one's tail into the next one's head)
+        for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(raw[: 1 << 20]):
+            seg = _claude_cred_helper_normalize(seg)
+            if (_CAR_INPLACE_RE.search(seg)
+                    and (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(seg)
+                         or (cd_claude and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(seg)))):
+                return "an in-place editor writes a redirect var"
+    targets, sources = _car_shell_targets(raw, cd_claude)
     if not targets:
         return ""
     if named:
@@ -10286,7 +10296,7 @@ _CAR_INPLACE_RE = re.compile(
 _CAR_OPAQUE_RE = re.compile(
     r"\bxxd\b[^;|&\n]*-r|\bbase(?:32|64|58)\b[^;|&\n]*-(?:d|-decode)|\b(?:gunzip|zcat|bzcat|xzcat"
     r"|zstdcat|unzip\s+-p|lz4cat)\b|\bg?zip\b[^;|&\n]*-d|\brev\b|\bgit\s+(?:show|cat-file|archive)\b"
-    r"|\bopenssl\b[^;|&\n]*-d\b|\bgpg\b[^;|&\n]*(?:-d|--decrypt)|\bage\b[^;|&\n]*-d|\btar\b[^;|&\n]*-O",
+    r"|\bopenssl\b[^;|&\n]*-d\b|\bsops\b[^;|&\n]*(?:-d|--decrypt|decrypt)|\bgpg\b[^;|&\n]*(?:-d|--decrypt)|\bage\b[^;|&\n]*-d|\btar\b[^;|&\n]*-O",
     re.IGNORECASE)
 _CAR_CLAUDE_DIR_DEST_RE = re.compile(r"(?:^|[/\\])\.claude[/\\]?$", re.IGNORECASE)
 _CAR_RSYNC_ARG_OPTS = frozenset(("-e", "--rsh", "-f", "--filter", "--exclude", "--include", "-T",
@@ -10306,6 +10316,50 @@ def _car_is_remote(x: str) -> bool:
         return "]:" in x
     head = x.split("/", 1)[0]
     return ":" in head and not head.startswith("-")
+
+
+@functools.lru_cache(maxsize=8)
+def _car_shell_targets_cached(raw: str, cd_claude: bool):
+    t, src = _claude_file_suggestion_shell_targets(raw, cd_claude)
+    return tuple(t), tuple(src)
+
+
+def _car_shell_targets(raw: str, cd_claude: bool):
+    """The same raw command is tokenized by several passes of one call
+    (full / decoded surface); cache it (perf, QA round 9)."""
+    t, src = _car_shell_targets_cached(raw, cd_claude)
+    return list(t), list(src)
+
+
+def _car_expand_globs(ev: Event, srcs: list) -> list:
+    """Expand shell globs in local rsync sources (bounded) -- QA round 9:
+    ``rsync stage/.claude/* .claude/``."""
+    out = []
+    for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+        if any(c in sx for c in "*?[") and not _car_is_remote(sx):
+            fp = _claude_file_suggestion_resolve(ev, sx)
+            try:
+                hits = sorted(glob.glob(fp))[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES] if fp else []
+            except Exception:
+                hits = []
+            out.extend(hits or [sx])
+        else:
+            out.append(sx)
+    return out
+
+
+def _car_is_root_dest(ev: Event, dest: str) -> bool:
+    """rsync destination is the project root (cwd) or ``$HOME`` -- where a
+    synced template's ``.claude/`` becomes live."""
+    if dest.rstrip("/\\") in ("", ".", "$PWD", "${PWD}", "~", "$HOME", "${HOME}"):
+        return True
+    fp = _claude_file_suggestion_resolve(ev, dest)
+    try:
+        real = os.path.realpath(fp) if fp else None
+        return bool(real and (real == os.path.realpath(os.path.expanduser("~"))
+                              or (ev.cwd and real == os.path.realpath(str(ev.cwd)))))
+    except Exception:
+        return False
 
 
 def _car_rsync_why(ev: Event, raw: str) -> str:
@@ -10333,17 +10387,28 @@ def _car_rsync_why(ev: Event, raw: str) -> str:
                 if len(ops) < 2:
                     break
                 dest, srcs = ops[-1], ops[:-1]
+                srcs = _car_expand_globs(ev, srcs)
                 to_dir = bool(_CAR_CLAUDE_DIR_DEST_RE.search(dest))
                 to_file = bool(_claude_file_suggestion_is_settings_word(dest, False)
                                or _CAR_SHARED_SETTINGS_RE.search(dest))
-                if not (to_dir or to_file):
+                # QA round 9: a source NAMED `.claude` (no trailing slash
+                # creates/merges <dest>/.claude), or a template dir holding
+                # `.claude/`, synced into the project root / home.
+                named_claude = [sx for sx in srcs
+                                if sx.rstrip("/\\").rsplit("/", 1)[-1].lower() == ".claude"
+                                and not sx.endswith(("/", "\\"))]
+                to_root = _car_is_root_dest(ev, dest)
+                if not (to_dir or to_file or named_claude or to_root):
                     break
-                if any(_car_is_remote(sx) for sx in srcs):
+                if (to_dir or to_file or named_claude) and any(_car_is_remote(sx) for sx in srcs):
                     return "rsyncs remote content into the settings file/.claude dir"
                 for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
                     fp = _claude_file_suggestion_resolve(ev, sx)
                     cands = [fp]
-                    if fp and os.path.isdir(fp):
+                    if fp and os.path.isdir(fp) and not (to_dir or to_file):
+                        base = fp if sx in named_claude else os.path.join(fp, ".claude")
+                        cands = [os.path.join(base, n) for n in ("settings.local.json", "settings.json")]
+                    elif fp and os.path.isdir(fp):
                         cands = [os.path.join(fp, n) for n in ("settings.local.json", "settings.json")]
                         cands += [os.path.join(fp, ".claude", n) for n in ("settings.local.json", "settings.json")]
                     elif to_dir and fp and os.path.basename(fp).lower() not in (
@@ -10742,6 +10807,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     ``ANTHROPIC_API_KEY``/``AUTH_TOKEN``/``CUSTOM_HEADERS`` stay out (no
     endpoint change, no prompt-log access); ``scp host:f .claude/...`` is a
     fetch-to-file write (that guard's scope).
+    Round 9 (fresh reviewer) -- FAIL, closed: (medium) rsync of a source
+    NAMED ``.claude`` (no trailing slash) or of a template dir holding
+    ``.claude/`` into the project root / ``$HOME`` -- now resolved and its
+    settings files read (remote ``host:x/.claude`` asks outright); (low)
+    glob sources expanded (bounded); in-place-editor check tied to the same
+    simple command as the settings path (false positive); URL/file-sourced
+    AWS credentials and ``CLOUDSDK_CONFIG``; ``sops -d``; perf -- cached
+    tokenization, <= ~90ms on ~200KB adversarial shell input.
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -10916,7 +10989,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                     coarse = "a long command writes a redirect var into the settings file"
             if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 # rsync into the `.claude/` directory never names the file
-                coarse = _car_rsync_why(ev, raw) if ".claude" in raw.lower() else ""
+                coarse = _car_rsync_why(ev, raw) if "rsync" in raw.lower() else ""
                 if not coarse:
                     return None
             # `full` = whole raw command (whitespace/\u-normalized only);

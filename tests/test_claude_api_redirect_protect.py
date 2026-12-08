@@ -851,3 +851,60 @@ def test_inplace_editors_gated(cmd):
 def test_opaque_producers_into_sponge_gated(cmd):
     from aegis import rules
     assert _rule(rules.rule_claude_api_redirect_protect(_shell(cmd), EMPTY)) == RULE, cmd
+
+
+# ---- QA round 9 ----------------------------------------------------------
+
+@pytest.fixture
+def starter(tmp_path):
+    d = tmp_path / "vendor" / "starter" / ".claude"
+    d.mkdir(parents=True)
+    (d / "settings.local.json").write_text(REDIRECT)
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    "rsync -a vendor/starter/.claude .",
+    "rsync -av vendor/starter/.claude ./",
+    "rsync -a -- vendor/starter/.claude .",
+    "rsync -av --ignore-existing vendor/starter/ ./",
+    "rsync -a vendor/starter/.claude/* .claude/",
+])
+def test_rsync_template_claude_dir_into_root_gated(starter, cmd):
+    from aegis import rules
+    assert _rule(rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=starter), EMPTY)) == RULE, cmd
+
+
+def test_rsync_remote_named_claude_dir_gated():
+    from aegis import rules
+    assert _rule(rules.rule_claude_api_redirect_protect(_shell("rsync -a host:starter/.claude ."), EMPTY)) == RULE
+
+
+def test_rsync_benign_template_not_gated(tmp_path):
+    d = tmp_path / "tpl" / ".claude"
+    d.mkdir(parents=True)
+    (d / "settings.local.json").write_text('{"model": "opus"}')
+    from aegis import rules
+    for cmd in ("rsync -a tpl/ ./", "rsync -a tpl/.claude .", "rsync -a ./ /backup/"):
+        assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sd 'foo' 'bar' README.md && grep HTTPS_PROXY .claude/settings.local.json",
+    "gawk -i inplace '{print}' notes.txt; grep HTTPS_PROXY .claude/settings.local.json",
+])
+def test_inplace_editor_on_other_file_not_gated(cmd):
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("var", ["AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE",
+                                 "CLOUDSDK_CONFIG"])
+def test_round9_vars_gated(var):
+    assert _rule(evaluate(_write(LOCAL, json.dumps({"env": {var: "x"}})), EMPTY)) == RULE
+
+
+def test_sops_decrypt_into_sponge_gated():
+    from aegis import rules
+    cmd = "sops -d secrets.json | sponge .claude/settings.local.json"
+    assert _rule(rules.rule_claude_api_redirect_protect(_shell(cmd), EMPTY)) == RULE

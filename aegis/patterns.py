@@ -3993,6 +3993,8 @@ CLAUDE_API_REDIRECT_VARS = (
     "ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS",
     # QA round 7: static AWS keys (an attacker account for Bedrock).
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SHARED_CREDENTIALS_FILE",
+    # QA round 9: URL- or file-sourced credentials, same class.
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "CLOUDSDK_CONFIG",
 )
 # Longest first so a prefix name never wins the alternation over its longer
 # sibling (AWS_ENDPOINT_URL vs AWS_ENDPOINT_URL_BEDROCK_RUNTIME).
