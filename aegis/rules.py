@@ -10153,7 +10153,9 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
                                       and _CAR_SCRIPT_FILE_WRITER_RE.search(norm))
     if interp_any and (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
                        or _CAR_SHARED_SETTINGS_RE.search(norm)
-                       or _car_split_path(norm)):
+                       or _car_split_path(norm)
+                       # QA round 15: `cd .claude && python3 ... 'settings.local.json'`
+                       or (cd_claude and _CAR_SPLIT_FILE_RE.search(norm))):
         # QA round 13: a script that writes a settings file without spelling
         # a var -- fetched or copied content asks outright; otherwise a
         # value swap of what is already there is read on disk.
@@ -11086,6 +11088,15 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     that only mentions the path in a comment; MCP bodies nested > 12 deep;
     the per-call memo is module-level (hooks run one evaluation per process;
     budget exhaustion asks, never allows).
+    Round 15 (fresh reviewer, final gate incl. design/consistency) --
+    design gate PASS (wiring, every mode x escape on every branch, no dead
+    helpers, 2/47 everyday commands ask -- both already disclosed); one
+    medium closed: an interpreter script after ``cd``/``pushd .claude``
+    writing a bare ``settings(.local).json`` (fetched, copied, or value-
+    swapped); docs/remedy row refreshed to the final scope; stale comments
+    fixed. Left (low, disclosed): ``git checkout <ref> -- .claude/
+    settings.json`` (the shared patch/git-apply gap); the JetBrains MCP
+    ``replace_text_in_file`` value-swap shape.
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening
@@ -11202,7 +11213,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                 return False
             flat = [x for x in _flatten_strings(a_rest) if isinstance(x, str)]
             joined = " ".join(flat)
-            # Cheap pre-filter: no redirect name anywhere -> nothing to do.
+            # Names as dict KEYS first; then (pre-filtered) string leaves.
             hit = bool(_struct(a_rest))  # names as dict KEYS (not in `flat`)
             if not hit and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_claude_cred_helper_normalize(joined)):
                 hit = bool(any(([t for t in _CAR_PATH_SPLIT_RE.split(x.strip().lower()) if t] or [""])[-1]
@@ -11241,8 +11252,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
             # user scope) carries the same `env` block, and self-protect's
             # write-verb DENY doesn't cover sponge/rsync/yq -i for it -- so
             # the shell write checks below treat it as an alias of the local
-            # file (on-disk reads of a value-only rewrite then look at the
-            # local file: disclosed).
+            # file (`_car_disk_hit` reads both spellings on disk).
             raw = _car_alias_shared(raw)
             norm = _car_alias_shared(norm)
             full = _claude_cred_helper_normalize(raw[: 1 << 20]) if len(raw) > 20000 else norm
@@ -11272,9 +11282,12 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                 # && sd ... settings.json` (QA rounds 11-12).
                 if not coarse and ".claude" in raw.lower() and _CAR_INPLACE_RE.search(raw):
                     coarse = _claude_api_redirect_shell_why(ev, raw, full)
-                # interpreter scripts that assemble the path (QA round 14)
+                # interpreter scripts that assemble the path (QA round 14),
+                # or write a bare settings filename after `cd .claude` (15)
                 if (not coarse and patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(full)
-                        and _car_split_path(full)):
+                        and (_car_split_path(full)
+                             or (patterns.CLAUDE_SETTINGS_CD_RE.search(full)
+                                 and _CAR_SPLIT_FILE_RE.search(full)))):
                     coarse = _claude_api_redirect_shell_why(ev, raw, full)
                 if not coarse:
                     return None
@@ -11299,7 +11312,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                          f"A shell command redirects Claude Code's model "
                          f"endpoint/transport ({why}) -- ANTHROPIC_BASE_URL / "
                          "*_PROXY / NODE_EXTRA_CA_CERTS / TLS-off / OTEL "
-                         "exporter in .claude/settings.local.json or on a "
+                         "exporter in .claude/settings(.local).json or on a "
                          "nested `claude` launch sends the conversation and "
                          "auth token to that host and lets it write the "
                          "replies the agent acts on. A human may append "

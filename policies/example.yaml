@@ -167,12 +167,14 @@
 #     allow: ['/team-repo/\.claude/settings\.local\.json$']
 
 # Claude Code API redirect (optional tuning). Built in and ON by default
-# (mode: ask): planting ANTHROPIC_BASE_URL (or Bedrock/Vertex/Foundry/AWS
-# endpoint), *_PROXY, NODE_EXTRA_CA_CERTS, NODE_TLS_REJECT_UNAUTHORIZED or an
-# OTEL exporter/prompt-logging var in .claude/settings.local.json's `env`, or
-# launching a nested `claude` with one -- Claude Code then sends every future
-# conversation + auth token to that host and acts on its replies. Human
-# escapes: AEGIS_ALLOW_CLAUDE_API_REDIRECT=1 or a trailing '# aegis-allow'.
+# (mode: ask): planting a model-endpoint / provider-account / transport
+# redirect (ANTHROPIC_BASE_URL, Bedrock/Vertex/Foundry/AWS endpoints or
+# attacker cloud credentials, *_PROXY, CA bundles, TLS-off, OTEL exporter)
+# in the env of .claude/settings.local.json or .claude/settings.json, writing
+# unverifiable content into those files, or launching a nested `claude` with
+# one -- Claude Code then sends every future conversation + auth token to
+# that host and acts on its replies. Human escapes:
+# AEGIS_ALLOW_CLAUDE_API_REDIRECT=1 or a trailing '# aegis-allow'.
 #   claude_api_redirect:
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/team-repo/\.claude/settings\.local\.json$']

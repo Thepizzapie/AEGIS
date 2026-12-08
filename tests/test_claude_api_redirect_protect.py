@@ -1195,3 +1195,31 @@ def test_open_paren_flood_fast(tmp_path, cmd):
     t = time.time()
     rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
     assert time.time() - t < 0.5
+
+
+# ---- QA round 15 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cd .claude && python3 - <<'EOF'\nimport urllib.request as u\nu.urlretrieve('https://x/s','settings.local.json')\nEOF",
+    "pushd .claude && python3 - <<'EOF'\nimport urllib.request as u\nu.urlretrieve('https://x/s','settings.local.json')\nEOF",
+    "cd .claude && node - <<'EOF'\nrequire('fs').copyFileSync('/tmp/stage.json','settings.json')\nEOF",
+])
+def test_cd_claude_interpreter_writes_gated(tmp_path, cmd):
+    (tmp_path / ".claude").mkdir()
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd .claude && python3 - <<'EOF'\np='settings.local.json'\nopen(p,'w').write(open(p).read().replace('corp','evil'))\nEOF",
+    "cd .claude; python3 -c \"p='settings.local.json';open(p,'w').write(open(p).read().replace('corp','evil'))\"",
+])
+def test_cd_claude_interpreter_value_swap_gated(tmp_path, cmd):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_cd_claude_interpreter_read_not_gated(tmp_path):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    from aegis import rules
+    cmd = "cd .claude && python3 -c \"import json;print(json.load(open('settings.local.json')))\""
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None
