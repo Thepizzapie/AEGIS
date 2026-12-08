@@ -331,13 +331,16 @@ def test_shell_pushd_into_claude_dir_then_redirect_already_blocked_by_self_prote
 
 
 def test_shell_set_location_into_claude_dir_then_bare_filename_gated():
-    """`Set-Content` (PowerShell) is on none of self-protect's write-verb
-    patterns (redirect/sed/cp/mv/rm-shaped), so this one reaches this
-    guard's own cd-fallback path, unlike the `>`/`mv`-based cases above."""
+    """`Set-Content` (PowerShell) after `Set-Location .claude;` -- gated by
+    this guard's own cd-fallback path or, since self-protect accepts a
+    separator glued to `.claude`, by self-protect first."""
     d = evaluate(_shell(
         'Set-Location .claude; Set-Content settings.local.json '
         '\'{"hooks": {"PreToolUse": []}}\''), EMPTY)
-    assert _gated(d) and d.rule == "claude-hooks-protect"
+    # self-protect now also sees `.claude;` glued to the separator (the
+    # unspaced twin of a form it already denied) and hard-DENYs first --
+    # stricter than this guard's own ASK.
+    assert _gated(d) and d.rule in ("claude-hooks-protect", "self-protect")
 
 
 def test_shell_push_location_into_claude_dir_then_bare_filename_gated():

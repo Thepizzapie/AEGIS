@@ -610,7 +610,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; path-independent shell CLI check.
                       "rule_gh_cli_config_protect",
                       # ASK by default; settings.local.json fileSuggestion.
-                      "rule_claude_file_suggestion_protect"}
+                      "rule_claude_file_suggestion_protect",
+                      # ASK by default; settings.local.json env API redirect.
+                      "rule_claude_api_redirect_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

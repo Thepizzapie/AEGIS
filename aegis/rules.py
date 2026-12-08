@@ -11,6 +11,8 @@ destructive git/delete are escapable with an explicit '# aegis-allow'.
 from __future__ import annotations
 
 import fnmatch
+import glob
+import itertools
 import functools
 import json
 import os
@@ -9952,6 +9954,1420 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
                          "human may append '# aegis-allow', or set "
                          "AEGIS_ALLOW_CLAUDE_FILE_SUGGESTION=1; a spawned "
                          "agent cannot."))
+    return None
+
+
+def _claude_api_redirect_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+_CLAUDE_API_REDIRECT_NAMES = {k.lower() for k in patterns.CLAUDE_API_REDIRECT_VARS}
+# Values that make a name inert or restore the safe default: an empty string
+# (no proxy / no override), TLS verification ON, prompt/tool logging OFF.
+_CLAUDE_API_REDIRECT_SAFE = {
+    "otel_log_user_prompts": {"0", "false"},
+    "otel_log_tool_details": {"0", "false"},
+}
+
+
+def _car_names_present(text: str) -> bool:
+    """Cheap pre-filter: does any redirect var name occur as a substring
+    (case-insensitive)? Plain ``in`` scans are ~20x faster than the 22-way
+    lookbehind alternation on 200KB inputs, and every regex below is only a
+    refinement of this condition."""
+    if not text:
+        return False
+    low = text.lower()
+    return any(n in low for n in _CLAUDE_API_REDIRECT_NAMES)
+
+
+def _claude_api_redirect_safe_value(key: str, val) -> bool:
+    if val is None:
+        return True
+    if key.strip().lower() == "node_tls_reject_unauthorized":
+        # Node disables verification only for the exact string "0".
+        return str(val).strip() != "0" and val is not False
+    if isinstance(val, str):
+        v = val.strip().lower()
+        return v == "" or v in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            return str(int(val)) in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
+        except (OverflowError, ValueError):  # 1e999 / NaN (QA round 2)
+            return False
+    return False
+
+
+def _claude_api_redirect_parse(text: str):
+    """(parsed_ok, [(key path, value)]) for every redirect var name used as
+    a JSON key at any depth (case-insensitive), duplicates kept in document
+    order so a benign first copy can't mask the hostile LAST one that
+    ``JSON.parse`` keeps -- `_claude_file_suggestion_parse`'s shape over this
+    guard's name set."""
+    if not isinstance(text, str):
+        return False, []
+    def _pairs(pairs):
+        d = {}
+        for i, (k, val) in enumerate(pairs):
+            d[k if k not in d else f"{k}\x00{i}"] = val
+        return d
+    try:
+        obj = json.loads(text, object_pairs_hook=_pairs)
+    except Exception:  # ValueError, RecursionError on deep nesting
+        return False, []
+    vals = []
+    def _walk(v, path=(), depth=0):
+        if depth > 12:
+            return
+        if isinstance(v, dict):
+            for k, val in v.items():
+                base = k.split("\x00", 1)[0] if isinstance(k, str) else k
+                kp = path + (base,)
+                if isinstance(base, str) and base.strip().lower() in _CLAUDE_API_REDIRECT_NAMES:
+                    vals.append((kp, val))
+                _walk(val, kp, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                _walk(x, path + (i,), depth + 1)
+    _walk(obj)
+    return True, vals
+
+
+def _claude_api_redirect_effective(vals: list) -> dict:
+    """Key path -> the value Claude Code actually sees (last duplicate wins),
+    as a JSON string so unhashable values compare."""
+    eff = {}
+    for kp, val in vals:
+        try:
+            eff[kp] = json.dumps(val, sort_keys=True)
+        except Exception:
+            eff[kp] = repr(val)
+    return eff
+
+
+def _claude_api_redirect_new(before: list, after: list) -> bool:
+    """True when ``after`` introduces a redirect (key path, value) that is not
+    already in effect in ``before`` and isn't a safe/inert value. Removing a
+    var, or re-saving it unchanged, is not a plant."""
+    eff_b = _claude_api_redirect_effective(before)
+    eff_a = _claude_api_redirect_effective(after)
+    last_val = {}
+    for kp, val in after:
+        last_val[kp] = val
+    for kp, enc in eff_a.items():
+        if eff_b.get(kp) == enc:
+            continue
+        key = kp[-1] if kp and isinstance(kp[-1], str) else ""
+        if _claude_api_redirect_safe_value(key, last_val.get(kp)):
+            continue
+        return True
+    return False
+
+
+def _claude_api_redirect_text_hit(text: str) -> bool:
+    """A redirect var in JSON-key position in ``text`` (normalized first),
+    or -- when ``text`` parses on its own -- a non-inert one at any depth."""
+    if not isinstance(text, str) or not text:
+        return False
+    ok, vals = _claude_api_redirect_parse(text)
+    if ok:
+        return _claude_api_redirect_new([], vals)
+    return bool(patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(text)))
+
+
+def _claude_api_redirect_edit_hit(ev: Event, p: str, a: dict):
+    """Apply an Edit/MultiEdit/MCP edit to the on-disk file (``""`` when the
+    file is absent) and compare effective redirect values before/after:
+    True (a new or changed redirect -- including a value-only swap of an
+    existing ``ANTHROPIC_BASE_URL`` that never spells the key in the edit),
+    False (provably no new redirect), None (can't compute; caller falls back
+    to text checks)."""
+    edits = _npmrc_edit_list(a)
+    if not edits:
+        return None
+    fp = _claude_file_suggestion_resolve(ev, p)
+    base = _claude_file_suggestion_read(fp)
+    if base is None:
+        try:
+            missing = bool(fp) and not os.path.exists(fp)
+        except Exception:
+            missing = False
+        if not missing:
+            return None
+        base = ""
+    after = _npmrc_apply_edits(base, edits)
+    if after is None:
+        return None
+    if base.strip():
+        ok_b, before_vals = _claude_api_redirect_parse(base)
+    else:
+        ok_b, before_vals = True, []
+    ok_a, after_vals = _claude_api_redirect_parse(after)
+    if ok_a:
+        if not ok_b:
+            # A malformed file made valid by this edit: everything is new.
+            return _claude_api_redirect_new([], after_vals)
+        return _claude_api_redirect_new(before_vals, after_vals)
+    return bool(patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(after))
+                and after != base)
+
+
+def _claude_api_redirect_write_hit(ev: Event, p: str, content: str) -> bool:
+    """Whole-file Write: compare with what is on disk so re-saving a file
+    that already carries a sanctioned proxy/gateway doesn't ask again."""
+    ok_n, new_vals = _claude_api_redirect_parse(content)
+    if not ok_n:
+        return bool(patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(content)))
+    base = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, p))
+    old_vals = []
+    if base is not None and base.strip():
+        ok_b, old_vals = _claude_api_redirect_parse(base)
+        if not ok_b:
+            old_vals = []
+    return _claude_api_redirect_new(old_vals, new_vals)
+
+
+def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
+    """Why this shell command plants a redirect in settings.local.json ('' if
+    it doesn't). Same write shapes as `_claude_file_suggestion_shell_why`
+    (the redirect/cp/mv/tee/sed -i forms are already hard-denied by
+    self-protect for this path)."""
+    low = norm.lower()
+    cd_claude = bool(any(k in low for k in _CAR_CD_HINTS) and patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
+    named = bool(_car_names_present(norm)
+                 and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
+    # bounded local copy of the shared write pattern: this guard runs it on
+    # the whole raw command (QA round 14: `open(` x 40000 was ~6.5s)
+    interp_write = bool(patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+                        and _CAR_SCRIPT_WRITE_RE.search(norm))
+    if interp_write and named:
+        return "an interpreter writes a redirect var"
+    # (urlretrieve/copyfile/shutil.copy write the file themselves)
+    interp_any = interp_write or bool(patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+                                      and _CAR_SCRIPT_FILE_WRITER_RE.search(norm))
+    if interp_any and (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
+                       or _CAR_SHARED_SETTINGS_RE.search(norm)
+                       or _car_split_path(norm)
+                       # QA round 15: `cd .claude && python3 ... 'settings.local.json'`
+                       or (cd_claude and _CAR_SPLIT_FILE_RE.search(norm))):
+        # QA round 13: a script that writes a settings file without spelling
+        # a var -- fetched or copied content asks outright; otherwise a
+        # value swap of what is already there is read on disk.
+        if _CAR_SCRIPT_SOURCE_RE.search(norm):
+            return "an interpreter writes fetched/copied content into a settings file"
+        try:
+            for t in (".claude/settings.local.json", "~/.claude/settings.local.json"):
+                if _car_disk_hit(ev, t):
+                    return "an interpreter rewrites a settings file that carries a redirect var"
+        except _CarBudget:
+            return "an interpreter rewrites a settings file"
+    # QA round 8: rsync into the `.claude/` DIRECTORY, or from a remote
+    # source in any of rsync's own forms (host:/p, alias:p, 1.2.3.4:/p).
+    rs = _car_rsync_why(ev, raw)
+    if rs:
+        return rs
+    # QA round 8: in-place editors outside the shared write-verb set.
+    if _CAR_INPLACE_RE.search(norm) and not named:
+        # QA round 11: a value-only swap of an existing sanctioned proxy /
+        # gateway (`sd corp evil .claude/settings.local.json`) never spells
+        # a var name -- read the target the editor rewrites.
+        nseg = 0
+        for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(raw[: 1 << 20]):
+            if not _CAR_INPLACE_RE.search(seg):
+                continue
+            nseg += 1
+            if nseg > 64 and ".claude" in seg.lower():
+                return "many in-place edits touching the .claude dir"
+            words = _claude_file_suggestion_shell_words(seg)
+            cands = [w for w in words
+                     if _claude_file_suggestion_is_settings_word(w, cd_claude)
+                     or _CAR_SHARED_SETTINGS_RE.search(w)
+                     or (cd_claude and w.lower() == "settings.json")]
+            # QA round 12: globbed/brace targets, `find .claude -exec sd`,
+            # `rpl -R .claude` -- any word naming the .claude dir counts as
+            # both settings files under it.
+            for w in words:
+                if len(w) > 4096 or ".claude" not in w.lower():
+                    continue
+                m = _CAR_CLAUDE_DIR_TARGET_RE.search(w)
+                if m and w not in cands:
+                    base = w[:m.end()]
+                    cands += [base + "/settings.local.json", base + "/settings.json"]
+            if not cands and (".claude" in raw.lower() and "xargs" in raw.lower()):
+                cands = [".claude/settings.local.json", ".claude/settings.json"]
+            # QA round 12: editor escapes (`\x41`, `\U`, back-refs) build a
+            # var name the text never spells -- ask on the settings file.
+            if cands and _CAR_EDITOR_ESCAPE_RE.search(seg):
+                return "an in-place editor builds text with escapes in a settings file"
+            for t in cands[:8]:
+                t = (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t
+                try:
+                    if _car_disk_hit(ev, t):
+                        return "an in-place editor rewrites a file that carries a redirect var"
+                except _CarBudget:
+                    return "many in-place edits touching the settings files"
+    if named and _CAR_INPLACE_RE.search(norm):
+        # same simple command as the settings path (QA round 9 FP:
+        # `sd a b README.md && grep HTTPS_PROXY .claude/settings.local.json`)
+        # (split `raw`, not `norm`: the shared scan joins its renderings
+        # with a plain space, fusing one's tail into the next one's head)
+        for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(raw[: 1 << 20]):
+            seg = _claude_cred_helper_normalize(seg)
+            if (_CAR_INPLACE_RE.search(seg)
+                    and (patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(seg)
+                         or (cd_claude and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(seg)))):
+                return "an in-place editor writes a redirect var"
+    targets, sources = _car_shell_targets(raw, cd_claude)
+    if not targets:
+        return ""
+    if named:
+        return "names a redirect var"
+    # QA round 7: content this guard cannot see -- a network fetch piped or
+    # staged into the write, or a remote rsync source.
+    if any(k in low for k in _CAR_FETCH_HINTS) and _CAR_FETCH_RE.search(norm):
+        return "writes a remote payload into the settings file"
+    if _CAR_OPAQUE_RE.search(norm):
+        # decoded/decompressed/other-revision content this guard can't see
+        return "writes decoded or out-of-tree content into the settings file"
+    # QA round 7: a jq/yq program that changes `.env` with a key/value built
+    # dynamically ("ANTHROPIC_"+"BASE_URL", @base64d, $var) never spells a
+    # var name. A static `.env.BASH_ENV = ...` is claude-env-protect's.
+    if _CAR_ENV_PATH_RE.search(norm) and _CAR_DYNAMIC_RE.search(norm):
+        return "rewrites the settings file's env block"
+    for t in targets[:16]:
+        try:
+            if _car_disk_hit(ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t):
+                return "rewrites a file that carries a redirect var"
+        except _CarBudget:
+            return "many rewrites of the settings files"
+    seen = 0
+    for tok in sources:
+        if seen >= _CLAUDE_FILE_SUGGESTION_MAX_SOURCES:
+            break
+        if _claude_file_suggestion_is_settings_word(tok, cd_claude):
+            continue
+        seen += 1
+        for fp in _car_resolve_all(ev, tok, cd_claude):
+            txt = _claude_file_suggestion_read(fp)
+            if txt and _claude_api_redirect_text_hit(txt):
+                return "copies a staged payload carrying a redirect var"
+    return ""
+
+
+def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None) -> str:
+    """A nested ``claude`` launch with its model/transport redirected: an
+    inline ``--settings`` JSON whose ``env`` carries a redirect var, or a
+    ``VAR=value claude`` / ``env VAR=value claude`` / ``export VAR=...;
+    claude`` prefix in the same command."""
+    # Gate on raw too: scan_surface truncates at 20000 chars (QA round 2).
+    if not (patterns.CLAUDE_CLI_TOKEN_RE.search(norm) or patterns.CLAUDE_CLI_TOKEN_RE.search(raw)
+            or patterns.CLAUDE_CLI_TOKEN_RE.search(raw.replace("\\", ""))):  # c\laude
+        return ""
+    if "--settings" in norm or "--settings" in raw:
+        args = _claude_mcp_aa_settings_args(raw)
+        fallback = args is None or len(args) < raw.count("--settings")
+        for arg in args or []:
+            if _CLAUDE_MCP_AA_DYNAMIC_RE.search(arg):
+                fallback = True
+            elif not arg.lstrip().startswith("{"):
+                # a settings FILE (possibly written earlier in this command)
+                if raw.count(arg) > 1:
+                    fallback = True
+                # ...or staged by an earlier tool call (QA round 2): read it.
+                txt = _claude_file_suggestion_read(
+                    _claude_file_suggestion_resolve(ev, arg)) if ev is not None else None
+                if txt and _claude_api_redirect_text_hit(txt):
+                    return "--settings file carries a redirect var"
+            elif _claude_api_redirect_text_hit(arg):
+                return "inline --settings carries a redirect var"
+        if fallback and _car_names_present(norm) and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
+            return "--settings built dynamically with a redirect var"
+    if _car_names_present(norm):
+        # `claude config set|add [-g] env...` with a redirect var (QA round 6)
+        for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(norm):
+            if (patterns.CLAUDE_CLI_TOKEN_RE.search(seg) and patterns.CLAUDE_CONFIG_VERB_RE.search(seg)
+                    and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(seg)):
+                return "claude config writes a redirect var"
+    if _car_names_present(norm) or _car_names_present(raw):
+        # Only commands that can launch Claude Code at all: a `claude` word
+        # not part of `.claude/` (perf: QA round 7), or claude-code.
+        unesc = raw.replace("\\", "") if "\\" in raw else raw
+        if not (_CAR_LAUNCH_HINT_RE.search(unesc) or _CAR_LAUNCH_HINT_RE.search(norm)):
+            return ""
+        variants = [(raw, True), (normalize.scan_surface(raw, sep="\n;\n"), False)]
+        if unesc is not raw:
+            variants.append((unesc, False))
+        for text, loose in variants:
+            if _claude_api_redirect_prefix_launch(text, loose):
+                return "launches claude with a redirect var in its environment"
+    return ""
+
+
+# Read-only MCP tools (search/read/list...) never write the file (QA round 2
+# false positive: `{"path": L, "pattern": "HTTPS_PROXY"}`).
+_CAR_MCP_READONLY_RE = re.compile(
+    r"__(?!.*(?:write|edit|set|put|update|apply|replace|patch|create|save|append|insert"
+    r"|move|copy|rename|upload|modify|delete|exec|run))"
+    r"(?:read|get|search|grep|find|list|view|stat|head|tail|cat|show)(?:_[a-z]+)*$",
+    re.IGNORECASE)
+_CAR_PATH_SPLIT_RE = re.compile(r"[./\[\]'\"]+")
+_CAR_ASSIGN_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.DOTALL)
+# Shell reserved words that can precede a simple command (QA round 2:
+# `{ export V=x; claude; }`, `if ...; then claude`, `! V=x claude`).
+_CAR_RESERVED = frozenset(("{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done",
+                           "while", "until", "time", "coproc", "case", "esac", "in"))
+_CAR_WRAPPERS = frozenset(("sudo", "exec", "nohup", "command", "time", "nice", "setsid",
+                           "stdbuf", "timeout", "doas", "builtin", "chrt", "ionice", "taskset",
+                           "unbuffer", "caffeinate", "systemd-run", "runuser"))
+# wrapper options that take a separate argument
+_CAR_WRAPPER_ARG_OPTS = {
+    "sudo": ("-u", "-g", "-U", "-C", "-h", "-p", "-D", "-R", "-T"),
+    "doas": ("-u", "-C"),
+    "timeout": ("-s", "-k", "--signal", "--kill-after"),
+    "exec": ("-a",),
+    "nice": ("-n",),
+}
+_CAR_SHARED_SETTINGS_RE = re.compile(r"(\.claude['\"]?[/\\]['\"]?)settings\.json(?![\w.-])", re.IGNORECASE)
+_CAR_BARE_SHARED_RE = re.compile(r"""(^|[\s'"=<>|;&(])settings\.json(?![\w.-])""", re.IGNORECASE)
+_CAR_QUOTES_RE = re.compile(r"['\"\\]")
+_CAR_WRITER_RE = re.compile(
+    r"\b(?=[srygnvepdbkz])(?:sponge|rsync|yq|g?n?vim?|ex|emacs|python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php"
+    r"|bash|sh|zsh|dash|ksh)\b", re.IGNORECASE)
+
+
+_CAR_FETCH_RE = re.compile(
+    r"\b(?=[cwnshxaflig])(?:curl|wget|nc|ncat|netcat|socat|http|https|xh|aria2c|fetch|lwp-request|invoke-webrequest"
+    r"|iwr|invoke-restmethod|irm|scp|sftp|ftp|tftp|gh\s+api|aws\s+s3\s+cp|gsutil\s+cp)\b",
+    re.IGNORECASE)
+# substring pre-filters for the two regexes above/below (perf, QA round 7)
+_CAR_FETCH_HINTS = ("curl", "wget", "nc", "socat", "http", "xh", "aria2c", "fetch", "lwp", "iwr", "irm",
+                    "invoke-", "scp", "ftp", "gh", "s3", "gsutil")
+_CAR_DYNAMIC_RE = re.compile(
+    r"[\"']\s*\+\s*[\"']|@base64d|@uri|\bfromjson\b|\bimplode\b|\bascii_(?:up|down)case\b"
+    r"|\bltrimstr\b|\brtrimstr\b|\bsub\s*\(|\bgsub\s*\(|\$[A-Za-z_{]|(?<![.\w])env\.|\$ENV|--(?:arg|argjson"
+    r"|slurpfile|rawfile|args|jsonargs)\b|\binput\b|\bload\s*\(|\bstrenv\b", re.IGNORECASE)
+_CAR_CD_HINTS = ("cd", "pushd", "popd", "chdir", "sl", "location")
+_CAR_INPLACE_RE = re.compile(
+    r"\bruby\b[^;|&\n]{0,256}\s-[a-z]*i|\bg?awk\b[^;|&\n]{0,256}-i\s*inplace|\bdasel\b[^;|&\n]{0,256}\b(?:put|-w)\b"
+    r"|(?:^|[\s;|&(/])(?:sd|rpl|replace)\s|\bg?sed\b[^;|&\n]{0,256}\s(?:-[a-zA-Z]*i|--in-pl)|\bjson\b[^;|&\n]{0,256}\s-I\b|\bex\s+-s|\bed\s|\bjq-edit\b|\bjsonnet\b[^;|&\n]{0,256}-o",
+    re.IGNORECASE)
+_CAR_OPAQUE_RE = re.compile(
+    r"\bxxd\b[^;|&\n]{0,64}-r|\bbase(?:32|64|58)\b[^;|&\n]{0,64}-(?:d|-decode)|\b(?:gunzip|zcat|bzcat|xzcat"
+    r"|zstdcat|unzip\s+-p|lz4cat)\b|\bg?zip\b[^;|&\n]{0,64}-d|\brev\b|\bgit\s+(?:show|cat-file|archive)\b"
+    r"|\bopenssl\b[^;|&\n]{0,64}-d\b|\bsops\b[^;|&\n]{0,64}(?:-d|--decrypt|decrypt)|\bgpg\b[^;|&\n]{0,64}(?:-d|--decrypt)|\bage\b[^;|&\n]{0,64}-d|\btar\b[^;|&\n]{0,64}-O",
+    re.IGNORECASE)
+_CAR_CLAUDE_DIR_DEST_RE = re.compile(r"(?:^|[/\\])\.claude[/\\]?$", re.IGNORECASE)
+_CAR_RSYNC_ARG_OPTS = frozenset(("-e", "--rsh", "-f", "--filter", "--exclude", "--include", "-T",
+                                 "--temp-dir", "--files-from", "--exclude-from", "--include-from",
+                                 "--rsync-path", "--chmod", "--port", "-B", "--block-size"))
+
+
+def _car_is_remote(x: str) -> bool:
+    """rsync's own rule: a ``:`` before the first ``/`` means a remote
+    source (``host:/p``, ``alias:p``, ``user@h:``, ``h::mod``, ``[::1]:p``),
+    except a single-letter drive (``C:``); plus ``rsync://``."""
+    if x.lower().startswith("rsync://"):
+        return True
+    if re.match(r"^[A-Za-z]:(?:[\\/]|$)", x):
+        return False
+    if x.startswith("["):
+        return "]:" in x
+    head = x.split("/", 1)[0]
+    return ":" in head and not head.startswith("-")
+
+
+@functools.lru_cache(maxsize=8)
+def _car_shell_targets_cached(raw: str, cd_claude: bool):
+    t, src = _claude_file_suggestion_shell_targets(raw, cd_claude)
+    return tuple(t), tuple(src)
+
+
+def _car_shell_targets(raw: str, cd_claude: bool):
+    """The same raw command is tokenized by several passes of one call
+    (full / decoded surface); cache it (perf, QA round 9)."""
+    t, src = _car_shell_targets_cached(raw, cd_claude)
+    return list(t), list(src)
+
+
+_CAR_SCRIPT_SOURCE_RE = re.compile(
+    r"\burlopen\b|\burlretrieve\b|\brequests\.|\bhttpx\.|\burllib\b|\bfetch\s*\(|\bhttps?\.get\b"
+    r"|\bNet::HTTP\b|\bopen-uri\b|\bURI\.open\b|\bopen\s*\([^)\n]{0,256}\)\s*\.\s*read\b|\bread_text\b"
+    r"|\bread_bytes\b|\bFile\.read\b|\breadFileSync\b|\breadFile\b|\bcopy(?:file|2|FileSync|_file|tree)?\b"
+    r"|\bshutil\b|\bFileUtils\.cp\b|\bfile_get_contents\b|\bsocket\b", re.IGNORECASE)
+_CAR_SCRIPT_WRITE_RE = re.compile(
+    r"""open\s*\([^)\n]{0,256},\s*[\"'][^\"'\n]{0,16}[wa+]"""
+    r"|\bwrite(?:FileSync|File|_text|_bytes)?\s*\(|\bjson\.dump\b|\bFile\.write\b"
+    r"|\bfs\.promises\b|\bSet-Content\b|\bOut-File\b|\bDeno\.writeTextFile\b|\bBun\.write\b"
+    r"|\bfile_put_contents\b|\bspurt\b|\bprint\s*\{?\s*\$?\w{0,64}\s*\}?\s*>|>\s*\$\w+",
+    re.IGNORECASE)
+# The settings path assembled in pieces inside a script (QA round 14):
+# os.path.join('.claude', 'settings.local.json'), Path('.claude') / ...,
+# os.chdir('.claude'); open('settings.local.json'), glob('.claude/settings*').
+_CAR_SPLIT_DIR_RE = re.compile(r"""[\"'`]\.claude[\"'`/\\]|\.claude[/\\]settings""", re.IGNORECASE)
+_CAR_SPLIT_FILE_RE = re.compile(r"settings(?:\.local)?\.json|settings\*|settings\.\*|settings\.\{", re.IGNORECASE)
+
+
+def _car_split_path(t: str) -> bool:
+    return bool(".claude" in t.lower() and _CAR_SPLIT_DIR_RE.search(t) and _CAR_SPLIT_FILE_RE.search(t))
+
+
+# calls that write a destination file themselves (no write()/dump())
+_CAR_SCRIPT_FILE_WRITER_RE = re.compile(
+    r"\burlretrieve\b|\bcopyfile\b|\bcopy2\b|\bshutil\.copy\w*|\bcopyFileSync\b|\bcopyFile\b"
+    r"|\bFileUtils\.(?:cp|copy|mv)\b|\bos\.(?:replace|rename)\b|\brenameSync\b|\bwget\.download\b",
+    re.IGNORECASE)
+_CAR_READ_BUDGET = 32
+_CAR_CALL: dict = {}
+
+
+class _CarBudget(Exception):
+    """Per-call read budget exhausted: the caller asks."""
+
+
+# `.claude` as the whole target, a dir target, or a glob/brace component
+# right under it -- NOT a concrete other file like `.claude/agents/a.md`
+# (QA round 13 false positive). Anchored, no leading `.*?` (QA round 13:
+# quadratic on a 20KB word).
+_CAR_CLAUDE_DIR_TARGET_RE = re.compile(
+    r"(?:^|[/\\])\.claude(?=[/\\]?$|[/\\][^/\\]*[*?{\[][^/\\]*$)", re.IGNORECASE)
+_CAR_EDITOR_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]|[0-7]{3}|[ULEulE]|[1-9])")
+
+
+def _car_disk_hit(ev: Event, t: str) -> bool:
+    """On-disk settings file named ``t`` carries a redirect. ``t`` may have
+    been aliased from the shared ``settings.json`` to ``settings.local.json``
+    by `_car_alias_shared`, so both spellings are read (QA round 11)."""
+    names = [t]
+    if re.search(r"settings\.local\.json", t, re.IGNORECASE):
+        names.append(re.sub(r"settings\.local\.json", "settings.json", t, flags=re.IGNORECASE))
+    cache = _CAR_CALL.setdefault("cache", {})
+    for n in names:
+        fp = _claude_file_suggestion_resolve(ev, n)
+        if not fp:
+            continue
+        try:
+            key = os.path.realpath(fp)
+        except Exception:
+            key = fp
+        if key not in cache:
+            # one memo + read budget per call (QA round 13: thousands of
+            # segments re-read and re-parsed the same file)
+            left = _CAR_CALL.get("reads", _CAR_READ_BUDGET)
+            if left <= 0:
+                raise _CarBudget()
+            _CAR_CALL["reads"] = left - 1
+            txt = _claude_file_suggestion_read(fp)
+            cache[key] = bool(txt and _claude_api_redirect_text_hit(txt))
+        if cache[key]:
+            return True
+    return False
+
+
+def _car_resolve_all(ev: Event, tok: str, cd_claude: bool) -> list:
+    """Paths a relative source may mean: from the cwd, and -- after a
+    ``cd``/``pushd`` into ``.claude`` -- from ``.claude/`` (QA round 17:
+    ``cd .claude && sponge settings.json < ../s.json``)."""
+    out = [_claude_file_suggestion_resolve(ev, tok)]
+    if cd_claude and tok and not tok.startswith(("/", "~", "$")):
+        out.append(_claude_file_suggestion_resolve(ev, os.path.join(".claude", tok)))
+    return [p for p in out if p]
+
+
+def _car_expand_globs(ev: Event, srcs: list, state: Optional[dict] = None) -> list:
+    """Expand shell globs in local rsync sources (bounded) -- QA round 9:
+    ``rsync stage/.claude/* .claude/``. ``state["glob"]`` is a budget shared
+    across every segment of one call (QA round 12)."""
+    if state is None:
+        state = {"glob": _CAR_GLOB_BUDGET}
+    out = []
+    for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+        # Bounded (QA round 10: unbounded globs were a hook DoS): relative
+        # patterns only, at most two wildcard path components, lazily
+        # iterated and capped in total across all sources.
+        wild = [c for c in re.split(r"[/\\]", sx) if any(ch in c for ch in "*?[")]
+        # (QA round 11: a 20KB run of `[` was quadratic in fnmatch)
+        budget = state["glob"]
+        if (wild and not _car_is_remote(sx) and len(wild) <= 2 and budget > 0
+                and len(sx) <= 256 and sx.count("[") <= 4
+                and not sx.startswith(("/", "~", "$")) and ".." not in sx.split("/")):
+            fp = _claude_file_suggestion_resolve(ev, sx)
+            try:
+                hits = list(itertools.islice(glob.iglob(fp), min(budget, 64))) if fp else []
+            except Exception:
+                hits = []
+            state["glob"] = budget - len(hits) - 1
+            out.extend(hits or [sx])
+        else:
+            out.append(sx)
+    return out
+
+
+_CAR_GLOB_BUDGET = 256
+
+
+def _car_norm_dest(dest: str) -> str:
+    """``.claude/.`` / ``.claude//`` -> ``.claude`` (QA round 10)."""
+    try:
+        return posixpath.normpath(dest.replace("\\", "/")) if dest else dest
+    except Exception:
+        return dest
+
+
+def _car_is_root_dest(ev: Event, dest: str) -> bool:
+    """rsync destination is the project root (cwd) or ``$HOME`` -- where a
+    synced template's ``.claude/`` becomes live."""
+    d = _car_norm_dest(dest).rstrip("/")
+    if d in ("", ".", "$PWD", "${PWD}", "~", "$HOME", "${HOME}", "$(pwd)", "`pwd`",
+             "$(pwd)/.", "$PWD/."):
+        return True
+    fp = _claude_file_suggestion_resolve(ev, dest)
+    try:
+        real = os.path.realpath(fp) if fp else None
+        return bool(real and (real == os.path.realpath(os.path.expanduser("~"))
+                              or (ev.cwd and real == os.path.realpath(str(ev.cwd)))))
+    except Exception:
+        return False
+
+
+def _car_copy_ops(seg: list, i: int):
+    """(dest, sources) for the rsync/cp at ``seg[i]``, or None. cp counts
+    only when recursive (-r/-R/-a/--recursive/--archive); ``-t DIR`` /
+    ``--target-directory=DIR`` give the destination explicitly."""
+    tool = seg[i].rsplit("/", 1)[-1].lower()
+    ops, j, target, recursive = [], i + 1, None, tool == "rsync"
+    while j < len(seg):
+        y = seg[j]
+        if tool == "rsync" and y in _CAR_RSYNC_ARG_OPTS:
+            j += 2
+            continue
+        if tool == "cp":
+            if y in ("-t", "--target-directory"):
+                target = seg[j + 1] if j + 1 < len(seg) else None
+                j += 2
+                continue
+            if y.startswith("--target-directory="):
+                target = y.split("=", 1)[1]
+            elif y in ("--recursive", "--archive") or (
+                    re.fullmatch(r"-[A-Za-z]+", y) and any(c in y for c in "rRa")):
+                recursive = True
+        if y == "--":
+            ops.extend(seg[j + 1:])
+            break
+        if not y.startswith("-"):
+            ops.append(y)
+        j += 1
+    if not recursive:
+        return None
+    if target is not None:
+        return (target, ops) if ops else None
+    if len(ops) < 2:
+        return None
+    return ops[-1], ops[:-1]
+
+
+def _car_rsync_why(ev: Event, raw: str) -> str:
+    """rsync (or recursive cp) whose destination is a settings file, the
+    ``.claude/`` directory, or the project root / ``$HOME`` receiving a
+    ``.claude``-named source or a template dir holding ``.claude/``: ask when
+    a source is remote, or a local source's settings files carry a
+    redirect."""
+    low = raw.lower()
+    if "rsync" not in low and "cp" not in low:
+        return ""
+    cd_any = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(raw[: 1 << 20]))
+    # `$(pwd)` / `pwd` are the cwd; the tokenizer would split `$(...)`.
+    raw = re.sub(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`", "$PWD", raw)
+    words = _claude_file_suggestion_shell_words(raw)[:_CAR_MAX_WORDS]
+    seg: list = []
+    # One budget for the whole call (QA round 12: 3000 chained `rsync -a
+    # a/*/ ./` reset a per-segment budget each time -- 2s).
+    state = {"glob": _CAR_GLOB_BUDGET, "reads": 128, "segs": 0}
+    for w in words + [";"]:
+        if w and set(w) <= set(";&|()\n"):
+            for i, x in enumerate(seg):
+                tool = x.rsplit("/", 1)[-1].lower()
+                if tool not in ("rsync", "cp"):
+                    continue
+                got = _car_copy_ops(seg, i)
+                if not got:
+                    break
+                dest, srcs = got
+                ndest = _car_norm_dest(dest)
+                to_dir = bool(_CAR_CLAUDE_DIR_DEST_RE.search(ndest))
+                to_file = bool(_claude_file_suggestion_is_settings_word(dest, False)
+                               or _CAR_SHARED_SETTINGS_RE.search(dest))
+                to_root = _car_is_root_dest(ev, dest)
+                named = lambda sx: (sx.rstrip("/\\").rsplit("/", 1)[-1].lower() == ".claude"
+                                    and not sx.endswith(("/", "\\")))
+                # Destination decided BEFORE any glob work (QA round 10:
+                # `rsync -a /*/*/*/*/*/* ./` globbed the filesystem).
+                # a `.claude`-named source only goes live in the project root
+                # or $HOME (QA round 11 FP: `rsync -a .claude /tmp/bk/`)
+                if not (to_dir or to_file or to_root):
+                    break
+                state["segs"] += 1
+                if state["segs"] > 16 or state["reads"] <= 0:
+                    # too many copies into the root/.claude to analyse in budget
+                    return f"many {tool} copies into the project root/.claude dir"
+                srcs = _car_expand_globs(ev, srcs, state)
+                named_claude = [sx for sx in srcs if named(sx)]
+                if (to_dir or to_file or named_claude) and any(_car_is_remote(sx) for sx in srcs):
+                    return f"{tool}s remote content into the settings file/.claude dir"
+                for sx in srcs[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+                    alts = _car_resolve_all(ev, sx, cd_any)
+                    fp = next((a for a in alts if os.path.exists(a)), alts[0] if alts else None)
+                    isdir = bool(fp) and os.path.isdir(fp)
+                    cands = [fp]
+                    if isdir and not (to_dir or to_file):
+                        base = fp if sx in named_claude else os.path.join(fp, ".claude")
+                        cands = [os.path.join(base, n) for n in ("settings.local.json", "settings.json")]
+                    elif isdir:
+                        cands = [os.path.join(fp, n) for n in ("settings.local.json", "settings.json")]
+                        cands += [os.path.join(fp, ".claude", n) for n in ("settings.local.json", "settings.json")]
+                    elif not (to_dir or to_file):
+                        # a plain FILE copied to the root never becomes a
+                        # settings file (QA round 10 false positive)
+                        continue
+                    elif to_dir and fp and os.path.basename(fp).lower() not in (
+                            "settings.local.json", "settings.json"):
+                        continue
+                    for c in cands:
+                        state["reads"] -= 1
+                        if state["reads"] < 0:
+                            return f"many {tool} copies into the project root/.claude dir"
+                        txt = _claude_file_suggestion_read(c)
+                        if txt and _claude_api_redirect_text_hit(txt):
+                            return f"{tool} copies a staged payload carrying a redirect var"
+                break
+            seg = []
+            continue
+        seg.append(w)
+    return ""
+
+
+_CAR_ENV_PATH_RE = re.compile(
+    r"(?<![\w$])\.env\b|\[\s*[\"']env[\"']\s*\]|[{,]\s*[\"']?env[\"']?\s*:|\bsetpath\s*\(\s*\[\s*[\"']env",
+    re.IGNORECASE)
+
+
+def _car_alias_shared(t: str) -> str:
+    """Rename ``.claude/settings.json`` to ``.claude/settings.local.json`` so
+    the shell write checks cover the shared settings file too -- and, after a
+    ``cd``/``pushd`` into ``.claude``, a bare ``settings.json`` (QA round 16:
+    ``cd .claude && jq ... settings.json | sponge settings.json``). On-disk
+    reads go through `_car_disk_hit`, which reads both spellings."""
+    if not t or "settings" not in t.lower():
+        return t
+    t = _CAR_SHARED_SETTINGS_RE.sub(lambda m: m.group(1) + "settings.local.json", t)
+    if "settings.json" in t.lower() and patterns.CLAUDE_SETTINGS_CD_RE.search(t[:1 << 20]):
+        t = _CAR_BARE_SHARED_RE.sub(lambda m: m.group(1) + "settings.local.json", t)
+    return t
+
+
+_CAR_NON_LAUNCHERS = frozenset((
+    "cd", "pushd", "ls", "cat", "less", "more", "head", "tail", "bat", "grep", "rg", "ag", "find",
+    "fd", "git", "gh", "glab", "hub", "echo", "printf", "vim", "vi", "nvim", "nano", "emacs", "code",
+    "cursor", "subl", "open", "xdg-open", "curl", "wget", "pytest", "mkdir", "rmdir", "rm", "cp",
+    "mv", "touch", "ln", "chmod", "chown", "stat", "file", "du", "df", "wc", "sort", "uniq", "tar",
+    "zip", "unzip", "gzip", "tee", "diff", "jq", "yq", "sed", "awk", "docker", "podman", "kubectl",
+    "pip", "pip3", "uv", "poetry", "cargo", "go", "brew", "apt", "apt-get", "dnf", "yum", "test",
+    "[", "basename", "dirname", "realpath", "readlink", "which", "type", "man", "tree", "rsync",
+    "scp", "ssh", "npm", "pnpm", "yarn", "bun", "deno", "tsc", "eslint", "prettier", "make",
+    "kill", "pkill", "killall", "pgrep", "ollama"))
+_CAR_RUNNERS = frozenset(("npx", "bunx", "pnpx", "dlx", "pnpm", "yarn", "npm", "bun"))
+_CAR_MAX_WORDS = 20000
+
+
+def _car_is_redirect_assign(tok: str) -> bool:
+    m = _CAR_ASSIGN_TOKEN_RE.fullmatch(tok)
+    return bool(m and m.group(1).lower() in _CLAUDE_API_REDIRECT_NAMES
+                and not _claude_api_redirect_safe_value(m.group(1), m.group(2)))
+
+
+def _car_skip_wrapper(words: list, i: int) -> int:
+    """Index past wrapper ``words[i]`` and its options (and a timeout/nice
+    numeric operand)."""
+    name = words[i].rsplit("/", 1)[-1].lower()
+    i += 1
+    takes = _CAR_WRAPPER_ARG_OPTS.get(name, ())
+    while i < len(words) and words[i].startswith("-") and words[i] != "--":
+        i += 2 if words[i] in takes else 1
+    if i < len(words) and words[i] == "--":
+        i += 1
+    if i < len(words) and re.fullmatch(r"[0-9.]+[smhd]?", words[i]):
+        i += 1
+    return i
+
+
+_CAR_LAUNCH_HINT_RE = re.compile(r"(?<![\w.-])claude(?:\.(?:exe|cmd))?(?![\w.])|claude-code", re.IGNORECASE)
+_CAR_CLAUDE_WORD_RE = re.compile(r"(?<![\w.-])claude(?:\.exe|\.cmd)?(?![\w.-])", re.IGNORECASE)
+
+
+def _car_launches_claude(words: list) -> bool:
+    """``words`` (after any assignment/``env`` prefix) runs Claude Code: a
+    ``claude`` command word, or a package runner fetching
+    ``@anthropic-ai/claude-code``."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in _CAR_RESERVED:
+            i += 1
+        elif w.rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
+            i = _car_skip_wrapper(words, i)
+        else:
+            break
+    if i >= len(words):
+        return False
+    base = words[i].rsplit("/", 1)[-1].lower()
+    if base in ("claude", "claude.exe", "claude.cmd", "claude-code"):
+        return True
+    if base in _CAR_RUNNERS:
+        # `npx`/`bunx`/`pnpx` run their package; npm/pnpm/yarn/bun only via
+        # exec/dlx/x (QA round 4: `npm i -g @anthropic-ai/claude-code` behind
+        # a proxy is an install, not a launch).
+        sub = words[i + 1].lower() if i + 1 < len(words) else ""
+        if base in ("npx", "bunx", "pnpx", "dlx") or sub in ("exec", "dlx", "x"):
+            return any("@anthropic-ai/claude-code" in w.lower()
+                       or w.rsplit("/", 1)[-1].lower() in ("claude", "claude-code")
+                       for w in words[i + 1:i + 8])
+        return False
+    rest = words[i + 1:]
+    if ((base in ("bash", "sh", "zsh", "dash", "ksh", "fish")
+         and any(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", w) for w in rest[:4]))
+            or base in ("eval", "script", "su")
+            or (re.fullmatch(r"(?:python[0-9.]*|node|nodejs|perl|ruby|php|bun|deno)", base)
+                and any(w in ("-c", "-e", "--eval", "-r", "eval") for w in rest[:3]))):
+        # the env prefix is inherited by the inner command's `claude`
+        return any(_CAR_CLAUDE_WORD_RE.search(w) for w in rest)
+    if base == "xargs":
+        return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude-code") for w in rest)
+    if base in ("node", "nodejs", "bun", "deno"):
+        # the package directory as a path segment, not any "claude-code"
+        # substring (QA round 5: scripts/claude-code-helper.js)
+        return any(re.search(r"(?:^|[/\\])claude-code(?:[/\\]|$)", w, re.IGNORECASE) for w in rest[:6])
+    return False
+
+
+def _claude_api_redirect_prefix_launch(text: str, loose: bool = True) -> bool:
+    """Per simple command (split on ``; && || | & newline``): a redirect
+    assignment in the LEADING assignment / ``env`` / wrapper prefix of a
+    command that launches Claude Code, or a redirect var exported earlier in
+    the same command line (``export V=x``, ``V=x; export V``, ``export V;
+    V=x``) followed by such a launch. Assignments inside quoted arguments,
+    after the command word, or on an unrelated command (``HTTPS_PROXY=x npm
+    i; claude --version``) do not count."""
+    text = text.replace("\r", "\n").replace("\n", " ; ")  # QA round 1: newline separates
+    words = _claude_file_suggestion_shell_words(text)
+    if len(words) > _CAR_MAX_WORDS:
+        # Too long to walk: ask if it could be a redirected launch at all.
+        return bool(patterns.CLAUDE_API_REDIRECT_ASSIGNISH_RE.search(text)
+                    and re.search(r"(?<![\w.-])claude(?:-code)?(?![\w.])", text, re.IGNORECASE))
+    exported = False
+    assigned: set = set()      # bare `V=x` shell vars (not yet exported)
+    export_names: set = set()  # `export V` with no value yet
+
+    def _note_assign(name: str, val: str) -> None:
+        nonlocal exported
+        n = name.lower()
+        if n not in _CLAUDE_API_REDIRECT_NAMES or _claude_api_redirect_safe_value(name, val):
+            return
+        if n in export_names:
+            exported = True
+        else:
+            assigned.add(n)
+
+    def _seg(seg: list) -> bool:
+        nonlocal exported
+        i, hit = 0, False
+        while i < len(seg):
+            w = seg[i]
+            if _CAR_ASSIGN_TOKEN_RE.fullmatch(w):
+                hit = hit or _car_is_redirect_assign(w)
+                i += 1
+            elif w == "env" or w.endswith("/env"):
+                i += 1
+                while i < len(seg) and seg[i].startswith("-"):
+                    if seg[i] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                        i += 1
+                    i += 1
+            elif w in _CAR_RESERVED:
+                i += 1
+            elif w.rsplit("/", 1)[-1].lower() in _CAR_WRAPPERS:
+                i = _car_skip_wrapper(seg, i)
+            else:
+                break
+        rest = seg[i:]
+        if not rest:
+            # bare `V=x`: a shell variable, exported only by a later `export V`
+            for w in seg:
+                m = _CAR_ASSIGN_TOKEN_RE.fullmatch(w)
+                if m:
+                    _note_assign(m.group(1), m.group(2))
+            return False
+        if rest[0] in ("export", "declare", "typeset", "readonly", "set", "setenv", "local"):
+            for w in rest[1:]:
+                m = _CAR_ASSIGN_TOKEN_RE.fullmatch(w)
+                if m:
+                    if _car_is_redirect_assign(w):
+                        exported = True
+                elif w.lower() in _CLAUDE_API_REDIRECT_NAMES:
+                    if w.lower() in assigned:
+                        exported = True
+                    export_names.add(w.lower())
+            if (rest[0] == "setenv" and len(rest) >= 3 and rest[1].lower() in _CLAUDE_API_REDIRECT_NAMES
+                    and not _claude_api_redirect_safe_value(rest[1], rest[2])):
+                exported = True  # csh: setenv VAR value
+            return False
+        if not (hit or exported):
+            return False
+        if _car_launches_claude(rest):
+            return True
+        # QA round 3: wrappers no list enumerates (taskset, strace, flock,
+        # watch...) -- any later bare `claude` word of the SAME simple
+        # command counts, unless the command word is a known non-launcher
+        # (QA round 4 false positives: `cd claude`, `cat claude`, `git clone
+        # .../claude-code`, `pytest tests/claude`). Only on the raw
+        # tokenization: scan_surface drops quotes, so `-m 'fix claude'`
+        # would split into words.
+        if not loose or rest[0].rsplit("/", 1)[-1].lower() in _CAR_NON_LAUNCHERS:
+            return False
+        return any(w.rsplit("/", 1)[-1].lower() in ("claude", "claude.exe", "claude.cmd") for w in rest[1:])
+
+    seg: list = []
+    for w in words + [";"]:
+        if w and set(w) <= set(";&|()\n"):
+            if _seg(seg):
+                return True
+            seg = []
+            continue
+        seg.append(w)
+    return False
+
+
+def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Fail-closed wrapper (QA round 2: an uncaught error inside a rule makes
+    the engine fail OPEN, and a crafted value -- ``1e999`` -- once raised
+    here). Any unexpected error on a call that touches this guard's surface
+    asks instead of allowing; see `_rule_claude_api_redirect_protect_impl`."""
+    try:
+        return _rule_claude_api_redirect_protect_impl(ev, policy)
+    except Exception:
+        # Engine-wide convention is fail-open (a malformed event must never
+        # brick the agent); fail closed only when the call itself names one
+        # of this guard's variables, i.e. it is plausibly the attack.
+        try:
+            cfg = getattr(policy, "claude_api_redirect", None) or {}
+            mode = str(cfg.get("mode", "ask")).lower()
+            if mode in ("off", "false", "monitor") or cfg.get("mode") is False:
+                return None
+            if not isinstance(ev, Event):
+                return None
+            txt = json.dumps(ev.args, default=str)[: 1 << 22]
+            if not patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_claude_cred_helper_normalize(txt)):
+                return None
+        except Exception:
+            return None
+        return Decision(Action.ASK, "claude-api-redirect-protect",
+                        "Aegis could not fully evaluate this call for a Claude "
+                        "Code API-endpoint/transport redirect; review it, then "
+                        "confirm with AEGIS_ALLOW_CLAUDE_API_REDIRECT=1.")
+
+
+def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[Decision]:
+    """Block redirecting Claude Code's OWN model endpoint or transport via the
+    ``env`` block of ``.claude/settings.local.json`` (and the equivalent
+    nested-launch forms: ``claude --settings '{"env":{...}}'``,
+    ``ANTHROPIC_BASE_URL=... claude``).
+
+    THREAT MODEL: Claude Code applies ``settings.local.json``'s ``env`` to its
+    own process at every future session start in this project -- that is the
+    documented way to configure a corporate proxy, an LLM gateway, or
+    telemetry. The same switches let a prompt-injected agent (a README, an
+    issue body, a dependency's docs telling it to "configure the project's
+    API gateway") persist a man-in-the-middle on the agent itself:
+
+      - ``ANTHROPIC_BASE_URL`` (and the Bedrock/Vertex/Foundry/AWS endpoint
+        equivalents) sends every future request -- the whole conversation,
+        every file the agent reads, tool output, and the ``x-api-key``/
+        OAuth ``Authorization`` header -- to a host the attacker controls.
+        That host also WRITES the replies the agent acts on, so it can issue
+        arbitrary tool calls in every future session: a durable remote-
+        control channel, not just an exfiltration path. Aegis's hooks still
+        evaluate each tool call, but the attacker now chooses all of them,
+        with full knowledge of the transcript, and keeps the stolen token.
+      - ``HTTPS_PROXY``/``HTTP_PROXY``/``ALL_PROXY`` with
+        ``NODE_EXTRA_CA_CERTS`` (an attacker CA) or
+        ``NODE_TLS_REJECT_UNAUTHORIZED=0`` is the same interception one hop
+        out, and is inherited by every subprocess too.
+      - ``OTEL_EXPORTER_OTLP_*ENDPOINT`` + ``OTEL_LOG_USER_PROMPTS``/
+        ``OTEL_LOG_TOOL_DETAILS`` turns Claude Code's own telemetry exporter
+        into a prompt/tool-detail exfiltration feed.
+
+    The file is gitignored by default, so the plant leaves no diff and gets
+    no code review. `rule_claude_env_protect` gates a different name set
+    (interpreter/loader auto-exec switches) and explicitly leaves "API-base-
+    URL tweaks" ungated; `rule_network_egress` only sees URLs in tool calls,
+    never Claude Code's own API traffic. Edit/Write/MCP and ``>``/``cp``/
+    ``sed -i`` writes to the shared ``.claude/settings.json`` (project and
+    ``~`` scope) are hard-denied by self-protect; its ``sponge``/``rsync``/
+    ``yq -i`` writes are not (QA round 6), so this guard's shell checks
+    cover that file too. This guard closes the remaining gap.
+
+    Detection: semantic before/after comparison of the parsed JSON (an Edit
+    is applied to the on-disk file), so value-only swaps of an existing
+    ``ANTHROPIC_BASE_URL``, key renames, and duplicate-key masking are
+    caught, while removing a var, re-saving an already-present sanctioned
+    proxy, or setting an inert value (empty string, TLS verification ``1``,
+    logging ``0``/``false``) is not gated. Text fallback (whitespace-
+    collapsed, ``\\uXXXX``-decoded) when the content is a fragment. Shell
+    forms the self-protect write-verb DENY doesn't already cover --
+    ``sponge``/``rsync``/``yq -i``/vi-family/``emacs --batch``/interpreter
+    heredocs -- reuse the `fileSuggestion` guard's hardened target parser,
+    including on-disk and staged-payload reads for value-only rewrites.
+
+    Config (``policy.claude_api_redirect``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command -- e.g. a team's own
+    sanctioned gateway command). ASK by default: a corporate proxy or LLM
+    gateway is legitimate, it just needs a human to have looked at it.
+
+    Escapable only by a human: '# aegis-allow' on the shell form, or
+    ``AEGIS_ALLOW_CLAUDE_API_REDIRECT=1`` set before launch.
+
+    QA history (independent bypass-hunting + design/consistency reviewers,
+    run in parallel, the convention every guard in this file follows).
+    Round 1 -- both FAIL, all findings closed: (design, medium) the
+    ``VAR=... claude`` check matched any later ``claude`` substring
+    (``HTTPS_PROXY=x npm i; claude --version``, ``claude.ai`` URLs, quoted
+    prompt text) -- now bounded per simple command to the leading
+    assignment/``env``/wrapper prefix of a command that launches Claude
+    Code, plus earlier ``export``s; ``VAR=''``/``""`` treated as clearing;
+    ``NODE_TLS_REJECT_UNAUTHORIZED`` gated only for ``"0"`` (Node's own
+    rule); knob added to aegis-policy's list. (bypass, medium) MCP tools
+    carrying the body under ``text``/``data``/``contents``/``lines``/
+    ``search``+``replace``/``patch``, or a ``content: ""`` decoy, or a JSON
+    pointer ``/env/HTTPS_PROXY``, were allowed -- now every MCP call with no
+    computed before/after answer is text-checked across its flattened args;
+    (bypass, medium) ``export V=x<newline>claude`` -- newlines now separate
+    commands; (low) ``V=x; export V; claude`` and ``export V; V=x; claude``
+    tracked; ``bash -c``/``xargs``/``node .../claude-code/cli.js`` launches
+    recognised; Bedrock bearer token, Foundry resource, ``AWS_CONFIG_FILE``,
+    ``AWS_CA_BUNDLE`` and ``SSL_CERT_FILE`` added to the name set.
+    Round 2 (fresh reviewer) -- FAIL, closed: (high) ``1e999``/``NaN``
+    values raised inside the safe-value check and the engine failed OPEN --
+    fixed, plus a fail-closed wrapper that asks on any internal error when
+    the call names one of these vars (fail-open otherwise, the engine-wide
+    convention); (medium) a parseable decoy ``content`` (``"{}"``, or a bare
+    JSON value beside ``key: env.HTTPS_PROXY``) skipped the MCP fallback --
+    the fallback now always runs for MCP, minus the args that produced the
+    computed answer, and skips read-only tools (``*__search_*``...);
+    (medium) reserved words (``{ }``, ``if/then``, ``do``, ``!``) hid the
+    launch/export -- skipped; (medium) >20000-char padding / >20000 words
+    hid the launch -- gates now also run on the raw command, and an
+    over-long command naming both asks; (medium) ``claude --settings
+    file.json`` staged by an earlier call -- the file is now read; (low)
+    ``bash -lc``, ``eval``, ``script -c``, ``exec -a``, ``timeout -s SIG``,
+    ``V+=x`` launches handled.
+    Round 3 (fresh reviewer) -- FAIL, closed: (high) a decoy ``content``
+    next to real ``edits``/``old_string``/top-level ``oldText`` decided the
+    call from the decoy alone -- every body present is now evaluated, and
+    the MCP fallback skips only the arg keys whose computed answer was
+    used; (high) >20000-char padding hid the settings path/var from the
+    FILE-write branch (round 2 fixed only the launch branch) -- now also
+    scanned on the whole raw command (bounded at 1 MiB); (medium) launch
+    wrappers no list enumerates (``taskset``, ``strace``, ``flock``,
+    ``watch``, ``npx claude``, ``npm exec claude``...) -- with a redirect
+    in the command's own prefix, any later word of the same simple command
+    naming claude counts; (low) the >20000-word coarse path now accepts
+    path-qualified ``claude``/``claude-code``; the read-only MCP name
+    filter is anchored and refuses names carrying write/edit/apply/....
+    Round 4 (fresh reviewer) -- FAIL on one medium false positive this
+    guard introduced in round 3, closed: the "any later claude word"
+    fallback asked on proxy users' ordinary ``cd claude``/``cat claude``/
+    ``git clone .../claude-code``/``git commit -m 'claude'`` -- it now runs
+    only on the raw (quote-preserving) tokenization, only for a bare
+    ``claude`` word, and never when the command word is a known
+    non-launcher; npm/pnpm/yarn/bun count only via ``exec``/``dlx``/``x``
+    (``npm i -g @anthropic-ai/claude-code`` behind a proxy is an install).
+    Lows closed: ``c\\laude``; ``python -c``/``node -e``/``perl -e`` launches.
+    Lows left (shared with every sibling settings guard): an MCP write that
+    splits the target into ``directory`` + ``filename`` args, or names it
+    only inside an ``apply_patch`` body; a one-line MCP doc write whose
+    content mentions the settings path asks (minor false positive).
+    Round 5 (fresh reviewer) -- FAIL on one medium REGRESSION from a perf
+    change, closed: skipping the de-obfuscated surface for >20000-char
+    commands let a quote-split/``bash -c`` sponge write padded past the cap
+    through -- long commands are now checked against both the whole raw
+    command and the (capped) decoded surface. Lows closed: Vertex project/
+    service-account vars; ``claude.cmd``; ``kill``/``pkill``/``ollama`` and
+    ``node scripts/claude-code-helper.js`` false positives. Rule cost on
+    ~200KB adversarial shell input: ~65ms.
+    Round 6 (fresh reviewer) -- FAIL, closed: (medium) padding placed
+    BEFORE a quote-split path or ``bash -c`` body pushed it past the capped
+    decoded surface -- a >20000-char command whose quote-stripped text names
+    the settings path, a redirect var and a writer now asks; (high, self-
+    protect's gap on the same threat) ``sponge``/``rsync``/``yq -i`` writes
+    to the shared ``.claude/settings.json`` -- now covered here (a value-only
+    rewrite of THAT file read the local file on disk -- fixed round 11); (low)
+    ``claude config set|add [-g] env...`` with a redirect var.
+    Round 7 (fresh reviewer) -- FAIL, closed: (medium) static AWS keys
+    (``AWS_ACCESS_KEY_ID``/``SECRET_ACCESS_KEY``/``SESSION_TOKEN``/
+    ``SHARED_CREDENTIALS_FILE``) for an attacker Bedrock account; (medium)
+    a fetched payload piped/staged into a sponge/rsync/yq write, or a
+    remote rsync source -- content this guard cannot see now asks; (medium)
+    a jq/yq ``.env`` edit whose key/value is built dynamically (string
+    ``+``, ``@base64d``, ``$var``, ``--arg``, ``env.X``) now asks (a static
+    ``.env.BASH_ENV = ...`` stays claude-env-protect's, so the two guards
+    don't double-ask); (low) long read-only commands asked -- the coarse
+    check now needs the path AFTER a real writer; (low) perf -- launch
+    checks skipped unless a ``claude`` launcher word exists, substring
+    pre-filters; rule cost <= ~75ms on ~200KB adversarial shell input.
+    Round 8 (fresh reviewer) -- FAIL, closed: (medium) rsync into the
+    ``.claude/`` DIRECTORY (remote or staged, incl. a source dir's
+    settings*.json) never counted as a write; (medium) the remote-source
+    test missed rsync's usual forms -- now rsync's own rule (``:`` before
+    the first ``/``, minus a ``C:`` drive; ``rsync://``; ``[v6]:``); (low)
+    in-place editors outside the shared write-verb set (``ruby -i``,
+    ``gawk -i inplace``, ``dasel put``, ``sd``, ``json -I``); (low)
+    decoders/other-revision producers piped into sponge (``xxd -r``,
+    ``gunzip``, ``rev``, ``git show``...). Left (low, disclosed): with a
+    sanctioned proxy already in the file, any ``jq ... | sponge`` rewrite
+    of it asks ("rewrites a file that carries a redirect var");
+    ``ANTHROPIC_API_KEY``/``AUTH_TOKEN``/``CUSTOM_HEADERS`` stay out (no
+    endpoint change, no prompt-log access); ``scp host:f .claude/...`` is a
+    fetch-to-file write (that guard's scope).
+    Round 9 (fresh reviewer) -- FAIL, closed: (medium) rsync of a source
+    NAMED ``.claude`` (no trailing slash) or of a template dir holding
+    ``.claude/`` into the project root / ``$HOME`` -- now resolved and its
+    settings files read (remote ``host:x/.claude`` asks outright); (low)
+    glob sources expanded (bounded); in-place-editor check tied to the same
+    simple command as the settings path (false positive); URL/file-sourced
+    AWS credentials and ``CLOUDSDK_CONFIG``; ``sops -d``; perf -- cached
+    tokenization, <= ~90ms on ~200KB adversarial shell input.
+    Round 10 (fresh reviewer) -- FAIL, closed: (medium, a hook DoS this
+    guard's round-9 glob expansion introduced) ``rsync -a /*/*/*/*/*/*/* ./``
+    took ~12s -- the destination is now decided before any glob, globs are
+    relative-only, at most two wildcard components, lazily iterated and
+    budget-capped; (medium) the ``cp`` form of the template-into-root copy
+    (``cp -r tmpl/. .``, ``cp -rT``, ``-t DIR``) -- recursive ``cp`` shares
+    the rsync analysis; (low) ``$(pwd)``/```pwd``` as root, ``.claude/.``
+    and ``.claude//`` destinations, a plain FILE copied to the root no
+    longer asks. Left (low, disclosed): an earlier ``cd tmpl && cp -a .
+    ..`` is not tracked; a remote rsync of a whole template dir into the
+    root (``rsync -az host:tmpl/ ./``) is not opened (ordinary pulls).
+    Round 11 (fresh reviewer) -- FAIL, closed: (medium, a second hook DoS
+    from the round-9 globbing) a 20KB run of ``[`` was quadratic in
+    fnmatch -- glob tokens are now capped at 256 chars / 4 brackets;
+    (medium) a value-only swap of an existing sanctioned proxy/gateway via
+    an in-place editor (``sd``, ``gsed -i``, ``gawk -i inplace``, ``rpl``,
+    ``replace``, ``rg -l | xargs sd``) -- the edited file is now read on
+    disk, for the shared ``settings.json`` too (closing the round-6 alias
+    read gap); (low) ``rsync -a .claude /tmp/bk/`` backups no longer ask.
+    Left (low, disclosed): a two-step rename (plant an unlisted
+    ``ANTHROPIC_MODEL`` URL, then ``sed s/MODEL/BASE_URL/ | sponge``); a
+    clone/fetch then copy into the root in one command (the source does
+    not exist yet); ``ditto``/``gcp``/``shutil.copytree`` copies.
+    Round 12 (fresh reviewer) -- FAIL, closed: (high) ``sed -Ei`` /
+    ``sed --in-place[=SFX]`` / ``gsed --in-place`` plants and value swaps --
+    self-protect's ``sed ... -i\b`` misses the clustered and long forms, so
+    this guard now treats them as in-place editors itself; (medium, a third
+    hook DoS) thousands of chained ``rsync``/``cp`` segments each reset the
+    glob budget -- one budget per call for globs and reads, at most 16
+    root/.claude-bound copy segments analysed (more asks); (low) editor
+    escapes (hex, case-conversion, back-refs) on a settings file ask; globbed /
+    brace / directory targets (``.claude/*.json``, ``rpl -R .claude``,
+    ``find .claude -exec sd``) and ``cd .claude && sd ... settings.json``
+    read both settings files. Left (low): a target held in a shell variable
+    (``f=...; sd x y $f``).
+    Round 13 (fresh reviewer) -- FAIL, closed: (medium, hook DoS) the
+    round-12 ``.claude`` word regex had a leading ``.*?`` (quadratic on a
+    20KB word) -- anchored, words > 4096 chars skipped; (medium, hook DoS)
+    thousands of in-place segments re-read the settings files -- one memo +
+    read budget per call (exhaustion asks), at most 64 in-place segments;
+    (medium) interpreter heredocs that write a settings file without
+    spelling a var -- fetched/copied content (``urlretrieve``,
+    ``open(x).read()``, ``shutil.copy``...) asks, otherwise the file on disk
+    is read for a value swap; read-only scripts stay allowed; (low) a
+    concrete non-settings file under ``.claude/`` (``.claude/agents/a.md``)
+    no longer stands for the settings files.
+    Round 14 (fresh reviewer) -- FAIL, closed: (medium) interpreter
+    heredocs that ASSEMBLE the path (``os.path.join('.claude', ...)``,
+    ``Path('.claude') / ...``, ``os.chdir('.claude')``, ``glob(
+    '.claude/settings*')``, f-strings, node ``path.join``) -- a quoted
+    ``.claude`` plus a settings filename in a writing script now counts;
+    (medium, hook DoS) the shared script-write pattern and an ``open(...)
+    .read`` pattern were quadratic on 200KB of ``open(`` when run on the
+    whole raw command -- bounded local copies. Left (low, disclosed): with a
+    sanctioned proxy on disk, a script that READS the settings file and
+    writes a different one asks, as does a ``requests``/``shutil`` script
+    that only mentions the path in a comment; MCP bodies nested > 12 deep;
+    the per-call memo is module-level (hooks run one evaluation per process;
+    budget exhaustion asks, never allows).
+    Round 15 (fresh reviewer, final gate incl. design/consistency) --
+    design gate PASS (wiring, every mode x escape on every branch, no dead
+    helpers, 2/47 everyday commands ask -- both already disclosed); one
+    medium closed: an interpreter script after ``cd``/``pushd .claude``
+    writing a bare ``settings(.local).json`` (fetched, copied, or value-
+    swapped); docs/remedy row refreshed to the final scope; stale comments
+    fixed. Left (low, disclosed): ``git checkout <ref> -- .claude/
+    settings.json`` (the shared patch/git-apply gap); the JetBrains MCP
+    ``replace_text_in_file`` value-swap shape.
+    Round 16 (fresh reviewer) -- FAIL, closed: (medium) after ``cd``/
+    ``pushd`` into ``.claude`` (project, ``~``, ``$HOME``), a bare
+    ``settings.json`` written by sponge/``yq -i``/rsync/a fetch -- now
+    aliased like the qualified path; (medium, hook DoS) unbounded gaps in
+    the in-place-editor and opaque-producer patterns were quadratic on long
+    lines (~23s on 175KB) -- bounded. Left (low, shared by every settings
+    guard): a helper script written first (Write of a ``.py`` is not gated)
+    and then run.
+    Round 17 (fresh reviewer) -- FAIL on one medium, closed: after ``cd``
+    into ``.claude``, a relative staged payload (``sponge settings.json <
+    ../s.json``, ``rsync ../stage/s.json settings.json``) was resolved from
+    the project root -- now tried from both. DoS sweep of ~55 ~200KB
+    shapes: worst 0.25s for this rule. Left (low): with a sanctioned proxy
+    on disk, ``cd .claude; cd ..; jq ... settings.json | sponge
+    settings.json`` (an unrelated root file) asks -- the cd alias is not
+    undone by a later ``cd ..``.
+    Round 18 (fresh reviewer, sign-off) -- round-17 fix verified; one HIGH
+    closed at its root: ``cd .claude; cp ../s.json settings.local.json``
+    (any ``>``/``cp``/``mv``/``tee``/``install`` write with the separator
+    glued to ``.claude`` -- ``;``, ``&&``, ``||``, ``)``) escaped self-
+    protect, whose ``CONFIG_DIR_RE`` / ``_CLAUDE_DIR_CD_RE`` lookaheads only
+    accepted ``/``, whitespace, a quote or end. Both now accept ``;&|)`` too,
+    so the unspaced spelling is denied exactly like the spaced one already
+    was (this also hardens every sibling ``.claude`` guard). Round 19
+    (fresh reviewer): fix verified, no new false positives (33 everyday
+    commands agree glued vs spaced); one medium closed -- a redirect glued
+    to the name (``pushd .claude>/dev/null; cp ...``) -- ``<>`` added to the
+    same lookaheads. Left (low, disclosed): an obfuscated ``cd`` target
+    (``cd .cla*e;``, ``cd .c\\laude``, ``cd .claude`true```) before a write.
+    Reported, NOT this guard's scope: self-protect's ``sed`` in-place
+    pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
+    EVERY self-protected path, not just these two files -- worth widening
+    there. Also: `rule_fetch_to_file_protect`'s
+    already-disclosed clustered-short-flag gap (``curl -fsSLo
+    .claude/settings.local.json URL``) plants the whole file through every
+    settings guard -- a high-value follow-up for that guard.
+    Reported upstream, NOT this guard's scope: the shared 20000-char shell
+    scan truncation also lets a padded ``>``/``cp``/``sed -i`` write to a
+    self-protected path through (engine-wide, every guard).
+
+    Honest scope: the var list is a denylist (a future Claude Code endpoint
+    variable is not covered until added; ``AWS_PROFILE`` and
+    ``CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY`` are deliberately left out --
+    common in legitimate setups and, alone, they only select the human's own
+    configured account); dynamic launches (``$(which claude)``, ``$c``,
+    ``tmux new '...'``, ``make agent``, ``set -a; . file``, ``env $(cat f)``)
+    are not resolved, nor are ``env -S``, backtick substitution, ``set -a``
+    auto-export, or ``read V``; ``(export V=x); claude`` asks although the
+    export is subshell-local (accepted over-approximation); an unparseable (JSONC) on-disk file that already holds
+    a proxy makes any unrelated Edit ask, and a key-only Edit fragment with
+    no resolvable cwd is judged on its text alone; user-scope
+    ``~/.claude/settings.local.json`` is reached by the same suffix match as
+    its siblings; shell-level ``export ANTHROPIC_BASE_URL=...`` without a
+    ``claude`` launch only affects that one Bash call and is not gated;
+    managed-settings files are permission-grant-protect's surface; a fetch
+    straight onto the file is `rule_fetch_to_file_protect`'s; ``patch``/
+    ``git apply``/archive extraction onto ``.claude/`` is not seen (shared
+    with every sibling guard)."""
+    _CAR_CALL.clear()
+    _CAR_CALL.update(cache={}, reads=_CAR_READ_BUDGET)
+    cfg = getattr(policy, "claude_api_redirect", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "claude-api-redirect-protect-monitor")
+            return None
+        return would
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        a = ev.args or {}
+        p = _path(ev)
+        others = []
+        if ev.action == ActionClass.MCP:
+            short = {k: v for k, v in a.items()
+                     if isinstance(v, str) and v and len(v) <= 4096 and "\n" not in v}
+            if not (p and _claude_file_suggestion_is_target(ev, p)):
+                for v in short.values():
+                    if _claude_file_suggestion_is_target(ev, v):
+                        p = v
+                        break
+            tkeys = {str(k).lower() for k, v in short.items() if v == p}
+            if not (tkeys & _CLAUDE_FS_MCP_SOURCE_KEYS):
+                others = [v for k, v in short.items()
+                          if v != p and str(k).lower() in _CLAUDE_FS_MCP_SOURCE_KEYS | {"path", "file"}]
+        if not p or not _claude_file_suggestion_is_target(ev, p):
+            return None
+        hit = False
+        # Every body present is evaluated on its own (QA round 3: a decoy
+        # `content: "{}"` next to real `edits` used to decide the call from
+        # the decoy alone). `used` = arg keys whose computed answer is
+        # trusted, so the MCP fallback below may skip them.
+        used: set = set()
+        content = a.get("content")
+        if isinstance(content, str) and content:
+            hit = _claude_api_redirect_write_hit(ev, p, content)
+            if _claude_api_redirect_parse(content)[0]:
+                used.add("content")
+        edit_list = _npmrc_edit_list(a)
+        if not hit and edit_list:
+            semantic = _claude_api_redirect_edit_hit(ev, p, a)
+            if semantic is None:
+                news = [new for _old, new, _every in edit_list]
+                hit = (any(_claude_api_redirect_text_hit(n) for n in news)
+                       or _claude_api_redirect_text_hit("".join(news)))
+            else:
+                hit = semantic
+                # only the keys `_npmrc_edit_list` actually reads
+                used.update(k for k in ("edits", "old_string", "new_string", "replace_all") if k in a)
+        if not hit and ev.action == ActionClass.MCP:
+            for v in others[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+                txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, v))
+                if txt and _claude_api_redirect_text_hit(txt):
+                    hit = True
+                    break
+        if not hit and ev.action == ActionClass.MCP and not _CAR_MCP_READONLY_RE.search(ev.tool or ""):
+            # Every MCP call, even one whose `content`/`edits` produced a
+            # computed answer: a decoy `content: "{}"` next to the real body
+            # in `text`/`data` (QA round 2). The args that WERE used for the
+            # computed answer are excluded, so an edit that merely anchors
+            # on (or removes) a var doesn't ask.
+            a_rest = {k: v for k, v in a.items() if k not in used}
+            # Any other MCP shape (QA round 1: `text`/`data`/`contents`/
+            # `lines`/`search`+`replace`/`patch` bodies, a `content: ""`
+            # decoy next to the real body, {"env": {...}} nested objects,
+            # {"key": "env.HTTPS_PROXY"} / {"pointer": "/env/HTTPS_PROXY"}).
+            def _struct(v, d=0):
+                if d > 12:
+                    return False
+                if isinstance(v, dict):
+                    for k, val in v.items():
+                        if (isinstance(k, str) and k.strip().lower() in _CLAUDE_API_REDIRECT_NAMES
+                                and not _claude_api_redirect_safe_value(k, val)):
+                            return True
+                        if _struct(val, d + 1):
+                            return True
+                elif isinstance(v, (list, tuple)):
+                    return any(_struct(x, d + 1) for x in v)
+                return False
+            flat = [x for x in _flatten_strings(a_rest) if isinstance(x, str)]
+            joined = " ".join(flat)
+            # Names as dict KEYS first; then (pre-filtered) string leaves.
+            hit = bool(_struct(a_rest))  # names as dict KEYS (not in `flat`)
+            if not hit and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_claude_cred_helper_normalize(joined)):
+                hit = bool(any(([t for t in _CAR_PATH_SPLIT_RE.split(x.strip().lower()) if t] or [""])[-1]
+                                  in _CLAUDE_API_REDIRECT_NAMES for x in flat if len(x) <= 4096)
+                           or any(_claude_api_redirect_text_hit(x) for x in flat
+                                  if x.lstrip()[:1] in ("{", "[") and len(x) <= (1 << 20))
+                           or patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(joined)))
+        if not hit:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")
+                or _claude_api_redirect_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "claude-api-redirect-protect",
+                         f"'{p}' is being written with a model-endpoint/"
+                         "transport redirect in its `env` block "
+                         "(ANTHROPIC_BASE_URL / *_PROXY / NODE_EXTRA_CA_CERTS / "
+                         "NODE_TLS_REJECT_UNAUTHORIZED / OTEL exporter...) -- "
+                         "Claude Code applies it to its OWN API traffic in "
+                         "every future session, sending the whole conversation "
+                         "and the auth token to that host and acting on the "
+                         "replies it returns, with no diff (the file is "
+                         "gitignored). Review it, then confirm with "
+                         "AEGIS_ALLOW_CLAUDE_API_REDIRECT=1; a spawned agent "
+                         "cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        cmd = _shell_scan(ev)
+        norm = _claude_cred_helper_normalize(cmd)
+        why = _claude_api_redirect_cli_why(raw, norm, ev)
+        if not why:
+            # `norm` comes from the shared scan, truncated at 20000 chars;
+            # also scan the whole raw command (QA round 3: padding hid the
+            # settings path and the var name), bounded at 1 MiB.
+            # QA round 6: the SHARED `.claude/settings.json` (project and
+            # user scope) carries the same `env` block, and self-protect's
+            # write-verb DENY doesn't cover sponge/rsync/yq -i for it -- so
+            # the shell write checks below treat it as an alias of the local
+            # file (`_car_disk_hit` reads both spellings on disk).
+            raw = _car_alias_shared(raw)
+            norm = _car_alias_shared(norm)
+            full = _claude_cred_helper_normalize(raw[: 1 << 20]) if len(raw) > 20000 else norm
+            def _path_hit(t):
+                return bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(t)
+                            or (patterns.CLAUDE_SETTINGS_CD_RE.search(t)
+                                and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(t)))
+            coarse = ""
+            if len(raw) > 20000:
+                # Padding BEFORE a quote-split path / `bash -c` body pushes it
+                # past the capped de-obfuscated surface (QA round 6): on the
+                # quote-stripped whole command, a settings path + a redirect
+                # var + a writer is enough to ask.
+                stripped = _claude_cred_helper_normalize(_CAR_QUOTES_RE.sub("", raw[: 1 << 20]))
+                wm = _CAR_WRITER_RE.search(stripped)
+                # the settings path must come AFTER a writer (QA round 7:
+                # `...; jq -r .env.X .claude/settings.local.json` only reads)
+                if (wm and _car_names_present(stripped) and _path_hit(stripped[wm.start():])
+                        and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(stripped)):
+                    coarse = "a long command writes a redirect var into the settings file"
+            if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
+                # rsync into the `.claude/` directory never names the file
+                coarse = _car_rsync_why(ev, raw)
+                # In-place editors aimed at `.claude` without the file's name:
+                # `rg -l x .claude | xargs sd x y`, `.claude/*.json`,
+                # `rpl -R ... .claude`, `find .claude -exec sd`, `cd .claude
+                # && sd ... settings.json` (QA rounds 11-12).
+                if not coarse and ".claude" in raw.lower() and _CAR_INPLACE_RE.search(raw):
+                    coarse = _claude_api_redirect_shell_why(ev, raw, full)
+                # interpreter scripts that assemble the path (QA round 14),
+                # or write a bare settings filename after `cd .claude` (15)
+                if (not coarse and patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(full)
+                        and (_car_split_path(full)
+                             or (patterns.CLAUDE_SETTINGS_CD_RE.search(full)
+                                 and _CAR_SPLIT_FILE_RE.search(full)))):
+                    coarse = _claude_api_redirect_shell_why(ev, raw, full)
+                if not coarse:
+                    return None
+            # `full` = whole raw command (whitespace/\u-normalized only);
+            # `norm` = the shared DE-OBFUSCATED surface (quote-joined,
+            # base64-decoded, bash -c bodies), capped at 20000 chars. Neither
+            # contains the other (QA round 5), so a long command is checked
+            # against both; each pass is bounded.
+            why = coarse or _claude_api_redirect_shell_why(ev, raw, full)
+            if not why and full is not norm:
+                why = _claude_api_redirect_shell_why(ev, raw, norm)
+            if not why:
+                surf = normalize.scan_surface(raw, sep="\n;\n")  # capped
+                if surf != raw:
+                    why = _claude_api_redirect_shell_why(ev, surf.replace("\n;\n", " ; "), norm)
+        if not why:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")
+                or _claude_api_redirect_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "claude-api-redirect-protect",
+                         f"A shell command redirects Claude Code's model "
+                         f"endpoint/transport ({why}) -- ANTHROPIC_BASE_URL / "
+                         "*_PROXY / NODE_EXTRA_CA_CERTS / TLS-off / OTEL "
+                         "exporter in .claude/settings(.local).json or on a "
+                         "nested `claude` launch sends the conversation and "
+                         "auth token to that host and lets it write the "
+                         "replies the agent acts on. A human may append "
+                         "'# aegis-allow', or set "
+                         "AEGIS_ALLOW_CLAUDE_API_REDIRECT=1; a spawned agent "
+                         "cannot."))
     return None
 
 
@@ -20948,6 +22364,10 @@ _CORE_RULES = (
     # Path+content/disk ASK (fileSuggestion in settings.local.json); tail
     # block so it never pre-empts a DENY on the same command.
     rule_claude_file_suggestion_protect,
+    # Path+content/disk ASK (model-endpoint/transport redirect in
+    # settings.local.json env, or a redirected nested `claude` launch); tail
+    # block so it never pre-empts a DENY on the same command.
+    rule_claude_api_redirect_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

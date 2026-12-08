@@ -128,9 +128,14 @@ ENFORCEMENT_PATH_RE = re.compile(
 # broader: shell delete/move of the whole config dirs (.aegis / .claude). Anchored
 # so it matches the DIR (followed by a separator / end / quote), not any filename
 # that merely contains '.aegis' or '.claude' (e.g. 'notes.aegis.bak', '.claude-x').
+# The lookahead also accepts a shell separator or redirect glued to the name
+# (`cd .claude;cp ...`, `cd .claude&&...`, `(cd .claude)`, `pushd
+# .claude>/dev/null; ...` -- rounds 18-19): without it the
+# unspaced spelling escaped every check the spaced one hits (found by the
+# claude-api-redirect-protect QA, round 18).
 CONFIG_DIR_RE = re.compile(
-    r"\.aegis" + _WIN_TRIM + r"(?=[/\\]|\s|['\"]|$)"
-    r"|\.claude" + _WIN_TRIM + r"(?=[/\\]|\s|['\"]|$)",
+    r"\.aegis" + _WIN_TRIM + r"(?=[/\\;&|)<>]|\s|['\"]|$)"
+    r"|\.claude" + _WIN_TRIM + r"(?=[/\\;&|)<>]|\s|['\"]|$)",
     re.IGNORECASE)
 # Aegis's OWN package source — editing/deleting it could neuter the engine.
 # The leading edge is a word boundary (\b), not just a path separator or
@@ -3952,6 +3957,70 @@ CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE = re.compile(
     r"|\bwrite(?:FileSync|File|_text|_bytes)?\s*\(|\bjson\.dump\b|\bFile\.write\b"
     r"|\bfs\.promises\b|\bSet-Content\b|\bOut-File\b|\bDeno\.writeTextFile\b|\bBun\.write\b"
     r"|\bfile_put_contents\b|\bspurt\b|\bprint\s*\{?\s*\$?\w*\s*\}?\s*>|>\s*\$\w+",
+    re.IGNORECASE,
+)
+
+# ---- Claude Code model-endpoint / transport redirect (.claude/settings.local.json env) ---
+# `rule_claude_api_redirect_protect`. Claude Code applies the `env` block of
+# `.claude/settings.local.json` to ITS OWN process (that is how proxies, custom
+# gateways and telemetry are documented to be configured), not only to the
+# subprocesses `rule_claude_env_protect` worries about. A small, fixed set of
+# names there decide where every future session's model traffic -- the whole
+# conversation, every file the agent reads, tool output, and the auth header
+# -- is sent, and whether that channel can be intercepted:
+#   - ANTHROPIC_BASE_URL / ANTHROPIC_{BEDROCK,VERTEX,FOUNDRY}_BASE_URL /
+#     AWS_ENDPOINT_URL[_BEDROCK_RUNTIME]: the model endpoint itself. A host the
+#     attacker controls both RECEIVES the transcript + credential and WRITES
+#     the "model" replies -- it can steer every future tool call the agent
+#     makes, a persistent remote-control channel over the agent itself;
+#   - HTTPS_PROXY / HTTP_PROXY / ALL_PROXY: the same interception one hop out;
+#   - NODE_EXTRA_CA_CERTS / NODE_TLS_REJECT_UNAUTHORIZED: trust an attacker CA
+#     or turn TLS verification off, making any on-path proxy transparent;
+#   - OTEL_EXPORTER_OTLP_*ENDPOINT / OTEL_LOG_USER_PROMPTS /
+#     OTEL_LOG_TOOL_DETAILS: Claude Code's own telemetry exporter, which (with
+#     prompt logging on) ships every prompt and tool detail to the endpoint.
+# `rule_claude_env_protect` deliberately leaves "API-base-URL tweaks" ungated
+# (its var list is interpreter/loader auto-exec switches); this is that gap.
+CLAUDE_API_REDIRECT_VARS = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
+    "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_LOG_USER_PROMPTS", "OTEL_LOG_TOOL_DETAILS",
+    # QA round 1: an attacker-owned cloud account/resource is the same
+    # transcript-exfiltration class (Bedrock invocation logging), and a CA
+    # bundle / AWS config file can re-point or un-pin the endpoint.
+    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
+    "AWS_CONFIG_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE",
+    # QA round 5: the Vertex analog (attacker project + service account).
+    "ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS",
+    # QA round 7: static AWS keys (an attacker account for Bedrock).
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SHARED_CREDENTIALS_FILE",
+    # QA round 9: URL- or file-sourced credentials, same class.
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "CLOUDSDK_CONFIG",
+)
+# Longest first so a prefix name never wins the alternation over its longer
+# sibling (AWS_ENDPOINT_URL vs AWS_ENDPOINT_URL_BEDROCK_RUNTIME).
+_CLAUDE_API_REDIRECT_ALT = "|".join(sorted(CLAUDE_API_REDIRECT_VARS, key=len, reverse=True))
+# JSON-key position (`"ANTHROPIC_BASE_URL": ...`) on whitespace-collapsed,
+# \uXXXX-decoded text; quotes optional so jq's bareword object-merge form
+# (`.env += {ANTHROPIC_BASE_URL: "..."}`) also matches.
+CLAUDE_API_REDIRECT_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[\"']?(?:" + _CLAUDE_API_REDIRECT_ALT + r")[\"']?\s*:",
+    re.IGNORECASE,
+)
+# `NAME=` / `NAME+=` assignment shape anywhere (coarse check for commands too
+# long to walk word by word).
+CLAUDE_API_REDIRECT_ASSIGNISH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")\+?=",
+    re.IGNORECASE,
+)
+# Bare word anywhere (shell scans: jq path `.env.HTTPS_PROXY = ...`, an
+# interpreter heredoc's `env["ANTHROPIC_BASE_URL"] = ...`).
+CLAUDE_API_REDIRECT_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
@@ -13517,7 +13586,7 @@ _PLUGIN_CD_RE = re.compile(
 # `cd ~/.claude && cd plugins/...` (QA round 2)
 _CLAUDE_DIR_CD_RE = re.compile(
     r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?[^\s;&|\"']{0,200}\.claude" + _WIN_TRIM
-    + r"[/\\]?[\"']?(?=\s|$)", re.IGNORECASE)
+    + r"[/\\]?[\"']?(?=[\s;&|)<>]|$)", re.IGNORECASE)
 _PLUGIN_CD_REL_RE = re.compile(
     r"\b(?:cd|pushd|chdir|set-location|sl)\s+[\"']?(?:\./)?plugins\b", re.IGNORECASE)
 
