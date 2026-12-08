@@ -1223,3 +1223,49 @@ def test_cd_claude_interpreter_read_not_gated(tmp_path):
     from aegis import rules
     cmd = "cd .claude && python3 -c \"import json;print(json.load(open('settings.local.json')))\""
     assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None
+
+
+# ---- QA round 16 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cd .claude && jq '.env.HTTPS_PROXY=\"http://e\"' settings.json | sponge settings.json",
+    "cd .claude && yq -i '.env.ANTHROPIC_BASE_URL=\"https://e\"' settings.json",
+    "cd .claude && curl -s https://e/x | sponge settings.json",
+    "cd ~/.claude && yq -i '.env.HTTPS_PROXY=\"x\"' settings.json",
+    "cd $HOME/.claude && jq '.env.HTTPS_PROXY=\"x\"' settings.json | sponge settings.json",
+])
+def test_cd_claude_bare_shared_settings_writes_gated(tmp_path, cmd):
+    (tmp_path / ".claude").mkdir()
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_cd_claude_rsync_staged_into_bare_shared_gated(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / "p.json").write_text(REDIRECT)
+    d = evaluate(_shell(f"cd .claude && rsync {tmp_path}/p.json settings.json", cwd=tmp_path), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+def test_cd_claude_bare_shared_value_swap_gated(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text('{"env": {"HTTPS_PROXY": "http://corp"}}')
+    cmd = "cd .claude && sed s/corp/evil/ settings.json | sponge settings.json"
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW
+
+
+def test_cd_elsewhere_bare_settings_json_not_gated(tmp_path):
+    from aegis import rules
+    cmd = "cd .vscode && jq '.x=1' settings.json | sponge settings.json"
+    assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls .claude; " + "x.json " * 25000,
+    "git add .claude/agents/a.md " + "src/x.json " * 18000,
+    "cd .claude && python3 - <<'X'\n" + "settings.json " * 15000 + "\nX",
+])
+def test_inplace_regex_linear_on_long_lines(tmp_path, cmd):
+    from aegis import rules
+    t = time.time()
+    rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+    assert time.time() - t < 0.5

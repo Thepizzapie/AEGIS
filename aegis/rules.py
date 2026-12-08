@@ -10333,6 +10333,7 @@ _CAR_WRAPPER_ARG_OPTS = {
     "nice": ("-n",),
 }
 _CAR_SHARED_SETTINGS_RE = re.compile(r"(\.claude['\"]?[/\\]['\"]?)settings\.json(?![\w.-])", re.IGNORECASE)
+_CAR_BARE_SHARED_RE = re.compile(r"""(^|[\s'"=<>|;&(])settings\.json(?![\w.-])""", re.IGNORECASE)
 _CAR_QUOTES_RE = re.compile(r"['\"\\]")
 _CAR_WRITER_RE = re.compile(
     r"\b(?=[srygnvepdbkz])(?:sponge|rsync|yq|g?n?vim?|ex|emacs|python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php"
@@ -10352,13 +10353,13 @@ _CAR_DYNAMIC_RE = re.compile(
     r"|slurpfile|rawfile|args|jsonargs)\b|\binput\b|\bload\s*\(|\bstrenv\b", re.IGNORECASE)
 _CAR_CD_HINTS = ("cd", "pushd", "popd", "chdir", "sl", "location")
 _CAR_INPLACE_RE = re.compile(
-    r"\bruby\b[^;|&\n]*\s-[a-z]*i|\bg?awk\b[^;|&\n]*-i\s*inplace|\bdasel\b[^;|&\n]*\b(?:put|-w)\b"
-    r"|(?:^|[\s;|&(/])(?:sd|rpl|replace)\s|\bg?sed\b[^;|&\n]*\s(?:-[a-zA-Z]*i|--in-pl)|\bjson\b[^;|&\n]*\s-I\b|\bex\s+-s|\bed\s|\bjq-edit\b|\bjsonnet\b[^;|&\n]*-o",
+    r"\bruby\b[^;|&\n]{0,256}\s-[a-z]*i|\bg?awk\b[^;|&\n]{0,256}-i\s*inplace|\bdasel\b[^;|&\n]{0,256}\b(?:put|-w)\b"
+    r"|(?:^|[\s;|&(/])(?:sd|rpl|replace)\s|\bg?sed\b[^;|&\n]{0,256}\s(?:-[a-zA-Z]*i|--in-pl)|\bjson\b[^;|&\n]{0,256}\s-I\b|\bex\s+-s|\bed\s|\bjq-edit\b|\bjsonnet\b[^;|&\n]{0,256}-o",
     re.IGNORECASE)
 _CAR_OPAQUE_RE = re.compile(
-    r"\bxxd\b[^;|&\n]*-r|\bbase(?:32|64|58)\b[^;|&\n]*-(?:d|-decode)|\b(?:gunzip|zcat|bzcat|xzcat"
-    r"|zstdcat|unzip\s+-p|lz4cat)\b|\bg?zip\b[^;|&\n]*-d|\brev\b|\bgit\s+(?:show|cat-file|archive)\b"
-    r"|\bopenssl\b[^;|&\n]*-d\b|\bsops\b[^;|&\n]*(?:-d|--decrypt|decrypt)|\bgpg\b[^;|&\n]*(?:-d|--decrypt)|\bage\b[^;|&\n]*-d|\btar\b[^;|&\n]*-O",
+    r"\bxxd\b[^;|&\n]{0,64}-r|\bbase(?:32|64|58)\b[^;|&\n]{0,64}-(?:d|-decode)|\b(?:gunzip|zcat|bzcat|xzcat"
+    r"|zstdcat|unzip\s+-p|lz4cat)\b|\bg?zip\b[^;|&\n]{0,64}-d|\brev\b|\bgit\s+(?:show|cat-file|archive)\b"
+    r"|\bopenssl\b[^;|&\n]{0,64}-d\b|\bsops\b[^;|&\n]{0,64}(?:-d|--decrypt|decrypt)|\bgpg\b[^;|&\n]{0,64}(?:-d|--decrypt)|\bage\b[^;|&\n]{0,64}-d|\btar\b[^;|&\n]{0,64}-O",
     re.IGNORECASE)
 _CAR_CLAUDE_DIR_DEST_RE = re.compile(r"(?:^|[/\\])\.claude[/\\]?$", re.IGNORECASE)
 _CAR_RSYNC_ARG_OPTS = frozenset(("-e", "--rsh", "-f", "--filter", "--exclude", "--include", "-T",
@@ -10644,10 +10645,16 @@ _CAR_ENV_PATH_RE = re.compile(
 
 def _car_alias_shared(t: str) -> str:
     """Rename ``.claude/settings.json`` to ``.claude/settings.local.json`` so
-    the shell write checks cover the shared settings file too."""
+    the shell write checks cover the shared settings file too -- and, after a
+    ``cd``/``pushd`` into ``.claude``, a bare ``settings.json`` (QA round 16:
+    ``cd .claude && jq ... settings.json | sponge settings.json``). On-disk
+    reads go through `_car_disk_hit`, which reads both spellings."""
     if not t or "settings" not in t.lower():
         return t
-    return _CAR_SHARED_SETTINGS_RE.sub(lambda m: m.group(1) + "settings.local.json", t)
+    t = _CAR_SHARED_SETTINGS_RE.sub(lambda m: m.group(1) + "settings.local.json", t)
+    if "settings.json" in t.lower() and patterns.CLAUDE_SETTINGS_CD_RE.search(t[:1 << 20]):
+        t = _CAR_BARE_SHARED_RE.sub(lambda m: m.group(1) + "settings.local.json", t)
+    return t
 
 
 _CAR_NON_LAUNCHERS = frozenset((
@@ -11097,6 +11104,14 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     fixed. Left (low, disclosed): ``git checkout <ref> -- .claude/
     settings.json`` (the shared patch/git-apply gap); the JetBrains MCP
     ``replace_text_in_file`` value-swap shape.
+    Round 16 (fresh reviewer) -- FAIL, closed: (medium) after ``cd``/
+    ``pushd`` into ``.claude`` (project, ``~``, ``$HOME``), a bare
+    ``settings.json`` written by sponge/``yq -i``/rsync/a fetch -- now
+    aliased like the qualified path; (medium, hook DoS) unbounded gaps in
+    the in-place-editor and opaque-producer patterns were quadratic on long
+    lines (~23s on 175KB) -- bounded. Left (low, shared by every settings
+    guard): a helper script written first (Write of a ``.py`` is not gated)
+    and then run.
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening
