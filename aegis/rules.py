@@ -10152,6 +10152,22 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     if rs:
         return rs
     # QA round 8: in-place editors outside the shared write-verb set.
+    if _CAR_INPLACE_RE.search(norm) and not named:
+        # QA round 11: a value-only swap of an existing sanctioned proxy /
+        # gateway (`sd corp evil .claude/settings.local.json`) never spells
+        # a var name -- read the target the editor rewrites.
+        for seg in _CLAUDE_MCP_AA_SEG_SPLIT_RE.split(raw[: 1 << 20]):
+            if not _CAR_INPLACE_RE.search(seg):
+                continue
+            cands = [w for w in _claude_file_suggestion_shell_words(seg)
+                     if _claude_file_suggestion_is_settings_word(w, cd_claude)
+                     or _CAR_SHARED_SETTINGS_RE.search(w)]
+            if not cands and (".claude" in raw.lower() and "xargs" in raw.lower()):
+                cands = [".claude/settings.local.json", ".claude/settings.json"]
+            for t in cands[:8]:
+                t = (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t
+                if _car_disk_hit(ev, t):
+                    return "an in-place editor rewrites a file that carries a redirect var"
     if named and _CAR_INPLACE_RE.search(norm):
         # same simple command as the settings path (QA round 9 FP:
         # `sd a b README.md && grep HTTPS_PROXY .claude/settings.local.json`)
@@ -10181,9 +10197,7 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     if _CAR_ENV_PATH_RE.search(norm) and _CAR_DYNAMIC_RE.search(norm):
         return "rewrites the settings file's env block"
     for t in targets:
-        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(
-            ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t))
-        if txt and _claude_api_redirect_text_hit(txt):
+        if _car_disk_hit(ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t):
             return "rewrites a file that carries a redirect var"
     seen = 0
     for tok in sources:
@@ -10292,7 +10306,7 @@ _CAR_DYNAMIC_RE = re.compile(
 _CAR_CD_HINTS = ("cd", "pushd", "popd", "chdir", "sl", "location")
 _CAR_INPLACE_RE = re.compile(
     r"\bruby\b[^;|&\n]*\s-[a-z]*i|\bg?awk\b[^;|&\n]*-i\s*inplace|\bdasel\b[^;|&\n]*\b(?:put|-w)\b"
-    r"|(?:^|[\s;|&(])sd\s|\bjson\b[^;|&\n]*\s-I\b|\bex\s+-s|\bed\s|\bjq-edit\b|\bjsonnet\b[^;|&\n]*-o",
+    r"|(?:^|[\s;|&(/])(?:sd|rpl|replace)\s|\bgsed\b[^;|&\n]*\s-[a-zA-Z]*i|\bjson\b[^;|&\n]*\s-I\b|\bex\s+-s|\bed\s|\bjq-edit\b|\bjsonnet\b[^;|&\n]*-o",
     re.IGNORECASE)
 _CAR_OPAQUE_RE = re.compile(
     r"\bxxd\b[^;|&\n]*-r|\bbase(?:32|64|58)\b[^;|&\n]*-(?:d|-decode)|\b(?:gunzip|zcat|bzcat|xzcat"
@@ -10332,6 +10346,20 @@ def _car_shell_targets(raw: str, cd_claude: bool):
     return list(t), list(src)
 
 
+def _car_disk_hit(ev: Event, t: str) -> bool:
+    """On-disk settings file named ``t`` carries a redirect. ``t`` may have
+    been aliased from the shared ``settings.json`` to ``settings.local.json``
+    by `_car_alias_shared`, so both spellings are read (QA round 11)."""
+    names = [t]
+    if re.search(r"settings\.local\.json", t, re.IGNORECASE):
+        names.append(re.sub(r"settings\.local\.json", "settings.json", t, flags=re.IGNORECASE))
+    for n in names:
+        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, n))
+        if txt and _claude_api_redirect_text_hit(txt):
+            return True
+    return False
+
+
 def _car_expand_globs(ev: Event, srcs: list) -> list:
     """Expand shell globs in local rsync sources (bounded) -- QA round 9:
     ``rsync stage/.claude/* .claude/``."""
@@ -10341,7 +10369,9 @@ def _car_expand_globs(ev: Event, srcs: list) -> list:
         # patterns only, at most two wildcard path components, lazily
         # iterated and capped in total across all sources.
         wild = [c for c in re.split(r"[/\\]", sx) if any(ch in c for ch in "*?[")]
+        # (QA round 11: a 20KB run of `[` was quadratic in fnmatch)
         if (wild and not _car_is_remote(sx) and len(wild) <= 2 and budget > 0
+                and len(sx) <= 256 and sx.count("[") <= 4
                 and not sx.startswith(("/", "~", "$")) and ".." not in sx.split("/")):
             fp = _claude_file_suggestion_resolve(ev, sx)
             try:
@@ -10450,7 +10480,9 @@ def _car_rsync_why(ev: Event, raw: str) -> str:
                                     and not sx.endswith(("/", "\\")))
                 # Destination decided BEFORE any glob work (QA round 10:
                 # `rsync -a /*/*/*/*/*/* ./` globbed the filesystem).
-                if not (to_dir or to_file or to_root or any(named(sx) for sx in srcs)):
+                # a `.claude`-named source only goes live in the project root
+                # or $HOME (QA round 11 FP: `rsync -a .claude /tmp/bk/`)
+                if not (to_dir or to_file or to_root):
                     break
                 srcs = _car_expand_globs(ev, srcs)
                 named_claude = [sx for sx in srcs if named(sx)]
@@ -10840,7 +10872,7 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     the settings path, a redirect var and a writer now asks; (high, self-
     protect's gap on the same threat) ``sponge``/``rsync``/``yq -i`` writes
     to the shared ``.claude/settings.json`` -- now covered here (a value-only
-    rewrite of THAT file reads the local file on disk: disclosed); (low)
+    rewrite of THAT file read the local file on disk -- fixed round 11); (low)
     ``claude config set|add [-g] env...`` with a redirect var.
     Round 7 (fresh reviewer) -- FAIL, closed: (medium) static AWS keys
     (``AWS_ACCESS_KEY_ID``/``SECRET_ACCESS_KEY``/``SESSION_TOKEN``/
@@ -10887,6 +10919,18 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     longer asks. Left (low, disclosed): an earlier ``cd tmpl && cp -a .
     ..`` is not tracked; a remote rsync of a whole template dir into the
     root (``rsync -az host:tmpl/ ./``) is not opened (ordinary pulls).
+    Round 11 (fresh reviewer) -- FAIL, closed: (medium, a second hook DoS
+    from the round-9 globbing) a 20KB run of ``[`` was quadratic in
+    fnmatch -- glob tokens are now capped at 256 chars / 4 brackets;
+    (medium) a value-only swap of an existing sanctioned proxy/gateway via
+    an in-place editor (``sd``, ``gsed -i``, ``gawk -i inplace``, ``rpl``,
+    ``replace``, ``rg -l | xargs sd``) -- the edited file is now read on
+    disk, for the shared ``settings.json`` too (closing the round-6 alias
+    read gap); (low) ``rsync -a .claude /tmp/bk/`` backups no longer ask.
+    Left (low, disclosed): a two-step rename (plant an unlisted
+    ``ANTHROPIC_MODEL`` URL, then ``sed s/MODEL/BASE_URL/ | sponge``); a
+    clone/fetch then copy into the root in one command (the source does
+    not exist yet); ``ditto``/``gcp``/``shutil.copytree`` copies.
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -11062,6 +11106,11 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
             if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 # rsync into the `.claude/` directory never names the file
                 coarse = _car_rsync_why(ev, raw)
+                # `rg -l x .claude | xargs sd x y` never names the file
+                if (not coarse and "xargs" in raw.lower() and ".claude" in raw.lower()
+                        and _CAR_INPLACE_RE.search(raw)
+                        and any(_car_disk_hit(ev, f) for f in (".claude/settings.local.json",))):
+                    coarse = "an in-place editor (via xargs) rewrites a settings file carrying a redirect var"
                 if not coarse:
                     return None
             # `full` = whole raw command (whitespace/\u-normalized only);

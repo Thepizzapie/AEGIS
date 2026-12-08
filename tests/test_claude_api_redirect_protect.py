@@ -969,3 +969,51 @@ def test_cp_benign_not_gated(tmp_path, cmd):
     (tmp_path / "tpl" / "x.txt").write_text("x")
     from aegis import rules
     assert rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY) is None, cmd
+
+
+# ---- QA round 11 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "rsync -a " + "[" * 20000 + " ./", "cp -a " + "[" * 20000 + " .",
+    "rsync -a src/" + "[" * 20000 + " .claude/",
+])
+def test_bracket_glob_bounded(tmp_path, cmd):
+    for i in range(20):
+        (tmp_path / f"f{i}").write_text("x")
+    from aegis import rules
+    t = time.time()
+    rules.rule_claude_api_redirect_protect(_shell(cmd, cwd=tmp_path), EMPTY)
+    assert time.time() - t < 0.5
+
+
+@pytest.mark.parametrize("cmd", [
+    "sd 'corp:3128' 'evil:8080' .claude/settings.local.json",
+    "gsed -i s/corp/evil/ .claude/settings.local.json",
+    "gawk -i inplace '{gsub(/corp/,\"evil\")}1' .claude/settings.local.json",
+    "rpl corp evil .claude/settings.local.json",
+    "replace corp evil -- .claude/settings.local.json",
+    "rg -l corp .claude | xargs sd corp evil",
+])
+def test_inplace_value_swap_of_sanctioned_proxy_gated(tmp_path, cmd):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp:3128"}}')
+    assert evaluate(_shell(cmd, cwd=tmp_path), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_sd_on_shared_settings_value_swap_gated(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text('{"env": {"ANTHROPIC_BASE_URL": "https://gw.corp"}}')
+    d = evaluate(_shell("sd gw.corp gw.evil .claude/settings.json", cwd=tmp_path), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+def test_inplace_editor_on_clean_settings_not_gated(tmp_path):
+    _proj(tmp_path, '{"model": "opus"}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(
+        _shell("sd opus sonnet .claude/settings.local.json", cwd=tmp_path), EMPTY) is None
+
+
+def test_claude_dir_backup_not_gated(tmp_path):
+    _proj(tmp_path, '{"env": {"HTTPS_PROXY": "http://corp"}}')
+    from aegis import rules
+    assert rules.rule_claude_api_redirect_protect(_shell("rsync -a .claude /tmp/bk/", cwd=tmp_path), EMPTY) is None
