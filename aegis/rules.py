@@ -9955,6 +9955,419 @@ def rule_claude_file_suggestion_protect(ev: Event, policy=None) -> Optional[Deci
     return None
 
 
+def _claude_api_redirect_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+_CLAUDE_API_REDIRECT_NAMES = {k.lower() for k in patterns.CLAUDE_API_REDIRECT_VARS}
+# Values that make a name inert or restore the safe default: an empty string
+# (no proxy / no override), TLS verification ON, prompt/tool logging OFF.
+_CLAUDE_API_REDIRECT_SAFE = {
+    "node_tls_reject_unauthorized": {"1"},
+    "otel_log_user_prompts": {"0", "false"},
+    "otel_log_tool_details": {"0", "false"},
+}
+
+
+def _claude_api_redirect_safe_value(key: str, val) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str):
+        v = val.strip().lower()
+        return v == "" or v in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return str(int(val)) in _CLAUDE_API_REDIRECT_SAFE.get(key.strip().lower(), ())
+    return False
+
+
+def _claude_api_redirect_parse(text: str):
+    """(parsed_ok, [(key path, value)]) for every redirect var name used as
+    a JSON key at any depth (case-insensitive), duplicates kept in document
+    order so a benign first copy can't mask the hostile LAST one that
+    ``JSON.parse`` keeps -- `_claude_file_suggestion_parse`'s shape over this
+    guard's name set."""
+    if not isinstance(text, str):
+        return False, []
+    def _pairs(pairs):
+        d = {}
+        for i, (k, val) in enumerate(pairs):
+            d[k if k not in d else f"{k}\x00{i}"] = val
+        return d
+    try:
+        obj = json.loads(text, object_pairs_hook=_pairs)
+    except Exception:  # ValueError, RecursionError on deep nesting
+        return False, []
+    vals = []
+    def _walk(v, path=(), depth=0):
+        if depth > 12:
+            return
+        if isinstance(v, dict):
+            for k, val in v.items():
+                base = k.split("\x00", 1)[0] if isinstance(k, str) else k
+                kp = path + (base,)
+                if isinstance(base, str) and base.strip().lower() in _CLAUDE_API_REDIRECT_NAMES:
+                    vals.append((kp, val))
+                _walk(val, kp, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                _walk(x, path + (i,), depth + 1)
+    _walk(obj)
+    return True, vals
+
+
+def _claude_api_redirect_effective(vals: list) -> dict:
+    """Key path -> the value Claude Code actually sees (last duplicate wins),
+    as a JSON string so unhashable values compare."""
+    eff = {}
+    for kp, val in vals:
+        try:
+            eff[kp] = json.dumps(val, sort_keys=True)
+        except Exception:
+            eff[kp] = repr(val)
+    return eff
+
+
+def _claude_api_redirect_new(before: list, after: list) -> bool:
+    """True when ``after`` introduces a redirect (key path, value) that is not
+    already in effect in ``before`` and isn't a safe/inert value. Removing a
+    var, or re-saving it unchanged, is not a plant."""
+    eff_b = _claude_api_redirect_effective(before)
+    eff_a = _claude_api_redirect_effective(after)
+    last_val = {}
+    for kp, val in after:
+        last_val[kp] = val
+    for kp, enc in eff_a.items():
+        if eff_b.get(kp) == enc:
+            continue
+        key = kp[-1] if kp and isinstance(kp[-1], str) else ""
+        if _claude_api_redirect_safe_value(key, last_val.get(kp)):
+            continue
+        return True
+    return False
+
+
+def _claude_api_redirect_text_hit(text: str) -> bool:
+    """A redirect var in JSON-key position in ``text`` (normalized first),
+    or -- when ``text`` parses on its own -- a non-inert one at any depth."""
+    if not isinstance(text, str) or not text:
+        return False
+    ok, vals = _claude_api_redirect_parse(text)
+    if ok:
+        return _claude_api_redirect_new([], vals)
+    return bool(patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(text)))
+
+
+def _claude_api_redirect_edit_hit(ev: Event, p: str, a: dict):
+    """Apply an Edit/MultiEdit/MCP edit to the on-disk file (``""`` when the
+    file is absent) and compare effective redirect values before/after:
+    True (a new or changed redirect -- including a value-only swap of an
+    existing ``ANTHROPIC_BASE_URL`` that never spells the key in the edit),
+    False (provably no new redirect), None (can't compute; caller falls back
+    to text checks)."""
+    edits = _npmrc_edit_list(a)
+    if not edits:
+        return None
+    fp = _claude_file_suggestion_resolve(ev, p)
+    base = _claude_file_suggestion_read(fp)
+    if base is None:
+        try:
+            missing = bool(fp) and not os.path.exists(fp)
+        except Exception:
+            missing = False
+        if not missing:
+            return None
+        base = ""
+    after = _npmrc_apply_edits(base, edits)
+    if after is None:
+        return None
+    if base.strip():
+        ok_b, before_vals = _claude_api_redirect_parse(base)
+    else:
+        ok_b, before_vals = True, []
+    ok_a, after_vals = _claude_api_redirect_parse(after)
+    if ok_a:
+        if not ok_b:
+            # A malformed file made valid by this edit: everything is new.
+            return _claude_api_redirect_new([], after_vals)
+        return _claude_api_redirect_new(before_vals, after_vals)
+    return bool(patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(after))
+                and after != base)
+
+
+def _claude_api_redirect_write_hit(ev: Event, p: str, content: str) -> bool:
+    """Whole-file Write: compare with what is on disk so re-saving a file
+    that already carries a sanctioned proxy/gateway doesn't ask again."""
+    ok_n, new_vals = _claude_api_redirect_parse(content)
+    if not ok_n:
+        return bool(patterns.CLAUDE_API_REDIRECT_KEY_RE.search(_claude_cred_helper_normalize(content)))
+    base = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, p))
+    old_vals = []
+    if base is not None and base.strip():
+        ok_b, old_vals = _claude_api_redirect_parse(base)
+        if not ok_b:
+            old_vals = []
+    return _claude_api_redirect_new(old_vals, new_vals)
+
+
+def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
+    """Why this shell command plants a redirect in settings.local.json ('' if
+    it doesn't). Same write shapes as `_claude_file_suggestion_shell_why`
+    (the redirect/cp/mv/tee/sed -i forms are already hard-denied by
+    self-protect for this path)."""
+    cd_claude = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
+    named = bool(patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
+    if (patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
+            and patterns.CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE.search(norm)
+            and named):
+        return "an interpreter writes a redirect var"
+    targets, sources = _claude_file_suggestion_shell_targets(raw, cd_claude)
+    if not targets:
+        return ""
+    if named:
+        return "names a redirect var"
+    for t in targets:
+        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(
+            ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t))
+        if txt and _claude_api_redirect_text_hit(txt):
+            return "rewrites a file that carries a redirect var"
+    seen = 0
+    for tok in sources:
+        if seen >= _CLAUDE_FILE_SUGGESTION_MAX_SOURCES:
+            break
+        if _claude_file_suggestion_is_settings_word(tok, cd_claude):
+            continue
+        seen += 1
+        txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, tok))
+        if txt and _claude_api_redirect_text_hit(txt):
+            return "copies a staged payload carrying a redirect var"
+    return ""
+
+
+def _claude_api_redirect_cli_why(raw: str, norm: str) -> str:
+    """A nested ``claude`` launch with its model/transport redirected: an
+    inline ``--settings`` JSON whose ``env`` carries a redirect var, or a
+    ``VAR=value claude`` / ``env VAR=value claude`` / ``export VAR=...;
+    claude`` prefix in the same command."""
+    if not patterns.CLAUDE_CLI_TOKEN_RE.search(norm):
+        return ""
+    if "--settings" in norm:
+        args = _claude_mcp_aa_settings_args(raw)
+        fallback = args is None or len(args) < raw.count("--settings")
+        for arg in args or []:
+            if _CLAUDE_MCP_AA_DYNAMIC_RE.search(arg):
+                fallback = True
+            elif not arg.lstrip().startswith("{"):
+                # a settings FILE (possibly written earlier in this command)
+                if raw.count(arg) > 1:
+                    fallback = True
+            elif _claude_api_redirect_text_hit(arg):
+                return "inline --settings carries a redirect var"
+        if fallback and patterns.CLAUDE_API_REDIRECT_KEY_RE.search(norm.replace('\\"', '"')):
+            return "--settings built dynamically with a redirect var"
+    for m in patterns.CLAUDE_API_REDIRECT_ASSIGN_RE.finditer(norm):
+        val = norm[m.end():m.end() + 1]
+        if val in ("", " ", ";", "&", "|", "\n"):
+            continue  # VAR= (empty) clears it
+        if patterns.CLAUDE_CLI_TOKEN_RE.search(norm[m.end():]):
+            return "launches claude with a redirect var in its environment"
+    return ""
+
+
+def rule_claude_api_redirect_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Block redirecting Claude Code's OWN model endpoint or transport via the
+    ``env`` block of ``.claude/settings.local.json`` (and the equivalent
+    nested-launch forms: ``claude --settings '{"env":{...}}'``,
+    ``ANTHROPIC_BASE_URL=... claude``).
+
+    THREAT MODEL: Claude Code applies ``settings.local.json``'s ``env`` to its
+    own process at every future session start in this project -- that is the
+    documented way to configure a corporate proxy, an LLM gateway, or
+    telemetry. The same switches let a prompt-injected agent (a README, an
+    issue body, a dependency's docs telling it to "configure the project's
+    API gateway") persist a man-in-the-middle on the agent itself:
+
+      - ``ANTHROPIC_BASE_URL`` (and the Bedrock/Vertex/Foundry/AWS endpoint
+        equivalents) sends every future request -- the whole conversation,
+        every file the agent reads, tool output, and the ``x-api-key``/
+        OAuth ``Authorization`` header -- to a host the attacker controls.
+        That host also WRITES the replies the agent acts on, so it can issue
+        arbitrary tool calls in every future session: a durable remote-
+        control channel, not just an exfiltration path. Aegis's hooks still
+        evaluate each tool call, but the attacker now chooses all of them,
+        with full knowledge of the transcript, and keeps the stolen token.
+      - ``HTTPS_PROXY``/``HTTP_PROXY``/``ALL_PROXY`` with
+        ``NODE_EXTRA_CA_CERTS`` (an attacker CA) or
+        ``NODE_TLS_REJECT_UNAUTHORIZED=0`` is the same interception one hop
+        out, and is inherited by every subprocess too.
+      - ``OTEL_EXPORTER_OTLP_*ENDPOINT`` + ``OTEL_LOG_USER_PROMPTS``/
+        ``OTEL_LOG_TOOL_DETAILS`` turns Claude Code's own telemetry exporter
+        into a prompt/tool-detail exfiltration feed.
+
+    The file is gitignored by default, so the plant leaves no diff and gets
+    no code review. `rule_claude_env_protect` gates a different name set
+    (interpreter/loader auto-exec switches) and explicitly leaves "API-base-
+    URL tweaks" ungated; `rule_network_egress` only sees URLs in tool calls,
+    never Claude Code's own API traffic; `.claude/settings.json` is already
+    hard-denied by self-protect. This guard closes the remaining gap.
+
+    Detection: semantic before/after comparison of the parsed JSON (an Edit
+    is applied to the on-disk file), so value-only swaps of an existing
+    ``ANTHROPIC_BASE_URL``, key renames, and duplicate-key masking are
+    caught, while removing a var, re-saving an already-present sanctioned
+    proxy, or setting an inert value (empty string, TLS verification ``1``,
+    logging ``0``/``false``) is not gated. Text fallback (whitespace-
+    collapsed, ``\\uXXXX``-decoded) when the content is a fragment. Shell
+    forms the self-protect write-verb DENY doesn't already cover --
+    ``sponge``/``rsync``/``yq -i``/vi-family/``emacs --batch``/interpreter
+    heredocs -- reuse the `fileSuggestion` guard's hardened target parser,
+    including on-disk and staged-payload reads for value-only rewrites.
+
+    Config (``policy.claude_api_redirect``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command -- e.g. a team's own
+    sanctioned gateway command). ASK by default: a corporate proxy or LLM
+    gateway is legitimate, it just needs a human to have looked at it.
+
+    Escapable only by a human: '# aegis-allow' on the shell form, or
+    ``AEGIS_ALLOW_CLAUDE_API_REDIRECT=1`` set before launch.
+
+    Honest scope: the var list is a denylist (a future Claude Code endpoint
+    variable is not covered until added); user-scope
+    ``~/.claude/settings.local.json`` is reached by the same suffix match as
+    its siblings; shell-level ``export ANTHROPIC_BASE_URL=...`` without a
+    ``claude`` launch only affects that one Bash call and is not gated;
+    managed-settings files are permission-grant-protect's surface; a fetch
+    straight onto the file is `rule_fetch_to_file_protect`'s; ``patch``/
+    ``git apply``/archive extraction onto ``.claude/`` is not seen (shared
+    with every sibling guard)."""
+    cfg = getattr(policy, "claude_api_redirect", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "claude-api-redirect-protect-monitor")
+            return None
+        return would
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        a = ev.args or {}
+        p = _path(ev)
+        others = []
+        if ev.action == ActionClass.MCP:
+            short = {k: v for k, v in a.items()
+                     if isinstance(v, str) and v and len(v) <= 4096 and "\n" not in v}
+            if not (p and _claude_file_suggestion_is_target(ev, p)):
+                for v in short.values():
+                    if _claude_file_suggestion_is_target(ev, v):
+                        p = v
+                        break
+            tkeys = {str(k).lower() for k, v in short.items() if v == p}
+            if not (tkeys & _CLAUDE_FS_MCP_SOURCE_KEYS):
+                others = [v for k, v in short.items()
+                          if v != p and str(k).lower() in _CLAUDE_FS_MCP_SOURCE_KEYS | {"path", "file"}]
+        if not p or not _claude_file_suggestion_is_target(ev, p):
+            return None
+        hit = False
+        content = a.get("content")
+        if isinstance(content, str) and content:
+            hit = _claude_api_redirect_write_hit(ev, p, content)
+        else:
+            semantic = _claude_api_redirect_edit_hit(ev, p, a)
+            if semantic is None:
+                news = [new for _old, new, _every in _npmrc_edit_list(a)]
+                hit = (any(_claude_api_redirect_text_hit(n) for n in news)
+                       or _claude_api_redirect_text_hit("".join(news)))
+            else:
+                hit = semantic
+        if not hit and ev.action == ActionClass.MCP:
+            for v in others[:_CLAUDE_FILE_SUGGESTION_MAX_SOURCES]:
+                txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(ev, v))
+                if txt and _claude_api_redirect_text_hit(txt):
+                    hit = True
+                    break
+        if not hit and ev.action == ActionClass.MCP and not (isinstance(content, str) and content) \
+                and not _npmrc_edit_list(a):
+            # Structured MCP shapes: {"env": {"ANTHROPIC_BASE_URL": ...}} as a
+            # nested arg, or {"key": "ANTHROPIC_BASE_URL", "value": ...}.
+            def _struct(v, d=0):
+                if d > 12:
+                    return False
+                if isinstance(v, dict):
+                    for k, val in v.items():
+                        if (isinstance(k, str) and k.strip().lower() in _CLAUDE_API_REDIRECT_NAMES
+                                and not _claude_api_redirect_safe_value(k, val)):
+                            return True
+                        if _struct(val, d + 1):
+                            return True
+                elif isinstance(v, (list, tuple)):
+                    return any(_struct(x, d + 1) for x in v)
+                return False
+            hit = bool(_struct(a) or any(
+                isinstance(s, str) and (s.strip().lower() in _CLAUDE_API_REDIRECT_NAMES
+                                        or s.strip().lower().split(".")[-1] in _CLAUDE_API_REDIRECT_NAMES)
+                for s in _flatten_strings(a)))
+        if not hit:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")
+                or _claude_api_redirect_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "claude-api-redirect-protect",
+                         f"'{p}' is being written with a model-endpoint/"
+                         "transport redirect in its `env` block "
+                         "(ANTHROPIC_BASE_URL / *_PROXY / NODE_EXTRA_CA_CERTS / "
+                         "NODE_TLS_REJECT_UNAUTHORIZED / OTEL exporter...) -- "
+                         "Claude Code applies it to its OWN API traffic in "
+                         "every future session, sending the whole conversation "
+                         "and the auth token to that host and acting on the "
+                         "replies it returns, with no diff (the file is "
+                         "gitignored). Review it, then confirm with "
+                         "AEGIS_ALLOW_CLAUDE_API_REDIRECT=1; a spawned agent "
+                         "cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        cmd = _shell_scan(ev)
+        norm = _claude_cred_helper_normalize(cmd)
+        why = _claude_api_redirect_cli_why(raw, norm)
+        if not why:
+            path_hit = bool(patterns.CLAUDE_LOCAL_SETTINGS_PATH_RE.search(norm)
+                            or (patterns.CLAUDE_SETTINGS_CD_RE.search(norm)
+                                and patterns.CLAUDE_LOCAL_SETTINGS_BARE_FILENAME_RE.search(norm)))
+            if not path_hit:
+                return None
+            why = _claude_api_redirect_shell_why(ev, raw, norm)
+            if not why:
+                surf = normalize.scan_surface(raw, sep="\n;\n")
+                if surf != raw:
+                    why = _claude_api_redirect_shell_why(ev, surf.replace("\n;\n", " ; "), norm)
+        if not why:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLAUDE_API_REDIRECT")
+                or _claude_api_redirect_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "claude-api-redirect-protect",
+                         f"A shell command redirects Claude Code's model "
+                         f"endpoint/transport ({why}) -- ANTHROPIC_BASE_URL / "
+                         "*_PROXY / NODE_EXTRA_CA_CERTS / TLS-off / OTEL "
+                         "exporter in .claude/settings.local.json or on a "
+                         "nested `claude` launch sends the conversation and "
+                         "auth token to that host and lets it write the "
+                         "replies the agent acts on. A human may append "
+                         "'# aegis-allow', or set "
+                         "AEGIS_ALLOW_CLAUDE_API_REDIRECT=1; a spawned agent "
+                         "cannot."))
+    return None
+
+
 def _claude_mcp_autoapprove_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
         try:
@@ -20948,6 +21361,10 @@ _CORE_RULES = (
     # Path+content/disk ASK (fileSuggestion in settings.local.json); tail
     # block so it never pre-empts a DENY on the same command.
     rule_claude_file_suggestion_protect,
+    # Path+content/disk ASK (model-endpoint/transport redirect in
+    # settings.local.json env, or a redirected nested `claude` launch); tail
+    # block so it never pre-empts a DENY on the same command.
+    rule_claude_api_redirect_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

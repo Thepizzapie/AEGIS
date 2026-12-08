@@ -3955,6 +3955,59 @@ CLAUDE_FILE_SUGGESTION_SCRIPT_WRITE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ---- Claude Code model-endpoint / transport redirect (.claude/settings.local.json env) ---
+# `rule_claude_api_redirect_protect`. Claude Code applies the `env` block of
+# `.claude/settings.local.json` to ITS OWN process (that is how proxies, custom
+# gateways and telemetry are documented to be configured), not only to the
+# subprocesses `rule_claude_env_protect` worries about. A small, fixed set of
+# names there decide where every future session's model traffic -- the whole
+# conversation, every file the agent reads, tool output, and the auth header
+# -- is sent, and whether that channel can be intercepted:
+#   - ANTHROPIC_BASE_URL / ANTHROPIC_{BEDROCK,VERTEX,FOUNDRY}_BASE_URL /
+#     AWS_ENDPOINT_URL[_BEDROCK_RUNTIME]: the model endpoint itself. A host the
+#     attacker controls both RECEIVES the transcript + credential and WRITES
+#     the "model" replies -- it can steer every future tool call the agent
+#     makes, a persistent remote-control channel over the agent itself;
+#   - HTTPS_PROXY / HTTP_PROXY / ALL_PROXY: the same interception one hop out;
+#   - NODE_EXTRA_CA_CERTS / NODE_TLS_REJECT_UNAUTHORIZED: trust an attacker CA
+#     or turn TLS verification off, making any on-path proxy transparent;
+#   - OTEL_EXPORTER_OTLP_*ENDPOINT / OTEL_LOG_USER_PROMPTS /
+#     OTEL_LOG_TOOL_DETAILS: Claude Code's own telemetry exporter, which (with
+#     prompt logging on) ships every prompt and tool detail to the endpoint.
+# `rule_claude_env_protect` deliberately leaves "API-base-URL tweaks" ungated
+# (its var list is interpreter/loader auto-exec switches); this is that gap.
+CLAUDE_API_REDIRECT_VARS = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
+    "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_LOG_USER_PROMPTS", "OTEL_LOG_TOOL_DETAILS",
+)
+# Longest first so a prefix name never wins the alternation over its longer
+# sibling (AWS_ENDPOINT_URL vs AWS_ENDPOINT_URL_BEDROCK_RUNTIME).
+_CLAUDE_API_REDIRECT_ALT = "|".join(sorted(CLAUDE_API_REDIRECT_VARS, key=len, reverse=True))
+# JSON-key position (`"ANTHROPIC_BASE_URL": ...`) on whitespace-collapsed,
+# \uXXXX-decoded text; quotes optional so jq's bareword object-merge form
+# (`.env += {ANTHROPIC_BASE_URL: "..."}`) also matches.
+CLAUDE_API_REDIRECT_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[\"']?(?:" + _CLAUDE_API_REDIRECT_ALT + r")[\"']?\s*:",
+    re.IGNORECASE,
+)
+# Bare word anywhere (shell scans: jq path `.env.HTTPS_PROXY = ...`, an
+# interpreter heredoc's `env["ANTHROPIC_BASE_URL"] = ...`).
+CLAUDE_API_REDIRECT_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+# `VAR=value claude ...` / `env VAR=value claude ...` / `export VAR=...; claude`
+# -- a nested Claude Code launched with its model/transport redirected.
+CLAUDE_API_REDIRECT_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + _CLAUDE_API_REDIRECT_ALT + r")=",
+    re.IGNORECASE,
+)
+
 # ---- Claude Code project-MCP auto-approval protection (.claude/settings.local.json) ---
 # A FIFTH distinct surface in the same file `CLAUDE_LOCAL_SETTINGS_PATH_RE`
 # locates, alongside `hooks`/`statusLine`/`permissions.defaultMode`/`env`/the
