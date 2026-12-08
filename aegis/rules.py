@@ -10136,7 +10136,8 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
     it doesn't). Same write shapes as `_claude_file_suggestion_shell_why`
     (the redirect/cp/mv/tee/sed -i forms are already hard-denied by
     self-protect for this path)."""
-    cd_claude = bool(patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
+    low = norm.lower()
+    cd_claude = bool(any(k in low for k in _CAR_CD_HINTS) and patterns.CLAUDE_SETTINGS_CD_RE.search(norm))
     named = bool(_car_names_present(norm)
                  and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(_CLAUDE_FS_DEL_RE.sub(" ", norm)))
     if (named and patterns.CLAUDE_FILE_SUGGESTION_INTERP_RE.search(norm)
@@ -10148,6 +10149,16 @@ def _claude_api_redirect_shell_why(ev: Event, raw: str, norm: str) -> str:
         return ""
     if named:
         return "names a redirect var"
+    # QA round 7: content this guard cannot see -- a network fetch piped or
+    # staged into the write, or a remote rsync source.
+    if ((any(k in low for k in _CAR_FETCH_HINTS) and _CAR_FETCH_RE.search(norm))
+            or ("rsync" in low and any(_CAR_REMOTE_SRC_RE.match(x) for x in sources))):
+        return "writes a remote payload into the settings file"
+    # QA round 7: a jq/yq program that changes `.env` with a key/value built
+    # dynamically ("ANTHROPIC_"+"BASE_URL", @base64d, $var) never spells a
+    # var name. A static `.env.BASH_ENV = ...` is claude-env-protect's.
+    if _CAR_ENV_PATH_RE.search(norm) and _CAR_DYNAMIC_RE.search(norm):
+        return "rewrites the settings file's env block"
     for t in targets:
         txt = _claude_file_suggestion_read(_claude_file_suggestion_resolve(
             ev, (".claude/" + t) if cd_claude and "/" not in t and "\\" not in t else t))
@@ -10201,8 +10212,15 @@ def _claude_api_redirect_cli_why(raw: str, norm: str, ev: Optional[Event] = None
                     and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(seg)):
                 return "claude config writes a redirect var"
     if _car_names_present(norm) or _car_names_present(raw):
-        for text, loose in ((raw, True), (normalize.scan_surface(raw, sep="\n;\n"), False),
-                            (raw.replace("\\", ""), False)):
+        # Only commands that can launch Claude Code at all: a `claude` word
+        # not part of `.claude/` (perf: QA round 7), or claude-code.
+        unesc = raw.replace("\\", "") if "\\" in raw else raw
+        if not (_CAR_LAUNCH_HINT_RE.search(unesc) or _CAR_LAUNCH_HINT_RE.search(norm)):
+            return ""
+        variants = [(raw, True), (normalize.scan_surface(raw, sep="\n;\n"), False)]
+        if unesc is not raw:
+            variants.append((unesc, False))
+        for text, loose in variants:
             if _claude_api_redirect_prefix_launch(text, loose):
                 return "launches claude with a redirect var in its environment"
     return ""
@@ -10235,8 +10253,28 @@ _CAR_WRAPPER_ARG_OPTS = {
 _CAR_SHARED_SETTINGS_RE = re.compile(r"(\.claude['\"]?[/\\]['\"]?)settings\.json(?![\w.-])", re.IGNORECASE)
 _CAR_QUOTES_RE = re.compile(r"['\"\\]")
 _CAR_WRITER_RE = re.compile(
-    r"\b(?:sponge|rsync|yq|g?n?vim?|ex|emacs|python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php"
-    r"|bash|sh|zsh|dash|ksh|tee|dd|cp|mv|install|jq)\b", re.IGNORECASE)
+    r"\b(?=[srygnvepdbkz])(?:sponge|rsync|yq|g?n?vim?|ex|emacs|python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php"
+    r"|bash|sh|zsh|dash|ksh)\b", re.IGNORECASE)
+
+
+_CAR_FETCH_RE = re.compile(
+    r"\b(?=[cwnshxaflig])(?:curl|wget|nc|ncat|netcat|socat|http|https|xh|aria2c|fetch|lwp-request|invoke-webrequest"
+    r"|iwr|invoke-restmethod|irm|scp|sftp|ftp|tftp|gh\s+api|aws\s+s3\s+cp|gsutil\s+cp)\b",
+    re.IGNORECASE)
+# substring pre-filters for the two regexes above/below (perf, QA round 7)
+_CAR_FETCH_HINTS = ("curl", "wget", "nc", "socat", "http", "xh", "aria2c", "fetch", "lwp", "iwr", "irm",
+                    "invoke-", "scp", "ftp", "gh", "s3", "gsutil")
+_CAR_DYNAMIC_RE = re.compile(
+    r"[\"']\s*\+\s*[\"']|@base64d|@uri|\bfromjson\b|\bimplode\b|\bascii_(?:up|down)case\b"
+    r"|\bltrimstr\b|\brtrimstr\b|\bsub\s*\(|\bgsub\s*\(|\$[A-Za-z_{]|(?<![.\w])env\.|\$ENV|--(?:arg|argjson"
+    r"|slurpfile|rawfile|args|jsonargs)\b|\binput\b|\bload\s*\(|\bstrenv\b", re.IGNORECASE)
+_CAR_CD_HINTS = ("cd", "pushd", "popd", "chdir", "sl", "location")
+# a real remote rsync source: rsync://, user@host:, or a dotted host:/::
+# (QA round 7 FP: a quote-stripped `{type: command, ...}` word `command:`)
+_CAR_REMOTE_SRC_RE = re.compile(r"^(?:rsync://|[\w.-]+@[\w.-]+:|[\w-]+(?:\.[\w-]+)+::?(?![\\/]))")
+_CAR_ENV_PATH_RE = re.compile(
+    r"(?<![\w$])\.env\b|\[\s*[\"']env[\"']\s*\]|[{,]\s*[\"']?env[\"']?\s*:|\bsetpath\s*\(\s*\[\s*[\"']env",
+    re.IGNORECASE)
 
 
 def _car_alias_shared(t: str) -> str:
@@ -10282,6 +10320,7 @@ def _car_skip_wrapper(words: list, i: int) -> int:
     return i
 
 
+_CAR_LAUNCH_HINT_RE = re.compile(r"(?<![\w.-])claude(?:\.(?:exe|cmd))?(?![\w.])|claude-code", re.IGNORECASE)
 _CAR_CLAUDE_WORD_RE = re.compile(r"(?<![\w.-])claude(?:\.exe|\.cmd)?(?![\w.-])", re.IGNORECASE)
 
 
@@ -10591,6 +10630,18 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     to the shared ``.claude/settings.json`` -- now covered here (a value-only
     rewrite of THAT file reads the local file on disk: disclosed); (low)
     ``claude config set|add [-g] env...`` with a redirect var.
+    Round 7 (fresh reviewer) -- FAIL, closed: (medium) static AWS keys
+    (``AWS_ACCESS_KEY_ID``/``SECRET_ACCESS_KEY``/``SESSION_TOKEN``/
+    ``SHARED_CREDENTIALS_FILE``) for an attacker Bedrock account; (medium)
+    a fetched payload piped/staged into a sponge/rsync/yq write, or a
+    remote rsync source -- content this guard cannot see now asks; (medium)
+    a jq/yq ``.env`` edit whose key/value is built dynamically (string
+    ``+``, ``@base64d``, ``$var``, ``--arg``, ``env.X``) now asks (a static
+    ``.env.BASH_ENV = ...`` stays claude-env-protect's, so the two guards
+    don't double-ask); (low) long read-only commands asked -- the coarse
+    check now needs the path AFTER a real writer; (low) perf -- launch
+    checks skipped unless a ``claude`` launcher word exists, substring
+    pre-filters; rule cost <= ~75ms on ~200KB adversarial shell input.
     Reported, NOT this guard's scope: `rule_fetch_to_file_protect`'s
     already-disclosed clustered-short-flag gap (``curl -fsSLo
     .claude/settings.local.json URL``) plants the whole file through every
@@ -10757,9 +10808,11 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
                 # quote-stripped whole command, a settings path + a redirect
                 # var + a writer is enough to ask.
                 stripped = _claude_cred_helper_normalize(_CAR_QUOTES_RE.sub("", raw[: 1 << 20]))
-                if (_path_hit(stripped) and _car_names_present(stripped)
-                        and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(stripped)
-                        and _CAR_WRITER_RE.search(stripped)):
+                wm = _CAR_WRITER_RE.search(stripped)
+                # the settings path must come AFTER a writer (QA round 7:
+                # `...; jq -r .env.X .claude/settings.local.json` only reads)
+                if (wm and _car_names_present(stripped) and _path_hit(stripped[wm.start():])
+                        and patterns.CLAUDE_API_REDIRECT_WORD_RE.search(stripped)):
                     coarse = "a long command writes a redirect var into the settings file"
             if not coarse and not (_path_hit(norm) or (full is not norm and _path_hit(full))):
                 return None

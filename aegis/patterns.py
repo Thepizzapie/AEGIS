@@ -3991,6 +3991,8 @@ CLAUDE_API_REDIRECT_VARS = (
     "AWS_CONFIG_FILE", "AWS_CA_BUNDLE", "SSL_CERT_FILE",
     # QA round 5: the Vertex analog (attacker project + service account).
     "ANTHROPIC_VERTEX_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS",
+    # QA round 7: static AWS keys (an attacker account for Bedrock).
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SHARED_CREDENTIALS_FILE",
 )
 # Longest first so a prefix name never wins the alternation over its longer
 # sibling (AWS_ENDPOINT_URL vs AWS_ENDPOINT_URL_BEDROCK_RUNTIME).
