@@ -1317,3 +1317,28 @@ def test_cd_claude_glued_separator_writes_blocked(cmd):
 @pytest.mark.parametrize("cmd", ["cd .claude && ls", "git status; ls .claude", "cd .claude; cat settings.json"])
 def test_cd_claude_glued_separator_reads_allowed(cmd):
     assert evaluate(_shell(cmd), EMPTY).action == Action.ALLOW, cmd
+
+
+# ---- QA round 19 ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "pushd .claude>/dev/null; cp ../s.json settings.local.json",
+    "cd .claude>/dev/null; echo '{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://e\"}}' > settings.local.json",
+    "cd ~/.claude>/dev/null; cp /tmp/s.json settings.json",
+    "cd .claude>/dev/null 2>&1 || exit 1; cp ../s.json settings.local.json",
+    "cd .claude</dev/null; cp ../s.json settings.local.json",
+])
+def test_cd_claude_glued_redirect_writes_blocked(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("glued,spaced", [
+    ("pushd .claude>/dev/null && ls; popd", "pushd .claude >/dev/null && ls; popd"),
+    ("ls .claude>/dev/null && echo ok", "ls .claude >/dev/null && echo ok"),
+    ("cd .claude; git status", "cd .claude ; git status"),
+    ("ls .claude|wc -l", "ls .claude | wc -l"),
+])
+def test_glued_and_spaced_forms_agree(glued, spaced):
+    """Self-protect's dir-name lookahead change (rounds 18-19) must only make
+    the glued spelling behave like the spaced one, never stricter."""
+    assert evaluate(_shell(glued), EMPTY).action == evaluate(_shell(spaced), EMPTY).action

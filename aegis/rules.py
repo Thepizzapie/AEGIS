@@ -11140,7 +11140,12 @@ def _rule_claude_api_redirect_protect_impl(ev: Event, policy=None) -> Optional[D
     protect, whose ``CONFIG_DIR_RE`` / ``_CLAUDE_DIR_CD_RE`` lookaheads only
     accepted ``/``, whitespace, a quote or end. Both now accept ``;&|)`` too,
     so the unspaced spelling is denied exactly like the spaced one already
-    was (this also hardens every sibling ``.claude`` guard).
+    was (this also hardens every sibling ``.claude`` guard). Round 19
+    (fresh reviewer): fix verified, no new false positives (33 everyday
+    commands agree glued vs spaced); one medium closed -- a redirect glued
+    to the name (``pushd .claude>/dev/null; cp ...``) -- ``<>`` added to the
+    same lookaheads. Left (low, disclosed): an obfuscated ``cd`` target
+    (``cd .cla*e;``, ``cd .c\\laude``, ``cd .claude`true```) before a write.
     Reported, NOT this guard's scope: self-protect's ``sed`` in-place
     pattern (``\bsed\b[^|;&\n]*-i\b``) misses ``-Ei``/``--in-place`` for
     EVERY self-protected path, not just these two files -- worth widening
