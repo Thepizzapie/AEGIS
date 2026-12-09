@@ -2036,3 +2036,20 @@ def test_round17_plain_copy_still_allowed(cmd):
     if "app-dir" in cmd:
         return
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+# ---- QA round 18 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("tool", ["read_file", "read_text_file", "get_file_info", "list_directory"])
+@pytest.mark.parametrize("path", ["/home/u/.jupyter/jupyter_server_config.py",
+                                  "/home/u/.local/share/jupyter/kernels/py/kernel.json"])
+def test_readonly_mcp_tools_not_gated(tool, path):
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool=f"mcp__filesystem__{tool}",
+                    action=ActionClass.MCP, args={"path": path})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is None
+
+
+def test_escapes_fail_closed_without_unparse(monkeypatch):
+    import ast as _ast
+    monkeypatch.delattr(_ast, "unparse", raising=False)
+    assert _ours(evaluate(_write(SERVER_CFG, "c.ServerApp.allow_origin = '\\\\x2a'\n"), EMPTY))

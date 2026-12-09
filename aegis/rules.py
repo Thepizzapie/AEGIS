@@ -13400,7 +13400,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `batch_script`, `static_custom_path`, `matplotlib = 'module://..'` and
     `%aimport` of non-allowlisted modules are gated; JupyterLab `lab/static|
     extensions|schemas|themes` and nbconvert/voila `templates` dirs are
-    any-write surfaces."""
+    any-write surfaces.
+
+    Round 18 (design): the round-17 MCP fail-closed also fired on READ-only
+    MCP tools (`read_file`, `get_file_info`) -- read-only MCP tools (the
+    shared `_CAR_MCP_READONLY_RE`) are now skipped up front; on Python <3.9
+    (no `ast.unparse`) a `.py` config with escaped string literals fails
+    closed instead of regressing to regex-only matching; README/skills rows
+    cover the round-17 scope."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13417,6 +13424,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     def _env_ok() -> bool:
         return bool(os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC"))
 
+    if ev.action == ActionClass.MCP and _CAR_MCP_READONLY_RE.search(ev.tool or ""):
+        return None        # read-only MCP tools (`read_file`, `get_file_info`) write nothing
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         a = ev.args or {}
         p = _path(ev) or str(a.get("filepath") or a.get("file_name") or a.get("fileName")

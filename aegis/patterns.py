@@ -6311,6 +6311,13 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
     groups = [(JUPYTER_AUTH_OFF_RE, "switches off the Jupyter server's own auth/XSRF/origin check"),
               (JUPYTER_ENV_KEY_RE, "injects a loader/interpreter-hijack environment variable")]
     py_ast = _jupyter_py_findings(content, whole=whole) if is_py else None
+    if is_py and not hasattr(ast, "unparse") and re.search(r"\\(?:[xuUN0-7])", content):
+        # Python < 3.9: no canonical re-rendering to decode escaped literals
+        # (`'\\x2a'`), so they can't be verified -- fail closed (QA r18).
+        out.append(("contains escaped string literals this Python can't decode for review",
+                    "<escapes>"))
+        if first_only:
+            return out
     if py_ast:
         out.extend(py_ast)
         if first_only:
