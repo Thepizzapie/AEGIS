@@ -5772,7 +5772,7 @@ _JUP_PY_SAFE_METHODS = frozenset((
     "isdir", "isfile", "dirname", "basename", "abspath", "realpath", "resolve", "home",
     "cwd", "getenv", "getcwd", "cpu_count", "splitext", "normpath", "relpath", "insert",
     "prepend", "setdefault", "count", "index", "title", "zfill", "partition", "add",
-    "literal_eval"))
+    "literal_eval", "setLevel"))
 # Attributes reachable from an imported MODULE, at any depth of the chain
 # (`os.path.join` ok; `os.path.os.system`, `sys.modules[..]` are not).
 _JUP_PY_SAFE_MOD_ATTRS = frozenset((
@@ -5785,7 +5785,7 @@ _JUP_PY_SAFE_MOD_ATTRS = frozenset((
     "getuser", "getpwnam", "pw_dir", "pw_name", "gethostname", "token_hex",
     "token_urlsafe", "uuid4", "hex", "jupyter_data_dir", "jupyter_config_dir",
     "jupyter_runtime_dir", "jupyter_path", "jupyter_config_path",
-    "DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL", "NOTSET"))
+    "DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL", "NOTSET", "getLogger"))
 # Mutable process-global state that changes what later code loads/runs:
 # the environment (inherited by every kernel) and the import system.
 _JUP_PY_PROTECTED_ATTRS = frozenset(("environ", "modules", "meta_path", "path_hooks",
@@ -5881,6 +5881,26 @@ def _jup_is_c_chain(t) -> bool:
     return isinstance(t, ast.Name) and t.id == "c" and depth >= 1
 
 
+_JUP_AST_MATCH = (ast.Match,) if hasattr(ast, "Match") else ()
+
+
+def _jup_pair_keys_ok(arg) -> bool:
+    """Argument of dict()/.update()/.setdefault(): a dict literal with
+    constant keys, or a literal list/tuple of 2-item pairs whose keys are
+    constants -- keys a runtime expression could build (`'LD_'+'PRELOAD'`,
+    zip(..), ''.join(..)) are rejected (QA round 15). Constant keys are
+    hijack-checked by the Constant rule."""
+    if isinstance(arg, ast.Dict):
+        return all(k is not None and isinstance(k, ast.Constant) for k in arg.keys)
+    if isinstance(arg, (ast.List, ast.Tuple)):
+        for el in arg.elts:
+            if not (isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) == 2
+                    and isinstance(el.elts[0], ast.Constant)):
+                return False
+        return True
+    return False
+
+
 def _jup_attr_chain(node):
     """(root Name id, [attr, ...]) for `a.b.c`, or (None, []) when the root
     is not a plain name (call results, subscripts ...)."""
@@ -5899,6 +5919,15 @@ def _jupyter_py_findings(text: str, whole: bool = True):
     12: syntax newer than the hook's Python, e.g. `type T = int`, made the
     old regex fallback the only check). For an Edit FRAGMENT (``whole``
     False) an unparseable text returns None and the caller uses regexes."""
+    # PEP 263: Python decodes the file per a coding cookie on line 1-2, but
+    # this checker parses a str -- a `# coding: utf-7` file would be judged
+    # as one thing and executed as another (QA round 15).
+    for ln in text.splitlines()[:2]:
+        m = re.match(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", ln)
+        if m and m.group(1).lower().replace("_", "-") not in ("utf-8", "utf8", "ascii",
+                                                              "us-ascii", "utf-8-sig"):
+            return [("declares a non-UTF-8 source encoding, so it cannot be verified "
+                     "(the file is executed)", "<coding>")]
     code_len = sum(len(ln) for ln in text.splitlines()
                    if ln.strip() and not ln.lstrip().startswith("#"))
     if code_len > _JUP_PY_MAX_CODE:
@@ -5931,8 +5960,11 @@ def _jupyter_py_findings(text: str, whole: bool = True):
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
                               ast.Await, ast.Yield, ast.YieldFrom, ast.AsyncWith,
                               ast.AsyncFor, ast.Global, ast.Nonlocal, ast.Import,
-                              ast.ImportFrom)):
-                return type(n).__name__
+                              ast.ImportFrom) + _JUP_AST_MATCH):
+                return type(n).__name__           # `match`: capture names bind bare strs
+            if isinstance(n, ast.ExceptHandler) and n.name and (
+                    n.name in safe_calls or n.name in mods or n.name in _JUP_PY_BUILTIN_NAMES):
+                return f"rebinds {n.name}"
             # A loader/interpreter-hijack env var NAME as a dict key or a
             # subscript -- after Python's own literal concatenation and
             # escape decoding (`'LD_PRE' 'LOAD'`, `'LD_PRELOA\x44'`,
@@ -5964,6 +5996,17 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     and n.func.attr in ("format", "format_map") \
                     and isinstance(n.func.value, ast.Constant) and "__" in str(n.func.value.value):
                 return "dunder access in a format string"
+            if isinstance(n, ast.Call) and (
+                    (isinstance(n.func, ast.Name) and n.func.id == "dict")
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr in ("update",))):
+                if any(not _jup_pair_keys_ok(a) for a in n.args):
+                    return "mapping keys computed at runtime"
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) \
+                    and _JUP_HIJACK_ENV_RE.fullmatch(n.value):
+                pp = parents.get(n)
+                if isinstance(pp, (ast.Tuple, ast.List)) and pp.elts and pp.elts[0] is n \
+                        and len(pp.elts) == 2:
+                    return f"sets env var {n.value}"   # (`'LD_PRELOAD'`, x) pair
             if isinstance(n, ast.keyword) and n.arg and _JUP_HIJACK_ENV_RE.fullmatch(n.arg):
                 return f"sets env var {n.arg}"         # dict(LD_PRELOAD=..), .update(..=)
             if isinstance(n, ast.Name):
@@ -6019,6 +6062,12 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     if not called and not subscripted and attrs \
                             and attrs[-1] not in _JUP_PY_DATA_ATTRS:
                         return f"{root}.{'.'.join(attrs)} used as a value"
+                elif root is None:
+                    # Attribute of a call result / literal (`Path(..).unlink`,
+                    # `os.environ.copy().update`): only a safe method, called.
+                    if not (isinstance(par, ast.Call) and par.func is n
+                            and n.attr in _JUP_PY_SAFE_METHODS):
+                        return f"attribute .{n.attr} of a computed value"
                 elif root in safe_calls and root not in datanames:
                     # `Path.home()` ok; `path.os.system` / `Path.unlink` not.
                     if not (isinstance(par, ast.Call) and par.func is n) or any(

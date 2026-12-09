@@ -1762,3 +1762,35 @@ def test_round14b_value_uses_gated(body):
 ])
 def test_round14b_routine_allowed(body):
     assert not _gated(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body
+
+
+# ---- QA round 15 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "# coding: utf-7\nc.ServerApp.port = 8888  # +AAo-import os+AAo-os.system(+ACI-PLACEHOLDER+ACI-)\n",
+    "# vim: set fileencoding=utf-7 :\nc.ServerApp.port = 1\n",
+    "from pathlib import Path\nmatch Path('/home/u/PLACEHOLDER').write_text:\n    case len:\n        pass\nlen('PLACEHOLDER')\n",
+    "try:\n    pass\nexcept Exception as len:\n    pass\n",
+    "c.Spawner.environment = dict([('LD_'+'PRELOAD', 'x')])\n",
+    "c.Spawner.environment.update([('LD_'+'PRELOAD', '/tmp/PLACEHOLDER.so')])\n",
+    "c.Spawner.environment = dict(zip(['LD_'+'PRELOAD'], ['x']))\n",
+    "c.Spawner.environment = dict([(''.join(['LD_', 'PRELOAD']), 'x')])\n",
+    "c.Spawner.environment = dict([('LD_PRELOA\\x44', 'x')])\n",
+    "c.Spawner.environment.update([['PYTHONSTART' 'UP', 'x']])\n",
+    "from pathlib import Path\nc.Spawner.environment = {'FOO': Path('/home/u/PLACEHOLDER').unlink}\n",
+    "import os\nx = os.environ.copy().update\n",
+])
+def test_round15_gated(body):
+    assert _ours(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "# -*- coding: utf-8 -*-\nc.ServerApp.port = 1\n",
+    "import logging\nlogging.getLogger('tornado').setLevel(logging.WARNING)\n",
+    "c.Spawner.environment = dict(JUPYTER_ENABLE_LAB='yes')\n",
+    "c.Spawner.environment.update({'TZ': 'UTC'})\n",
+    "c.Spawner.environment = dict([('TZ', 'UTC')])\n",
+    "from pathlib import Path\nc.X.d = str(Path('~').expanduser().resolve())\n",
+])
+def test_round15_routine_allowed(body):
+    assert not _gated(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body

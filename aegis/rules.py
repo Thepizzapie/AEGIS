@@ -13328,7 +13328,18 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     imported ecosystem class only as the value of `c.X.y = Class`, a module
     attribute used as a value must be plain data (`os.sep`, `sys.
     executable`, logging levels). Code over 48 KB and >10k AST nodes fail
-    closed before/while walking. Format-string dunders are findings."""
+    closed before/while walking. Format-string dunders are findings.
+
+    Round 15: a non-UTF-8 PEP 263 coding cookie (`# coding: utf-7`) made the
+    str this checker parses differ from what Python decodes and runs -- now
+    a finding; `match`/`case` capture names and `except .. as` names rebind
+    without an `ast.Name` -- `match` is a finding and an `except` name may
+    not shadow a safe/imported/builtin name; hijack keys built inside pair
+    forms (`dict([('LD_'+'PRELOAD', x)])`, `.update([...])`, `zip`, `join`)
+    or escape-decoded in a pair -- mapping arguments must be constant-keyed
+    literals and constant pair keys are hijack-checked; attributes of a
+    call result (`Path(..).unlink` as a value, `os.environ.copy().update`)
+    must be a safe method that is called."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
