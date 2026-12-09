@@ -5,6 +5,8 @@ Regex, not naive globs. These back the built-in rules in
 """
 import ast
 import builtins as _builtins
+import io as _io
+import tokenize as _tokenize
 import fnmatch
 import os
 import functools
@@ -5884,14 +5886,42 @@ def _jup_is_c_chain(t) -> bool:
 _JUP_AST_MATCH = (ast.Match,) if hasattr(ast, "Match") else ()
 
 
+def _jup_int_value(node, depth: int = 0):
+    """Constant-fold a small int expression (`10**9`, `1000*1000`), bounded;
+    None when not a plain int expression."""
+    if depth > 8:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+            and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Pow, ast.Add)):
+        a = _jup_int_value(node.left, depth + 1)
+        b = _jup_int_value(node.right, depth + 1)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Pow):
+            if abs(a) > 1024 or not 0 <= b <= 64:
+                return 10 ** 18
+            return a ** b
+        r = a * b if isinstance(node.op, ast.Mult) else a + b
+        return max(min(r, 10 ** 18), -10 ** 18)
+    return None
+
+
 def _jup_pair_keys_ok(arg) -> bool:
-    """Argument of dict()/.update()/.setdefault(): a dict literal with
+    """Argument of dict()/.update(): a dict literal with
     constant keys, or a literal list/tuple of 2-item pairs whose keys are
     constants -- keys a runtime expression could build (`'LD_'+'PRELOAD'`,
     zip(..), ''.join(..)) are rejected (QA round 15). Constant keys are
     hijack-checked by the Constant rule."""
     if isinstance(arg, ast.Dict):
         return all(k is not None and isinstance(k, ast.Constant) for k in arg.keys)
+    if isinstance(arg, ast.Name) or (isinstance(arg, ast.Attribute)
+                                     and _jup_attr_chain(arg)[0] is not None):
+        return True       # a named mapping: its own literal was checked where built
+    if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == "dict" \
+            and not arg.args:
+        return True       # dict(k=..): keywords are hijack-checked
     if isinstance(arg, (ast.List, ast.Tuple)):
         for el in arg.elts:
             if not (isinstance(el, (ast.List, ast.Tuple)) and len(el.elts) == 2
@@ -5922,12 +5952,16 @@ def _jupyter_py_findings(text: str, whole: bool = True):
     # PEP 263: Python decodes the file per a coding cookie on line 1-2, but
     # this checker parses a str -- a `# coding: utf-7` file would be judged
     # as one thing and executed as another (QA round 15).
-    for ln in text.splitlines()[:2]:
-        m = re.match(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", ln)
-        if m and m.group(1).lower().replace("_", "-") not in ("utf-8", "utf8", "ascii",
-                                                              "us-ascii", "utf-8-sig"):
-            return [("declares a non-UTF-8 source encoding, so it cannot be verified "
-                     "(the file is executed)", "<coding>")]
+    # CPython's own detection (not str.splitlines(), which also splits on
+    # \x0b/\x0c/\x1c-\x1e/\x85 where the tokenizer does not -- QA round 16).
+    try:
+        enc, _ = _tokenize.detect_encoding(
+            _io.BytesIO(text.encode("utf-8", "surrogatepass")).readline)
+    except (SyntaxError, LookupError, ValueError):
+        enc = "<invalid>"
+    if enc.lower() not in ("utf-8", "utf-8-sig"):
+        return [("declares a non-UTF-8 source encoding, so it cannot be verified "
+                 "(the file is executed)", "<coding>")]
     code_len = sum(len(ln) for ln in text.splitlines()
                    if ln.strip() and not ln.lstrip().startswith("#"))
     if code_len > _JUP_PY_MAX_CODE:
@@ -5972,10 +6006,14 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     and abs(n.left.value) <= 1024 and 0 <= n.right.value <= 64):
                 return "power/shift expression"           # `2 ** 30` stays allowed
             if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) and any(
-                    isinstance(x, ast.Constant) and isinstance(x.value, int)
-                    and not isinstance(x.value, bool) and abs(x.value) > 100000
-                    for x in (n.left, n.right)):
+                    abs(_jup_int_value(x) or 0) > 100000 for x in (n.left, n.right)):
                 return "huge repetition"
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) \
+                    and isinstance(n.left, ast.BinOp) and isinstance(n.left.op, ast.Mult):
+                return "chained repetition"
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range" \
+                    and any(abs(_jup_int_value(x) or 0) > 1000000 for x in n.args):
+                return "huge range"
             if isinstance(n, ast.ExceptHandler) and n.name and (
                     n.name in safe_calls or n.name in mods or n.name in _JUP_PY_BUILTIN_NAMES):
                 return f"rebinds {n.name}"
@@ -6003,8 +6041,8 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                 if not isinstance(sl, (ast.Constant, ast.Slice)):
                     return "subscript key computed at runtime"
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
-                    and n.func.attr in ("setdefault", "update", "__setitem__") and n.args \
-                    and n.func.attr == "setdefault" and not isinstance(n.args[0], ast.Constant):
+                    and n.func.attr == "setdefault" and n.args \
+                    and not isinstance(n.args[0], ast.Constant):
                 return "setdefault key computed at runtime"
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
                     and n.func.attr in ("format", "format_map") \
@@ -6062,7 +6100,9 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                         attrs[-1] in _JUP_PY_PROTECTED_ATTRS
                         or (root == "sys" or root in sys_aliases) and attrs[-1] == "path") \
                         and isinstance(n.ctx, ast.Load) \
-                        and not isinstance(par, ast.Subscript):
+                        and not isinstance(par, ast.Subscript) \
+                        and not (isinstance(par, ast.Call) and isinstance(par.func, ast.Name)
+                                 and par.func.id == "dict" and attrs[-1] == "environ"):
                     if not (isinstance(par, ast.Attribute) and par.value is n):
                         return f"aliases {root}.{'.'.join(attrs)}"
                 if root in mods:
@@ -6216,7 +6256,9 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
                                  window):
             continue
         if done and name == "editor" and re.fullmatch(
-                r"""\s*(?:=|:)\s*['"][\w.-]{1,40}['"]\s*,?\s*""", window):
+                r"""\s*(?:=|:)\s*['"](?:vi|vim|nvim|gvim|nano|pico|emacs|emacsclient|code|"""
+                r"""subl|gedit|kate|micro|joe|mate|notepad|notepad\+\+|ed|hx|helix)['"]\s*,?\s*""",
+                window):
             continue
         # Snippet = the WHOLE value (or, past the cap, the whole remainder of
         # the file) so an Edit diff sees any change inside an existing

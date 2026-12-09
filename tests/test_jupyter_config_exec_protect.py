@@ -1767,8 +1767,6 @@ def test_round14b_routine_allowed(body):
 # ---- QA round 15 regressions ------------------------------------------------
 
 @pytest.mark.parametrize("body", [
-    "# coding: utf-7\nc.ServerApp.port = 8888  # +AAo-import os+AAo-os.system(+ACI-PLACEHOLDER+ACI-)\n",
-    "# vim: set fileencoding=utf-7 :\nc.ServerApp.port = 1\n",
     "from pathlib import Path\nmatch Path('/home/u/PLACEHOLDER').write_text:\n    case len:\n        pass\nlen('PLACEHOLDER')\n",
     "try:\n    pass\nexcept Exception as len:\n    pass\n",
     "c.Spawner.environment = dict([('LD_'+'PRELOAD', 'x')])\n",
@@ -1840,3 +1838,49 @@ def test_allow_as_string_is_one_pattern():
 
 def test_small_constant_power_allowed():
     assert not _gated(evaluate(_write(SERVER_CFG, "c.ServerApp.max_body_size = 2 ** 30\n"), EMPTY))
+
+
+# ---- QA round 16 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("first", ["# hi\x1c there", "#\x0b", "#\x0c", "# x\x85y"])
+def test_coding_cookie_after_control_char_gated(first):
+    body = first + "\n# coding: utf-7\nc.ServerApp.port = 8888  # +AAo-import os+AAo-os.system(+ACI-PLACEHOLDER+ACI-)\n"
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), repr(first)
+
+
+@pytest.mark.parametrize("body", [
+    "import os\nc.Spawner.environment = dict(os.environ)\n",
+    "c.Spawner.environment.update(dict(A='1'))\n",
+    "EXTRA = {'A': '1'}\nc.Spawner.environment.update(EXTRA)\n",
+    "c.TerminalInteractiveShell.editor = 'nano'\n",
+])
+def test_round16_routine_allowed(body):
+    assert not _gated(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "for i in range(10**11):\n    pass\n",
+    "x = list(range(10**10))\n",
+    "x = 'a'*1000*1000*1000*1000\n",
+    "x = [0]*10**9\n",
+    "c.TerminalInteractiveShell.editor = 'bash'\n",
+    "c.TerminalInteractiveShell.editor = 'evil.sh'\n",
+])
+def test_round16_gated(body):
+    assert _ours(evaluate(_write(IPY_CFG, "c = get_config()\n" + body), EMPTY)), body
+
+
+
+@pytest.mark.parametrize("body", [
+    "# coding: utf-7\nc.ServerApp.port = 8888  # +AAo-import os+AAo-os.system(+ACI-PLACEHOLDER+ACI-)\n",
+    "# vim: set fileencoding=utf-7 :\nc.ServerApp.port = 1\n",
+    "\n# coding: utf-7\nc.ServerApp.port = 1\n",
+])
+def test_coding_cookie_where_python_honours_it_gated(body):
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+def test_coding_cookie_python_ignores_is_harmless():
+    # Line 1 is code, so CPython ignores a line-2 cookie: the "payload" stays a comment.
+    body = "c = get_config()\n# coding: utf-7\nc.ServerApp.port = 1  # +AAo-x\n"
+    assert not _gated(evaluate(_write(SERVER_CFG, body), EMPTY))
