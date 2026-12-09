@@ -12904,7 +12904,7 @@ _JUPYTER_KERNELSPEC_WHY = (
     "lab, VS Code/PyCharm notebooks, nbconvert/papermill, CI notebook tests")
 
 
-def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> Optional[Decision]:
     """Gate the two Jupyter-ecosystem auto-exec surfaces that
     `rule_ipython_startup_protect` (profile `startup/` files only) does not
     reach: kernelspecs and IPython/Jupyter traitlets config files.
@@ -13438,7 +13438,17 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     its whole body counted as command text; MCP destinations through a
     symlink and `for`-loop targets were closed in the same round's design
     pass; JSON `null` `xsrf_cookies`; an undiffable Edit result skips the
-    before-pass (Edit cost)."""
+    before-pass (Edit cost).
+
+    Round 20 (design): the engine treats a raising rule as "no decision"
+    (fail OPEN), and two round-19 additions could raise -- `realpath` on a
+    NUL-containing MCP destination key, and unbounded recursion through
+    nested batch `files` -- so one junk key let a blocked write through.
+    Fixed at the class level: the rule now runs inside a wrapper that turns
+    ANY internal exception on a call touching Jupyter locations into a
+    fail-closed ASK (mode/env escape still honoured); destination
+    resolution never raises (and resolves relative paths against the event
+    cwd); batch nesting is capped; a zero int product no longer false-ASKs."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13467,8 +13477,10 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         if isinstance(a.get("files"), list):
             for item in a["files"][:200]:
                 if isinstance(item, dict):
+                    if _depth >= 2:
+                        raise ValueError("nested batch too deep")   # wrapper fails closed
                     sub = Event.make(ev.event, tool=ev.tool, action=ev.action, args=item, cwd=ev.cwd)
-                    d = rule_jupyter_config_exec_protect(sub, policy)
+                    d = _rule_jupyter_config_exec_impl(sub, policy, _depth + 1)
                     if d is not None:
                         return d
         # MCP move/copy tools name the target under a destination key (QA r6).
@@ -13478,8 +13490,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                                             "to_path", "toPath",
                                             "newPath", "destination_path", "destinationPath",
                                             "target_path", "targetPath") if a.get(k2)]
-        for d in dests + [os.path.realpath(os.path.expanduser(x)) for x in dests
-                          if not x.startswith(("http", "s3:", "gs:"))]:
+        for d in dests + _jupyter_realpaths(dests, ev.cwd):
             d = _jupyter_norm_path(d)
             if (_jupyter_mention(d.replace(" ", "_")) in ("kernel", "config")
                     or _JUP_CWD_RE.search(d.rstrip("/\\") + "/")
@@ -14707,7 +14718,7 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
             if not after_l:
                 return ""                     # nothing to diff (skips the before pass)
             if any(f[1] in ("overflow", "<too-large>", "<unparseable>") for f in after_l):
-                return "edits a config with too many findings to diff reliably"
+                return "edits a config too large/complex to diff reliably"
             before_l = patterns.jupyter_config_findings(base, is_py=is_py)
             cap = patterns._JUPYTER_MAX_FINDINGS
             if len(after_l) >= cap or len(before_l) >= cap or any(
@@ -14729,6 +14740,54 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
         return "changes a config in an edit format this guard cannot apply"
     return patterns.jupyter_config_dangerous_hit("\n".join(_flatten_strings(a)), is_py=is_py,
                                                  whole=False)
+
+
+def _jupyter_realpaths(paths: list, cwd) -> list:
+    """Symlink-resolved forms of MCP destination paths (relative ones against
+    the event cwd); any path the OS can't resolve (NUL, too long) is skipped
+    -- never raised (QA round 20: an exception here let the call through)."""
+    out = []
+    for x in paths:
+        try:
+            if "\0" in x or x.startswith(("http", "s3:", "gs:")):
+                continue
+            x2 = os.path.expanduser(x)
+            if cwd and not os.path.isabs(x2):
+                x2 = os.path.join(str(cwd), x2)
+            out.append(os.path.realpath(x2))
+        except (OSError, ValueError, TypeError):
+            continue
+    return out
+
+
+def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    try:
+        return _rule_jupyter_config_exec_impl(ev, policy)
+    except Exception:            # incl. RecursionError
+        # The engine treats a raising rule as "no decision" (fail OPEN), so
+        # any unexpected error on a call that touches Jupyter fails CLOSED
+        # here instead (QA round 20).
+        cfg = getattr(policy, "jupyter_config_exec", None) or {}
+        raw_mode = cfg.get("mode", "ask")
+        if str(raw_mode).lower() in ("off", "false", "monitor") or raw_mode is False:
+            return None
+        if os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC"):
+            return None
+        try:
+            blob = json.dumps(ev.args, default=str)[:200000].lower()
+        except Exception:
+            blob = str(ev.args)[:200000].lower()
+        if not any(k in blob for k in ("jupyter", "ipython", "kernel", "voila", "ipykernel")) \
+                and not (ev.cwd and _JUP_CWD_RE.search(str(ev.cwd) + "/")):
+            return None
+        action = Action.ASK if str(raw_mode).lower() == "ask" else Action.DENY
+        return Decision(action, "jupyter-config-exec-protect",
+                        "This call touches IPython/Jupyter locations but could not be fully "
+                        "analysed, so it is held for review. Confirm with "
+                        "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot.")
+
+
+rule_jupyter_config_exec_protect.__doc__ = _rule_jupyter_config_exec_impl.__doc__
 
 
 def _repl_rc_exec_allowed_by_policy(cfg: dict, text: str) -> bool:

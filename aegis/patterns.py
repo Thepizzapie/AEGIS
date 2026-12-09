@@ -6048,7 +6048,7 @@ def _jupyter_py_findings(text: str, whole: bool = True):
             # cheap and common in configs; only a str/list/bytes operand
             # repeated huge amounts can hang the load (QA r19).
             if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) \
-                    and not (abs(_jup_int_value(n) or 2 ** 70) <= 2 ** 64):
+                    and (_jup_int_value(n) is None or abs(_jup_int_value(n)) > 2 ** 64):
                 if any(abs(_jup_int_value(x) or 0) > 100000 for x in (n.left, n.right)):
                     return "huge repetition"
                 if isinstance(n.left, ast.BinOp) and isinstance(n.left.op, ast.Mult):

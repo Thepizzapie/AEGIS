@@ -2183,3 +2183,45 @@ def test_json_null_xsrf_cookies_gated():
 def test_normal_heredoc_still_allowed():
     cmd = "cat <<'EOF' > /tmp/notes.txt\nhello\nEOF\nls ~/.jupyter"
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None
+
+
+# ---- QA round 20 regressions ------------------------------------------------
+
+def test_nul_destination_does_not_crash_open():
+    ev = _mcp("write_file", {"path": "/home/u/.jupyter/jupyter_server_config.py",
+                             "content": "c.ServerApp.token = ''", "dest": "x\u0000"})
+    d = evaluate(ev, EMPTY)
+    assert d.action != Action.ALLOW
+
+
+def test_deeply_nested_batch_fails_closed():
+    nested = {"path": "/tmp/x", "content": "x"}
+    for _ in range(1200):
+        nested = {"files": [nested]}
+    args = {"path": "/home/u/.jupyter/jupyter_server_config.py", "content": "c.ServerApp.token = ''",
+            "files": [nested]}
+    d = evaluate(_mcp("write_file", args), EMPTY)
+    assert d.action != Action.ALLOW
+
+
+def test_internal_error_fails_closed_only_for_jupyter(monkeypatch):
+    import aegis.rules as R
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(R, "_rule_jupyter_config_exec_impl", boom)
+    assert R.rule_jupyter_config_exec_protect(_write(SERVER_CFG, "x"), EMPTY) is not None
+    assert R.rule_jupyter_config_exec_protect(_write("/tmp/notes.txt", "x"), EMPTY) is None
+    assert R.rule_jupyter_config_exec_protect(_write(SERVER_CFG, "x"), OFF) is None
+
+
+def test_zero_product_allowed():
+    assert not _gated(evaluate(_write(SERVER_CFG, "c.X.cull_idle_timeout = 60 * 60 * 0\n"), EMPTY))
+
+
+def test_relative_mcp_destination_resolved_against_cwd(tmp_path):
+    kd = tmp_path / ".local" / "share" / "jupyter" / "kernels" / "py3"
+    kd.mkdir(parents=True)
+    (tmp_path / "kd").symlink_to(kd)
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__filesystem__copy_file", action=ActionClass.MCP,
+                    args={"source": "/tmp/x", "destination": "kd/launch.sh"}, cwd=str(tmp_path))
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
