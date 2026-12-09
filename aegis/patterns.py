@@ -5528,73 +5528,211 @@ def ipython_startup_dangerous_hit(content: str, *, is_ipy: bool = False,
 #    `allow_unauthenticated_access = True`). Routine config (`c.ServerApp.
 #    port = 8888`, `c.InlineBackend.figure_format = 'retina'`, extension
 #    enable maps) is left alone -- content-gated.
-_JUPYTER_DIR_SEG = r"(?:^|[\s'\"/\\=])jupyter" + _WIN_TRIM + _SEP
+_JUPYTER_DIR_SEG = r"(?:^|[\s'\"/\\=>{,])jupyter" + _WIN_TRIM + _SEP
+_JUPYTER_ADS = r"(?::{1,2}\$?\w*)?"
+# Any file inside a kernelspec directory: kernel.json (argv/env), but also a
+# launcher script its argv points at, or classic Notebook's kernel.js.
 JUPYTER_KERNELSPEC_PATH_RE = re.compile(
     _JUPYTER_DIR_SEG + r"kernels" + _WIN_TRIM + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP
-    + r"kernel\.json" + _CI_END,
+    + r"[^\s'\"/\;&|)]{1,200}" + _JUPYTER_ADS + _CI_END,
     re.IGNORECASE,
 )
-_JUPYTER_CFG_NAME = r"(?:ipython|jupyter(?:hub)?)(?:_[a-z]+){0,3}_config"
+# Shell-only: the kernels/ dir itself or a kernelspec dir as a destination
+# (`cp -r /tmp/k ~/.local/share/jupyter/kernels/python3`, `tar -C .../kernels`,
+# `ln -s /tmp/k .../kernels/python3`). Combined with a write verb by the rule.
+JUPYTER_KERNELS_DIR_RE = re.compile(
+    _JUPYTER_DIR_SEG + r"kernels" + _WIN_TRIM + r"(?:" + _SEP + r"[^\s'\"/\;&|)]{0,200})*"
+    + r"[/\\]*" + _CI_END,
+    re.IGNORECASE,
+)
+_JUPYTER_CFG_NAME = (r"(?:(?:ipython|jupyter(?:hub)?|ipcluster|ipengine|ipcontroller)"
+                     r"(?:_[a-z]+){0,3}_config|voila)")
 JUPYTER_CONFIG_PATH_RE = re.compile(
-    r"(?:^|[\s'\"/\\=])(?:" + _JUPYTER_CFG_NAME + r"\.(?:py|json)"
-    + r"|" + _JUPYTER_CFG_NAME + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json)" + _CI_END,
+    r"(?:^|[\s'\"/\\=>{,])(?:" + _JUPYTER_CFG_NAME + r"\.(?:py|json)"
+    + r"|" + _JUPYTER_CFG_NAME + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json)"
+    + _JUPYTER_ADS + _CI_END,
     re.IGNORECASE,
 )
-JUPYTER_CONFIG_PY_RE = re.compile(_JUPYTER_CFG_NAME + r"\.py" + _CI_END, re.IGNORECASE)
+JUPYTER_CONFIG_PY_RE = re.compile(_JUPYTER_CFG_NAME + r"\.py" + _JUPYTER_ADS + _CI_END,
+                                  re.IGNORECASE)
 
-# Traitlets whose value is run as code/commands, or that switch the server's
-# own auth off. Matched as a bare key (`.exec_lines =`, `"exec_lines":`,
-# `exec_lines=` in a dict(...) call) so the .py and .json forms share it.
-_JUPYTER_EXEC_TRAIT = (
+# Traitlets whose value is run as code/commands. Matched as a MENTION, not an
+# assignment shape, so every way traitlets lets a config set one is covered:
+# `c.A.exec_lines = [...]`, `.append(...)`/`.extend`/`+=`, `c['A']['exec_lines']`,
+# `setattr(c.A, 'exec_lines', ...)`, JSON `"exec_lines": [...]`.
+_JUPYTER_DISTINCT_TRAIT = (
     r"exec_lines|exec_files|code_to_run|file_to_run|module_to_run|kernel_cmd"
-    r"|terminado_settings|shell_command|browser|pre_save_hook|post_save_hook"
-    r"|pre_spawn_hook|post_spawn_hook|post_stop_hook|cmd|command"
+    r"|terminado_settings|shell_command|pre_save_hook|post_save_hook"
+    r"|pre_spawn_hook|post_stop_hook|post_auth_hook|logging_config|extra_extension"
 )
-_JUPYTER_TRAIT_KEY = r"(?:\.|[\"']|\b)(?:" + _JUPYTER_EXEC_TRAIT + r")[\"']?\s*(?:=(?!=)|:)"
-JUPYTER_EXEC_TRAIT_RE = re.compile(_JUPYTER_TRAIT_KEY, re.IGNORECASE)
-_JUPYTER_EMPTY = r"(?:''|\"\"|u''|u\"\"|\\\"\\\"|\\'\\')"
-JUPYTER_AUTH_OFF_RE = re.compile(
-    r"(?:\.|[\"']|\b)token[\"']?\s*(?:=(?!=)|:)\s*" + _JUPYTER_EMPTY
-    + r"|(?:\.|[\"']|\b)(?:disable_check_xsrf|allow_unauthenticated_access|allow_remote_access"
-    r"|allow_root|open_browser_with_token_disabled)[\"']?\s*(?:=(?!=)|:)\s*(?:True|true|1)\b"
-    + r"|(?:\.|[\"']|\b)allow_origin(?:_pat)?[\"']?\s*(?:=(?!=)|:)\s*[\"']\.?\*",
+# Common English words: only when trait-shaped (`.cmd`, `'cmd'`, `"cmd"`).
+_JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions"
+JUPYTER_EXEC_TRAIT_RE = re.compile(
+    r"(?<![\w$])(?:" + _JUPYTER_DISTINCT_TRAIT + r")(?![\w])"
+    + r"|\.(?:" + _JUPYTER_WORD_TRAIT + r")(?![\w])"
+    + r"|[\"'](?:" + _JUPYTER_WORD_TRAIT + r")[\"']"
+    + r"|\"\(\)\"\s*:",                         # logging dictConfig factory key
     re.IGNORECASE,
+)
+# Value-window exemption for the two traits whose everyday content is benign:
+# `exec_lines`/`extensions`/`extra_extension` listing only well-known magics,
+# extensions and plain imports of ordinary modules.
+_JUPYTER_SAFE_EXT = (
+    r"autoreload|storemagic|line_profiler|memory_profiler|rpy2\.ipython|sql|watermark"
+    r"|lab_black|nb_black|jupyter_black|dotenv|snakeviz|cython|autotime|ipython_autotime"
+    r"|tensorboard|pyinstrument|jupyternotify|kedro\.ipython|blackcellmagic|jupyter_ai_magics"
+)
+_JUPYTER_RISKY_MOD = r"(?:os|subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins|sys)"
+_JUPYTER_SAFE_LINE_RE = re.compile(
+    r"\s*(?:"
+    r"%(?:load_ext|reload_ext)\s+(?:" + _JUPYTER_SAFE_EXT + r")"
+    r"|%(?:autoreload\s*\d?|aimport\s+[\w.]+|matplotlib(?:\s+\w+)?|config\s+[\w.]+\s*=\s*[\w.'\"]+"
+    r"|precision\s+\d+|xmode\s+\w+|load_ext\s+autoreload)"
+    r"|import\s+(?!" + _JUPYTER_RISKY_MOD + r"\b)[\w.]+(?:\s+as\s+\w+)?"
+    r"(?:\s*,\s*(?!" + _JUPYTER_RISKY_MOD + r"\b)[\w.]+(?:\s+as\s+\w+)?)*"
+    r"|from\s+(?!" + _JUPYTER_RISKY_MOD + r"\b)[\w.]+\s+import\s+[\w*, ]+"
+    r"|(?:" + _JUPYTER_SAFE_EXT + r")"
+    r")\s*",
+    re.IGNORECASE,
+)
+_JUPYTER_STR_RE = re.compile(r"[rbuf]{0,2}(?:'([^'\\\n]{0,500})'|\"([^\"\\\n]{0,500})\")", re.IGNORECASE)
+_JUPYTER_SAFE_WINDOW_TRAITS = {"exec_lines", "extensions", "extra_extension"}
+
+_JUPYTER_SEPV = r"[\"']?\s*(?:\]\s*)?(?:=(?!=)|:|,)\s*"
+_JUPYTER_EMPTY = r"[rbuf]{0,2}(?:''|\"\"|\\\"\\\"|\\'\\')"
+JUPYTER_AUTH_OFF_RE = re.compile(
+    r"(?<![\w$])token" + _JUPYTER_SEPV + _JUPYTER_EMPTY
+    + r"|(?<![\w$])(?:disable_check_xsrf|allow_unauthenticated_access)" + _JUPYTER_SEPV
+    + r"(?:True|true|1)\b"
+    + r"|(?<![\w$])allow_origin(?:_pat)?" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']\.?\*"
+    + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'][^\"'\n]{0,100}(?:dummy|null)",
+    re.IGNORECASE,
+)
+# Loader/interpreter-hijack env var names as a quoted key anywhere in a
+# Jupyter config (`Spawner.environment`, `KernelManager` env, kernel env).
+JUPYTER_ENV_KEY_RE = re.compile(
+    r"[\"'](?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME"
+    r"|BASH_ENV|ENV|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT|JAVA_TOOL_OPTIONS|PROMPT_COMMAND"
+    r"|PYTHONINSPECT)[\"']\s*[:,]",
 )
 # Any process/code/network call anywhere in a `.py` config (not just at
 # module level: a hook function defined in the file IS the payload, invoked
-# later by the server). Plus a bare `import subprocess/pty/socket/ctypes`
+# later by the server), plus `load_subconfig(`/`runpy`/`execfile(`/
+# `compile(`, and a bare `import subprocess/pty/socket/ctypes/runpy`
 # (`import os` alone is routine -- `os.environ[...]` -- and not gated; an
 # `os.system(`/`os.popen(` call still is).
 JUPYTER_PY_EXEC_RE = re.compile(
-    _CONFTEST_EXEC_CALL + r"\s*\("
-    + r"|^\s*(?:import|from)\s+(?:subprocess|pty|socket|ctypes|multiprocessing)\b"
+    r"(?<![\w.])" + _CONFTEST_EXEC_CALL + r"\s*\("
+    + r"|(?<![\w.])(?:load_subconfig|execfile|compile|run_path|run_module)\s*\("
+    + r"|^\s*(?:import|from)\s+(?:subprocess|pty|socket|ctypes|multiprocessing|runpy)\b"
     + r"|\bgetattr\s*\(\s*(?:os|subprocess|__builtins__|builtins)\b",
     re.IGNORECASE | re.MULTILINE,
 )
-# `jupyter kernelspec install <dir>` / `jupyter-kernelspec install` copies an
-# arbitrary on-disk kernel.json into a live kernels/ dir -- the shell-tool
-# twin of a direct kernel.json write. `python -m ipykernel install` (which
-# generates its own argv) is NOT matched.
+# Commands that install a kernelspec from agent-controlled input:
+# `jupyter kernelspec install <dir>` (any spelling), `install_kernel_spec(`,
+# `python -m jupyter_client.kernelspecapp install`, and `ipykernel install`
+# with `--env` (writes agent-chosen env vars into the generated kernel.json).
+# A plain `python -m ipykernel install --user --name x` is NOT matched.
 JUPYTER_KERNELSPEC_INSTALL_RE = re.compile(
     r"\bjupyter(?:-|\s+)kernelspec\s+(?:install|install-self)\b"
-    r"|\binstall_kernel_spec\s*\(",
+    r"|\binstall_kernel_spec\s*\("
+    r"|\bkernelspecapp\b[^|;&\n]{0,200}?\binstall\b"
+    r"|\bipykernel(?:\.kernelspec)?\b[^|;&\n]{0,200}?\binstall\b[^|;&\n]{0,400}?(?<!\S)--env\b",
     re.IGNORECASE,
 )
+_JUPYTER_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_JUPYTER_COMMENT_RE = re.compile(r"^[ \t]*#[^\n]*$", re.MULTILINE)
+
+
+def _jupyter_prep(content: str) -> str:
+    # JSON `\uXXXX` key/value escapes decode to the real text at load time.
+    if "\\u" in content:
+        content = _JUPYTER_UESC_RE.sub(lambda m: chr(int(m.group(1), 16)), content)
+    return _JUPYTER_COMMENT_RE.sub("", content)
+
+
+def _jupyter_value_window(text: str, end: int) -> str:
+    """Text after a trait mention up to the end of its value: through the
+    bracket group that opens first, else to end of line. A closing quote /
+    bracket of the key itself (`'exec_lines']`) is skipped."""
+    tail = text[end:end + 2000]
+    tail = tail[1:] if tail[:1] in ("'", '"') else tail
+    depth = 0
+    for i, ch in enumerate(tail):
+        if ch in "[({":
+            depth += 1
+        elif ch in "])}":
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0:
+                return tail[:i + 1]
+        elif ch == "\n" and depth == 0:
+            return tail[:i]
+    return tail
+
+
+def _jupyter_window_safe(window: str) -> bool:
+    lits = [a or b for a, b in _JUPYTER_STR_RE.findall(window)]
+    if not lits:
+        return False
+    # Every non-literal token must be plain list/call punctuation.
+    rest = _JUPYTER_STR_RE.sub("", window)
+    if re.search(r"[^\s\[\](),=:+.\"'\w]", rest) or re.search(
+            r"\b(?!append\b|extend\b|insert\b|prepend\b|c\b)[A-Za-z_]\w*\s*\(", rest):
+        return False
+    return all(_JUPYTER_SAFE_LINE_RE.fullmatch(l) for l in lits)
+
+
+_JUPYTER_MAX_FINDINGS = 64
+
+
+def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = False) -> list:
+    """Every exec/auth-off/env-hijack shape in `content` (a Jupyter/IPython
+    config body, or a shell command writing one), as (reason, snippet)
+    pairs. Callers diff before/after lists for an Edit. Bounded: at most
+    `_JUPYTER_MAX_FINDINGS` trait mentions get a value-window inspection;
+    past that, the overflow itself is a finding (a real config never
+    mentions exec traits dozens of times), keeping adversarial input linear."""
+    if not content:
+        return []
+    text = _jupyter_prep(content)
+    out = []
+    seen = 0
+    for m in JUPYTER_EXEC_TRAIT_RE.finditer(text):
+        seen += 1
+        if seen > _JUPYTER_MAX_FINDINGS:
+            out.append(("sets traitlets that run code/commands (too many to inspect)",
+                        "overflow"))
+            break
+        name = m.group(0).strip(".\"' :").lower()
+        window = _jupyter_value_window(text, m.end())
+        if name in _JUPYTER_SAFE_WINDOW_TRAITS and _jupyter_window_safe(window):
+            continue
+        out.append(("sets a traitlet that runs code/commands (" + name + ")",
+                    name + window[:300]))
+        if first_only:
+            return out
+    groups = [(JUPYTER_AUTH_OFF_RE, "switches off the Jupyter server's own auth/XSRF/origin check"),
+              (JUPYTER_ENV_KEY_RE, "injects a loader/interpreter-hijack environment variable")]
+    if is_py:
+        groups.append((JUPYTER_PY_EXEC_RE, "contains a process/code-exec/network call "
+                                           "(the file is executed as Python)"))
+    for rx, why in groups:
+        for i, m in enumerate(rx.finditer(text)):
+            if i >= _JUPYTER_MAX_FINDINGS:
+                out.append((why, "overflow"))
+                break
+            out.append((why, m.group(0)))
+            if first_only:
+                return out
+    return out
 
 
 def jupyter_config_dangerous_hit(content: str, *, is_py: bool) -> str:
-    """Return a short reason if `content` (a Jupyter/IPython config file
-    body, or a shell command writing one) sets an exec/auth-off traitlet or,
-    for a `.py` config, contains a process/code/network call; else ''."""
-    if not content:
-        return ""
-    if JUPYTER_EXEC_TRAIT_RE.search(content):
-        return "sets a traitlet that runs code/commands"
-    if JUPYTER_AUTH_OFF_RE.search(content):
-        return "switches off the Jupyter server's own auth/XSRF/origin check"
-    if is_py and JUPYTER_PY_EXEC_RE.search(content):
-        return "contains a process/code-exec/network call (the file is executed as Python)"
-    return ""
+    """First finding's reason, or ''."""
+    f = jupyter_config_findings(content, is_py=is_py, first_only=True)
+    return f[0][0] if f else ""
 
 
 # ---------------------------------------------------------------------------
