@@ -13312,7 +13312,23 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     anywhere is a finding, a protected object (`os.environ`, `sys.path`,
     `sys.modules`, ...) may only be subscripted or have a method called on
     it, hijack-var keyword names are findings, the vocabulary grows, and an
-    AST node budget (20k; real configs are far smaller) fails closed."""
+    AST node budget (real configs are far smaller) fails closed.
+
+    Round 14: an Edit past the 64-finding cap was invisible (both diff sides
+    ended in the same overflow marker) -- capped/too-large/unparseable
+    lists now make the Edit undiffable (ASK) and the before-pass is skipped
+    when the result is clean; env keys built at RUNTIME (`'LD_'+'PRELOAD'`,
+    slices, f-strings, dict comprehensions, computed subscript-store
+    indices) are findings; `__main__`/private submodule imports are
+    findings; `os.umask` left the allowlist (world-writable runtime files);
+    and imported names used as VALUES -- `key=path.os.system`, `key=
+    launch_kernel`, `key=import_item`, `from sys import path` aliased,
+    `c.X.y = os.path` -- are findings: an imported/safe callable may only be
+    called directly (or walked through safe attributes into a call), an
+    imported ecosystem class only as the value of `c.X.y = Class`, a module
+    attribute used as a value must be plain data (`os.sep`, `sys.
+    executable`, logging levels). Code over 48 KB and >10k AST nodes fail
+    closed before/while walking. Format-string dunders are findings."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -14491,9 +14507,17 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
                 return "edits a config file too large to inspect"
         after = _npmrc_apply_edits(base, edits) if base is not None else None
         if after is not None:
-            before_f = collections.Counter(
-                patterns.jupyter_config_findings(base, is_py=is_py))
-            for f in patterns.jupyter_config_findings(after, is_py=is_py):
+            after_l = patterns.jupyter_config_findings(after, is_py=is_py)
+            if not after_l:
+                return ""                     # nothing to diff (skips the before pass)
+            before_l = patterns.jupyter_config_findings(base, is_py=is_py)
+            cap = patterns._JUPYTER_MAX_FINDINGS
+            if len(after_l) >= cap or len(before_l) >= cap or any(
+                    f[1] in ("overflow", "<too-large>", "<unparseable>") for f in after_l):
+                # Capped lists can't be diffed reliably (QA round 14).
+                return "edits a config with too many findings to diff reliably"
+            before_f = collections.Counter(before_l)
+            for f in after_l:
                 if before_f[f] > 0:
                     before_f[f] -= 1
                     continue

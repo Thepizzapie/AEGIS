@@ -1677,3 +1677,88 @@ def test_pathlib_configs_allowed(content):
 
 def test_pathlib_alias_shadowing_gated():
     assert _ours(evaluate(_write(SERVER_CFG, "from pathlib import Path as len\nlen('x')\n"), EMPTY))
+
+
+# ---- QA round 14 regressions ------------------------------------------------
+
+def test_edit_past_finding_cap_gated(tmp_path):
+    cfg = tmp_path / ".jupyter"
+    cfg.mkdir()
+    f = cfg / "jupyterhub_config.py"
+    f.write_text("".join(f"set_config_if_not_none(c.X, 'a{i}', 'k')\n" for i in range(70)))
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit", args={
+        "file_path": str(f), "old_string": "'a69', 'k')\n",
+        "new_string": "'a69', 'k')\nimport subprocess; subprocess.Popen(['PLACEHOLDER'])\n"})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("content", [
+    "c.Spawner.environment = {'LD_'+'PRELOAD': '/tmp/x.so'}\n",
+    "c.Spawner.environment = {'XLD_PRELOAD'[1:]: '/tmp/x.so'}\n",
+    "c.Spawner.environment = {f'LD_{\"PRELOAD\"}': '/tmp/x.so'}\n",
+    "c.Spawner.environment = {'PYTHONSTARTUP'.lower().upper(): '/x'}\n",
+    "k = 'LD_' + 'PRELOAD'\nc.Spawner.environment[k] = '/x'\n",
+    "c.Spawner.environment = {k: v for k, v in [('LD_PRELOAD', '/x')]}\n",
+    "import jupyter_core.__main__\n",
+    "import notebook.__main__\n",
+    "from jupyter_core.__main__ import path\n",
+    "from jupyter_core import _version\n",
+])
+def test_round14_py_gated(content):
+    assert _ours(evaluate(_write(HUB_CFG, content), EMPTY)), content
+
+
+def test_logging_level_constants_allowed():
+    assert not _gated(evaluate(_write(SERVER_CFG, "import logging\nc.Application.log_level = logging.DEBUG\n"), EMPTY))
+
+
+@pytest.mark.parametrize("body", [
+    "c.A.b = [" + "1," * 64000 + "]\n",
+    "import os\n" + "if os.environ.get('X'):\n    c.A.b = 1\n" * 3000,
+    "import os\n" + "c.A.b = os.environ.get('X', 'y')\n" * 3000,
+])
+def test_round14_cap_sized_edit_fast(body, tmp_path):
+    import time
+    d = _jdir(tmp_path)
+    f = d / "jupyter_server_config.py"
+    f.write_text(body)
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit",
+                    args={"file_path": str(f), "old_string": body[:8], "new_string": body[:8]})
+    t = time.time()
+    rule_jupyter_config_exec_protect(ev, EMPTY)
+    rule_jupyter_config_exec_protect(_write(str(f), body), EMPTY)
+    assert time.time() - t < 1.5
+
+
+# ---- QA round 14 (re-run) regressions ---------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "from os import path\nsorted(['PLACEHOLDER'], key=path.os.system)\n",
+    "from os import path\nx = path.os.system\n",
+    "from pathlib import Path\nsorted(['PLACEHOLDER'], key=Path.unlink)\n",
+    "from pathlib import Path\nx = Path.write_text\n",
+    "from sys import path\np = path\np.append('PLACEHOLDER')\n",
+    "from sys import modules\nm = modules\nm.update({})\n",
+    "from jupyter_client.launcher import launch_kernel\nmax([['PLACEHOLDER']], key=launch_kernel)\n",
+    "from tornado.process import Subprocess\nsorted([['PLACEHOLDER']], key=Subprocess)\n",
+    "from traitlets.utils.importstring import import_item\nsorted(['PLACEHOLDER'], key=import_item)\n",
+    "import os\nc.X.y = os.path\n",
+    "import os\nc.X.y = os.path.join\n",
+    "x = '{0.__class__}'.format(1)\n",
+])
+def test_round14b_value_uses_gated(body):
+    assert _ours(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "import logging\nc.Application.log_level = logging.INFO\n",
+    "from sys import executable\nc.X.python = executable\n",
+    "import sys\nc.X.python = sys.executable\n",
+    "import os\nc.X.sep = os.sep\n",
+    "from pathlib import Path\nc.X.d = str(Path.home() / 'work')\n",
+    "from kubespawner import KubeSpawner\nc.JupyterHub.spawner_class = KubeSpawner\n",
+    "import os\nc.X.y = os.environ['HOME']\n",
+    "import os\nc.X.y = os.path.join('a', 'b')\n",
+])
+def test_round14b_routine_allowed(body):
+    assert not _gated(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body
