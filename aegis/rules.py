@@ -13350,7 +13350,16 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `ipython --ext` launch forms, inert generated defaults (`exec_lines =
     []`, `editor = 'vi'`, empty `allow_origin_pat`) no longer ASK, hang-only
     constructs (`while`, huge `**`/`*`) are findings, a string `allow` is
-    one pattern."""
+    one pattern.
+
+    Round 16 (design) broke the round-15 cookie check: `str.splitlines()`
+    also splits on `\\x0b`/`\\x0c`/`\\x1c`-`\\x1e`/`\\x85`, CPython's tokenizer
+    does not, so a control character in line 1 hid a line-2 utf-7 cookie --
+    now `tokenize.detect_encoding` (CPython's own logic; verified against
+    `ast.parse(bytes)`), which also correctly IGNORES a line-2 cookie after
+    a code line. Also: `dict(os.environ)` / named-mapping `.update(X)` no
+    longer false-ASK, hang checks fold int constants (`range(10**11)`,
+    chained `*`), and `editor` is exempt only for known editor names."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
