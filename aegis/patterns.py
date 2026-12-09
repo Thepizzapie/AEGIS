@@ -5600,15 +5600,21 @@ _JUPYTER_SAFE_WINDOW_TRAITS = {"exec_lines", "extensions", "extra_extension", "e
 
 # Key/value separator in any syntax: `=`, JSON `:`, setattr `,`, a type
 # annotation (`token: str = ''`), then optional wrapping parens (QA r6).
-_JUPYTER_SEPV = (r"[\"']?\s*(?:\]\s*)?(?::\s*[\w.\[\], ]{1,40}?\s*=(?!=)|=(?!=)|:|,)"
+_JUPYTER_SEPV = (r"[\"']?\s*(?:\]\s*)?(?::[ \t]*[\w.\[\],][\w.\[\], ]{0,39}?=(?!=)|=(?!=)|:|,)"
                  r"\s*(?:\(\s*){0,3}")
 _JUPYTER_EMPTY = r"[rbuf]{0,2}(?:''|\"\"|\\\"\\\"|\\'\\')"
 JUPYTER_AUTH_OFF_RE = re.compile(
     r"(?<![\w$])token" + _JUPYTER_SEPV + _JUPYTER_EMPTY
     # `token = os.environ.get('X', '')` / `getenv('X') or ''` /
     # `getenv('X', default='')` -- empty whenever the var is unset.
-    + r"|(?<![\w$])token" + _JUPYTER_SEPV + r"[^\n]{0,200}?(?:,\s*(?:default\s*=\s*)?|\bor\s+)"
-    + _JUPYTER_EMPTY + r"\s*\)?"
+    # Anchored on the env call (QA round 10: an unanchored `[^\n]{0,200}?`
+    # after SEPV backtracked badly on space-padded annotations).
+    # Two unambiguous shapes: `getenv(...) or ''`, and an empty default as
+    # the call's LAST argument (`[^,)]` cannot overlap the `,`).
+    + r"|(?<![\w$])token" + _JUPYTER_SEPV + r"[\w.]{0,40}?(?:getenv|environ\.get|\.get)[ \t]*\("
+    + r"[^\n)]{0,200}\)[ \t]*or[ \t]+" + _JUPYTER_EMPTY
+    + r"|(?<![\w$])token" + _JUPYTER_SEPV + r"[\w.]{0,40}?(?:getenv|environ\.get|\.get)[ \t]*\("
+    + r"(?:[^\n,)]{0,100},[ \t]*){1,3}(?:default[ \t]*=[ \t]*)?" + _JUPYTER_EMPTY + r"[ \t]*\)"
     + r"|(?<![\w$])(?:disable_check_xsrf|allow_unauthenticated_access)" + _JUPYTER_SEPV
     + r"(?:True|true|1)\b"
     + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[^\"'\n\s]{0,50}\*"
@@ -5710,6 +5716,7 @@ def _jupyter_window_safe(window: str) -> bool:
     # Outside the literals only list/call punctuation and the LazyConfigValue
     # list methods may appear -- no names (`+ L`), no calls, no comprehension.
     rest = _JUPYTER_STR_RE.sub(" ", window)
+    rest = re.sub(r"#[^\n]*", " ", rest)      # trailing comments (literals already removed)
     rest = re.sub(r"\b(?:append|extend|insert|prepend)\b|\b\d+\b", " ", rest)
     if not re.fullmatch(r"[\s\[\](){},=:+.\\]*", rest):
         return False

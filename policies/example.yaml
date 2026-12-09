@@ -184,7 +184,7 @@
 #     # Unattended runs that should never redirect the model: mode: deny
 
 # Jupyter kernelspec / config auto-exec (optional tuning). Built in and ON by
-# default (mode: ask): any write to a `jupyter/kernels/<name>/kernel.json`
+# default (mode: ask): any write into a `jupyter/kernels/<name>/` dir
 # (Jupyter exec's its `argv` on every notebook open), `jupyter kernelspec
 # install <dir>`, or an exec/auth-off traitlet (`exec_lines`, `kernel_cmd`,
 # `browser`, `terminado_settings`, `token = ''`, `disable_check_xsrf`, ...)

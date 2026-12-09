@@ -1341,3 +1341,56 @@ def test_round10_brace_word_heavy_fast():
     t = time.time()
     rule_jupyter_config_exec_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 0.3
+
+
+# ---- QA round 10 (design) regressions ---------------------------------------
+
+def test_token_default_regex_fast_on_padding(tmp_path):
+    import time
+    cfg = _jdir(tmp_path) / "jupyter_server_config.py"
+    pad = ("c.X.token:" + " " * 30 + "\n") * 3000           # ~120 KB, under the cap
+    cfg.write_text(pad)
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit",
+                    args={"file_path": str(cfg), "old_string": "c.X.token:", "new_string": "c.Y.token:"})
+    t = time.time()
+    rule_jupyter_config_exec_protect(ev, EMPTY)
+    rule_jupyter_config_exec_protect(_write(SERVER_CFG, pad + "os.system('x')\n"), EMPTY)
+    assert time.time() - t < 0.6
+
+
+def test_write_over_cap_fails_closed():
+    big = "c.ServerApp.port = 1\n" * 20000                     # ~420 KB
+    assert rule_jupyter_config_exec_protect(_write(SERVER_CFG, big), EMPTY) is not None
+
+
+def test_cd_chain_fast():
+    import time
+    t = time.time()
+    rule_jupyter_config_exec_protect(_shell_cwd("cd x;" * 3900 + " cp a b", "/home/u/.jupyter"), EMPTY)
+    rule_jupyter_config_exec_protect(_shell("cd ~/.jupyter;" + "cd x;" * 3500 + " cp a b"), EMPTY)
+    assert time.time() - t < 0.6
+
+
+@pytest.mark.parametrize("content", [
+    "c.InteractiveShellApp.extensions = ['autoreload']  # reload modules\n",
+    "c.InteractiveShellApp.exec_lines = [\n    '%load_ext autoreload',  # dev\n    '%autoreload 2',\n]\n",
+])
+def test_trailing_comments_keep_safe_exemption(content):
+    assert not _gated(evaluate(_write(IPY_CFG, content), EMPTY))
+
+
+def test_nul_in_cd_target_fails_closed():
+    assert rule_jupyter_config_exec_protect(
+        _shell("cd ~\x00x && cp /tmp/evil jupyter_server_config.py"), EMPTY) is not None
+
+
+def test_unknown_cwd_placeholder_not_glob():
+    assert rule_jupyter_config_exec_protect(_shell("tar czf jupyter-backup.tgz ~/.jupyter"), EMPTY) is None
+
+
+@pytest.mark.parametrize("content", [
+    "c.IdentityProvider.token = os.environ.get('X', \"\")\n",
+    "c.IdentityProvider.token = os.getenv('X') or ''\n",
+])
+def test_env_default_token_still_gated(content):
+    assert _ours(evaluate(_write(SERVER_CFG, content), EMPTY))

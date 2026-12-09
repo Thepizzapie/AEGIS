@@ -12921,14 +12921,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
        write to ANY file in a kernelspec dir is gated (kernel.json, a
        launcher script its argv names, classic Notebook's `kernel.js`) --
        hand-written kernelspecs are rare, so no content denylist to evade.
-       From a shell: a write verb (redirect/copy-move/link/in-place/archive-
-       sync) naming a kernelspec file OR the `kernels/` dir / a kernelspec
-       dir as a whole (`cp -r /tmp/k .../kernels/python3`, `tar -C
-       .../kernels`), and the install commands that take agent-controlled
-       input: `jupyter kernelspec install <dir>`, `install_kernel_spec(`,
-       `jupyter_client.kernelspecapp install`, and `ipykernel install
-       --env` (writes agent-chosen env vars into the generated kernel.json).
-       A plain `python -m ipykernel install --user --name x` is not gated.
+       From a shell: any command that writes into a kernelspec or the
+       `kernels/` dir (judged fail-closed, see IMPLEMENTATION), and the
+       install commands that take agent-controlled input: `jupyter
+       kernelspec install <dir>`, `install_kernel_spec(`, `jupyter_client.
+       kernelspecapp install`, and any ipykernel installer entry point with
+       `--env` in any argparse prefix form (writes agent-chosen env vars
+       into the generated kernel.json). A plain `python -m ipykernel install
+       --user --name x` is not gated.
 
     2. Config files -- `ipython_config.py`, `ipython_kernel_config.py`,
        `jupyter_config.py`, `jupyter_{server,notebook,lab,console,...}_
@@ -12983,7 +12983,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     its whole value, a call finding's its whole line), so a payload added
     inside an existing `exec_lines` list, or new arguments to an existing
     `check_call(...)`, are seen while a routine edit elsewhere in a file
-    that already carries a finding is not re-asked; an oversized (>256 KB)
+    that already carries a finding is not re-asked; an oversized (>128 KB)
     file fails closed; an unreadable one -> old+new strings judged
     together. Shell -- FAIL-CLOSED (round 3): a small POSIX-ish lexer
     (`_jupyter_lex`: quotes, escapes, redirects, heredocs, pipes, lists,
@@ -13242,7 +13242,18 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `getenv(..) or ''` / `default=''` tokens, unquoted `allow_origin=*`,
     MCP parent-directory / `targetDir` destinations; brace-heavy commands
     (~1 s) are bounded (<=4 groups, <=16 results, cached, keyword pre-check
-    before any path regex)."""
+    before any path regex).
+
+    Round 10 (design): the env-default `token` alternative was unanchored
+    after a separator whose type-annotation branch overlapped on spaces --
+    1 MB of padding took 7 s (hook timeout, fails open); now anchored on
+    the env call with two unambiguous shapes, and Write/Edit content over
+    128 KB (this guard's cap; generated configs are ~50 KB) fails closed; a
+    long `cd x;` chain was quadratic in the tracked path -- paths over
+    PATH_MAX fail closed and sticky state short-circuits; trailing `#`
+    comments no longer void the benign exec_lines/extensions exemption; a
+    NUL in a cd target fails closed instead of raising; the unknown-cwd
+    placeholder is no longer read as a glob."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13293,7 +13304,10 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                    "Notebook custom.js runs in the browser with kernel access; profile "
                    "startup/extension modules run in every kernel)")
         elif patterns.JUPYTER_CONFIG_PATH_RE.search(p):
-            hit = _jupyter_config_new_findings(ev, p, a)
+            lit = a.get("content")
+            hit = ("writes a config larger than this guard inspects"
+                   if isinstance(lit, str) and len(lit) > _JUP_MAX_DIFF_FILE
+                   else _jupyter_config_new_findings(ev, p, a))
             if not hit:
                 return None
             why = ("this IPython/Jupyter config file is loaded on every launch "
@@ -13395,7 +13409,7 @@ _JUP_COPY_CMDS = frozenset(("cp", "mv", "ln", "install", "rsync", "scp", "gcp", 
 _JUP_PRINTF_OK_RE = re.compile(r"%%|\\[nt\\]")
 _JUP_MAX_RAW = 20000
 # Edit diffing scans the whole config twice; real configs are a few KB.
-_JUP_MAX_DIFF_FILE = 256 * 1024
+_JUP_MAX_DIFF_FILE = 128 * 1024
 
 
 class _JupSeg:
@@ -13848,6 +13862,8 @@ def _jupyter_visible_write(segs):
 def _jupyter_resolve(cur: str, t: str) -> str:
     """Best-effort absolute form of a shell path word, given the tracked cwd
     (`?...` when unknown)."""
+    if "\x00" in t or len(t) > 4096:
+        return "<jupvar>"                   # can't be a real path: fail closed
     t = os.path.expanduser(t) if t.startswith("~") else t
     if t.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[/\\]", t):
         return posixpath.normpath(t)
@@ -13855,7 +13871,10 @@ def _jupyter_resolve(cur: str, t: str) -> str:
 
 
 def _jupyter_is_jup(path: str) -> bool:
-    return bool(_JUP_CWD_RE.search(path + "/") or _jupyter_mention(path) in ("kernel", "config"))
+    # Plain (no glob/brace handling): the unknown-cwd placeholder `?` must
+    # not read as a glob (QA round 10).
+    return bool(_JUP_CWD_RE.search(path + "/")
+                or _jupyter_mention_plain(path) in ("kernel", "config"))
 
 
 def _jupyter_effect_why(content: str, tgts: list, mode: str) -> str:
@@ -14245,7 +14264,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     mentions_jup = bool(re.search(r"(?i)jupyter|ipython", raw))
     written_cfgs = []
     for segs in lexed:
-        cwd_jup = sticky or _jupyter_is_jup(cur) or cur.startswith("<jupvar>")
+        cwd_jup = sticky or cur.startswith("<jupvar>") or _jupyter_is_jup(cur)
         first = segs[0]
         k0 = _jupyter_cmd_index(first)
         if k0 < len(first.words) and first.words[k0] in ("cd", "pushd", "popd"):
@@ -14273,8 +14292,10 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
                     nxt = "<jupvar>"              # unknown cwd: be conservative
             if verb == "pushd":
                 stack.append(cur)
+            if len(nxt) > 4096:
+                nxt = "<jupvar>"                  # longer than PATH_MAX: fail closed
             prev, cur = cur, nxt
-            sticky = sticky or _jupyter_is_jup(cur) or cur.startswith("<jupvar>")
+            sticky = sticky or cur.startswith("<jupvar>") or _jupyter_is_jup(cur)
             continue
         targets_kinds = []
         for seg in segs:
