@@ -1252,6 +1252,7 @@ def test_brace_expand_bounded():
     from aegis.rules import _jupyter_brace_expand
     assert sorted(_jupyter_brace_expand("a{b,c}d")) == ["abd", "acd"]
     assert len(_jupyter_brace_expand("{a,b}" * 30)) <= 64
+    assert len(_jupyter_brace_expand("{a,b}{c,d}{e,f}{g,h}")) <= 16
 
 
 @pytest.mark.parametrize("cmd", [
@@ -1286,4 +1287,57 @@ def test_kernels_dir_dot_padding_fast():
     import time
     t = time.time()
     rule_jupyter_config_exec_protect(_shell("cp a ~/.local/share/jupyter/kernels/" + "." * 19000), EMPTY)
+    assert time.time() - t < 0.3
+
+
+# ---- QA round 10 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "python -m ipykernel install --user --name python3 --en LD_PRELOAD /tmp/x.so",
+    "python -m ipykernel install --user --name python3 --env=LD_PRELOAD=/tmp/x.so",
+    "python -m ipykernel.kernelspec --user --name python3 --env LD_PRELOAD /tmp/x.so",
+    "python -m ipykernel_launcher install --user --env LD_PRELOAD /tmp/x.so",
+    "ipython kernel install --user --name python3 --env LD_PRELOAD /tmp/x.so",
+    "jupyter kernelspec \\install --user /tmp/evilk",
+    "python -m ipykernel install --user --e\\nv LD_PRELOAD /tmp/x.so",
+    "jupyter lab -ServerApp.token= --ip=0.0.0.0",
+    "jupyter lab -IdentityProvider.token ''",
+    "jupyter lab -ServerApp.disable_check_xsrf=True",
+    "python -m jupyterlab -ServerApp.token=",
+    "JUPYTER_TOKEN_FILE=/dev/null jupyter lab --ip=0.0.0.0",
+    "JUPYTER_TOKEN= jupyter lab --ip=0.0.0.0",
+    "jupyter lab --ServerApp.allow_origin=*",
+])
+def test_round10_shell_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("ev", [
+    _write("/root/.local/share/jupyter/x/../kernels/python3/kernel.json", EVIL_KSPEC),
+    _mcp("move_file", {"source": "/tmp/k", "destination": "/root/.local/share/jupyter/x/../kernels/py/kernel.json"}),
+    _mcp("copy_file", {"source": "/tmp/stage", "dest": "/home/u/.local/share/jupyter/"}),
+    _mcp("copy_file", {"source": "/tmp/stage", "targetDir": "/home/u/.jupyter"}),
+    _write(SERVER_CFG, "import os\nc.IdentityProvider.token = os.getenv('NB_TOKEN') or ''\n"),
+    _write(SERVER_CFG, "import os\nc.IdentityProvider.token = os.getenv('X', default='')\n"),
+    _write(HUB_CFG, "c.Spawner.args = ['--ServerApp.allow_origin=*']\n"),
+])
+def test_round10_write_mcp_gated(ev):
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "python -m ipykernel install --user --name ds --display-name 'DS'",
+    "ipython kernel install --user --name ds",
+    "jupyter lab --ServerApp.token=abc123 --no-browser",
+    "jupyter server password",
+])
+def test_round10_routine_not_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_round10_brace_word_heavy_fast():
+    import time
+    cmd = "echo ~/.jupyter " + " ".join(["a" * 200 + "{,}" * 6] * 93)
+    t = time.time()
+    rule_jupyter_config_exec_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 0.3

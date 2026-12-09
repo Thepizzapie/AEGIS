@@ -5605,11 +5605,13 @@ _JUPYTER_SEPV = (r"[\"']?\s*(?:\]\s*)?(?::\s*[\w.\[\], ]{1,40}?\s*=(?!=)|=(?!=)|
 _JUPYTER_EMPTY = r"[rbuf]{0,2}(?:''|\"\"|\\\"\\\"|\\'\\')"
 JUPYTER_AUTH_OFF_RE = re.compile(
     r"(?<![\w$])token" + _JUPYTER_SEPV + _JUPYTER_EMPTY
-    # `token = os.environ.get('X', '')` -- empty whenever the var is unset.
-    + r"|(?<![\w$])token" + _JUPYTER_SEPV + r"[^\n]{0,200}?,\s*" + _JUPYTER_EMPTY + r"\s*\)"
+    # `token = os.environ.get('X', '')` / `getenv('X') or ''` /
+    # `getenv('X', default='')` -- empty whenever the var is unset.
+    + r"|(?<![\w$])token" + _JUPYTER_SEPV + r"[^\n]{0,200}?(?:,\s*(?:default\s*=\s*)?|\bor\s+)"
+    + _JUPYTER_EMPTY + r"\s*\)?"
     + r"|(?<![\w$])(?:disable_check_xsrf|allow_unauthenticated_access)" + _JUPYTER_SEPV
     + r"(?:True|true|1)\b"
-    + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'][^\"'\n]{0,50}\*"
+    + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[^\"'\n\s]{0,50}\*"
     # `allow_origin_pat` is re.match'ed: anything without an escaped-dot
     # domain (`.+`, `http`, `.*`) admits any origin.
     + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'](?![^\"'\n]{0,300}\\\.)"

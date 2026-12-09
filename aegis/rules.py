@@ -13229,7 +13229,20 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     newlines before a payload: 17 s, past the hook timeout, so the write
     would go through) -- now `^[ \\t]*` with a regression test -- and the
     kernels-dir regex at ~1 s over a 20k-char surface, now probed per
-    PATH_MAX-capped token."""
+    PATH_MAX-capped token.
+
+    Round 10 (bypass hunt): ipykernel's argparse accepts `--en`/`--e` for
+    `--env`, and the installer is reachable as `python -m
+    ipykernel.kernelspec`, `python -m ipykernel_launcher install` and
+    `ipython kernel install`; backslash-escaped words (`\\install`,
+    `--e\\nv`) dodged the regex -- now judged on lexed words
+    (`_jupyter_install_cmd`); `x/../kernels/...` Write/MCP paths are
+    normalised first; single-dash traitlet overrides (`-ServerApp.token=`)
+    and `JUPYTER_TOKEN=`/`JUPYTER_TOKEN_FILE=` on a launch are gated;
+    `getenv(..) or ''` / `default=''` tokens, unquoted `allow_origin=*`,
+    MCP parent-directory / `targetDir` destinations; brace-heavy commands
+    (~1 s) are bounded (<=4 groups, <=16 results, cached, keyword pre-check
+    before any path regex)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13251,10 +13264,13 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         a = ev.args or {}
         # MCP move/copy tools name the target under a destination key (QA r6).
         dests = [str(a.get(k2)) for k2 in ("destination", "dest", "dst", "target", "to", "new_path",
+                                            "targetDir", "target_dir", "destDir", "dest_dir",
                                             "newPath", "destination_path", "destinationPath",
                                             "target_path", "targetPath") if a.get(k2)]
         for d in dests:
+            d = _jupyter_norm_path(d)
             if (_jupyter_mention(d.replace(" ", "_")) in ("kernel", "config")
+                    or _JUP_CWD_RE.search(d.rstrip("/\\") + "/")
                     or _JUPYTER_ANYWRITE_RE.search(d)
                     or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + d)):
                 if _env_ok() or _jupyter_config_exec_allowed_by_policy(cfg, d):
@@ -13266,6 +13282,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                                  "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
         if not p:
             return None
+        # `x/../kernels/...`, `./`, `//`: judge the normalised path (QA r10).
+        p = _jupyter_norm_path(p)
         # A kernelspec dir name may contain spaces (`kernels/My Kernel/`).
         if (patterns.JUPYTER_KERNELSPEC_PATH_RE.search(p)
                 or patterns.JUPYTER_KERNELSPEC_PATH_RE.search(p.replace(" ", "_"))):
@@ -13299,7 +13317,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
             # `jup{yter_server,}_config.py` only names Jupyter once expanded.
             low += " " + " ".join(
                 e for w in low.replace("'", " ").replace('"', " ").split()[:4000] if "{" in w
-                for e in _jupyter_brace_expand(w))
+                for e in _jupyter_brace_expand_cached(w))
         cwd_jup = bool(ev.cwd and _JUP_CWD_RE.search(str(ev.cwd)))
         # Cheap pre-filter: every path/command regex below needs one of these
         # -- unless the shell already sits inside a Jupyter location (Claude
@@ -13309,8 +13327,9 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                 "ipcluster", "ipengine", "ipcontroller", "voila")):
             return None
         why = ""
-        if (any(k in low for k in ("kernelspec", "install_kernel_spec", "--env"))
-                and patterns.JUPYTER_KERNELSPEC_INSTALL_RE.search(cmd)):
+        if ((any(k in low for k in ("kernelspec", "install_kernel_spec", "--env"))
+                and patterns.JUPYTER_KERNELSPEC_INSTALL_RE.search(cmd))
+                or _jupyter_install_cmd(_cmd(ev))):
             why = ("a command installs a kernelspec from agent-controlled input "
                    "(`jupyter kernelspec install <dir>` / `ipykernel install --env`) -- "
                    + _JUPYTER_KERNELSPEC_WHY)
@@ -13578,11 +13597,53 @@ def _jupyter_lex(raw: str) -> list:
     return lists
 
 
-def _jupyter_brace_expand(text: str, limit: int = 64) -> list:
+def _jupyter_norm_path(p: str) -> str:
+    try:
+        q = str(p)
+        if q.lower().startswith("file://"):
+            q = urllib.parse.unquote(q[7:])
+        win = "\\" in q and "/" not in q
+        n = posixpath.normpath(q.replace("\\", "/"))
+        return n.replace("/", "\\") if win else n
+    except Exception:
+        return str(p)
+
+
+def _jupyter_install_cmd(raw: str) -> bool:
+    """Kernelspec installs from agent-controlled input, judged on LEXED words
+    (backslash escapes and quotes removed -- QA round 10): `jupyter
+    kernelspec install`, and any ipykernel installer entry point (`python -m
+    ipykernel install`, `python -m ipykernel.kernelspec`, `python -m
+    ipykernel_launcher install`, `ipython kernel install`) given an `--env`
+    option in any argparse-accepted prefix form (`--e`, `--en`, `--env=`)."""
+    if len(raw) > _JUP_MAX_RAW:
+        return False
+    for segs in _jupyter_lex(raw):
+        for seg in segs:
+            w = [x.lower() for x in seg.words]
+            joined = " ".join(w)
+            if re.search(r"\bjupyter(?:-|\s+)kernelspec\s+install", joined):
+                return True
+            ipyk = any(x.startswith("ipykernel") for x in w) or (
+                "kernel" in w and any(os.path.basename(x).startswith("ipython") for x in w))
+            if not ipyk:
+                continue
+            installer = ("install" in w or any(x.startswith("ipykernel.kernelspec") for x in w))
+            if installer and any(re.fullmatch(r"--e(?:n(?:v)?)?(?:=.*)?", x) for x in w):
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=4096)
+def _jupyter_brace_expand_cached(text: str) -> tuple:
+    return tuple(_jupyter_brace_expand(text))
+
+
+def _jupyter_brace_expand(text: str, limit: int = 16) -> list:
     """Bash brace expansion (`a{b,c}d` -> abd, acd; nested ok), bounded:
     only for one short word with few groups (a real path never needs more;
     anything bigger is returned unexpanded)."""
-    if len(text) > 512 or text.count("{") > 8:
+    if len(text) > 512 or text.count("{") > 4:
         return [text]
     out, todo = [], [text]
     while todo and len(out) < limit:
@@ -13618,6 +13679,7 @@ def _jupyter_brace_expand(text: str, limit: int = 64) -> list:
     return out
 
 
+@functools.lru_cache(maxsize=8192)
 def _jupyter_mention(text: str) -> str:
     """'kernel' | 'config' | 'tree' | '' for one word/target. Brace groups
     are expanded and glob characters near a Jupyter-ish name count as a
@@ -13625,7 +13687,7 @@ def _jupyter_mention(text: str) -> str:
     if not text:
         return ""
     if re.search(r"[{*?\[]", text) and len(text) < 2000:
-        kinds = {_jupyter_mention_plain(e) for e in _jupyter_brace_expand(text)}
+        kinds = {_jupyter_mention_plain(e) for e in _jupyter_brace_expand_cached(text)}
         for kd in ("kernel", "config", "tree"):
             if kd in kinds:
                 return kd
@@ -13636,8 +13698,15 @@ def _jupyter_mention(text: str) -> str:
     return _jupyter_mention_plain(text)
 
 
+_JUP_MENTION_KW = ("jupyter", "ipython", "voila", "ipcluster", "ipengine", "ipcontroller")
+
+
 def _jupyter_mention_plain(text: str) -> str:
     if not text:
+        return ""
+    low = text.lower()
+    # Every path regex below needs one of these substrings: skip them cheaply.
+    if not any(k in low for k in _JUP_MENTION_KW):
         return ""
     if len(text) > 4096:
         # Whole-surface probe: judge whitespace tokens, each capped at
@@ -13819,6 +13888,11 @@ _JUP_LAUNCH_MODULES = frozenset(("jupyterlab", "notebook", "nbclassic", "jupyter
 def _jupyter_override_hit(seg) -> str:
     """Exec/auth-off traitlet passed on a Jupyter/IPython launch command line,
     in any of traitlets' forms: `--A.b=v`, `--A.b v`, bare `--A.b=` (empty)."""
+    # `JUPYTER_TOKEN=` (empty) / `JUPYTER_TOKEN_FILE=<file>` on the launch:
+    # the token is read from the environment/file (QA round 10).
+    for w in seg.words:
+        if re.fullmatch(r"JUPYTER_TOKEN=", w) or w.startswith("JUPYTER_TOKEN_FILE="):
+            return "sets the server token from an empty value or an agent-chosen file"
     # The launcher may sit behind a wrapper (`nohup`, `env`, `timeout 3600`,
     # `uv run`, `poetry run`, `conda run -n x` -- QA round 7): find it anywhere.
     start = None
@@ -13841,7 +13915,7 @@ def _jupyter_override_hit(seg) -> str:
             # traitlets alias for ServerApp/NotebookApp.browser
             w = "--ServerApp.browser" + w[len("--browser"):]
             r = "--ServerApp.browser" + r[len("--browser"):] if r.startswith("--browser") else w
-        if w.startswith("--") and "." in w.split("=", 1)[0]:
+        if re.match(r"^--?[A-Za-z]", w) and "." in w.split("=", 1)[0]:
             if "=" in w:
                 name, val = r.split("=", 1) if "=" in r else (r, "")
                 if not words[j].split("=", 1)[1]:
@@ -13851,7 +13925,7 @@ def _jupyter_override_hit(seg) -> str:
                 j += 1
             else:
                 name, val = r, "''"
-            pairs.append(name.lstrip("-") + "=" + val)
+            pairs.append(name.lstrip("'\"").lstrip("-") + "=" + val)
         j += 1
     for pr in pairs:
         name, _, val = pr.partition("=")
@@ -14111,13 +14185,14 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     raw_norm = re.sub(r"[\\'\"]", "", raw).lower()
     if "{" in raw_norm and len(raw_norm) <= _JUP_MAX_RAW:
         raw_norm += " " + " ".join(e for w in raw_norm.split() if "{" in w
-                                   for e in _jupyter_brace_expand(w))
+                                   for e in _jupyter_brace_expand_cached(w))
     if len(raw) > _JUP_MAX_RAW:
         return ("a command over 20,000 characters mentions IPython/Jupyter locations "
                 "and cannot be fully inspected")
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
                    or bool(re.search(r"(?i)\b(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
-                                     r"\S*\s[^|;&\n]{0,400}?--(?:\w+\.\w|browser\b)", cmd))
+                                     r"\S*\s[^|;&\n]{0,400}?--?(?:\w+\.\w|browser\b)", cmd))
+                   or "jupyter_token" in cmd.lower()
                    or any(_jupyter_dir_like(m.group(1)) for m in
                           re.finditer(r"(?i)\b(?:cd|pushd)\s+(\S+)", cmd))
                    # A relative `jupyter/` / `ipython/` destination (`cd
