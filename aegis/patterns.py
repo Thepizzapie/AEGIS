@@ -5749,9 +5749,16 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
         # rewrites such a call's arguments must be a new finding).
         names = set()
         for im in _JUPYTER_FROM_IMPORT_RE.finditer(text):
+            from_os = im.group(0).split()[1] == "os"
             for part in re.split(r"[,\s()]+", im.group(1)):
-                if re.fullmatch(r"[A-Za-z_]\w*", part) and part != "as":
-                    names.add(part)
+                if not re.fullmatch(r"[A-Za-z_]\w*", part) or part == "as":
+                    continue
+                # From `os`, only exec-capable names (`getenv`, `path` are
+                # routine in configs -- QA round 3).
+                if from_os and not re.fullmatch(
+                        r"system|popen|exec\w*|spawn\w*|posix_spawnp?|fork\w*|startfile", part):
+                    continue
+                names.add(part)
             if len(names) > 50:
                 break
         if names:

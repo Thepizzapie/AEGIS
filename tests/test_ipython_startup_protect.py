@@ -247,8 +247,12 @@ def test_shell_echo_redirect_ipy_bang_gated():
 
 
 def test_shell_cp_from_payload_not_gated():
+    """This guard can't see a copied file's content, so it stays silent;
+    jupyter-config-exec-protect (fail-closed on any opaque write into an
+    `.ipython/` tree) now ASKs on the same copy instead."""
     d = evaluate(_shell(f'cp payload.py {STARTUP_PY}'), EMPTY)
-    assert not _gated(d)
+    assert d.rule != "ipython-startup-protect"
+    assert d.rule == "jupyter-config-exec-protect" and d.action == Action.ASK
 
 
 def test_shell_write_without_write_verb_not_gated():

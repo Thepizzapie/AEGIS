@@ -639,3 +639,95 @@ def test_edit_appending_to_long_existing_unsafe_list_gated(tmp_path):
 def test_quote_split_destinations_gated(cmd):
     assert _gated(evaluate(_shell(cmd), EMPTY)), cmd
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+# ---- QA round 3 regressions (fail-closed shell branch) ---------------------
+
+K3 = "~/.local/share/jupyter/kernels/python3"
+C3 = "~/.ipython/profile_default/ipython_config.py"
+
+
+@pytest.mark.parametrize("cmd", [
+    # visibility judged on the whole pipeline / list, not its first word
+    f"echo | cat /tmp/x > {C3}",
+    f"printf 'hello' | cat - /tmp/x > {C3}",
+    f"echo y | cp -i /tmp/x {C3}",
+    f"echo y | sudo -k cp /tmp/x {C3}",
+    f"echo x | tee -a {C3} < /tmp/x",
+    f"(cat /tmp/x; echo hi) > {C3}",
+    # wrappers with options, xargs, find -exec
+    f"sudo -u me cp -r /tmp/k {K3}",
+    f"env -i cp -r /tmp/k {K3}",
+    f"timeout 5 cp -r /tmp/k {K3}",
+    f"echo /tmp/k | xargs -I{{}} cp -r {{}} {K3}",
+    f"find /tmp/k -name kernel.json -exec cp {{}} {K3}/kernel.json \;",
+    f"nice -n 5 cp /tmp/x {C3}",
+    f"stdbuf -o0 cp /tmp/x {C3}",
+    f"cat /tmp/x | sudo -u me tee {C3}",
+    # zsh/dash echo decode escapes without -e
+    f"echo 'c.InteractiveShellApp.exec_\\x6cines = [\"!id\"]' > {C3}",
+    f"echo 'c.InteractiveShellApp.exec_\\0154ines = [\"!id\"]' > {C3}",
+    # cd-relative destinations
+    f"cd {K3} && cp /tmp/x kernel.json",
+    "cd ~/.local/share/jupyter && cp -r /tmp/k kernels/",
+    "cd ~/.ipython/profile_default && cp /tmp/ipython_config.py .",
+    # process substitution
+    f"echo x > >(cat > {C3})",
+    # parent-directory destinations
+    "cp -r stage/kernels ~/.local/share/jupyter/",
+    "cp /tmp/s/jupyter_server_config.py ~/.jupyter/",
+    "mv x/ipython_config.py ~/.ipython/profile_default/",
+    "install -m644 jupyter_server_config.py ~/.jupyter",
+    "rsync -a stage/ ~/.jupyter/",
+    "tar xf p.tar -C ~/.jupyter",
+    "unzip -o p.zip -d ~/.ipython/profile_default",
+    "tar xf p.tar -C ~/.local/share/jupyter",
+    # backslash escapes in the destination
+    "echo 'c.A.exec_lines=[\"!id\"]' > ~/.jupyter/jupyter_server_conf\\ig.py",
+    "cat /tmp/k > ~/.local/share/jupyter/ker\\nels/py/kernel.json",
+    # generic interpreters writing a config
+    f"python -c \"open('{C3}','w').write('x')\"",
+    f"bash -c 'cp /tmp/x {C3}'",
+])
+def test_round3_bypasses_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    f"cp {C3} /tmp/bak.py",
+    f"grep exec_lines {C3}",
+    f"diff {C3} /tmp/x > /tmp/d",
+    f"tar czf /tmp/b.tgz {C3}",
+    f"mv {C3} /tmp/old.py",
+    f"rm -f {C3}",
+    f"ls -la {K3}",
+    f"cat {K3}/kernel.json | jq .argv",
+    "jupyter lab --generate-config",
+    "jupyter lab > ~/.jupyter/lab.log 2>&1",
+    "pip install jupyterlab",
+    "python -m ipykernel install --user --name ds",
+    "jupyter kernelspec list",
+    "jupyter kernelspec remove -f old",
+    "jupyter nbconvert --to html x.ipynb",
+    "cd ~/.jupyter && ls",
+    f"echo \"c.ServerApp.port = 9999\" >> {C3}",
+    f"cat > {C3} <<'EOF'\nc.InteractiveShellApp.exec_lines = ['%load_ext autoreload', '%autoreload 2']\nEOF",
+    f"echo \"c.InteractiveShellApp.exec_lines = ['%load_ext autoreload']\" > {C3}",
+    f"echo 'c.ServerApp.port = 1' | tee -a {C3}",
+    "cd ~/.jupyter && cp jupyter_server_config.py /tmp/bak.py",
+    "git diff ~/.jupyter/jupyter_server_config.py",
+])
+def test_round3_routine_not_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_from_os_import_getenv_not_gated():
+    content = "from os import getenv\nc.ServerApp.token = getenv('JUPYTER_TOKEN', 'x')\n"
+    assert not _gated(evaluate(_write(SERVER_CFG, content), EMPTY))
+
+
+def test_lexer_never_raises_on_garbage():
+    from aegis.rules import _jupyter_lex
+    for raw in ("'unterminated", '"x', "\\", "<<", "a <<EOF", "|||", "&&&>", "$(((", "> >", "\n\n<<-X\n"):
+        _jupyter_lex(raw)
+        rule_jupyter_config_exec_protect(_shell(raw + " ~/.jupyter/jupyter_config.py"), EMPTY)
