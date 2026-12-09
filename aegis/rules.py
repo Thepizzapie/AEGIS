@@ -13484,6 +13484,12 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     word decoding is now mirrored (continuations joined, `$'..'` decoded
     into the lexed word), the pre-filter splits on operators and checks
     every distinct word of the (20,000-char-capped) command, no cap.
+    Round 23 (review): the pre-filter now tokenises Bash words itself
+    (quoted spaces/operators kept, `$'\\x6bj'` decoded), checks every suffix
+    of a short-option bundle, fails closed on any error (a lone surrogate
+    in `~x` made expanduser raise and the guard fail open), and walks path
+    prefixes with one memoised lstat each, resolving only when a prefix is
+    a link (a deep cwd made 20k-char commands take >1 s).
 
     Accepted trade-off: any write under `lab/user-settings/` asks, even a
     plain theme change -- JupyterLab settings can load extensions and run
@@ -14195,7 +14201,11 @@ def _jupyter_resolve(cur: str, t: str) -> str:
     (`?...` when unknown)."""
     if "\x00" in t or len(t) > 4096:
         return "<jupvar>"                   # can't be a real path: fail closed
-    t = os.path.expanduser(t) if t.startswith("~") else t
+    if t.startswith("~"):
+        try:
+            t = os.path.expanduser(t)
+        except Exception:                   # lone surrogate, ... (QA r23)
+            return "<jupvar>"
     if t.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[/\\]", t):
         return posixpath.normpath(t)
     return posixpath.normpath(posixpath.join(cur or "?", t))
@@ -14209,7 +14219,7 @@ def _jupyter_realpath_cached(p: str) -> str:
         return p
     try:
         return os.path.realpath(p)
-    except (OSError, ValueError):
+    except Exception:
         return p
 
 
@@ -14217,6 +14227,10 @@ def _jupyter_via_symlink(cur: str, t: str) -> bool:
     """`t` (resolved against the tracked cwd) only reaches a Jupyter location
     once symlinks are followed."""
     res = _jupyter_resolve(cur, t)
+    if res.startswith("<"):
+        # Undecidable word: fail closed. (A `<jupvar>` tracked cwd is already
+        # treated as a Jupyter cwd by the caller.)
+        return not cur.startswith("<")
     real = _jupyter_realpath_cached(res)
     if real == res or real == os.path.abspath(res):
         return False
@@ -14224,38 +14238,106 @@ def _jupyter_via_symlink(cur: str, t: str) -> bool:
                                          or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + real))
 
 
+_JUP_ANSI_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+
+
 def _jupyter_dequote(raw: str) -> str:
-    """What Bash makes of the quoting inside words: line continuations
-    joined, the `$` of `$'..'`/`$"..."` dropped, quotes and backslashes
-    removed (QA rounds 21-22)."""
+    """What Bash makes of the quoting inside words, for keyword checks:
+    line continuations joined, `$'..'` decoded, quotes and backslashes
+    removed (QA rounds 21-23)."""
     t = raw.replace("\\\n", "")
-    t = re.sub(r"\$(?=['\"])", "", t)
+    t = _JUP_ANSI_RE.sub(lambda m: _jupyter_ansi_c(m.group(1)), t)
+    t = re.sub(r"\$(?=\")", "", t)
     return re.sub(r"[\\'\"]", "", t)
+
+
+_JUP_WORD_RE = re.compile(
+    r"(?:\$'(?:[^'\\]|\\.)*'|'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^\s;&|<>()\\'\"])+", re.S)
+_JUP_PIECE_RE = re.compile(
+    r"\$'((?:[^'\\]|\\.)*)'|'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|\\(.)|([^\\'\"$]+|\$)", re.S)
+
+
+def _jupyter_shell_words(raw: str):
+    """Bash-style words of a command line (quoted spaces/operators stay in
+    the word, `$'..'` decoded), split at whitespace and operators."""
+    t = raw.replace("\\\n", "")
+    for m in _JUP_WORD_RE.finditer(t):
+        out = []
+        for p in _JUP_PIECE_RE.finditer(m.group(0)):
+            a, sq, dq, esc, plain = p.groups()
+            if a is not None:
+                out.append(_jupyter_ansi_c(a))
+            elif sq is not None:
+                out.append(sq)
+            elif dq is not None:
+                out.append(re.sub(r'\\([\\"$`])', r"\1", dq))
+            elif esc is not None:
+                out.append(esc)
+            else:
+                out.append(plain)
+        yield "".join(out)
+
+
+def _jupyter_link_prefix(path: str, memo: dict) -> bool:
+    """Does any existing component of absolute `path` (or the path itself)
+    sit on a symlink? One lstat per NEW prefix, memoised per call (QA r23:
+    a full realpath per word re-walked a deep cwd thousands of times).
+    memo: prefix -> True (link at/above) | False (clean) | "missing"."""
+    path = path.rstrip("/") or "/"
+    todo = []
+    p = path
+    while p not in memo and p not in ("", "/"):
+        todo.append(p)
+        p = p[:p.rfind("/")]
+    state = memo.get(p, False)
+    for q in reversed(todo):
+        if state is False:
+            try:
+                state = stat.S_ISLNK(os.lstat(q).st_mode)
+            except Exception:
+                state = "missing"
+        memo[q] = state
+    return state is True
 
 
 def _jupyter_symlinked_words(raw: str, cwd) -> bool:
     """Pre-filter helper: does any word of the command resolve, through a
     symlink, into a Jupyter location? The caller caps `raw` at 20,000
-    chars, so every distinct word is checked (no fail-open cap -- QA r22)."""
+    chars, so every distinct word is checked (no fail-open cap -- QA r22).
+    Fails CLOSED (True) on any error (QA r23)."""
+    try:
+        return _jupyter_symlinked_words_impl(raw, cwd)
+    except Exception:
+        return True
+
+
+def _jupyter_symlinked_words_impl(raw: str, cwd) -> bool:
     base = str(cwd) if cwd else "?"
+    if base != "?":
+        base = _jupyter_realpath_cached(base)   # cwd links resolved once
     seen = set()
-    # Dequote first (`k'j'`, `k\\j`, `\\<newline>`), then split on shell
-    # operators too (`cat p>kj`, `cd x;cp ..`, `{fd}>kj` -- QA rounds 21-22).
-    for w in re.split(r"[\s;&|<>()]+", _jupyter_dequote(raw)):
+    memo: dict = {}
+    for w in _jupyter_shell_words(raw):
         # A destination may follow `=` (`of=kj`, `--target-directory=kdir`),
-        # be attached to a short option (`-tkdir`, `-okj`), or sit in braces
-        # (`{kj,}`). Bare words count too: `cd x` with `x` -> ~/.jupyter.
+        # be attached to a short option bundle (`-tkdir`, `-rvfptkd`), or
+        # sit in braces (`{kj,}`). Bare words count: `cd x` -> ~/.jupyter.
         cands = {w, w.rsplit("=", 1)[-1]}
         if re.match(r"-[A-Za-z]", w):
-            cands |= {w[k:] for k in range(2, min(len(w), 6))}
+            cands |= {w[k:] for k in range(2, min(len(w), 64))}
         if "{" in w and len(w) <= 256:
             cands |= set(_jupyter_brace_expand_cached(w)[:16])
         for c in cands:
-            if not c or c in seen or c.startswith(("-", "$", "`")) or "=" in c:
-                continue
+            if not c or c in seen or c.startswith(("-", "$", "`")) or len(c) > 4096:
+                continue                    # (> PATH_MAX: can't be opened)
             seen.add(c)
-            if _jupyter_via_symlink(base, c):
-                return True
+            res = _jupyter_resolve(base, c)
+            if not res.startswith("/"):
+                if res.startswith("<"):
+                    return True             # NUL / oversize word: fail closed
+                continue                    # unknown cwd: realpath can't help
+            if ".." in c.split("/") or _jupyter_link_prefix(res, memo):
+                if _jupyter_via_symlink(base, c):
+                    return True
     return False
 
 

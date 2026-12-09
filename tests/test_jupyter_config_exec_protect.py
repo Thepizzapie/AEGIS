@@ -2468,3 +2468,55 @@ def test_round22_many_words_fast(tmp_path):
     t = time.time()
     assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, sb), EMPTY) is None
     assert time.time() - t < 0.5
+
+
+# --- QA round 23 -----------------------------------------------------------
+
+def _r23_sandbox(tmp_path):
+    h = tmp_path / "home"
+    ks = h / ".local" / "share" / "jupyter" / "kernels" / "py3"
+    ks.mkdir(parents=True)
+    (ks / "kernel.json").write_text("{}")
+    (h / ".jupyter" / "custom").mkdir(parents=True)
+    w = tmp_path / "work"
+    w.mkdir()
+    (w / "kj").symlink_to(ks)
+    (w / "kd").symlink_to(ks.parent)
+    (w / "cfg").symlink_to(h / ".jupyter")
+    (w / "k j").symlink_to(ks)
+    (w / "k;j").symlink_to(ks)
+    return w
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo x > $'\\x6bj'/kernel.json", "echo x > $'k\\x6a'/kernel.json",
+    "echo x > $'\\153j'/kernel.json", "echo x >$'\\x6bj'/kernel.json",
+    "cp /tmp/evil $'\\x6bd'", "cp /tmp/e $'\\x63fg'/custom/custom.js",
+    "cd $'\\x6bj' && cp /tmp/e kernel.json", "tee $'\\x6bj/kernel.json' < /tmp/e",
+    "dd if=/tmp/e of=$'\\x6bj'/kernel.json", "cp -t$'\\x6bj' /tmp/e", "mv $'\\x6bj' kx",
+    "cp -rvfptkd /tmp/evilspec", "cp -rvfpRtkd /tmp/evilspec",
+    "ls ~x\ud800; cp -r /tmp/evilspec kd/", "ls ~x\ud800; cp /tmp/e cfg/custom/custom.js",
+    'echo x > "k j"/kernel.json', "echo x > k\\ j/kernel.json", "echo x > 'k;j'/kernel.json",
+])
+def test_round23_symlink_decoding_gated(cmd, tmp_path):
+    w = _r23_sandbox(tmp_path)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, w), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m $'a\\nb'", "printf $'a\\tb\\n'", "ls kj", "cat kj/kernel.json",
+    "echo 'k j'", "python -c 'print(1)'",
+])
+def test_round23_no_false_positive(cmd, tmp_path):
+    w = _r23_sandbox(tmp_path)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, w), EMPTY) is None, cmd
+
+
+def test_round23_deep_cwd_brace_words_fast(tmp_path):
+    import time
+    deep = tmp_path.joinpath(*[f"d{i}" for i in range(40)])
+    deep.mkdir(parents=True)
+    cmd = ("echo " + " ".join("{a,b}{c,d}{e,f}{g,h}%d" % i for i in range(1200)))[:20000]
+    t = time.time()
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, deep), EMPTY) is None
+    assert time.time() - t < 1.0
