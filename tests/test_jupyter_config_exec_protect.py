@@ -1124,3 +1124,34 @@ def test_round7_old_str_new_str_edit_diffed(tmp_path):
     cfg.write_text("#c.InteractiveShellApp.exec_lines = ['!id']\n")
     ev = _mcp("str_replace", {"path": str(cfg), "old_str": "#c.Inter", "new_str": "c.Inter"})
     assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+# ---- QA round 7 (design) regressions ---------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "printf c 1<> ~/.jupyter/jupyter_server_config.py",
+    "printf c > ~/.jupyter/jupyter_server_config.py 1<> ~/.jupyter/jupyter_server_config.py",
+    "echo -n c 1<>~/.jupyter/jupyter_server_config.py",
+    "echo -n c <> ~/.jupyter/jupyter_server_config.py",
+])
+def test_readwrite_redirect_patching_in_place_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_edit_on_config_over_diff_cap_fails_closed(tmp_path):
+    cfg = _jdir(tmp_path) / "jupyter_server_config.py"
+    cfg.write_text("c.ServerApp.port = 1\n" + "# pad\n" * 60000)          # ~360 KB
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit",
+                    args={"file_path": str(cfg), "old_string": "port = 1", "new_string": "port = 2"})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+def test_edit_on_large_config_is_fast(tmp_path):
+    import time
+    cfg = _jdir(tmp_path) / "ipython_config.py"
+    cfg.write_text("c.InteractiveShellApp.exec_lines = [" + "'%autoreload 2'," * 14000 + "]\n")
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit",
+                    args={"file_path": str(cfg), "old_string": "]\n", "new_string": "]\n#x\n"})
+    t = time.time()
+    rule_jupyter_config_exec_protect(ev, EMPTY)
+    assert time.time() - t < 1.0

@@ -13193,7 +13193,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `--browser` alias; MCP `dst` keys, destinations into IPython startup,
     and `old_str`/`new_str`-style edits (diffed against disk) are covered.
     Accepted trade-off: `echo ... >> cfg` / `sed -i ... cfg` for a benign
-    change, and `pushd ~/.jupyter && ... && popd && cp a b`, now ASK."""
+    change, and `pushd ~/.jupyter && ... && popd && cp a b`, now ASK. The
+    round-7 design review confirmed the simplification closed its sed
+    findings (POSIX leftmost-longest alternation, empty-match `g`, a
+    `x*x*y` ReDoS that could time the hook out) and found `<>` (open
+    read-write WITHOUT truncation, so `printf c 1<> cfg` patches a
+    commented line live) treated as an overwrite -- only `>`/`>|`/`&>` now
+    count as one -- plus Edit diffing on ~1 MB configs costing ~0.9 s; the
+    Edit-diff read cap for this guard is now 256 KB (larger fails closed)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13334,6 +13341,8 @@ _JUP_COPY_CMDS = frozenset(("cp", "mv", "ln", "install", "rsync", "scp", "gcp", 
                             "ditto", "rclone", "gln"))
 _JUP_PRINTF_OK_RE = re.compile(r"%%|\\[nt\\]")
 _JUP_MAX_RAW = 20000
+# Edit diffing scans the whole config twice; real configs are a few KB.
+_JUP_MAX_DIFF_FILE = 256 * 1024
 
 
 class _JupSeg:
@@ -13578,6 +13587,18 @@ def _jupyter_literal_producer(seg):
     return None
 
 
+def _jupyter_redir_mode(outs_: list):
+    """"write" when every output redirect truncates (`>`, `>|`, `&>`),
+    "append" when all append, None otherwise -- `<>` opens read-write
+    WITHOUT truncating and patches the file in place (QA round 7)."""
+    ops = {op for op, _, _ in outs_}
+    if ops <= {">", ">|", "&>"}:
+        return "write"
+    if ops <= {">>", "&>>"}:
+        return "append"
+    return None
+
+
 def _jupyter_visible_write(segs):
     """(content, target_kinds) when the command list is one of the literal-
     content writes whose bytes are all in the command; else None."""
@@ -13598,8 +13619,10 @@ def _jupyter_visible_write(segs):
             if text is None:
                 return None
             o = outs(seg)
-            mode = "append" if any(op in (">>", "&>>") for op, _, _ in o) else "write"
-            return text + ("\n" if seg.words[k] == "echo" else ""), [t for _, t, _ in o], mode, None
+            mode = _jupyter_redir_mode(o)
+            if mode is None:
+                return None
+            return text + ("\n" if seg.words[k] == "echo" else ""), [t for _, t, _ in o], mode
         if base in ("cat", "tee") and len(seg.heredocs) == 1 and not ins:
             quoted, body = seg.heredocs[0]
             if not quoted and re.search(r"\$[({A-Za-z_]|`", body):
@@ -13609,9 +13632,12 @@ def _jupyter_visible_write(segs):
             if base == "cat" and ops:
                 return None
             o = outs(seg)
-            mode = "append" if (any(op in (">>", "&>>") for op, _, _ in o)
-                                or any(w in ("-a", "--append") for w in flags)) else "write"
-            return body + "\n", [t for _, t, _ in o] + (ops if base == "tee" else []), mode, None
+            mode = _jupyter_redir_mode(o)
+            if mode is None:
+                return None
+            if any(w in ("-a", "--append") for w in flags):
+                mode = "append"
+            return body + "\n", [t for _, t, _ in o] + (ops if base == "tee" else []), mode
         return None
     if len(segs) == 2:
         p0, p1 = segs
@@ -13628,7 +13654,7 @@ def _jupyter_visible_write(segs):
         if any(w.startswith("-") for w in ops):
             return None
         mode = "append" if any(w in ("-a", "--append") for w in flags) else "write"
-        return text + ("\n" if p0.words[_jupyter_cmd_index(p0)] == "echo" else ""), ops, mode, None
+        return text + ("\n" if p0.words[_jupyter_cmd_index(p0)] == "echo" else ""), ops, mode
     return None
 
 
@@ -13645,7 +13671,7 @@ def _jupyter_is_jup(path: str) -> bool:
     return bool(_JUP_CWD_RE.search(path + "/") or _jupyter_mention(path) in ("kernel", "config"))
 
 
-def _jupyter_effect_why(content: str, tgts: list, mode: str, cur: str) -> str:
+def _jupyter_effect_why(content: str, tgts: list, mode: str) -> str:
     """Judge a literal shell write to a config. Only a whole-file OVERWRITE
     with literal content is judged (its content IS the new file). Appends,
     `sed -i`, and every other in-place change ASK: rounds 6-7 of QA showed
@@ -14049,12 +14075,12 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
         writes_named = any(kd in ("kernel", "config") for kd in targets_kinds)
         vis = _jupyter_visible_write(segs) if (writes_named or len(segs) <= 2) else None
         if vis is not None and not cwd_jup:
-            content, tgts, mode, _extra = vis
+            content, tgts, mode = vis
             kinds = {_jupyter_mention(t) for t in tgts}
             if "kernel" in kinds:
                 return "a Jupyter kernelspec is being written -- " + _JUPYTER_KERNELSPEC_WHY
             if "config" in kinds:
-                why = _jupyter_effect_why(content, tgts, mode, cur)
+                why = _jupyter_effect_why(content, tgts, mode)
                 if why:
                     return why
                 cfgs = [_jupyter_resolve(cur, t) for t in tgts if _jupyter_mention(t) == "config"]
@@ -14103,13 +14129,12 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
             edits.append((_npmrc_str(a.get(ok)), _npmrc_str(a.get(nk)), False))
     if edits:
         fp = _npmrc_resolve(ev, p)
-        base = _claude_file_suggestion_read(fp)
+        try:
+            too_big = bool(fp) and os.path.isfile(fp) and os.path.getsize(fp) > _JUP_MAX_DIFF_FILE
+        except OSError:
+            too_big = False
+        base = None if too_big else _claude_file_suggestion_read(fp)
         if base is None and fp:
-            try:
-                too_big = (os.path.isfile(fp)
-                           and os.path.getsize(fp) > _CLAUDE_FILE_SUGGESTION_MAX_FILE)
-            except OSError:
-                too_big = False
             if too_big:
                 # Fail closed: an oversized config can't be diffed, and the
                 # edit may land inside an existing exec_lines list (QA r2).
