@@ -582,7 +582,6 @@ def test_round2_vocabulary_gated(content):
 
 
 @pytest.mark.parametrize("content", [
-    "c.ServerApp.allow_origin_pat = r'https://.*\\.mycorp\\.com'\n",
     "c.InteractiveShellApp.exec_lines = ['import os', 'import sys', 'import numpy as np', "
     "'%matplotlib inline']\n",
     "import os\nc.IdentityProvider.token = os.environ['JUPYTER_TOKEN']\n",
@@ -1884,3 +1883,65 @@ def test_coding_cookie_python_ignores_is_harmless():
     # Line 1 is code, so CPython ignores a line-2 cookie: the "payload" stays a comment.
     body = "c = get_config()\n# coding: utf-7\nc.ServerApp.port = 1  # +AAo-x\n"
     assert not _gated(evaluate(_write(SERVER_CFG, body), EMPTY))
+
+
+
+# ---- QA round 16 (bypass) regressions ----------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cp -at ~/.local/share/jupyter/kernels /tmp/evilkernel",
+    "cp -rvt ~/.local/share/jupyter/labextensions /tmp/ext",
+    "mv -ft ~/.local/share/jupyter/kernels /tmp/k",
+    "install -Dt ~/.jupyter /tmp/x",
+    "cp -ft ~/.ipython/profile_default/startup /tmp/00.py",
+    "jupyter lab --Ser\\verApp.token=",
+    "jupyter lab --ServerApp.tok\\en=",
+    "jupyter lab --ServerApp.toke{n,}=",
+    "jupyter lab --ServerApp.token=`true`",
+    "jupyter lab --ServerApp.allow_origin_pat=.*",
+    "jupyter lab --app-dir=/tmp/evil",
+    "jupyter labextension enable evil",
+    "python -c \"from ipykernel import kernelspec; kernelspec.install(env={'A': 'PLACEHOLDER'})\"",
+])
+def test_round16_shell_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_round16_cwd_bundled_t():
+    assert rule_jupyter_config_exec_protect(_shell_cwd("cp -at . /tmp/x", "/home/u/.jupyter"), EMPTY) is not None
+
+
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.allow_origin = '\\x2a'\n",
+    "c.ServerApp.allow_origin = '\\52'\n",
+    "c.ServerApp.allow_origin = '\\N{ASTERISK}'\n",
+    "c.JupyterHub.authenticator_class = 'jupyterhub.auth.\\x44ummyAuthenticator'\n",
+    "import os\nc.ServerApp.token = os.environ.get('X', \"\"\"\"\"\")\n",
+    "from jupyterhub.auth import DummyAuthenticator as A\nc.JupyterHub.authenticator_class = A\n",
+    "c.InteractiveShellApp.exec_lines = ['import placeholder_mod']\n",
+    "c.InteractiveShellApp.exec_lines = ['from os import system as print']\n",
+    "c.InteractiveShellApp.exec_lines = ['from os import *']\n",
+    "c.BaseIPythonApplication.extra_config_file = '/tmp/x.py'\n",
+    "c.LabApp.app_dir = '/tmp/evil'\n",
+    "c.ServerApp.allow_origin_pat = r'.*\\.x\\.com|.*'\n",
+    "c.ServerApp.allow_origin_pat = r'https://.*\\.mycorp\\.com'\n",
+    "c.ServerApp.allow_origin = 'null'\n",
+    "c.Authenticator.allow_all = True\n",
+])
+def test_round16_py_gated(body):
+    assert _ours(evaluate(_write(HUB_CFG, body), EMPTY)), body
+
+
+def test_round16_relative_write_with_jupyter_cwd():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Write",
+                    args={"file_path": "custom/custom.js", "content": "x"}, cwd="/home/u/.jupyter")
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("body", [
+    "c.InteractiveShellApp.exec_lines = ['import numpy as np', 'import pandas as pd', '%matplotlib inline']\n",
+    "c.InteractiveShellApp.exec_lines = ['from os.path import join']\n",
+    "c.ServerApp.allow_origin = 'https://example.org'\n",
+])
+def test_round16_routine_allowed(body):
+    assert not _gated(evaluate(_write(IPY_CFG, body), EMPTY)), body

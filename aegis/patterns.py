@@ -5570,7 +5570,8 @@ _JUPYTER_DISTINCT_TRAIT = (
     r"|pre_spawn_hook|post_stop_hook|post_auth_hook|logging_config|extra_extensions?"
     r"|extra_labextensions_path|extra_nbextensions_path|labextensions_path"
     r"|user_aliases|default_aliases|script_paths|extra_template_paths|extra_static_paths"
-    r"|kernel_dirs|template_paths|static_paths"
+    r"|kernel_dirs|template_paths|static_paths|extra_config_file|app_dir|user_settings_dir"
+    r"|schemas_dir|themes_dir|workspaces_dir|api_tokens|load_roles"
 )
 # Common English words: only when trait-shaped (`.cmd`, `'cmd'`, `"cmd"`).
 _JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions|editor"
@@ -5592,14 +5593,23 @@ _JUPYTER_SAFE_EXT = (
 _JUPYTER_RISKY_MOD = (r"(?:subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins"
                       r"|posix|nt|pdb|timeit|code|codeop|asyncio|pickle|marshal|pydoc|webbrowser"
                       r"|shutil|tempfile|site|pkgutil|zipimport|imp|signal|threading|inspect)")
+# exec_lines may import only well-known data-science/stdlib modules (QA r16:
+# `import placeholder_mod` loads a planted module; `from os import system`).
+_JUP_EXEC_LINES_FROM_MODS = (
+    r"(?:numpy|pandas|matplotlib|seaborn|scipy|sklearn|statsmodels|torch|tensorflow|keras|jax"
+    r"|polars|pyarrow|plotly|bokeh|altair|tqdm|math|json|re|datetime|collections|itertools"
+    r"|functools|pathlib|typing|random|time|IPython\.display|IPython\.core\.display"
+    r"|warnings|pprint|decimal|fractions|statistics|dataclasses|enum|os\.path)(?:\.\w+)*")
+_JUP_EXEC_LINES_MODS = r"(?:os|sys|" + _JUP_EXEC_LINES_FROM_MODS[3:]
 _JUPYTER_SAFE_LINE_RE = re.compile(
     r"\s*(?:"
     r"%(?:load_ext|reload_ext)\s+(?:" + _JUPYTER_SAFE_EXT + r")"
     r"|%(?:autoreload\s*\d?|aimport\s+[\w.]+|matplotlib(?:\s+\w+)?|config\s+[\w.]+\s*=\s*[\w.'\"]+"
     r"|precision\s+\d+|xmode\s+\w+|load_ext\s+autoreload)"
-    r"|import\s+(?!" + _JUPYTER_RISKY_MOD + r"\b)[\w.]+(?:\s+as\s+\w+)?"
-    r"(?:\s*,\s*(?!" + _JUPYTER_RISKY_MOD + r"\b)[\w.]+(?:\s+as\s+\w+)?)*"
-    r"|from\s+(?!" + _JUPYTER_RISKY_MOD + r"\b)[\w.]+\s+import\s+[\w*, ]+"
+    r"|import\s+" + _JUP_EXEC_LINES_MODS + r"(?:\s+as\s+\w+)?"
+    r"(?:\s*,\s*" + _JUP_EXEC_LINES_MODS + r"(?:\s+as\s+\w+)?)*"
+    r"|from\s+" + _JUP_EXEC_LINES_FROM_MODS + r"\s+import\s+\w+(?:\s+as\s+\w+)?"
+    r"(?:\s*,\s*\w+(?:\s+as\s+\w+)?)*"
     r"|(?:" + _JUPYTER_SAFE_EXT + r")"
     r")\s*",
     re.IGNORECASE,
@@ -5629,7 +5639,11 @@ JUPYTER_AUTH_OFF_RE = re.compile(
     + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[^\"'\n\s]{0,50}\*"
     # `allow_origin_pat` is re.match'ed: anything without an escaped-dot
     # domain (`.+`, `http`, `.*`) admits any origin.
-    + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'](?=[^\"'\n])(?![^\"'\n]{0,300}\\\.)"
+    # Any non-empty pattern: alternation/optional groups (`.*\.x\.com|.*`,
+    # `(..)?`) match everything and can't be judged by shape (QA r16).
+    + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?(?=[^\"'\n\s])"
+    + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?null\b"
+    + r"|(?<![\w$])allow_all" + _JUPYTER_SEPV + r"(?:True|true|1)\b"
     # `tornado_settings = {'xsrf_cookies': False}` switches XSRF off too.
     + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV + r"(?:False|false|0|None)\b"
     + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",
@@ -5716,6 +5730,49 @@ def _jupyter_value_window(text: str, end: int, to_eol: bool = True):
 
 
 _JUPYTER_WINDOW_CAP = 16000
+
+
+def _jup_decode_py_strings(content: str) -> str:
+    """For a `.py` config, replace every string literal with the repr of its
+    DECODED value, so the trait/auth/env regexes see `'*'` for an escaped
+    `\\x2a`, `''` for an empty triple-quoted string, the real class name for
+    an escaped `\\x44ummyAuthenticator` (QA round 16). Unparseable /
+    oversized text is returned unchanged."""
+    if len(content) > 256 * 1024:
+        return content
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError):
+        return content
+    lines = content.splitlines(keepends=True)
+    offs = [0]
+    for ln in lines:
+        offs.append(offs[-1] + len(ln))
+
+    def pos(lineno, col):
+        ln = lines[lineno - 1]
+        return offs[lineno - 1] + len(ln.encode("utf-8", "surrogatepass")[:col]
+                                      .decode("utf-8", "ignore"))
+    spans = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) \
+                and getattr(n, "end_lineno", None) is not None:
+            try:
+                spans.append((pos(n.lineno, n.col_offset), pos(n.end_lineno, n.end_col_offset),
+                              repr(n.value)))
+            except (IndexError, UnicodeError):
+                continue
+            if len(spans) > 20000:
+                return content
+    out, last = [], 0
+    for a, b, r in sorted(spans):
+        if a < last:
+            continue
+        out.append(content[last:a])
+        out.append(r)
+        last = b
+    out.append(content[last:])
+    return "".join(out)
 
 
 def _jupyter_window_safe(window: str) -> bool:
@@ -6186,6 +6243,9 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     or st.level or any(a.name == "*" or a.name.startswith("_") for a in st.names) \
                     or any(part.startswith("_") for part in (st.module or "").split(".")):
                 reason = f"from {st.module} import ..."
+            if any(re.search(r"(?i)dummy|null", a.name) and "uthenticator" in a.name
+                   for a in st.names):
+                reason = "imports a dummy/null authenticator (auth off)"
             for a in st.names:
                 bound = a.asname or a.name
                 canonical = (root == "pathlib" and a.name == bound
@@ -6237,7 +6297,7 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
     took 17 s -- QA round 9)."""
     if not content:
         return []
-    text = _jupyter_prep(content)
+    text = _jupyter_prep(_jup_decode_py_strings(content) if is_py else content)
     out = []
     seen = 0
     for m in JUPYTER_EXEC_TRAIT_RE.finditer(text):

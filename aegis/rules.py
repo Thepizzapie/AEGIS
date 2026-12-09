@@ -13359,7 +13359,24 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `ast.parse(bytes)`), which also correctly IGNORES a line-2 cookie after
     a code line. Also: `dict(os.environ)` / named-mapping `.update(X)` no
     longer false-ASK, hang checks fold int constants (`range(10**11)`,
-    chained `*`), and `editor` is exempt only for known editor names."""
+    chained `*`), and `editor` is exempt only for known editor names.
+
+    Round 16 (bypass): bundled short flags ending in `t` (`cp -at DIR src`,
+    `cp -rvt`, `mv -ft`, `install -Dt`) hid the destination -- the next word
+    is now a destination candidate; launch overrides escaped with
+    backslashes / braces / backticks (`--Ser\\verApp.token=`, `--ServerApp.
+    toke{n,}=`, `=\`true\``) -- names now come from lexed, brace-expanded
+    words and backtick/`$` values are opaque; unquoted `allow_origin_pat=.*`;
+    `.py` string literals are judged by their DECODED value (`'\\x2a'`,
+    `'\\N{ASTERISK}'`, empty triple-quoted strings, escaped class names);
+    aliased dummy/null authenticator imports; `exec_lines` imports are now
+    an allowlist of common data-science/stdlib modules; `extra_config_file`,
+    `app_dir`/`--app-dir`, lab settings/schema/theme/workspace dirs,
+    `api_tokens`, `load_roles` are exec traits; any non-empty
+    `allow_origin_pat` (alternations/optional groups match everything),
+    `allow_origin = 'null'` and `allow_all = True` are auth-off; `from
+    ipykernel import kernelspec` installs, `labextension enable`, and
+    relative Write paths under a Jupyter cwd are covered."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13411,6 +13428,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         if not p:
             return None
         # `x/../kernels/...`, `./`, `//`: judge the normalised path (QA r10).
+        if ev.cwd and not os.path.isabs(p) and not re.match(r"^[A-Za-z]:[/\\]|^~", p):
+            p = posixpath.join(str(ev.cwd), p)      # relative to the event cwd (QA r16)
         p = _jupyter_norm_path(p)
         # A kernelspec dir name may contain spaces (`kernels/My Kernel/`).
         if (patterns.JUPYTER_KERNELSPEC_PATH_RE.search(p)
@@ -13756,12 +13775,13 @@ def _jupyter_install_cmd(raw: str) -> bool:
             if re.search(r"\bkernelspec\s+install\b", joined):
                 return True                       # jupyter / jupyter_core(.command)
             # Browser/server extension installers from agent-chosen input.
-            if re.search(r"\b(?:labextension\s+(?:install|develop|link)|nbextension\s+"
+            if re.search(r"\b(?:labextension\s+(?:install|develop|link|enable)|nbextension\s+"
                          r"(?:install|enable)|serverextension\s+enable|server\s+extension\s+enable)\b",
                          joined):
                 return True
             # API forms inside `python -c` code (QA round 11).
-            if re.search(r"install_kernel_spec\s*\(|ipykernel\.kernelspec|kernelspecapp", joined) \
+            if re.search(r"install_kernel_spec\s*\(|ipykernel\.kernelspec|kernelspecapp"
+                         r"|ipykernel\b.{0,80}\bkernelspec", joined) \
                     and re.search(r"\binstall", joined):
                 return True
             ipyk = any(x.startswith("ipykernel") for x in w) or (
@@ -14076,9 +14096,26 @@ def _jupyter_override_hit(seg) -> str:
     if start is None:
         return ""
     raws, words = seg.raws[start:], seg.words[start:]
+    # Brace-expand override words (`--ServerApp.toke{n,}=`), bounded.
+    exp_raws, exp_words = [], []
+    for r0, w0 in zip(raws, words):
+        if "{" in w0 and w0.startswith("-"):
+            for e in _jupyter_brace_expand_cached(w0)[:8]:
+                exp_raws.append(e)
+                exp_words.append(e)
+        else:
+            exp_raws.append(r0)
+            exp_words.append(w0)
+    raws, words = exp_raws, exp_words
+    for r0, w0 in zip(raws, words):
+        if w0.startswith("-") and "." in w0.split("=", 1)[0] and re.search(r"[`$]", r0):
+            return "computes a traitlet override value at run time"
     pairs, j = [], 0
     while j < len(raws):
         r, w = raws[j], words[j]
+        if w.split("=", 1)[0] == "--app-dir":
+            w = "--LabApp.app_dir" + w[len("--app-dir"):]
+            r = w
         if w.split("=", 1)[0] == "--ext":
             w = "--InteractiveShellApp.extra_extensions" + w[len("--ext"):]
             r = "--InteractiveShellApp.extra_extensions" + (r[len("--ext"):] if r.startswith("--ext") else "")
@@ -14088,15 +14125,19 @@ def _jupyter_override_hit(seg) -> str:
             r = "--ServerApp.browser" + r[len("--browser"):] if r.startswith("--browser") else w
         if re.match(r"^--?[A-Za-z]", w) and "." in w.split("=", 1)[0]:
             if "=" in w:
-                name, val = r.split("=", 1) if "=" in r else (r, "")
-                if not words[j].split("=", 1)[1]:
-                    val = "''"
+                # Name from the LEXED word (backslashes/quotes removed, QA r16);
+                # the value is re-quoted for the regexes.
+                name, lexval = w.split("=", 1)
+                val = (lexval if re.fullmatch(r"True|False|true|false|None|-?\d+", lexval)
+                       else repr(lexval) if lexval else "''")
             elif j + 1 < len(raws) and not words[j + 1].startswith("--"):
-                name, val = r, raws[j + 1] if words[j + 1] else "''"
+                nxt = words[j + 1]
+                name, val = w, (nxt if re.fullmatch(r"True|False|true|false|None|-?\d+", nxt)
+                                else repr(nxt) if nxt else "''")
                 j += 1
             else:
                 # Valueless: `--X.token` (empty) or a Bool flag (`--X.disable_check_xsrf`).
-                name, val = r, "''"
+                name, val = w, "''"
                 pairs.append(name.lstrip("'\"").lstrip("-") + "=True")
             pairs.append(name.lstrip("'\"").lstrip("-") + "=" + val)
         j += 1
@@ -14253,6 +14294,8 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool, cur: str = "?") -
             m = re.fullmatch(r"-[A-Za-z]*t(.+)", a)          # -t/dir, -rt/dir
             if m:
                 cands.append(m.group(1))
+            elif re.fullmatch(r"-[A-Za-z]*t", a) and j + 1 < len(args):
+                cands.append(args[j + 1])                     # -at DIR, -rvt DIR (QA r16)
     for d in cands:
         # A backup copy beside the original (`cp cfg cfg.bak`) is not loaded.
         if re.search(r"(?i)(?:\.(?:bak|orig|old|backup|save|sav)|~)$", d) and \
@@ -14389,7 +14432,8 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
                 "and cannot be fully inspected")
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
                    or bool(re.search(r"(?i)(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
-                                     r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:\w+\.\w|browser\b)", cmd))
+                                     r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:[\w\\{},]+\.[\w\\{]|browser\b|app-dir\b)",
+                                     cmd))
                    or "jupyter_token" in cmd.lower() or "browser=" in cmd.lower()
                    or bool(re.search(r"(?i)ipython\S{0,64}\s[^|;&\n]{0,200}?--ext\b", cmd))
                    or any(_jupyter_dir_like(m.group(1)) for m in
