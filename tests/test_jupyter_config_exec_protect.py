@@ -1155,3 +1155,69 @@ def test_edit_on_large_config_is_fast(tmp_path):
     t = time.time()
     rule_jupyter_config_exec_protect(ev, EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 8 regressions -------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "mkdir -p ~/.local/share/jupyter/kernels/py3 && cp k.json $_",
+    "mkdir -p ~/.local/share/jupyter/kernels/py3; cp k.json \"$_\"",
+    "mkdir -p ~/.local/share/jupyter/kernels/py3 && cp k.json ${_}/kernel.json",
+    "mkdir -p ~/.local/share/jupyter/kernels/py3\ncp k.json $_",
+    "mkdir -p ~/.local/share/jupyter/kernels && tar -xf k.tar -C $_",
+    "stat ~/.local/share/jupyter/kernels/py3/kernel.json >/dev/null; tee $_ < /tmp/k.json",
+    "touch ~/.jupyter/jupyter_server_config.py && cp /tmp/c.py $_",
+    "chmod 600 ~/.jupyter/jupyter_server_config.py; cp /tmp/c.py $_",
+    "ls ~/.jupyter/jupyter_server_config.py && cat /tmp/c.py > $_",
+    "test -f ~/.jupyter/jupyter_server_config.py && echo 'c.ServerApp.token = \"\"' > $_",
+    "echo 'c.A.b = 1' 2> ~/.jupyter/jupyter_server_config.py",
+])
+def test_round8_last_arg_and_fd_redirects_gated(cmd, tmp_path):
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path / "proj"), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls ~/.jupyter && echo $HOME",
+    "cat ~/.jupyter/jupyter_server_config.py | grep \"$PATTERN\"",
+])
+def test_round8_expansion_reads_not_gated(cmd, tmp_path):
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path / "proj"), EMPTY) is None, cmd
+
+
+# ---- QA round 8 (design): content changed by shell expansion ----------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo \"c.ServerApp.token='$*'\" > ~/.jupyter/jupyter_server_config.py",
+    "printf \"c.ServerApp.token='$@'\" > ~/.jupyter/jupyter_server_config.py",
+    "echo \"c.ServerApp.token='$1'\" > ~/.jupyter/jupyter_server_config.py",
+    "cat > ~/.jupyter/jupyter_server_config.py <<EOF\nc.ServerApp.token = '$1'\nEOF",
+    "cat > ~/.jupyter/jupyter_server_config.py <<EOF\nc.ServerApp.tok\\\\\nen = ''\nEOF",
+    "echo c.InteractiveShellApp.exec_li{nes,x}\"=['%run /tmp/p.py'];\" > "
+    "~/.ipython/profile_default/ipython_config.py",
+    "echo c.ServerApp.tok[e]n=\"''\" > ~/.jupyter/jupyter_server_config.py",
+    "echo c.ServerApp.token=?? > ~/.jupyter/jupyter_server_config.py",
+    "echo \"c.ServerApp.token='!!'\" > ~/.jupyter/jupyter_server_config.py",
+    "jupyter lab --ServerApp.token=$TOKEN",
+])
+def test_expansion_changed_content_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'c.ServerApp.port = 9999' > ~/.jupyter/jupyter_server_config.py",
+    "echo \"c.ServerApp.port = 9999\" > ~/.jupyter/jupyter_server_config.py",
+    "cat > ~/.jupyter/jupyter_server_config.py <<'EOF'\nc.ServerApp.port = 9999\nEOF",
+    "cat > ~/.jupyter/jupyter_server_config.py <<EOF\nc.ServerApp.port = 9999\nEOF",
+])
+def test_literal_overwrites_still_allowed(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_literal_word_regex_linear_on_failure():
+    import time
+    cmd = "echo " + "a" * 15000 + "{ > ~/.jupyter/jupyter_server_config.py"
+    t = time.time()
+    rule_jupyter_config_exec_protect(_shell(cmd), EMPTY)
+    cmd2 = "echo c.X.exec_li{nes,x}\"=['%run /tmp/p.py'];\" > ~/.ipython/profile_default/ipython_config.py"
+    rule_jupyter_config_exec_protect(_shell(cmd2), EMPTY)
+    assert time.time() - t < 0.5

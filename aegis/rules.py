@@ -12983,7 +12983,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     its whole value, a call finding's its whole line), so a payload added
     inside an existing `exec_lines` list, or new arguments to an existing
     `check_call(...)`, are seen while a routine edit elsewhere in a file
-    that already carries a finding is not re-asked; an oversized (>1 MB)
+    that already carries a finding is not re-asked; an oversized (>256 KB)
     file fails closed; an unreadable one -> old+new strings judged
     together. Shell -- FAIL-CLOSED (round 3): a small POSIX-ish lexer
     (`_jupyter_lex`: quotes, escapes, redirects, heredocs, pipes, lists,
@@ -13200,7 +13200,22 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     read-write WITHOUT truncation, so `printf c 1<> cfg` patches a
     commented line live) treated as an overwrite -- only `>`/`>|`/`&>` now
     count as one -- plus Edit diffing on ~1 MB configs costing ~0.9 s; the
-    Edit-diff read cap for this guard is now 256 KB (larger fails closed)."""
+    Edit-diff read cap for this guard is now 256 KB (larger fails closed).
+
+    Round 8 (fresh agents): bash's `$_` (last argument of the previous
+    command: `touch cfg && cp /tmp/x $_`) carried a Jupyter path into a
+    write with no assignment -- now ANY Jupyter path named anywhere in the
+    command makes every `$`-expanded destination/redirect unsafe; `2> cfg`
+    was judged as if the echoed text were written -- non-stdout fd
+    redirects are now opaque; content that bash rewrites before writing --
+    special parameters (`$*`, `$@`, `$1`), brace/glob expansion of
+    unquoted echo words (`exec_li{nes,x}`, `tok[e]n`, `??`), history `!`,
+    `\\`-escapes in an unquoted heredoc -- is no longer treated as
+    literal (every echo/printf word must be single-quoted, a plain double-
+    quoted string, or a glob-free bareword); `--ServerApp.token=$VAR` (empty
+    when unset) is gated. The new literal-word regex was itself written
+    with a nested quantifier and caught as catastrophic backtracking by its
+    own regression test before commit -- fixed to a linear form."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13424,7 +13439,7 @@ def _jupyter_lex(raw: str) -> list:
                     continue
                 if raw[j] == "`" or raw.startswith("$(", j):
                     seg.subst = True
-                if raw[j] == "$" and j + 1 < n and (raw[j + 1].isalnum() or raw[j + 1] in "_{"):
+                if raw[j] == "$" and j + 1 < n and (raw[j + 1].isalnum() or raw[j + 1] in "_{@*#?!$-"):
                     seg.expand = True
                 buf.append(raw[j]); j += 1
             word.append("".join(buf)); wraw.append(raw[i:j + 1]); in_word = True
@@ -13464,7 +13479,7 @@ def _jupyter_lex(raw: str) -> list:
             seg.subst = True
         if ch == "`":
             seg.subst = True
-        if ch == "$" and i + 1 < n and (raw[i + 1].isalnum() or raw[i + 1] in "_{"):
+        if ch == "$" and i + 1 < n and (raw[i + 1].isalnum() or raw[i + 1] in "_{@*#?!$-"):
             seg.expand = True
         if ch in "<>" and i + 1 < n and raw[i + 1] == "(":
             seg.subst = True
@@ -13517,7 +13532,9 @@ def _jupyter_lex(raw: str) -> list:
             continue
         if ch in "<>":
             # An all-digit word immediately before is an fd number.
+            fdnum = ""
             if in_word and "".join(wraw).isdigit():
+                fdnum = "".join(wraw)
                 word, wraw, in_word = [], [], False
             else:
                 end_word()
@@ -13525,6 +13542,10 @@ def _jupyter_lex(raw: str) -> list:
                 if raw.startswith(op, i):
                     break
             i += len(op)
+            # `2> cfg` truncates cfg but writes stderr, not the echoed text:
+            # never a judged overwrite (an unknown op makes it opaque).
+            if fdnum and fdnum != "1" and op in (">", ">>", ">|"):
+                op = "fd" + op
             pend_redir = op
             continue
         if ch in "()":
@@ -13564,6 +13585,10 @@ def _jupyter_cmd_index(seg) -> int:
     return k
 
 
+_JUP_LITERAL_WORD_RE = re.compile(
+    r"(?:'[^']*'|\"[^\"$`\\!]*\"|[A-Za-z0-9_./=:,+%@^-])+")   # no nested `+`: linear
+
+
 def _jupyter_literal_producer(seg):
     """Literal text an `echo`/`printf` segment prints, or None when it may
     be assembled at run time (expansion, substitution, escapes that zsh/
@@ -13573,6 +13598,13 @@ def _jupyter_literal_producer(seg):
         return None
     base = os.path.basename(seg.words[k]).lower()
     args, raws = seg.words[k + 1:], seg.raws[k + 1:]
+    # Every argument must be provably literal: fully single-quoted, a
+    # double-quoted string with no `$`/backtick/`\`/`!`, or a bareword with
+    # no brace/glob/tilde characters -- bash brace- and glob-expands
+    # unquoted words (`exec_li{nes,x}`, `tok[e]n`, `token=??`, QA round 8).
+    for r in raws:
+        if not _JUP_LITERAL_WORD_RE.fullmatch(r):
+            return None
     if base == "echo":
         while args and re.fullmatch(r"-[nE]+", args[0]):
             args, raws = args[1:], raws[1:]
@@ -13625,7 +13657,9 @@ def _jupyter_visible_write(segs):
             return text + ("\n" if seg.words[k] == "echo" else ""), [t for _, t, _ in o], mode
         if base in ("cat", "tee") and len(seg.heredocs) == 1 and not ins:
             quoted, body = seg.heredocs[0]
-            if not quoted and re.search(r"\$[({A-Za-z_]|`", body):
+            # Unquoted delimiter: bash expands `$x`/`$1`/`$*`/`$(..)`/backticks
+            # and removes `\` escapes in the body -- not literal (QA round 8).
+            if not quoted and re.search(r"\$(?![\s'\"]|$)|`|\\", body):
                 return None
             flags = seg.words[k + 1:]
             ops = [w for w in flags if not re.fullmatch(r"-a|--append|-", w)]
@@ -13735,6 +13769,11 @@ def _jupyter_override_hit(seg) -> str:
                 name, val = r, "''"
             pairs.append(name.lstrip("-") + "=" + val)
         j += 1
+    for pr in pairs:
+        name, _, val = pr.partition("=")
+        if name.lower().endswith(".token") and "$" in val:
+            # `--ServerApp.token=$TOKEN`: empty (auth off) whenever unset.
+            return "sets the server token from a shell variable that may be empty"
     return patterns.jupyter_config_dangerous_hit("\n".join(pairs), is_py=False) if pairs else ""
 
 
@@ -14023,6 +14062,14 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     jup_var = any(
         _jupyter_mention(w.split("=", 1)[1]) or re.search(r"(?i)jupyter|ipython", w.split("=", 1)[1])
         for segs in lexed for seg in segs for w in seg.words if re.match(r"^[A-Za-z_]\w*=", w))
+    # Any Jupyter path named ANYWHERE in the command can reach a later
+    # `$`-expanded word without an assignment -- bash's `$_` (last argument
+    # of the previous command: `touch cfg && cp /tmp/x $_`, QA round 8),
+    # `!$`, `$OLDPWD`, `$PWD`. So every `$` destination/redirect is suspect.
+    jup_var = jup_var or any(
+        any(_jupyter_word_mention(seg, j) for j in range(len(seg.words)))
+        or any(_jupyter_mention(t) or _jupyter_mention(r) for _, t, r in seg.redirs)
+        for segs in lexed for seg in segs)
     # Track the shell's directory through cd/pushd/popd/`cd -` (QA round 6:
     # a real stack, not "was it ever inside Jupyter").
     cur = posixpath.normpath(str(cwd)) if cwd else "?"
