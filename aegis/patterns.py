@@ -5592,9 +5592,6 @@ _JUPYTER_SAFE_EXT = (
     r"|lab_black|nb_black|jupyter_black|dotenv|snakeviz|cython|autotime|ipython_autotime"
     r"|tensorboard|pyinstrument|jupyternotify|kedro\.ipython|blackcellmagic|jupyter_ai_magics"
 )
-_JUPYTER_RISKY_MOD = (r"(?:subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins"
-                      r"|posix|nt|pdb|timeit|code|codeop|asyncio|pickle|marshal|pydoc|webbrowser"
-                      r"|shutil|tempfile|site|pkgutil|zipimport|imp|signal|threading|inspect)")
 # exec_lines may import only well-known data-science/stdlib modules (QA r16:
 # `import placeholder_mod` loads a planted module; `from os import system`).
 _JUP_EXEC_LINES_FROM_MODS = (
@@ -6047,12 +6044,15 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     and isinstance(n.left.value, int) and isinstance(n.right.value, int)
                     and abs(n.left.value) <= 1024 and 0 <= n.right.value <= 64):
                 return "power/shift expression"           # `2 ** 30` stays allowed
-            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) and any(
-                    abs(_jup_int_value(x) or 0) > 100000 for x in (n.left, n.right)):
-                return "huge repetition"
+            # Pure int arithmetic (`60 * 60 * 24`, `512 * 1024 * 1024`) is
+            # cheap and common in configs; only a str/list/bytes operand
+            # repeated huge amounts can hang the load (QA r19).
             if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) \
-                    and isinstance(n.left, ast.BinOp) and isinstance(n.left.op, ast.Mult):
-                return "chained repetition"
+                    and not (abs(_jup_int_value(n) or 2 ** 70) <= 2 ** 64):
+                if any(abs(_jup_int_value(x) or 0) > 100000 for x in (n.left, n.right)):
+                    return "huge repetition"
+                if isinstance(n.left, ast.BinOp) and isinstance(n.left.op, ast.Mult):
+                    return "chained repetition"
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range" \
                     and any(abs(_jup_int_value(x) or 0) > 1000000 for x in n.args):
                 return "huge range"
@@ -6185,6 +6185,11 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     # `c.X.disable_check_xsrf |= True` (QA r18): judge-able
                     # only as a plain `=`; configs don't need augmented ops.
                     return "augmented assignment to a config trait"
+            if isinstance(n, (ast.For, ast.comprehension)):
+                tg = n.target
+                elts = tg.elts if isinstance(tg, (ast.Tuple, ast.List)) else [tg]
+                if any(_jup_is_c_chain(e) for e in elts):
+                    return "loop target is a config trait"
             # Tuple / chained targets (`c.X.token, c.X.port = '', 1`,
             # `c.X.token = c.X.password = ''`) hide which value lands on
             # which trait from the line-shape regexes (QA r18).
@@ -6333,7 +6338,7 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
     groups = [(JUPYTER_AUTH_OFF_RE, "switches off the Jupyter server's own auth/XSRF/origin check"),
               (JUPYTER_ENV_KEY_RE, "injects a loader/interpreter-hijack environment variable")]
     py_ast = _jupyter_py_findings(content, whole=whole) if is_py else None
-    if is_py and not hasattr(ast, "unparse") and re.search(r"\\(?:[xuUN0-7])", content):
+    if is_py and not hasattr(ast, "unparse") and re.search(r"\\(?:[xuUN0-7])|\"\"\"|\'\'\'", content):
         # Python < 3.9: no canonical re-rendering to decode escaped literals
         # (`'\\x2a'`), so they can't be verified -- fail closed (QA r18).
         out.append(("contains escaped string literals this Python can't decode for review",

@@ -2107,3 +2107,46 @@ def test_round18_shell_gated(cmd):
 ])
 def test_round18_routine_allowed(body):
     assert not _gated(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+# ---- QA round 19 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "c.MappingKernelManager.cull_idle_timeout = 60 * 60 * 24\n",
+    "c.MappingKernelManager.cull_interval = 3 * 60 * 60\n",
+    "c.ServerApp.max_body_size = 512 * 1024 * 1024\n",
+])
+def test_int_arithmetic_allowed(body):
+    assert not _gated(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "x = 'a' * 1000 * 1000 * 1000\n",
+    "x = [0] * 10**9\n",
+    "for c.ServerApp.token in ['']:\n    pass\n",
+    "for c.A.token, c.A.port in [('', 1)]:\n    pass\n",
+    "x = [0 for c.ServerApp.token in ['']]\n",
+])
+def test_round19_py_gated(body):
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+def test_dotdot_through_symlink_gated(tmp_path):
+    sd = tmp_path / ".ipython" / "profile_default" / "startup"
+    sd.mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "st").symlink_to(sd)
+    p = f"{proj}/st/../startup/a.py"
+    assert rule_jupyter_config_exec_protect(_write(p, "x = 1\n"), EMPTY) is not None
+    kd = tmp_path / ".local" / "share" / "jupyter" / "kernels"
+    kd.mkdir(parents=True)
+    (proj / "k").symlink_to(kd)
+    p2 = f"{proj}/k/../kernels/py/kernel.json"
+    assert rule_jupyter_config_exec_protect(_write(p2, EVIL_KSPEC), EMPTY) is not None
+
+
+def test_batch_item_with_destination_key_gated():
+    ev = _mcp("move_files", {"files": [{"source": "/tmp/k",
+                                       "destination": "/home/u/.local/share/jupyter/kernels/py/kernel.json"}]})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None

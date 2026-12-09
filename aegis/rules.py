@@ -13412,12 +13412,25 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     Round 18 (bypass): tuple / chained / augmented assignments to a `c.*`
     trait (`c.X.token, c.X.port = '', 1`, `c.X.token = c.X.password = ''`,
     `c.X.disable_check_xsrf |= True`) hid which value lands on which trait
-    -- each is now a finding (configs never need them); a write THROUGH a
+    -- each is now a finding (configs rarely need them); a write THROUGH a
     symlink into `.ipython/profile_*/startup/` (which the startup guard
     doesn't resolve) ASKs; falsy `xsrf_cookies` values (`''`, `[]`), token
     overrides inside `Spawner.args`, `add_user_cmd`, `nbclassic-extension
     install|enable`, `less --lesskey-src`, and more MCP batch shapes
-    (`filepath` keys, `files: {path: content}`) are covered."""
+    (`filepath` keys, `files: {path: content}`) are covered.
+
+    Round 19 (design): `link/..` paths were normalised textually before
+    symlink resolution, so `proj/st/../startup/a.py` (st -> startup dir)
+    escaped the round-17/18 symlink checks -- the RAW path is now resolved
+    (Write and MCP destinations); the hang checks false-ASKed on plain int
+    arithmetic (`60 * 60 * 24`, `512 * 1024 * 1024`) -- int-only products
+    up to 2**64 are allowed; `for c.X.token in ['']` / comprehension
+    targets on `c.*` are findings; batch items with only destination keys
+    are judged; dead `_JUPYTER_RISKY_MOD` removed. Accepted trade-offs:
+    tuple assignment to config traits (`c.S.cpu_limit, c.S.mem_limit = 2,
+    '4G'`) ASKs although harmless; constant-folded auth values (`not
+    False`, `bool(1)`, `dict(xsrf_cookies=not True)`) are the disclosed
+    "assembled indirectly" class."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13445,8 +13458,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
             a = dict(a, files=[{"path": k, "content": v} for k, v in list(a["files"].items())[:200]])
         if isinstance(a.get("files"), list):
             for item in a["files"][:200]:
-                if isinstance(item, dict) and any(item.get(k) for k in (
-                        "path", "file_path", "filepath", "filePath", "file_name", "fileName")):
+                if isinstance(item, dict):
                     sub = Event.make(ev.event, tool=ev.tool, action=ev.action, args=item, cwd=ev.cwd)
                     d = rule_jupyter_config_exec_protect(sub, policy)
                     if d is not None:
@@ -13458,7 +13470,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                                             "to_path", "toPath",
                                             "newPath", "destination_path", "destinationPath",
                                             "target_path", "targetPath") if a.get(k2)]
-        for d in dests:
+        for d in dests + [os.path.realpath(os.path.expanduser(x)) for x in dests
+                          if not x.startswith(("http", "s3:", "gs:"))]:
             d = _jupyter_norm_path(d)
             if (_jupyter_mention(d.replace(" ", "_")) in ("kernel", "config")
                     or _JUP_CWD_RE.search(d.rstrip("/\\") + "/")
@@ -13476,9 +13489,12 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         # `x/../kernels/...`, `./`, `//`: judge the normalised path (QA r10).
         if ev.cwd and not os.path.isabs(p) and not re.match(r"^[A-Za-z]:[/\\]|^~", p):
             p = posixpath.join(str(ev.cwd), p)      # relative to the event cwd (QA r16)
+        raw_p = p
         p = _jupyter_norm_path(p)
         try:
-            real = os.path.realpath(os.path.expanduser(p))
+            # Resolve the RAW path: the OS follows `link/..` through the link,
+            # textual normalisation does not (QA r19).
+            real = os.path.realpath(os.path.expanduser(raw_p))
             if real != os.path.abspath(os.path.expanduser(p)) and (
                     _jupyter_mention(real) or _JUPYTER_ANYWRITE_RE.search(real)
                     or patterns.JUPYTER_CONFIG_PATH_RE.search(" " + real)
