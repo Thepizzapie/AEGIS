@@ -13365,7 +13365,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `cp -rvt`, `mv -ft`, `install -Dt`) hid the destination -- the next word
     is now a destination candidate; launch overrides escaped with
     backslashes / braces / backticks (`--Ser\\verApp.token=`, `--ServerApp.
-    toke{n,}=`, `=\`true\``) -- names now come from lexed, brace-expanded
+    toke{n,}=`, `=$(true)` in backticks) -- names now come from lexed, brace-expanded
     words and backtick/`$` values are opaque; unquoted `allow_origin_pat=.*`;
     `.py` string literals are judged by their DECODED value (`'\\x2a'`,
     `'\\N{ASTERISK}'`, empty triple-quoted strings, escaped class names);
