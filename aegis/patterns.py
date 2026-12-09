@@ -5647,7 +5647,8 @@ JUPYTER_AUTH_OFF_RE = re.compile(
     + r"|(?<![\w$])matplotlib" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']module://"
     # `tornado_settings = {'xsrf_cookies': False}` switches XSRF off too.
     + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV
-    + r"(?:False\b|false\b|0\b|None\b|null\b|''|\"\"|\[\s*\]|\{\s*\}|\(\s*\))"
+    + r"(?:False\b|false\b|None\b|null\b|[-+]?0+(?:\.0*)?(?:[eE][-+]?\d+)?[jJ]?\b"
+    + r"|[rRbBuUfF]{0,2}(?:''|\"\")|\[\s*\]|\{\s*\}|\(\s*\))"
     # a token override smuggled through Spawner.args / a launch-args list
     + r"|[\"']--?[\w.]*\.token=(?:''|\"\")?[\"']"
     + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",

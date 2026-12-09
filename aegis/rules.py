@@ -13448,7 +13448,20 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     ANY internal exception on a call touching Jupyter locations into a
     fail-closed ASK (mode/env escape still honoured); destination
     resolution never raises (and resolves relative paths against the event
-    cwd); batch nesting is capped; a zero int product no longer false-ASKs."""
+    cwd); batch nesting is capped; a zero int product no longer false-ASKs.
+
+    Round 20 (bypass): a literal overwrite with several targets (`> cfg >
+    custom.js`, `tee cfg nbextensions/x.js`) had only its config target
+    judged -- now every target must be a judged config or plainly outside
+    Jupyter, repeated targets and targets whose real path differs in kind
+    are opaque; shell writes now follow symlinks too (redirect targets,
+    copy destinations, the cwd itself, and a bounded pre-filter that
+    resolves up to 64 path-like words, so a command that never names
+    Jupyter but writes through a link into it is still classified); more
+    falsy `xsrf_cookies` spellings (`-0`, `0e0`, `0j`, `b''`) and the
+    `--ServerApp.tornado_settings xsrf_cookies=` launch form; MCP batches
+    over 200 items fail closed; the cwd tracker caches path checks and caps
+    tracked paths at 1 KB (a pathological `cd` chain took ~9 s)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13475,6 +13488,8 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
         if isinstance(a.get("files"), dict):          # `files: {path: content}`
             a = dict(a, files=[{"path": k, "content": v} for k, v in list(a["files"].items())[:200]])
         if isinstance(a.get("files"), list):
+            if len(a["files"]) > 200:
+                raise ValueError("batch too large to inspect")     # wrapper fails closed
             for item in a["files"][:200]:
                 if isinstance(item, dict):
                     if _depth >= 2:
@@ -13571,10 +13586,15 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
         # Cheap pre-filter: every path/command regex below needs one of these
         # -- unless the shell already sits inside a Jupyter location (Claude
         # Code keeps the cwd across Bash calls: `cd` in one, write in the next).
+        if not cwd_jup and ev.cwd and _jupyter_via_symlink(str(ev.cwd), "."):
+            cwd_jup = True                    # cwd is a symlink into Jupyter (QA r20)
+        link_hit = False
         if not cwd_jup and not any(k in low for k in (
                 "jupyter", "ipython", "ipykernel", "kernelspec", "notebook", "nbclassic",
                 "ipcluster", "ipengine", "ipcontroller", "voila")):
-            return None
+            link_hit = _jupyter_symlinked_words(_cmd(ev)[:_JUP_MAX_RAW], ev.cwd)
+            if not link_hit:
+                return None
         why = ""
         if ((any(k in low for k in ("kernelspec", "install_kernel_spec", "--env"))
                 and patterns.JUPYTER_KERNELSPEC_INSTALL_RE.search(cmd))
@@ -13583,7 +13603,7 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
                    "(`jupyter kernelspec install <dir>` / `ipykernel install --env`) -- "
                    + _JUPYTER_KERNELSPEC_WHY)
         else:
-            why = _jupyter_shell_why(cmd, _cmd(ev), str(ev.cwd) if ev.cwd else None)
+            why = _jupyter_shell_why(cmd, _cmd(ev), str(ev.cwd) if ev.cwd else None, link_hit)
         if not why:
             return None
         if (_override_allowed(ev) or _env_ok()
@@ -14127,6 +14147,47 @@ def _jupyter_resolve(cur: str, t: str) -> str:
     return posixpath.normpath(posixpath.join(cur or "?", t))
 
 
+@functools.lru_cache(maxsize=4096)
+def _jupyter_realpath_cached(p: str) -> str:
+    """`os.path.realpath` for a resolved shell path; the input unchanged
+    when it is a placeholder or can't be resolved (never raises)."""
+    if not p or p.startswith(("?", "<")) or "\0" in p or len(p) > 4096:
+        return p
+    try:
+        return os.path.realpath(p)
+    except (OSError, ValueError):
+        return p
+
+
+def _jupyter_via_symlink(cur: str, t: str) -> bool:
+    """`t` (resolved against the tracked cwd) only reaches a Jupyter location
+    once symlinks are followed."""
+    res = _jupyter_resolve(cur, t)
+    real = _jupyter_realpath_cached(res)
+    if real == res or real == os.path.abspath(res):
+        return False
+    return _jupyter_is_jup(real) or bool(_JUPYTER_ANYWRITE_RE.search(real)
+                                         or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + real))
+
+
+def _jupyter_symlinked_words(raw: str, cwd) -> bool:
+    """Pre-filter helper: does any path-like word of the command resolve,
+    through a symlink, into a Jupyter location? Bounded to 64 words."""
+    n = 0
+    base = str(cwd) if cwd else "?"
+    for w in raw.split():
+        w = w.strip("'\";&|()<>")
+        if "/" not in w and not w.endswith((".json", ".py", ".js")):
+            continue
+        n += 1
+        if n > 64:
+            break
+        if _jupyter_via_symlink(base, w):
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=8192)
 def _jupyter_is_jup(path: str) -> bool:
     # Plain (no glob/brace handling): the unknown-cwd placeholder `?` must
     # not read as a glob (QA round 10).
@@ -14253,6 +14314,9 @@ def _jupyter_override_hit(seg) -> str:
         j += 1
     for pr in pairs:
         name, _, val = pr.partition("=")
+        if name.lower().endswith(".tornado_settings") and "xsrf_cookies" in val \
+                and not re.search(r"xsrf_cookies\s*[=:]\s*['\"]?(?:True|true|1)\b", val):
+            return "switches off XSRF via tornado_settings"
         if name.lower().endswith(".token") and "$" in val:
             # `--ServerApp.token=$TOKEN`: empty (auth off) whenever unset.
             return "sets the server token from a shell variable that may be empty"
@@ -14414,6 +14478,8 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool, cur: str = "?") -
             elif re.fullmatch(r"-[A-Za-z]*t", a) and j + 1 < len(args):
                 cands.append(args[j + 1])                     # -at DIR, -rvt DIR (QA r16)
     for d in cands:
+        if _jupyter_via_symlink(cur, d):
+            return True                   # destination is a symlink into Jupyter (QA r20)
         # A backup copy beside the original (`cp cfg cfg.bak`) is not loaded.
         if re.search(r"(?i)(?:\.(?:bak|orig|old|backup|save|sav)|~)$", d) and \
                 _jupyter_mention(d) in ("tree", "") and not _JUPYTER_ANYWRITE_RE.search(
@@ -14440,6 +14506,8 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
             continue
         if _jupyter_mention(t) in ("kernel", "config") or _jupyter_mention(r) in ("kernel", "config"):
             return False
+        if t != "/dev/null" and _jupyter_via_symlink(cur, t):
+            return False                  # a symlink into a Jupyter location (QA r20)
         if (_jupyter_mention(t) == "tree" or _jupyter_mention(r) == "tree") \
                 and not _JUP_LOGLIKE_RE.search(t):
             return False
@@ -14466,7 +14534,8 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
     # A bare/relative `jupyter`/`.ipython` operand of a copy/extract tool may
     # still be a Jupyter destination (`cp -r stage/kernels jupyter`).
     loose = base in _JUP_COPY_CMDS | _JUP_TAR_CMDS | {"unzip", "7z"} and any(
-        re.search(r"(?i)jupyter|ipython", a) for a in args)
+        re.search(r"(?i)jupyter|ipython", a) or _jupyter_via_symlink(cur, a)
+        for a in args[:64] if not a.startswith("-"))
     if mentioned and k > 0:
         # `GIT_EXTERNAL_DIFF=... git diff cfg`, `PAGER=... less cfg`: a
         # prefix assignment can turn a reader into an exec (QA round 5).
@@ -14536,10 +14605,12 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
     return False
 
 
-def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
+def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None,
+                       link_hit: bool = False) -> str:
     """Fail-closed shell judgement; see the block comment above. ``cwd``:
     the event's own working directory (Claude Code keeps it across calls)."""
-    cwd_start = bool(cwd and _JUP_CWD_RE.search(str(cwd) + "/"))
+    cwd_start = bool(cwd and (_JUP_CWD_RE.search(str(cwd) + "/")
+                              or _JUP_CWD_RE.search(_jupyter_realpath_cached(str(cwd)) + "/")))
     raw_norm = re.sub(r"[\\'\"]", "", raw).lower()
     if "{" in raw_norm and len(raw_norm) <= _JUP_MAX_RAW:
         raw_norm += " " + " ".join(e for w in raw_norm.split() if "{" in w
@@ -14547,7 +14618,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     if len(raw) > _JUP_MAX_RAW:
         return ("a command over 20,000 characters mentions IPython/Jupyter locations "
                 "and cannot be fully inspected")
-    surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
+    surface_hit = (cwd_start or link_hit or _jupyter_mention(cmd) != ""
                    or bool(re.search(r"(?i)(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
                                      r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:[\w\\{},]+\.[\w\\{]|brow\w*|app-d\w*)",
                                      cmd))
@@ -14567,7 +14638,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     opaque = ("a command writes into IPython/Jupyter config or kernelspec locations "
               "in a way whose content this guard cannot verify (copy/move/extract/"
               "wrapper/subshell/expansion)")
-    if not cwd_start and not any(k in raw_norm for k in (
+    if not cwd_start and not link_hit and not any(k in raw_norm for k in (
             "jupyter", "ipython", "voila", "ipcluster", "ipengine", "ipcontroller",
             "notebook", "nbclassic", "ipykernel")):
         return opaque + " -- the target only appears once the command is decoded"
@@ -14594,7 +14665,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
         for segs in lexed for seg in segs)
     # Track the shell's directory through cd/pushd/popd/`cd -` (QA round 6:
     # a real stack, not "was it ever inside Jupyter").
-    cur = posixpath.normpath(str(cwd)) if cwd else "?"
+    cur = _jupyter_realpath_cached(posixpath.normpath(str(cwd))) if cwd else "?"
     prev, stack = cur, []
     # STICKY (QA round 7): once the shell is (or may be) inside a Jupyter
     # location it stays so for the rest of the command -- a later `cd` may
@@ -14633,7 +14704,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
                     nxt = "<jupvar>"              # unknown cwd: be conservative
             if verb == "pushd":
                 stack.append(cur)
-            if len(nxt) > 4096:
+            if len(nxt) > 1024:
                 nxt = "<jupvar>"                  # longer than PATH_MAX: fail closed
             prev, cur = cur, nxt
             sticky = sticky or cur.startswith("<jupvar>") or _jupyter_is_jup(cur)
@@ -14648,6 +14719,17 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
         if vis is not None and not cwd_jup:
             content, tgts, mode = vis
             kinds = {_jupyter_mention(t) for t in tgts}
+            # Each target must be a config (judged) or plainly outside Jupyter;
+            # an extra target in a Jupyter tree / an auto-load dir, a target
+            # whose REAL path differs in kind (symlink), or a repeated target
+            # is opaque (QA round 20).
+            real_kinds = {_jupyter_mention(_jupyter_realpath_cached(_jupyter_resolve(cur, t)))
+                          for t in tgts}
+            if "config" in kinds and (kinds - {"config", ""} or len(set(tgts)) != len(tgts)
+                                      or real_kinds - kinds - {""}):
+                vis = None
+            if vis is None:
+                kinds = set()
             if "kernel" in kinds:
                 return "a Jupyter kernelspec is being written -- " + _JUPYTER_KERNELSPEC_WHY
             if "config" in kinds:
@@ -14660,11 +14742,12 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
                             "command; the combined result is not judged here")
                 written_cfgs.extend(cfgs)
                 continue
-            if tgts and all(patterns.IPYTHON_STARTUP_PATH_RE.search(" " + t) for t in tgts):
+            if vis is not None and tgts and all(
+                    patterns.IPYTHON_STARTUP_PATH_RE.search(" " + t) for t in tgts):
                 # Literal content into profile startup/: rule_ipython_startup_
                 # protect judges that content; only OPAQUE writes there are ours.
                 continue
-            if not kinds - {""}:
+            if vis is not None and not kinds - {""} and not real_kinds - {""}:
                 continue
         list_mention = any(
             any(_jupyter_word_mention(sg, j) for j in range(len(sg.words)))

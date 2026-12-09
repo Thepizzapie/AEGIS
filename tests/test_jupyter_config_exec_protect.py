@@ -2225,3 +2225,65 @@ def test_relative_mcp_destination_resolved_against_cwd(tmp_path):
     ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__filesystem__copy_file", action=ActionClass.MCP,
                     args={"source": "/tmp/x", "destination": "kd/launch.sh"}, cwd=str(tmp_path))
     assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+# ---- QA round 20 (bypass) regressions ---------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'c.ServerApp.port = 1' > ~/.jupyter/jupyter_server_config.py > ~/.jupyter/custom/custom.js",
+    "echo 'c.ServerApp.port = 1' | tee ~/.jupyter/jupyter_server_config.py "
+    "~/.local/share/jupyter/nbextensions/x.js",
+    "echo 'c.ServerApp.port = 1' | tee ~/.jupyter/jupyter_server_config.py ~/.jupyter/nbconfig/notebook.json",
+    "echo 'c.ServerApp.port = 1' | tee ~/.jupyter/jupyter_server_config.py ~/.jupyter/jupyter_server_config.py",
+    "jupyter lab --ServerApp.tornado_settings xsrf_cookies=",
+])
+def test_round20_multi_target_and_flags_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("val", ["-0", "-0.0", "0j", "b''", "u''", "B\"\""])
+def test_round20_falsy_xsrf_py(val):
+    body = f"c.ServerApp.tornado_settings = {{'xsrf_cookies': {val}}}\n"
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("val", ["-0", "0e0", "-0.0"])
+def test_round20_falsy_xsrf_json(val):
+    body = '{"ServerApp": {"tornado_settings": {"xsrf_cookies": ' + val + '}}}'
+    assert _ours(evaluate(_write(SERVER_JSON, body), EMPTY)), body
+
+
+def test_round20_shell_through_symlink(tmp_path):
+    kd = tmp_path / ".local" / "share" / "jupyter" / "kernels" / "py3"
+    kd.mkdir(parents=True)
+    (kd / "kernel.json").write_text("{}")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "k.json").symlink_to(kd / "kernel.json")
+    (proj / "kdir").symlink_to(kd)
+    for cmd in (f"cp /tmp/x {proj}/k.json", f"cat /tmp/x > {proj}/k.json",
+                f"cd {proj}/kdir && cp /tmp/x kernel.json"):
+        assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, proj), EMPTY) is not None, cmd
+    assert rule_jupyter_config_exec_protect(_shell_cwd("cp /tmp/x y", proj / "kdir"), EMPTY) is not None
+
+
+def test_round20_batch_over_200_fails_closed():
+    files = [{"path": f"/tmp/f{i}", "content": "x"} for i in range(200)]
+    files.append({"path": "/home/u/.local/share/jupyter/kernels/py/kernel.json", "content": "{}"})
+    assert rule_jupyter_config_exec_protect(_mcp("write_files", {"files": files}), EMPTY) is not None
+
+
+def test_round20_cwd_tracker_fast():
+    import time
+    t = time.time()
+    rule_jupyter_config_exec_protect(_shell("cd 'jupyter/" + "a/" * 2000 + "';" + ":;" * 7000), EMPTY)
+    rule_jupyter_config_exec_protect(_shell("cd a;" * 2000 + " cp x ~/.jupyter/"), EMPTY)
+    assert time.time() - t < 1.5
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'c.ServerApp.port = 9999' > ~/.jupyter/jupyter_server_config.py",
+    "echo 'c.ServerApp.port = 9999' | tee ~/.jupyter/jupyter_server_config.py /tmp/copy.py",
+])
+def test_round20_literal_writes_still_allowed(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
