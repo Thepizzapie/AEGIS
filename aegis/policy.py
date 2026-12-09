@@ -428,6 +428,14 @@ class Policy:
     # `ipython`/Jupyter-kernel launch, no opt-in needed. See
     # rules.rule_ipython_startup_protect.
     ipython_startup: dict = field(default_factory=dict)
+    # Jupyter kernelspec / IPython+Jupyter config auto-exec protection:
+    # {mode: deny|ask|monitor|off, allow: [regex on path/command]}. Empty ->
+    # defaults (mode=ask). Any write to a `jupyter/kernels/<name>/kernel.json`
+    # (its argv is exec'd on every notebook open), `jupyter kernelspec
+    # install`, or an exec/auth-off traitlet (or, in a `.py` config, a
+    # process/code-exec call) in an ipython_*/jupyter_*_config file. See
+    # rules.rule_jupyter_config_exec_protect.
+    jupyter_config_exec: dict = field(default_factory=dict)
     # Debugger/REPL startup rc auto-exec protection: {mode:
     # deny|ask|monitor|off, allow: [regex on path/command]}. Empty ->
     # defaults (mode=ask) apply. Covers a process/code-exec shape in

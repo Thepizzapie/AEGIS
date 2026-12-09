@@ -183,6 +183,20 @@
 #     allow: ['/team-repo/\.claude/settings\.local\.json$']
 #     # Unattended runs that should never redirect the model: mode: deny
 
+# Jupyter kernelspec / config auto-exec (optional tuning). Built in and ON by
+# default (mode: ask): any write to a `jupyter/kernels/<name>/kernel.json`
+# (Jupyter exec's its `argv` on every notebook open), `jupyter kernelspec
+# install <dir>`, or an exec/auth-off traitlet (`exec_lines`, `kernel_cmd`,
+# `browser`, `terminado_settings`, `token = ''`, `disable_check_xsrf`, ...)
+# -- or, in a `.py` config, a process/code-exec call -- in an
+# ipython_*/jupyter_*/jupyterhub_config file. Human escapes:
+# AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1 or a trailing '# aegis-allow'.
+#   jupyter_config_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     # Skip the gate for a sanctioned team kernel (matched against the
+#     # path, or the whole command for shell forms):
+#     allow: ['/opt/team/share/jupyter/kernels/team-py/kernel\.json$']
+
 default_action: allow
 on_error: allow
 

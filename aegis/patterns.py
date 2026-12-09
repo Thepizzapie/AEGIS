@@ -5489,6 +5489,115 @@ def ipython_startup_dangerous_hit(content: str, *, is_ipy: bool = False,
 
 
 # ---------------------------------------------------------------------------
+# Jupyter kernelspec / IPython+Jupyter config-file auto-exec
+# (`rules.rule_jupyter_config_exec_protect`).
+#
+# Two Jupyter-ecosystem surfaces that `IPYTHON_STARTUP_PATH_RE` (profile
+# `startup/` only) does not reach:
+#
+# 1. KERNELSPECS -- `<data-dir>/kernels/<name>/kernel.json`. Every Jupyter
+#    front end (notebook, lab, VS Code/PyCharm notebooks, `jupyter console`,
+#    nbconvert/papermill/nbclient execution, CI notebook tests) launches a
+#    kernel by exec'ing that file's `argv` list verbatim, with its `env`
+#    mapping merged into the process environment. Rewriting `argv` (or
+#    adding `LD_PRELOAD`/`PYTHONSTARTUP` to `env`) runs an arbitrary command
+#    on the very next notebook open, while the notebook still appears to
+#    work if the payload `exec`s the real kernel afterwards. Data dirs:
+#    `~/.local/share/jupyter`, `<sys.prefix>/share/jupyter` (every venv/conda
+#    env), `/usr/(local/)share/jupyter`, macOS `~/Library/Jupyter`, Windows
+#    `%APPDATA%\jupyter` / `%PROGRAMDATA%\jupyter`. The shared shape is a
+#    `jupyter` directory segment, then `kernels/<name>/kernel.json`.
+#    Hand-written kernelspecs are rare (`python -m ipykernel install` writes
+#    them itself), so ANY agent write is gated -- no content denylist to
+#    evade.
+#
+# 2. CONFIG FILES -- traitlets loads `ipython_config.py`,
+#    `ipython_kernel_config.py`, `jupyter_config.py`,
+#    `jupyter_{server,notebook,lab,console,qtconsole,nbconvert}_config.py`,
+#    `jupyterhub_config.py` (and their `.json` twins, plus every
+#    `*_config.d/*.json` drop-in) by EXECUTING the `.py` form as Python on
+#    every launch of the matching app. They are also the place a few
+#    traitlets turn plain data into command execution or an
+#    unauthenticated code-exec server: `exec_lines`/`exec_files`/
+#    `code_to_run`/`file_to_run`/`module_to_run` (IPython/ipykernel run them
+#    at every kernel start), `kernel_cmd`, `terminado_settings`/
+#    `shell_command`, `browser` (a command template the server runs),
+#    `pre_save_hook`/`post_save_hook`, JupyterHub `Spawner.cmd`/
+#    `*_spawn_hook`/`services[...]['command']`, and the auth-disable set
+#    (`token = ''`, `disable_check_xsrf = True`, `allow_origin = '*'`,
+#    `allow_unauthenticated_access = True`). Routine config (`c.ServerApp.
+#    port = 8888`, `c.InlineBackend.figure_format = 'retina'`, extension
+#    enable maps) is left alone -- content-gated.
+_JUPYTER_DIR_SEG = r"(?:^|[\s'\"/\\=])jupyter" + _WIN_TRIM + _SEP
+JUPYTER_KERNELSPEC_PATH_RE = re.compile(
+    _JUPYTER_DIR_SEG + r"kernels" + _WIN_TRIM + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP
+    + r"kernel\.json" + _CI_END,
+    re.IGNORECASE,
+)
+_JUPYTER_CFG_NAME = r"(?:ipython|jupyter(?:hub)?)(?:_[a-z]+){0,3}_config"
+JUPYTER_CONFIG_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])(?:" + _JUPYTER_CFG_NAME + r"\.(?:py|json)"
+    + r"|" + _JUPYTER_CFG_NAME + r"\.d" + _SEP + r"[^\s'\"/\\]{1,200}\.json)" + _CI_END,
+    re.IGNORECASE,
+)
+JUPYTER_CONFIG_PY_RE = re.compile(_JUPYTER_CFG_NAME + r"\.py" + _CI_END, re.IGNORECASE)
+
+# Traitlets whose value is run as code/commands, or that switch the server's
+# own auth off. Matched as a bare key (`.exec_lines =`, `"exec_lines":`,
+# `exec_lines=` in a dict(...) call) so the .py and .json forms share it.
+_JUPYTER_EXEC_TRAIT = (
+    r"exec_lines|exec_files|code_to_run|file_to_run|module_to_run|kernel_cmd"
+    r"|terminado_settings|shell_command|browser|pre_save_hook|post_save_hook"
+    r"|pre_spawn_hook|post_spawn_hook|post_stop_hook|cmd|command"
+)
+_JUPYTER_TRAIT_KEY = r"(?:\.|[\"']|\b)(?:" + _JUPYTER_EXEC_TRAIT + r")[\"']?\s*(?:=(?!=)|:)"
+JUPYTER_EXEC_TRAIT_RE = re.compile(_JUPYTER_TRAIT_KEY, re.IGNORECASE)
+_JUPYTER_EMPTY = r"(?:''|\"\"|u''|u\"\"|\\\"\\\"|\\'\\')"
+JUPYTER_AUTH_OFF_RE = re.compile(
+    r"(?:\.|[\"']|\b)token[\"']?\s*(?:=(?!=)|:)\s*" + _JUPYTER_EMPTY
+    + r"|(?:\.|[\"']|\b)(?:disable_check_xsrf|allow_unauthenticated_access|allow_remote_access"
+    r"|allow_root|open_browser_with_token_disabled)[\"']?\s*(?:=(?!=)|:)\s*(?:True|true|1)\b"
+    + r"|(?:\.|[\"']|\b)allow_origin(?:_pat)?[\"']?\s*(?:=(?!=)|:)\s*[\"']\.?\*",
+    re.IGNORECASE,
+)
+# Any process/code/network call anywhere in a `.py` config (not just at
+# module level: a hook function defined in the file IS the payload, invoked
+# later by the server). Plus a bare `import subprocess/pty/socket/ctypes`
+# (`import os` alone is routine -- `os.environ[...]` -- and not gated; an
+# `os.system(`/`os.popen(` call still is).
+JUPYTER_PY_EXEC_RE = re.compile(
+    _CONFTEST_EXEC_CALL + r"\s*\("
+    + r"|^\s*(?:import|from)\s+(?:subprocess|pty|socket|ctypes|multiprocessing)\b"
+    + r"|\bgetattr\s*\(\s*(?:os|subprocess|__builtins__|builtins)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+# `jupyter kernelspec install <dir>` / `jupyter-kernelspec install` copies an
+# arbitrary on-disk kernel.json into a live kernels/ dir -- the shell-tool
+# twin of a direct kernel.json write. `python -m ipykernel install` (which
+# generates its own argv) is NOT matched.
+JUPYTER_KERNELSPEC_INSTALL_RE = re.compile(
+    r"\bjupyter(?:-|\s+)kernelspec\s+(?:install|install-self)\b"
+    r"|\binstall_kernel_spec\s*\(",
+    re.IGNORECASE,
+)
+
+
+def jupyter_config_dangerous_hit(content: str, *, is_py: bool) -> str:
+    """Return a short reason if `content` (a Jupyter/IPython config file
+    body, or a shell command writing one) sets an exec/auth-off traitlet or,
+    for a `.py` config, contains a process/code/network call; else ''."""
+    if not content:
+        return ""
+    if JUPYTER_EXEC_TRAIT_RE.search(content):
+        return "sets a traitlet that runs code/commands"
+    if JUPYTER_AUTH_OFF_RE.search(content):
+        return "switches off the Jupyter server's own auth/XSRF/origin check"
+    if is_py and JUPYTER_PY_EXEC_RE.search(content):
+        return "contains a process/code-exec/network call (the file is executed as Python)"
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Debugger/REPL startup rc auto-exec (`rules.rule_repl_rc_exec_protect`).
 #
 # A family of interactive tools reads a per-user and/or per-DIRECTORY startup
