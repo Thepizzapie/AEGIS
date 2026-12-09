@@ -13224,7 +13224,12 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     results; a first whole-surface version took 86 s on 3,000 groups and
     was caught by a perf probe before commit), glob characters next to a
     Jupyter-ish name count as a config mention, and the keyword pre-filters
-    see brace-expanded words."""
+    see brace-expanded words. The round-9 design review found `^\\s*` line
+    anchors in two `.py` exec patterns re-scanning every blank line (30k
+    newlines before a payload: 17 s, past the hook timeout, so the write
+    would go through) -- now `^[ \\t]*` with a regression test -- and the
+    kernels-dir regex at ~1 s over a 20k-char surface, now probed per
+    PATH_MAX-capped token."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13633,6 +13638,14 @@ def _jupyter_mention(text: str) -> str:
 
 def _jupyter_mention_plain(text: str) -> str:
     if not text:
+        return ""
+    if len(text) > 4096:
+        # Whole-surface probe: judge whitespace tokens, each capped at
+        # PATH_MAX, so no path regex runs over a 20k blob (QA round 9).
+        kinds = {_jupyter_mention_plain(t[:4096]) for t in text.split() if t}
+        for kd in ("kernel", "config", "tree"):
+            if kd in kinds:
+                return kd
         return ""
     probe = " " + text
     if (patterns.JUPYTER_KERNELSPEC_PATH_RE.search(probe)

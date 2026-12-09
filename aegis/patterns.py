@@ -5635,8 +5635,8 @@ JUPYTER_PY_EXEC_RE = re.compile(
     r"(?<![\w.])" + _CONFTEST_EXEC_CALL + r"\s*\("
     + r"|(?<![\w.])(?:load_subconfig|execfile|compile|run_path|run_module)\s*\("
     + r"|\bos\s*\.\s*(?:exec\w*|spawn\w*|posix_spawnp?|startfile|fork\w*)\s*\("
-    + r"|^\s*from\s+os\s+import\s+[^\n]*\b(?:system|popen|exec\w*|spawn\w*|posix_spawnp?|startfile)\b"
-    + r"|^\s*(?:import|from)\s+(?:subprocess|pty|socket|ctypes|multiprocessing|runpy)\b"
+    + r"|^[ \t]*from\s+os\s+import\s+[^\n]*\b(?:system|popen|exec\w*|spawn\w*|posix_spawnp?|startfile)\b"
+    + r"|^[ \t]*(?:import|from)\s+(?:subprocess|pty|socket|ctypes|multiprocessing|runpy)\b"
     + r"|\bgetattr\s*\(\s*(?:os|subprocess|__builtins__|builtins)\b",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -5653,7 +5653,7 @@ JUPYTER_KERNELSPEC_INSTALL_RE = re.compile(
     re.IGNORECASE,
 )
 _JUPYTER_FROM_IMPORT_RE = re.compile(
-    r"^\s*from\s+(?:subprocess|os|pty|commands|asyncio\.subprocess)\s+import\s+([^\n#]{1,400})",
+    r"^[ \t]*from\s+(?:subprocess|os|pty|commands|asyncio\.subprocess)\s+import\s+([^\n#]{1,400})",
     re.MULTILINE)
 _JUPYTER_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _JUPYTER_COMMENT_RE = re.compile(r"^[ \t]*#[^\n]*$", re.MULTILINE)
@@ -5723,7 +5723,9 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
     pairs. Callers diff before/after lists for an Edit. Bounded: at most
     `_JUPYTER_MAX_FINDINGS` trait mentions get a value-window inspection;
     past that, the overflow itself is a finding (a real config never
-    mentions exec traits dozens of times), keeping adversarial input linear."""
+    mentions exec traits dozens of times). Line anchors use `^[ \\t]*`, never
+    `^\\s*` (which re-scans every blank line under MULTILINE: 30k newlines
+    took 17 s -- QA round 9)."""
     if not content:
         return []
     text = _jupyter_prep(content)
