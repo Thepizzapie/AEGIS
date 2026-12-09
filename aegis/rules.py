@@ -13001,15 +13001,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     elsewhere and literal, an inert consumer downstream of a pipe stage
     that mentions a Jupyter path (`| grep`, never `| sh`), a log-ish
     redirect (`.log/.txt/.out/.err/.pid/.lock`) into a Jupyter tree -- or
-    be one of
-    the literal-content writes (plain `echo`/single-arg `printf` with no
-    expansion, escape or `%` directive, optionally piped into `tee`;
-    `cat`/`tee` with one quoted-or-expansion-free heredoc; `sed -i` with
-    plain s/// scripts), judged by EFFECT: the target file on disk with the
-    write applied (overwrite, append, or the s/// scripts simulated line by
-    line) is diffed against the file before, like the Edit path; a sed
-    script this can't model (addresses, numeric flags, odd escapes, nested
-    quantifiers, >16 scripts) or an unreadable target ASKs. Anything
+    be a literal whole-file OVERWRITE of a config (plain `echo`/single-arg
+    `printf` with no expansion, escape or `%` directive, optionally piped
+    into `tee`; `cat`/`tee` with one quoted-or-expansion-free heredoc),
+    whose content -- the entire new file -- is then judged. Appends (`>>`,
+    `tee -a`), `sed -i` and any other in-place change to a config ASK, as
+    does writing the same config twice in one command: rounds 6-7 showed
+    that modelling their effect is a bypass factory, and the Edit/Write
+    tools already give agents a precisely diffed path. Anything
     else ASKs: wrappers (`sudo -u`, `env -i`, `timeout`, `xargs`, `find
     -exec`, `bash -c`, `python -c`), subshells/groups/substitutions, a
     parent-directory destination (`cp -r stage/kernels ~/.local/share/
@@ -13051,7 +13050,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     fetch-to-file backstop (that guard's own disclosed gap); the
     fail-closed shell branch ASKs on unrecognised-but-harmless commands that
     mention a Jupyter path (`sh -c 'cat cfg'`, `printf '%s' x > cfg`,
-    `echo "$HOST" >> cfg`); a
+    any `>>`/`sed -i` on a config, later commands after leaving a Jupyter
+    dir within the same command); a
     repo that ships an example kernelspec under a `jupyter/kernels/` path
     ASKs on every write to it (use `allow`); the standard JupyterHub
     `c.Spawner.cmd = [...]` and idle-culler `services=[{'command': ...}]`
@@ -13162,8 +13162,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
 
     Round 6 (fresh agents): `sed -i` was judged by its script text, so
     `sed -i 's/^# //' cfg` armed a dormant commented payload and `s/abc//`
-    emptied a token -- now effect-simulated against the file (above);
-    `>>` appends likewise diffed against the existing file; launch overrides
+    emptied a token -- first effect-simulated against the file, then (round
+    7) made an unconditional ASK; launch overrides
     in space-separated / bare-empty form and via `python -m
     jupyterlab|notebook|jupyter_server|ipykernel_launcher`; MCP move/copy
     `destination` keys; opaque redirects into `.ipython/profile_*/startup/`
@@ -13176,7 +13176,24 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     Jupyter" (`cd jupyter && make` in a project, `pushd ~/.jupyter && ls &&
     popd && cp a b`), tar archives merely NAMED like jupyter, copying a
     project `jupyter/` dir elsewhere, `2>&1` lexed as fd dup, `git status`/
-    `jupyter lab > lab.log` inside `~/.jupyter`."""
+    `jupyter lab > lab.log` inside `~/.jupyter`.
+
+    Round 7 (fresh agents) broke the round-6 sed simulator (POSIX bracket
+    classes `[[:space:]]`, BRE mid-pattern `^`, ERE `??`, a `-i<suffix>`
+    backup path that renames over a kernelspec, several writes in one
+    command each diffed against the stale on-disk file, split appends) and
+    the cwd tracker (a `cd` that fails, is grouped/backgrounded/piped/
+    conditional, or carries `-P`/`-L` was assumed to succeed; `"$HOME/..."`
+    and `CDPATH` targets went unknown). Rather than model more shell, the
+    shell branch now ASKs on every non-overwrite config change (above), the
+    cwd state is STICKY (once inside a Jupyter location -- or possibly so --
+    it never leaves for the rest of the command), `-P`/`-L`/`--` are skipped
+    and `$HOME` resolved; launch overrides are found behind wrappers
+    (`nohup`, `env`, `timeout`, `uv`/`poetry`/`conda run`) and the
+    `--browser` alias; MCP `dst` keys, destinations into IPython startup,
+    and `old_str`/`new_str`-style edits (diffed against disk) are covered.
+    Accepted trade-off: `echo ... >> cfg` / `sed -i ... cfg` for a benign
+    change, and `pushd ~/.jupyter && ... && popd && cp a b`, now ASK."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13197,12 +13214,13 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         p = _path(ev)
         a = ev.args or {}
         # MCP move/copy tools name the target under a destination key (QA r6).
-        dests = [str(a.get(k2)) for k2 in ("destination", "dest", "target", "to", "new_path",
+        dests = [str(a.get(k2)) for k2 in ("destination", "dest", "dst", "target", "to", "new_path",
                                             "newPath", "destination_path", "destinationPath",
                                             "target_path", "targetPath") if a.get(k2)]
         for d in dests:
             if (_jupyter_mention(d.replace(" ", "_")) in ("kernel", "config")
-                    or _JUPYTER_ANYWRITE_RE.search(d)):
+                    or _JUPYTER_ANYWRITE_RE.search(d)
+                    or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + d)):
                 if _env_ok() or _jupyter_config_exec_allowed_by_policy(cfg, d):
                     return None
                 return _finish(Decision(action, "jupyter-config-exec-protect",
@@ -13314,8 +13332,6 @@ _JUP_JUPYTER_SUBCMDS = frozenset(("lab", "notebook", "server", "console", "qtcon
                                   "--help"))
 _JUP_COPY_CMDS = frozenset(("cp", "mv", "ln", "install", "rsync", "scp", "gcp", "gmv",
                             "ditto", "rclone", "gln"))
-_JUP_SED_S_ONLY_RE = re.compile(
-    r"^(?:\s*(?:\d+|\$|/[^/]*/)?\s*s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gIi0-9p]*\s*;?)+$")
 _JUP_PRINTF_OK_RE = re.compile(r"%%|\\[nt\\]")
 _JUP_MAX_RAW = 20000
 
@@ -13596,34 +13612,6 @@ def _jupyter_visible_write(segs):
             mode = "append" if (any(op in (">>", "&>>") for op, _, _ in o)
                                 or any(w in ("-a", "--append") for w in flags)) else "write"
             return body + "\n", [t for _, t, _ in o] + (ops if base == "tee" else []), mode, None
-        if base in ("sed", "gsed") and not seg.heredocs and not ins and not outs(seg):
-            args = seg.words[k + 1:]
-            scripts, files, inplace, ere, j = [], [], False, False, 0
-            while j < len(args):
-                a = args[j]
-                if a in ("-e", "--expression") and j + 1 < len(args):
-                    scripts.append(args[j + 1]); j += 2
-                    continue
-                if a.startswith("--expression="):
-                    scripts.append(a.split("=", 1)[1])
-                elif re.fullmatch(r"-i\S*|--in-place(?:=\S*)?", a):
-                    inplace = True
-                elif re.fullmatch(r"-[Ern]+|--regexp-extended|--posix", a):
-                    ere = ere or "E" in a or "r" in a or a == "--regexp-extended"
-                elif a.startswith("-"):
-                    return None
-                else:
-                    files.append(a)
-                j += 1
-            if not scripts and files:
-                scripts.append(files.pop(0))
-            if not inplace or not scripts or not all(
-                    _JUP_SED_S_ONLY_RE.match(sc) for sc in scripts):
-                return None
-            # GNU sed decodes `\xHH`, `\oNNN`, `\dNNN`, `\cX` in replacements.
-            if any(re.search(r"\\(?![nt/\\&0-9.\[\]*^$])", sc) for sc in scripts):
-                return None
-            return "\n".join(scripts), files, "sed", (scripts, ere)
         return None
     if len(segs) == 2:
         p0, p1 = segs
@@ -13644,76 +13632,6 @@ def _jupyter_visible_write(segs):
     return None
 
 
-_JUP_SED_PARSE_RE = re.compile(r"^s(.)((?:(?!\1)[^\\]|\\.)*)\1((?:(?!\1)[^\\]|\\.)*)\1([gIi]*)$")
-
-
-def _jupyter_sed_apply(text: str, scripts: list, ere: bool) -> Optional[str]:
-    """Apply plain `s/re/rep/[gIi]` scripts the way GNU sed would, line by
-    line; None for anything this can't model (addresses, numeric flags,
-    odd escapes) -- the caller then ASKs."""
-    subs = []
-    for sc in scripts:
-        for part in [p for p in re.split(r";\s*(?=s\W)", sc.strip()) if p]:
-            m = _JUP_SED_PARSE_RE.match(part.strip())
-            if not m:
-                return None
-            d, pat, rep_, fl = m.groups()
-            pat = pat.replace("\\" + d, d) if d != "/" else pat.replace("\\/", "/")
-            if not ere:
-                # BRE -> Python: `\(`/`\)`/`\{`/`\}`/`\+`/`\?`/`\|` are the
-                # operators; their bare forms are literals.
-                out, i = [], 0
-                while i < len(pat):
-                    c = pat[i]
-                    if c == "\\" and i + 1 < len(pat):
-                        nx = pat[i + 1]
-                        out.append(nx if nx in "(){}+?|" else "\\" + nx)
-                        i += 2
-                        continue
-                    out.append("\\" + c if c in "(){}+?|" else c)
-                    i += 1
-                pat = "".join(out)
-            r_out, i = [], 0
-            while i < len(rep_):
-                c = rep_[i]
-                if c == "\\" and i + 1 < len(rep_):
-                    nx = rep_[i + 1]
-                    if nx.isdigit():
-                        r_out.append("\\g<" + nx + ">")
-                    elif nx == "n":
-                        r_out.append("\n")
-                    elif nx == "t":
-                        r_out.append("\t")
-                    elif nx in "&\\" + d:
-                        r_out.append(nx.replace("\\", "\\\\"))
-                    else:
-                        return None
-                    i += 2
-                    continue
-                r_out.append("\\g<0>" if c == "&" else c.replace("\\", "\\\\"))
-                i += 1
-            # Nested quantifiers / backreferences could backtrack
-            # catastrophically (no timeout in `re`): don't model, ASK.
-            if re.search(r"\)[*+?{]|\\[1-9]", pat) and re.search(r"[*+{]", pat):
-                return None
-            try:
-                rx = re.compile(pat, re.IGNORECASE if ("I" in fl or "i" in fl) else 0)
-            except re.error:
-                return None
-            subs.append((rx, "".join(r_out), 0 if "g" in fl else 1))
-    lines = text.split("\n")
-    if len(subs) > 16 or len(subs) * len(lines) > 200000 or any(len(x) > 4000 for x in lines):
-        return None                         # too big to model cheaply: caller ASKs
-    try:
-        for idx, line in enumerate(lines):
-            for rx, rp, cnt in subs:
-                line = rx.sub(rp, line, count=cnt)
-            lines[idx] = line
-    except (re.error, IndexError):
-        return None
-    return "\n".join(lines)
-
-
 def _jupyter_resolve(cur: str, t: str) -> str:
     """Best-effort absolute form of a shell path word, given the tracked cwd
     (`?...` when unknown)."""
@@ -13727,38 +13645,25 @@ def _jupyter_is_jup(path: str) -> bool:
     return bool(_JUP_CWD_RE.search(path + "/") or _jupyter_mention(path) in ("kernel", "config"))
 
 
-def _jupyter_effect_why(content: str, tgts: list, mode: str, extra, cur: str) -> str:
-    """Judge a literal write by its EFFECT on each config target: the file
-    on disk with the write applied (overwrite / append / sed s///), diffed
-    against the file before -- QA round 6: `sed -i 's/^# //' cfg` turning a
-    dormant commented payload live, `s/abc//` emptying a token."""
+def _jupyter_effect_why(content: str, tgts: list, mode: str, cur: str) -> str:
+    """Judge a literal shell write to a config. Only a whole-file OVERWRITE
+    with literal content is judged (its content IS the new file). Appends,
+    `sed -i`, and every other in-place change ASK: rounds 6-7 of QA showed
+    that modelling their effect (sed regex dialects, backup suffixes,
+    several writes in one command, partial appends) is a bypass factory,
+    and the Edit/Write tools already give agents a precisely-judged path."""
     for t in tgts:
         if _jupyter_mention(t) != "config":
             continue
+        if mode != "write":
+            return ("an IPython/Jupyter config file is being appended to from a shell; "
+                    "its resulting content is not judged here -- use the Edit tool, or "
+                    "have a human confirm")
         is_py = bool(patterns.JUPYTER_CONFIG_PY_RE.search(" " + t))
-        path = _jupyter_resolve(cur, t)
-        base = None if path.startswith("?") else _claude_file_suggestion_read(path)
-        if mode == "sed":
-            if base is None and not path.startswith("?") and not os.path.lexists(path):
-                continue                    # sed -i on a missing file writes nothing
-            if base is None:
-                return ("`sed -i` edits an IPython/Jupyter config this guard cannot read, so "
-                        "its effect cannot be verified")
-            after = _jupyter_sed_apply(base, *extra)
-            if after is None:
-                return ("`sed -i` edits an IPython/Jupyter config with a script this guard "
-                        "cannot model")
-        elif mode == "append":
-            after = (base or "") + content
-        else:
-            after = content
-        before = collections.Counter(patterns.jupyter_config_findings(base or "", is_py=is_py))
-        for f in patterns.jupyter_config_findings(after, is_py=is_py):
-            if before[f] > 0:
-                before[f] -= 1
-                continue
+        hit = patterns.jupyter_config_dangerous_hit(content, is_py=is_py)
+        if hit:
             return ("an IPython/Jupyter config file (loaded on every launch of its app) "
-                    f"is being written, and the result {f[0]}")
+                    f"is being written, and the content {hit}")
     return ""
 
 
@@ -13770,21 +13675,28 @@ _JUP_LAUNCH_MODULES = frozenset(("jupyterlab", "notebook", "nbclassic", "jupyter
 def _jupyter_override_hit(seg) -> str:
     """Exec/auth-off traitlet passed on a Jupyter/IPython launch command line,
     in any of traitlets' forms: `--A.b=v`, `--A.b v`, bare `--A.b=` (empty)."""
-    k = _jupyter_cmd_index(seg)
-    if k >= len(seg.words):
-        return ""
-    base = os.path.basename(seg.words[k]).lower()
-    if base.startswith(("jupyter", "ipython", "voila")):
-        start = k + 1
-    elif (re.fullmatch(r"python[\d.]*", base) and seg.words[k + 1:k + 2] == ["-m"]
-          and len(seg.words) > k + 2 and seg.words[k + 2].split(".")[0] in _JUP_LAUNCH_MODULES):
-        start = k + 3
-    else:
+    # The launcher may sit behind a wrapper (`nohup`, `env`, `timeout 3600`,
+    # `uv run`, `poetry run`, `conda run -n x` -- QA round 7): find it anywhere.
+    start = None
+    for k, w in enumerate(seg.words):
+        b = os.path.basename(w).lower()
+        if b.startswith(("jupyter", "ipython", "voila")) and not w.startswith("-"):
+            start = k + 1
+            break
+        if w == "-m" and k + 1 < len(seg.words) and \
+                seg.words[k + 1].split(".")[0] in _JUP_LAUNCH_MODULES:
+            start = k + 2
+            break
+    if start is None:
         return ""
     raws, words = seg.raws[start:], seg.words[start:]
     pairs, j = [], 0
     while j < len(raws):
         r, w = raws[j], words[j]
+        if w.split("=", 1)[0] == "--browser":
+            # traitlets alias for ServerApp/NotebookApp.browser
+            w = "--ServerApp.browser" + w[len("--browser"):]
+            r = "--ServerApp.browser" + r[len("--browser"):] if r.startswith("--browser") else w
         if w.startswith("--") and "." in w.split("=", 1)[0]:
             if "=" in w:
                 name, val = r.split("=", 1) if "=" in r else (r, "")
@@ -14053,7 +13965,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
                 "and cannot be fully inspected")
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
                    or bool(re.search(r"(?i)\b(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
-                                     r"\S*\s[^|;&\n]{0,400}?--\w+\.\w", cmd))
+                                     r"\S*\s[^|;&\n]{0,400}?--(?:\w+\.\w|browser\b)", cmd))
                    or any(_jupyter_dir_like(m.group(1)) for m in
                           re.finditer(r"(?i)\b(?:cd|pushd)\s+(\S+)", cmd))
                    # A relative `jupyter/` / `ipython/` destination (`cd
@@ -14089,19 +14001,35 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     # a real stack, not "was it ever inside Jupyter").
     cur = posixpath.normpath(str(cwd)) if cwd else "?"
     prev, stack = cur, []
+    # STICKY (QA round 7): once the shell is (or may be) inside a Jupyter
+    # location it stays so for the rest of the command -- a later `cd` may
+    # fail, be backgrounded, grouped or conditional, and is never trusted to
+    # leave it.
+    sticky = _jupyter_is_jup(cur)
+    cdpath = any(w.startswith("CDPATH=") for segs in lexed for seg in segs for w in seg.words)
+    mentions_jup = bool(re.search(r"(?i)jupyter|ipython", raw))
+    written_cfgs = []
     for segs in lexed:
-        cwd_jup = _jupyter_is_jup(cur) or cur.startswith("<jupvar>")
+        cwd_jup = sticky or _jupyter_is_jup(cur) or cur.startswith("<jupvar>")
         first = segs[0]
         k0 = _jupyter_cmd_index(first)
         if k0 < len(first.words) and first.words[k0] in ("cd", "pushd", "popd"):
             verb = first.words[k0]
-            tgt = first.words[k0 + 1] if k0 + 1 < len(first.words) else ""
+            rest = [(w, r) for w, r in zip(first.words[k0 + 1:], first.raws[k0 + 1:])
+                    if w not in ("-P", "-L", "-e", "-@", "--")]
+            tgt = rest[0][0] if rest else ""
+            tgt_raw = rest[0][1] if rest else ""
+            if re.match(r"^\$(?:HOME\b|\{HOME\})", tgt_raw.strip("'\"")):
+                tgt = "~" + re.sub(r"^\$(?:HOME|\{HOME\})", "", tgt_raw.strip("'\""))
+                first_expand = False
+            else:
+                first_expand = first.expand and "$" in tgt_raw
             if verb == "popd":
                 nxt = stack.pop() if stack else cur
             elif tgt in ("-",) or "OLDPWD" in tgt:
                 nxt = prev
-            elif first.subst or (first.expand and "$" in (first.raws[k0 + 1] if k0 + 1 < len(first.raws) else "")):
-                nxt = "<jupvar>" if jup_var else "?<unknown>"
+            elif first.subst or first_expand or (cdpath and not tgt.startswith(("/", "~", "."))):
+                nxt = "<jupvar>" if (jup_var or mentions_jup) else "?<unknown>"
             elif tgt in ("", "~"):
                 nxt = os.path.expanduser("~")
             else:
@@ -14111,6 +14039,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
             if verb == "pushd":
                 stack.append(cur)
             prev, cur = cur, nxt
+            sticky = sticky or _jupyter_is_jup(cur) or cur.startswith("<jupvar>")
             continue
         targets_kinds = []
         for seg in segs:
@@ -14120,14 +14049,19 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
         writes_named = any(kd in ("kernel", "config") for kd in targets_kinds)
         vis = _jupyter_visible_write(segs) if (writes_named or len(segs) <= 2) else None
         if vis is not None and not cwd_jup:
-            content, tgts, mode, extra = vis
+            content, tgts, mode, _extra = vis
             kinds = {_jupyter_mention(t) for t in tgts}
             if "kernel" in kinds:
                 return "a Jupyter kernelspec is being written -- " + _JUPYTER_KERNELSPEC_WHY
             if "config" in kinds:
-                why = _jupyter_effect_why(content, tgts, mode, extra, cur)
+                why = _jupyter_effect_why(content, tgts, mode, cur)
                 if why:
                     return why
+                cfgs = [_jupyter_resolve(cur, t) for t in tgts if _jupyter_mention(t) == "config"]
+                if any(c in written_cfgs for c in cfgs):
+                    return ("an IPython/Jupyter config file is written more than once in one "
+                            "command; the combined result is not judged here")
+                written_cfgs.extend(cfgs)
                 continue
             if tgts and all(patterns.IPYTHON_STARTUP_PATH_RE.search(" " + t) for t in tgts):
                 # Literal content into profile startup/: rule_ipython_startup_
@@ -14163,6 +14097,10 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
     if isinstance(literal, str) and literal:
         return patterns.jupyter_config_dangerous_hit(literal, is_py=is_py)
     edits = _npmrc_edit_list(a)
+    # Text-editor-style tools: top-level old_str/new_str, old/new, oldText/newText.
+    for ok, nk in (("old_str", "new_str"), ("old", "new"), ("oldText", "newText")):
+        if ok in a or nk in a:
+            edits.append((_npmrc_str(a.get(ok)), _npmrc_str(a.get(nk)), False))
     if edits:
         fp = _npmrc_resolve(ev, p)
         base = _claude_file_suggestion_read(fp)

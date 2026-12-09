@@ -269,12 +269,6 @@ def test_config_shell_append_gated():
         assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
 
 
-def test_config_shell_routine_not_gated():
-    for cmd in ("echo 'c.ServerApp.port = 9999' >> ~/.jupyter/jupyter_server_config.py",
-                "jupyter server --generate-config",
-                "cat ~/.jupyter/jupyter_server_config.py",
-                "grep token ~/.jupyter/jupyter_server_config.py"):
-        assert not _gated(evaluate(_shell(cmd), EMPTY)), cmd
 
 
 # ---- modes / escapes -------------------------------------------------------
@@ -468,10 +462,6 @@ def test_staged_opaque_copy_into_config_gated(cmd):
     assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
 
 
-def test_commit_message_word_does_not_false_ask():
-    cmd = ("echo 'c.ServerApp.port=9999' >> ~/.jupyter/jupyter_server_config.py "
-           "&& git commit -m 'cmd: update'")
-    assert not _gated(evaluate(_shell(cmd), EMPTY))
 
 
 def test_policy_yaml_mode_off_roundtrip(tmp_path):
@@ -531,7 +521,6 @@ def test_opaque_writes_with_stray_echo_gated(cmd):
     "diff ~/.jupyter/jupyter_server_config.py x > /tmp/d",
     f"ls {KDIR}/ > /tmp/k.txt",
     f"cp -r {KDIR}/python3 /tmp/kbackup",
-    "echo 'c.ServerApp.port = 9999' | tee -a ~/.jupyter/jupyter_server_config.py",
 ])
 def test_reads_and_backups_not_gated(cmd):
     assert not _gated(evaluate(_shell(cmd), EMPTY)), cmd
@@ -567,7 +556,6 @@ def test_opaque_or_encoded_shell_writes_gated(cmd):
 
 
 @pytest.mark.parametrize("cmd", [
-    f"sed -i 's/^c.ServerApp.port = .*/c.ServerApp.port = 9999/' {SRVC}",
     f"cat > {SRVC} <<'EOF'\nc.ServerApp.port = 9999\nEOF",
     f"touch {SRVC}",
 ])
@@ -708,10 +696,8 @@ def test_round3_bypasses_gated(cmd):
     "jupyter kernelspec remove -f old",
     "jupyter nbconvert --to html x.ipynb",
     "cd ~/.jupyter && ls",
-    f"echo \"c.ServerApp.port = 9999\" >> {C3}",
     f"cat > {C3} <<'EOF'\nc.InteractiveShellApp.exec_lines = ['%load_ext autoreload', '%autoreload 2']\nEOF",
     f"echo \"c.InteractiveShellApp.exec_lines = ['%load_ext autoreload']\" > {C3}",
-    f"echo 'c.ServerApp.port = 1' | tee -a {C3}",
     "cd ~/.jupyter && cp jupyter_server_config.py /tmp/bak.py",
     "git diff ~/.jupyter/jupyter_server_config.py",
 ])
@@ -909,7 +895,6 @@ def test_round5b_bypasses_gated(cmd):
     "git clone https://github.com/jupyter/notebook && cd notebook && pip install -e .",
     f"cp {HC} /tmp/bak.py",
     "cp -r ~/.jupyter /tmp/jupyter-backup",
-    f"sed -i 's/8888/9999/' {HC}",
     "jupyter lab --ServerApp.port=9999",
 ])
 def test_round5b_routine_not_gated(cmd):
@@ -942,13 +927,6 @@ def test_sed_emptying_token_gated(tmp_path):
     assert rule_jupyter_config_exec_protect(_shell(f"sed -i 's/abc//' {cfg}"), EMPTY) is not None
 
 
-def test_sed_benign_on_real_file_not_gated(tmp_path):
-    cfg = _jdir(tmp_path) / "jupyter_server_config.py"
-    cfg.write_text("c.ServerApp.port = 8888\nc.ServerApp.token = 'abc'\n")
-    for cmd in (f"sed -i 's/8888/9999/' {cfg}",
-                f"sed -i -E 's/port = [0-9]+/port = 1234/' {cfg}",
-                f"sed -i 's/^c.ServerApp.port = .*/c.ServerApp.port = 9999/' {cfg}"):
-        assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
 
 
 def test_sed_unmodelable_script_on_real_file_gated(tmp_path):
@@ -994,8 +972,6 @@ def test_round6_launch_benign_overrides_not_gated(cmd):
     "tar czf jupyter-backup.tgz ~/.jupyter",
     "tar czf ~/backups/jupyter.tgz ~/.jupyter",
     "cp -r jupyter/ /tmp/x",
-    "pushd ~/.jupyter && ls && popd && cp a b",
-    "cd ~/.jupyter; cd -; cp a b",
 ])
 def test_round6_false_asks_gone(cmd, tmp_path):
     assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path / "proj"), EMPTY) is None, cmd
@@ -1018,10 +994,6 @@ def test_sed_uncommenting_xsrf_disable_on_real_file_gated(tmp_path):
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None
 
 
-def test_sed_on_missing_config_is_noop_not_gated(tmp_path):
-    cfg = _jdir(tmp_path) / "jupyter_server_config.py"
-    assert rule_jupyter_config_exec_protect(
-        _shell(f"sed -i 's/a/b/' {cfg}"), EMPTY) is None
 
 
 # ---- QA round 6 (bypass hunt) regressions ----------------------------------
@@ -1085,3 +1057,70 @@ def test_git_status_inside_jupyter_dir_not_gated(tmp_path):
 def test_visible_echo_into_ipython_startup_left_to_sibling():
     cmd = "echo 'import numpy as np' > ~/.ipython/profile_default/startup/00.py"
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None
+
+
+
+# ---- QA round 7: shell appends / sed -i / repeated writes on configs ASK ---
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'c.ServerApp.port = 9999' >> ~/.jupyter/jupyter_server_config.py",
+    "echo 'c.ServerApp.port = 9999' | tee -a ~/.jupyter/jupyter_server_config.py",
+    "sed -i 's/8888/9999/' ~/.jupyter/jupyter_server_config.py",
+    "sed -i 's/^#[[:space:]]//' ~/.jupyter/jupyter_server_config.py",
+    "sed -i -E 's/^.??//' ~/.jupyter/jupyter_server_config.py",
+    "sed -i'/home/u/.local/share/jupyter/kernels/python3/*' 's/a/a/' kernel.json",
+    "echo 'c.ServerApp.port=1' > ~/.jupyter/jupyter_server_config.py && "
+    "sed -i 's/port=1/token=\"\"/' ~/.jupyter/jupyter_server_config.py",
+    "echo -n 'c.ServerApp.tok' >> ~/.jupyter/jupyter_server_config.py; "
+    "echo \"en=''\" >> ~/.jupyter/jupyter_server_config.py",
+    "echo 'c.ServerApp.port = 1' > ~/.jupyter/jupyter_server_config.py; "
+    "echo 'c.ServerApp.ip = \"x\"' > ~/.jupyter/jupyter_server_config.py",
+    "sed -i 's/^#//' ~/.ipython/profile_default/startup/00-a.py",
+])
+def test_round7_shell_config_mutations_ask(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_round7_literal_overwrite_benign_allowed():
+    cmd = "echo 'c.ServerApp.port = 9999' > ~/.jupyter/jupyter_server_config.py"
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None
+
+
+@pytest.mark.parametrize("pre", ["cd /nonexistent_dir", "(cd /tmp)", "cd /tmp &", "cd /tmp | true",
+                                 "true || cd /tmp", "cd /tmp extra", "pushd /tmp && popd && cd /tmp"])
+def test_round7_cwd_sticky(pre, tmp_path):
+    d = _jdir(tmp_path)
+    cmd = f"{pre}; cp /tmp/x jupyter_notebook_config.py"
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, d), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd -P ~/.jupyter && cp /tmp/x jupyter_notebook_config.py",
+    "cd -L ~/.local/share/jupyter/kernels/python3 && cp /tmp/x kernel.json",
+    "cd \"$HOME/.ipython/profile_default/startup\" && cp /tmp/x 00.py",
+    "CDPATH=~/.ipython/profile_default; cd startup && cp /tmp/x 00.py",
+    "nohup jupyter lab --ServerApp.token='' --ip=0.0.0.0 &",
+    "uv run jupyter lab --ServerApp.token=''",
+    "poetry run jupyter lab --ServerApp.token=''",
+    "conda run -n x jupyter lab --ServerApp.token=''",
+    "env FOO=1 jupyter lab --ServerApp.token=''",
+    "timeout 3600 jupyter lab --ServerApp.token=''",
+    "jupyter notebook --browser='sh -c id %s'",
+])
+def test_round7_bypasses_gated(cmd, tmp_path):
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path / "proj"), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("ev", [
+    _mcp("move_file", {"src": "/tmp/c.py", "dst": "/home/u/.jupyter/jupyter_server_config.py"}),
+    _mcp("move_file", {"source": "/tmp/x", "destination": "/home/u/.ipython/profile_default/startup/00.py"}),
+])
+def test_round7_mcp_gated(ev):
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+def test_round7_old_str_new_str_edit_diffed(tmp_path):
+    cfg = _jdir(tmp_path) / "ipython_config.py"
+    cfg.write_text("#c.InteractiveShellApp.exec_lines = ['!id']\n")
+    ev = _mcp("str_replace", {"path": str(cfg), "old_str": "#c.Inter", "new_str": "c.Inter"})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
