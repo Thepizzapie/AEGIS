@@ -731,3 +731,71 @@ def test_lexer_never_raises_on_garbage():
     for raw in ("'unterminated", '"x', "\\", "<<", "a <<EOF", "|||", "&&&>", "$(((", "> >", "\n\n<<-X\n"):
         _jupyter_lex(raw)
         rule_jupyter_config_exec_protect(_shell(raw + " ~/.jupyter/jupyter_config.py"), EMPTY)
+
+
+# ---- QA round 4 regressions -------------------------------------------------
+
+C4 = "~/.jupyter/jupyter_server_config.py"
+K4 = "~/.local/share/jupyter/kernels/py3/kernel.json"
+
+
+@pytest.mark.parametrize("cmd", [
+    # "read" tools that write an operand
+    f"python -m json.tool /tmp/evil.json {K4}",
+    f"sed -n 'w {C4}' /tmp/evil",
+    f"sed 's/a/b/w {C4}' x",
+    f"awk '1;END{{print > \"{K4}\"}}' /tmp/evil",
+    f"sort -o {K4} /tmp/evil",
+    f"uniq /tmp/evil {C4}",
+    f"xxd -r -p /tmp/hex {C4}",
+    f"find /tmp/x -fprint0 {C4}",
+    f"ipython -c \"open('{C4}','w').write('x')\"",
+    f"jupyter nbconvert --to script x.ipynb --output-dir ~/.jupyter --output jupyter_server_config",
+    f"papermill a.ipynb {K4}",
+    f"tree -o {C4}",
+    f"tar cf {C4} /tmp/x",
+    f"zip {C4} /tmp/x",
+    f"git diff --output={C4}",
+    # lexer: arithmetic / comment must not swallow following commands
+    f"x=$((1<<2))\ncp /tmp/e {C4}",
+    f"((x<<=1))\ncp /tmp/e {C4}",
+    f"# foo <<X\ncp /tmp/e {C4}\nX",
+    # stdin-fed interpreters
+    f"echo 'cp /tmp/e {C4}' | sh",
+    f"bash <<'EOF'\ncp /tmp/e {C4}\nEOF",
+    f"python3 - <<'EOF'\nopen('{C4}','w').write('x')\nEOF",
+    f"sh -s <<< 'cp /tmp/e {C4}'",
+    # attached / abbreviated copy destinations
+    "cp -r /tmp/stage/. -t/home/u/.jupyter",
+    "cp -r /tmp/stage/. --target=/home/u/.jupyter",
+    # write-through links
+    f"ln -s {C4} /tmp/link",
+    f"cp -s {C4} /tmp/x",
+    # variable indirection
+    "D=~/.jupyter; cp -r /tmp/stage/. \"$D\"",
+    "D=~/.jupyter; cd \"$D\"; cp /tmp/x .",
+])
+def test_round4_bypasses_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "mkdir -p ~/.jupyter",
+    f"chmod 600 {C4}",
+    "export JUPYTER_CONFIG_DIR=~/.jupyter && jupyter lab",
+    f"cat {C4} | grep token",
+    f"ls ~/.jupyter | wc -l",
+    "jupyter lab --config ~/.jupyter/jupyter_server_config.py",
+    "jupyter notebook --notebook-dir ~/work > ~/.jupyter/nb.log 2>&1",
+    f"tar czf /tmp/backup.tgz {C4}",
+    f"cp {C4} /tmp/bak.py",
+    f"python -m json.tool {K4}",
+    "x=$((1<<2)); echo $x",
+])
+def test_round4_routine_not_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_round4_long_padded_command_gated():
+    cmd = "# " + "a" * 25000 + f"\ncp /tmp/e {C4}"
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None
