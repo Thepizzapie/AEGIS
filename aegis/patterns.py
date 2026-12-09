@@ -5598,7 +5598,10 @@ _JUPYTER_SAFE_LINE_RE = re.compile(
 _JUPYTER_STR_RE = re.compile(r"[rbuf]{0,2}(?:'([^'\\\n]{0,500})'|\"([^\"\\\n]{0,500})\")", re.IGNORECASE)
 _JUPYTER_SAFE_WINDOW_TRAITS = {"exec_lines", "extensions", "extra_extension", "extra_extensions"}
 
-_JUPYTER_SEPV = r"[\"']?\s*(?:\]\s*)?(?:=(?!=)|:|,)\s*"
+# Key/value separator in any syntax: `=`, JSON `:`, setattr `,`, a type
+# annotation (`token: str = ''`), then optional wrapping parens (QA r6).
+_JUPYTER_SEPV = (r"[\"']?\s*(?:\]\s*)?(?::\s*[\w.\[\], ]{1,40}?\s*=(?!=)|=(?!=)|:|,)"
+                 r"\s*(?:\(\s*){0,3}")
 _JUPYTER_EMPTY = r"[rbuf]{0,2}(?:''|\"\"|\\\"\\\"|\\'\\')"
 JUPYTER_AUTH_OFF_RE = re.compile(
     r"(?<![\w$])token" + _JUPYTER_SEPV + _JUPYTER_EMPTY
@@ -5610,6 +5613,8 @@ JUPYTER_AUTH_OFF_RE = re.compile(
     # `allow_origin_pat` is re.match'ed: anything without an escaped-dot
     # domain (`.+`, `http`, `.*`) admits any origin.
     + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'](?![^\"'\n]{0,300}\\\.)"
+    # `tornado_settings = {'xsrf_cookies': False}` switches XSRF off too.
+    + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV + r"(?:False|false|0|None)\b"
     + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",
     re.IGNORECASE,
 )
@@ -5658,6 +5663,8 @@ def _jupyter_prep(content: str) -> str:
     # JSON `\uXXXX` key/value escapes decode to the real text at load time.
     if "\\u" in content:
         content = _JUPYTER_UESC_RE.sub(lambda m: chr(int(m.group(1), 16)), content)
+    # Python joins `\`-newline continuations before parsing.
+    content = re.sub(r"\\[ \t]*\r?\n", " ", content)
     return _JUPYTER_COMMENT_RE.sub("", content)
 
 
