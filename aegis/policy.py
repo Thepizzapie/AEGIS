@@ -433,7 +433,7 @@ class Policy:
     # defaults (mode=ask). Any write into a `jupyter/kernels/<name>/` dir
     # (kernel.json's argv is exec'd on every notebook open), `jupyter
     # kernelspec install`/`ipykernel install --env`, or an exec/auth-off/
-    # loader-env traitlet (or, in a `.py` config, a process/code-exec call)
+    # loader-env traitlet (or, in a `.py` config, Python outside an AST allowlist)
     # in an ipython_*/jupyter_*_config file. See
     # rules.rule_jupyter_config_exec_protect.
     jupyter_config_exec: dict = field(default_factory=dict)

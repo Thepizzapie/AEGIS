@@ -188,7 +188,8 @@
 # (Jupyter exec's its `argv` on every notebook open), `jupyter kernelspec
 # install <dir>`, or an exec/auth-off traitlet (`exec_lines`, `kernel_cmd`,
 # `browser`, `terminado_settings`, `token = ''`, `disable_check_xsrf`, ...)
-# -- or, in a `.py` config, a process/code-exec call -- in an
+# -- or, in a `.py` config, any Python outside an AST allowlist of plain
+# config assignments -- in an
 # ipython_*/jupyter_*/jupyterhub_config file. Human escapes:
 # AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1 or a trailing '# aegis-allow'.
 #   jupyter_config_exec:

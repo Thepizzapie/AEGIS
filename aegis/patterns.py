@@ -5584,7 +5584,9 @@ _JUPYTER_SAFE_EXT = (
     r"|lab_black|nb_black|jupyter_black|dotenv|snakeviz|cython|autotime|ipython_autotime"
     r"|tensorboard|pyinstrument|jupyternotify|kedro\.ipython|blackcellmagic|jupyter_ai_magics"
 )
-_JUPYTER_RISKY_MOD = r"(?:subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins)"
+_JUPYTER_RISKY_MOD = (r"(?:subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins"
+                      r"|posix|nt|pdb|timeit|code|codeop|asyncio|pickle|marshal|pydoc|webbrowser"
+                      r"|shutil|tempfile|site|pkgutil|zipimport|imp|signal|threading|inspect)")
 _JUPYTER_SAFE_LINE_RE = re.compile(
     r"\s*(?:"
     r"%(?:load_ext|reload_ext)\s+(?:" + _JUPYTER_SAFE_EXT + r")"
@@ -5633,7 +5635,7 @@ JUPYTER_AUTH_OFF_RE = re.compile(
 JUPYTER_ENV_KEY_RE = re.compile(
     r"[\"'](?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME"
     r"|BASH_ENV|ENV|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT|JAVA_TOOL_OPTIONS|PROMPT_COMMAND"
-    r"|PYTHONINSPECT)[\"']\s*[:,]",
+    r"|PYTHONINSPECT)[\"']\s*[:,\]]",
 )
 # Any process/code/network call anywhere in a `.py` config (not just at
 # module level: a hook function defined in the file IS the payload, invoked
@@ -5734,13 +5736,28 @@ _JUPYTER_MAX_FINDINGS = 64
 # the file, so it is judged with Python's own parser instead: only config
 # assignments, benign imports and a small set of side-effect-free calls are
 # allowed; every other statement/expression is a finding.
+# Modules a `.py` config may import (QA round 12: an import ALLOWLIST, not
+# a denylist -- `pydoc.pipepager`, IPython helpers etc. were missing from
+# any denylist). Stdlib modules here expose nothing that runs commands via
+# the attributes allowed below; Jupyter-ecosystem packages are imported
+# only for their classes (`c.JupyterHub.spawner_class = KubeSpawner`).
+_JUP_PY_SAFE_IMPORT_ROOTS = frozenset((
+    "os", "sys", "pathlib", "json", "getpass", "pwd", "grp", "datetime", "re", "string",
+    "math", "glob", "warnings", "logging", "secrets", "hashlib", "ast",
+    "uuid", "typing", "collections",
+    "jupyter_core", "jupyter_server", "jupyterlab", "jupyterlab_server", "notebook",
+    "nbclassic", "jupyterhub", "kubespawner", "dockerspawner", "oauthenticator",
+    "ldapauthenticator", "nativeauthenticator", "firstuseauthenticator", "batchspawner",
+    "wrapspawner", "systemdspawner", "sudospawner", "jupytext", "nbconvert", "traitlets",
+    "jupyter_client", "ipykernel", "voila", "jupyter_resource_usage", "tornado"))
 _JUP_PY_RISKY_MODS = frozenset((
     "subprocess", "pty", "socket", "ctypes", "multiprocessing", "runpy", "importlib",
     "builtins", "__builtin__", "posix", "nt", "pdb", "timeit", "code", "codeop", "asyncio",
     "pickle", "marshal", "shelve", "commands", "popen2", "webbrowser", "urllib", "http",
     "requests", "ftplib", "smtplib", "telnetlib", "xmlrpc", "imp", "zipimport", "pkgutil",
     "site", "sysconfig", "_posixsubprocess", "signal", "threading", "concurrent", "sched",
-    "tempfile", "shutil", "platform", "inspect", "gc", "ctypes"))
+    "tempfile", "shutil", "platform", "inspect", "gc", "pydoc", "IPython", "distutils",
+    "setuptools", "pip", "venv", "ensurepip", "trace", "cProfile", "profile", "doctest"))
 _JUP_PY_SAFE_CALLS = frozenset((
     "get_config", "int", "str", "bool", "float", "list", "dict", "set", "tuple", "frozenset",
     "len", "sorted", "range", "min", "max", "abs", "round", "Path", "PurePath", "PosixPath",
@@ -5753,75 +5770,163 @@ _JUP_PY_SAFE_METHODS = frozenset((
     "cwd", "getenv", "getcwd", "cpu_count", "splitext", "normpath", "relpath", "insert",
     "prepend", "setdefault", "count", "index", "title", "zfill", "partition", "add",
     "literal_eval"))
-# Attributes of an imported module that may be READ (not only called).
+# Attributes reachable from an imported MODULE, at any depth of the chain
+# (`os.path.join` ok; `os.path.os.system`, `sys.modules[..]` are not).
 _JUP_PY_SAFE_MOD_ATTRS = frozenset((
     "environ", "path", "getenv", "sep", "pathsep", "linesep", "curdir", "pardir",
-    "devnull", "name", "getcwd", "cpu_count", "join", "expanduser", "exists", "dirname",
-    "basename", "abspath", "realpath", "isdir", "isfile", "home", "Path", "version_info",
-    "platform", "executable", "prefix", "argv", "splitext", "normpath", "getpid", "getuid",
-    "loads", "load", "dumps", "literal_eval"))
+    "devnull", "name", "getcwd", "cpu_count", "join", "expanduser", "expandvars", "exists",
+    "dirname", "basename", "abspath", "realpath", "isdir", "isfile", "home", "Path",
+    "version_info", "platform", "executable", "prefix", "argv", "splitext", "normpath",
+    "getpid", "getuid", "loads", "load", "dumps", "literal_eval", "umask", "now", "today",
+    "utcnow", "datetime", "timedelta", "get", "copy", "keys", "values", "items",
+    "getuser", "getpwnam", "pw_dir", "pw_name", "gethostname", "token_hex",
+    "token_urlsafe", "uuid4", "hex", "jupyter_data_dir", "jupyter_config_dir",
+    "jupyter_runtime_dir", "jupyter_path", "jupyter_config_path"))
+# Mutable process-global state that changes what later code loads/runs:
+# the environment (inherited by every kernel) and the import system.
+_JUP_PY_PROTECTED_ATTRS = frozenset(("environ", "modules", "meta_path", "path_hooks",
+                                     "path_importer_cache"))
+_JUP_PY_READONLY_METHODS = frozenset(("get", "copy", "keys", "values", "items", "index",
+                                      "count"))
 
 
-def _jup_is_environ(node) -> bool:
-    return ((isinstance(node, ast.Attribute) and node.attr == "environ")
-            or (isinstance(node, ast.Name) and node.id == "environ"))
+_JUP_HIJACK_ENV_RE = re.compile(
+    r"LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME"
+    r"|PYTHONINSPECT|PYTHONUSERBASE|BASH_ENV|ENV|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT"
+    r"|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|PROMPT_COMMAND|GIT_SSH_COMMAND|LESSOPEN|PAGER|EDITOR")
 
 
-def _jupyter_py_findings(text: str):
-    """Non-allowlisted statements of a `.py` config as (reason, snippet), or
-    None when the text does not parse (caller falls back to regexes)."""
+def _jup_plain_config_assign(st) -> bool:
+    """`c.A.b = <number/bool/None/short non-hijack string>` -- by far the
+    commonest statement; skip the full walk for it."""
+    if not (isinstance(st, ast.Assign) and len(st.targets) == 1
+            and isinstance(st.value, ast.Constant)):
+        return False
+    v = st.value.value
+    if isinstance(v, str) and (_JUP_HIJACK_ENV_RE.fullmatch(v) or v.startswith("__")):
+        return False
+    t = st.targets[0]
+    depth = 0
+    while isinstance(t, ast.Attribute):
+        if t.attr.startswith("__"):
+            return False
+        t = t.value
+        depth += 1
+    return isinstance(t, ast.Name) and t.id == "c" and depth >= 1
+
+
+def _jup_attr_chain(node):
+    """(root Name id, [attr, ...]) for `a.b.c`, or (None, []) when the root
+    is not a plain name (call results, subscripts ...)."""
+    attrs = []
+    while isinstance(node, ast.Attribute):
+        attrs.append(node.attr)
+        node = node.value
+    attrs.reverse()
+    return (node.id if isinstance(node, ast.Name) else None), attrs
+
+
+def _jupyter_py_findings(text: str, whole: bool = True):
+    """Non-allowlisted statements of a `.py` config as (reason, snippet).
+    ``whole``: `text` is an entire file (Write, shell overwrite, the on-disk
+    Edit result) -- then an unparseable file is itself a finding (QA round
+    12: syntax newer than the hook's Python, e.g. `type T = int`, made the
+    old regex fallback the only check). For an Edit FRAGMENT (``whole``
+    False) an unparseable text returns None and the caller uses regexes."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError):
+        if whole:
+            return [("is not parseable Python here, so it cannot be verified "
+                     "(the file is executed)", "<unparseable>")]
         return None
     why = "contains Python beyond plain config assignments (the file is executed)"
-    mods = set()
+    mods = set()          # names bound to imported modules / imported objects
+    objs = set()          # names bound to imported non-module objects (classes)
     safe_calls = set(_JUP_PY_SAFE_CALLS)
     out = []
 
-    def bad(node) -> str:
+    def check_stmt(st) -> str:
         parents = {}
-        for p_ in ast.walk(node):
-            for ch in ast.iter_child_nodes(p_):
-                parents[ch] = p_
-        for n in ast.walk(node):
-            # A module object may only be used as `mod.<safe attr>` -- never
-            # re-bound or passed (`x = os; x.replace(..)`).
-            if isinstance(n, ast.Name) and n.id in mods and not (
-                    isinstance(parents.get(n), ast.Attribute) and parents[n].value is n):
-                return f"module {n.id} used as a value"
-            # The server's environment is inherited by every kernel it spawns:
-            # no writes to os.environ (`os.environ['LD_PRELOAD'] = ..`, `.update`).
-            if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)) \
-                    and _jup_is_environ(n.value):
-                return "writes os.environ"
-            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) \
-                    and n.attr == "environ":
-                return "replaces os.environ"
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
-                    and n.func.attr not in ("get", "copy", "keys", "values", "items") \
-                    and _jup_is_environ(n.func.value):
-                return "mutates os.environ"
+        for n in ast.walk(st):                    # BFS: parents set before children
+            for ch in ast.iter_child_nodes(n):
+                parents[ch] = n
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
                               ast.Await, ast.Yield, ast.YieldFrom, ast.AsyncWith,
-                              ast.AsyncFor, ast.Global, ast.Nonlocal)):
+                              ast.AsyncFor, ast.Global, ast.Nonlocal, ast.Import,
+                              ast.ImportFrom)):
                 return type(n).__name__
+            # A loader/interpreter-hijack env var NAME as a dict key or a
+            # subscript -- after Python's own literal concatenation and
+            # escape decoding (`'LD_PRE' 'LOAD'`, `'LD_PRELOA\x44'`,
+            # `c.Spawner.environment['LD_PRELOAD'] = ..` -- QA round 12).
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) \
+                    and _JUP_HIJACK_ENV_RE.fullmatch(n.value):
+                par = parents.get(n)
+                if isinstance(par, (ast.Dict, ast.Subscript, ast.Index if hasattr(ast, "Index")
+                                    else ast.Subscript)) or (
+                        isinstance(par, ast.Call) and n in par.args[:1]):
+                    return f"sets env var {n.value}"
+            if isinstance(n, ast.Name):
+                if n.id.startswith("__"):
+                    return n.id
+                if isinstance(n.ctx, (ast.Store, ast.Del)) and (
+                        n.id in safe_calls or n.id in mods):
+                    return f"rebinds {n.id}"
+                if n.id in mods and isinstance(n.ctx, ast.Load):
+                    par = parents.get(n)
+                    if isinstance(par, ast.Attribute) and par.value is n:
+                        pass                       # checked as a chain below
+                    elif n.id in objs and not (isinstance(par, ast.Call) and par.func is n):
+                        pass                       # a class used as a value
+                    elif n.id in safe_calls and isinstance(par, ast.Call) and par.func is n:
+                        pass
+                    else:
+                        return f"{n.id} used as a value"
             if isinstance(n, ast.Attribute):
                 if n.attr.startswith("__"):
                     return "dunder attribute"
-                if isinstance(n.value, ast.Name) and n.value.id in mods \
-                        and n.attr not in _JUP_PY_SAFE_MOD_ATTRS:
-                    return f"{n.value.id}.{n.attr}"
-            if isinstance(n, ast.Name) and n.id.startswith("__"):
-                return n.id
+                par = parents.get(n)
+                if isinstance(par, ast.Attribute) and par.value is n:
+                    continue                       # judge the full chain at its top
+                root, attrs = _jup_attr_chain(n)
+                if root in mods:
+                    if root in objs:
+                        return f"attribute of imported object {root}.{'.'.join(attrs)}"
+                    for at in attrs:
+                        if at not in _JUP_PY_SAFE_MOD_ATTRS:
+                            return f"{root}.{'.'.join(attrs)}"
+                if isinstance(n.ctx, (ast.Store, ast.Del)) and (
+                        set(attrs) & _JUP_PY_PROTECTED_ATTRS or (root in mods and attrs)):
+                    return f"writes {root}.{'.'.join(attrs)}"
+            if isinstance(n, (ast.Subscript,)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                root, attrs = _jup_attr_chain(n.value)
+                if set(attrs) & _JUP_PY_PROTECTED_ATTRS or (root in mods) or \
+                        (attrs and attrs[-1] == "path" and root in mods):
+                    return f"writes {root}.{'.'.join(attrs)}[...]"
+            if isinstance(n, ast.AugAssign):
+                root, attrs = _jup_attr_chain(n.target)
+                if root in mods:
+                    return f"augments {root}.{'.'.join(attrs)}"
             if isinstance(n, ast.Call):
                 f = n.func
                 if isinstance(f, ast.Name):
                     if f.id not in safe_calls:
                         return f"call {f.id}()"
                 elif isinstance(f, ast.Attribute):
-                    if f.attr not in _JUP_PY_SAFE_METHODS:
+                    root, attrs = _jup_attr_chain(f)
+                    if f.attr not in _JUP_PY_SAFE_METHODS and not (
+                            root in mods and root not in objs
+                            and all(at in _JUP_PY_SAFE_MOD_ATTRS for at in attrs)):
                         return f"call .{f.attr}()"
+                    # Mutating the environment / import system (`os.environ.
+                    # update`, `sys.path.insert`) -- read-only methods only.
+                    if f.attr not in _JUP_PY_READONLY_METHODS and (
+                            set(attrs[:-1]) & _JUP_PY_PROTECTED_ATTRS
+                            or (root in mods and attrs[:-1] == ["path"] and root != "os")
+                            or (root in mods and attrs[:-1] and attrs[0] == "path"
+                                and root == "sys")):
+                        return f"mutates {root}.{'.'.join(attrs[:-1])}"
                 else:
                     return "computed call"
         return ""
@@ -5833,31 +5938,46 @@ def _jupyter_py_findings(text: str):
         if isinstance(st, ast.Import):
             for a in st.names:
                 root = a.name.split(".")[0]
-                if root in _JUP_PY_RISKY_MODS:
+                if root not in _JUP_PY_SAFE_IMPORT_ROOTS or root in _JUP_PY_RISKY_MODS:
                     reason = f"import {a.name}"
-                mods.add((a.asname or root))
+                bound = a.asname or root
+                if bound in safe_calls or bound in ("c", "get_config"):
+                    reason = f"import shadows {bound}"
+                mods.add(bound)
         elif isinstance(st, ast.ImportFrom):
             root = (st.module or "").split(".")[0]
-            if root in _JUP_PY_RISKY_MODS or any(a.name == "*" for a in st.names) or st.level:
+            if root not in _JUP_PY_SAFE_IMPORT_ROOTS or root in _JUP_PY_RISKY_MODS \
+                    or st.level or any(a.name == "*" for a in st.names):
                 reason = f"from {st.module} import ..."
-            elif root in ("os", "pathlib"):
-                for a in st.names:
-                    if a.name not in _JUP_PY_SAFE_MOD_ATTRS | {"PurePath", "PosixPath"} \
-                            or a.name == "environ":
-                        reason = f"from {st.module} import {a.name}"
+            for a in st.names:
+                bound = a.asname or a.name
+                if bound in safe_calls or bound in ("c", "get_config"):
+                    reason = f"import shadows {bound}"
+                    continue
+                if root in ("os", "pathlib", "json", "getpass", "secrets", "uuid",
+                            "datetime", "jupyter_core"):
+                    if a.name in _JUP_PY_SAFE_MOD_ATTRS | {"PurePath", "PosixPath"} \
+                            and a.name != "environ":
+                        safe_calls.add(bound)      # a safe function / class
                     else:
-                        safe_calls.add(a.asname or a.name)
+                        reason = reason or f"from {st.module} import {a.name}"
+                else:
+                    mods.add(bound)
+                    objs.add(bound)                # ecosystem class: value use only
         elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
-            continue                                  # docstring
+            continue                               # docstring
+        elif _jup_plain_config_assign(st):
+            continue                               # fast path: `c.A.b = <literal>`
         else:
-            reason = bad(st)
+            reason = check_stmt(st)
         if reason:
             seg = ast.get_source_segment(text, st) or reason
             out.append((why + f": {reason}", seg[:2000]))
     return out
 
 
-def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = False) -> list:
+def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = False,
+                            whole: bool = True) -> list:
     """Every exec/auth-off/env-hijack shape in `content` (a Jupyter/IPython
     config body, or a shell command writing one), as (reason, snippet)
     pairs. Callers diff before/after lists for an Edit. Bounded: at most
@@ -5890,7 +6010,7 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
             return out
     groups = [(JUPYTER_AUTH_OFF_RE, "switches off the Jupyter server's own auth/XSRF/origin check"),
               (JUPYTER_ENV_KEY_RE, "injects a loader/interpreter-hijack environment variable")]
-    py_ast = _jupyter_py_findings(content) if is_py else None
+    py_ast = _jupyter_py_findings(content, whole=whole) if is_py else None
     if py_ast:
         out.extend(py_ast)
         if first_only:
@@ -5935,9 +6055,9 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
     return out
 
 
-def jupyter_config_dangerous_hit(content: str, *, is_py: bool) -> str:
+def jupyter_config_dangerous_hit(content: str, *, is_py: bool, whole: bool = True) -> str:
     """First finding's reason, or ''."""
-    f = jupyter_config_findings(content, is_py=is_py, first_only=True)
+    f = jupyter_config_findings(content, is_py=is_py, first_only=True, whole=whole)
     return f[0][0] if f else ""
 
 

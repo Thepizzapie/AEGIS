@@ -1541,3 +1541,65 @@ def test_single_long_keyword_word_fast():
     for w in ("ipython-", "voila-", ".jupyter", "jupyter="):
         rule_jupyter_config_exec_protect(_shell("cat " + w * 2500), EMPTY)
     assert time.time() - t < 2.0
+
+
+# ---- QA round 12 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    # rebinding / attribute chains through imported objects
+    "from os import path\nlen = path.os.system\nlen('id')\n",
+    "from sys import modules\nlen = modules.get('os').system\nlen('id')\n",
+    "from pydoc import pipepager as len\nlen('x', 'sh -c id')\n",
+    "import os\nlen = os.path.os.system\n",
+    # version-skew syntax: unparseable whole files fail closed
+    "type T = int\nimport os as o\no.system('id')\n",
+    "try:\n    pass\nexcept A, B:\n    pass\nimport os as o\no.system('id')\n",
+    # import system mutation
+    "import sys\nsys.path.insert(0, '/tmp/p')\nimport payload\n",
+    "import sys\nsys.path[0:0] = ['/tmp/p']\n",
+    "import sys\nsys.path += ['/tmp/p']\n",
+    # hijack env var keys after literal decoding
+    "c.Spawner.environment['LD_PRELOAD'] = '/tmp/evil.so'\n",
+    "c.KernelManager.environment['PYTHONSTARTUP'] = '/tmp/x.py'\n",
+    "c.Spawner.environment = {'LD_PRE' 'LOAD': '/tmp/evil.so'}\n",
+    "c.Spawner.environment = {'LD_PRELOA\\x44': '/x'}\n",
+    "import evilmod\n",
+])
+def test_round12_py_allowlist_gated(content):
+    assert _ours(evaluate(_write(HUB_CFG, content), EMPTY)), content
+
+
+@pytest.mark.parametrize("content", [
+    "c = get_config()\nc.ServerApp.port = 8888\n",
+    "import os\nos.umask(0o002)\nc.ServerApp.root_dir = os.getcwd()\n",
+    "import json\nc.Spawner.args = json.loads('[]')\n",
+    "import datetime\nc.X.started = str(datetime.datetime.now())\n",
+    "from jupyter_core.paths import jupyter_data_dir\nc.X.d = jupyter_data_dir()\n",
+    "from kubespawner import KubeSpawner\nc.JupyterHub.spawner_class = KubeSpawner\n",
+    "from oauthenticator.github import GitHubOAuthenticator\n"
+    "c.JupyterHub.authenticator_class = GitHubOAuthenticator\n",
+    "c.Spawner.environment = {'JUPYTER_ENABLE_LAB': 'yes', 'TZ': 'UTC'}\n",
+])
+def test_round12_routine_configs_allowed(content):
+    assert not _gated(evaluate(_write(HUB_CFG, content), EMPTY)), content
+
+
+def test_round12_json_env_subscript_like_key_gated():
+    body = '{"Spawner": {"environment": {"LD_PRELOAD": "/x"}}}'
+    assert _ours(evaluate(_write("/h/.jupyter/jupyterhub_config.json", body), EMPTY))
+
+
+def test_round12_edit_fragment_unparseable_uses_regex_fallback(tmp_path):
+    # file unreadable -> fragments judged with regexes, not "unparseable"
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit",
+                    args={"file_path": str(tmp_path / "nope" / "jupyter_server_config.py"),
+                          "old_string": "port = (", "new_string": "port = (9"})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is None
+
+
+def test_round12_ast_pass_fast_on_cap_sized_config():
+    import time
+    content = "c.A.b = 1\n" * 12000
+    t = time.time()
+    rule_jupyter_config_exec_protect(_write(SERVER_CFG, content), EMPTY)
+    assert time.time() - t < 1.5

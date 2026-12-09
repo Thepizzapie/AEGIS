@@ -12964,14 +12964,18 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
          not gated.);
        - a loader/interpreter-hijack env var name as a quoted key
          (`Spawner.environment = {'LD_PRELOAD': ...}`);
-       - `.py` only: any process/code/network call (`_CONFTEST_EXEC_CALL`
-         vocabulary plus `os.exec*/spawn*/posix_spawn*/startfile/fork*`,
-         word-bounded, anywhere -- a hook function defined here IS the
-         payload), a bare call to a name imported `from subprocess/os/pty
-         import ...`, `load_subconfig(`/`execfile(`/`compile(`/
-         `runpy.run_path(`, `from os import system/popen/exec*/spawn*`, or
-         `import subprocess/pty/socket/ctypes/multiprocessing/runpy`.
-         `import os` alone is not gated.
+       - `.py` only: anything outside an AST ALLOWLIST (`patterns.
+         _jupyter_py_findings`, Python's own parser): allowed are `c.*`
+         and plain-variable assignments, imports from a safe stdlib/
+         Jupyter-ecosystem list, a small set of side-effect-free calls/
+         methods, and module attribute chains of safe names (`os.path.
+         join`, `os.environ.get`); function/class/lambda defs, other calls,
+         dunder access, a module or imported object used as a value or
+         attribute-walked, rebinding a safe name, writes to `os.environ`/
+         `sys.path`/`sys.modules`, a hijack env-var name (`LD_PRELOAD`,
+         `PYTHONSTARTUP`, ...) as a dict key or subscript after literal
+         decoding, and an unparseable whole file are findings; an
+         unparseable Edit fragment falls back to the regex vocabulary.
        JSON `\\uXXXX` escapes are decoded and full-line `#` comments
        stripped before matching. Routine config (`c.ServerApp.port`,
        `c.InlineBackend.figure_format`, extension enable maps,
@@ -13042,7 +13046,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     (`rule_pysite_protect`, workspace confinement) partially cover;
     `nbconfig/*.json` `load_extensions` and installed nb/lab extensions are
     out of scope; a `.py` config payload assembled indirectly (string
-    building, `getattr` on a non-`os`/`subprocess` module) defeats the
+    building) defeats the
     vocabulary; an Edit split across `old_string`/`new_string` is only
     caught when the target file is readable from the hook; `find`/glob path
     indirection and shell-computed paths/commands (`$j kernelspec install`)
@@ -13278,7 +13282,22 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `nbconfig/` and lab settings (browser JS with kernel access) are any-
     write surfaces and `extra_labextensions_path`-style traitlets are
     gated; `sed -n Np` reads, `| python -m json.tool`, and same-dir `.bak`
-    backups no longer false-ASK; wall-clock test thresholds loosened."""
+    backups no longer false-ASK; wall-clock test thresholds loosened.
+
+    Round 12: the allowlist itself was bypassed by rebinding a safe-call
+    name (`len = path.os.system`), walking attributes of imported OBJECTS
+    (`from os import path; path.os`, `modules.get('os').system`), a module
+    missing from the risky DENYlist (`pydoc.pipepager`), version-skew
+    syntax that made the file unparseable here (`type T = int` ->
+    regex fallback), `sys.path` mutation, and hijack env-var keys via
+    subscript store / literal concatenation / escapes (`environment
+    ['LD_PRELOAD']`, `'LD_PRE' 'LOAD'`). Now: an import ALLOWLIST, full
+    attribute-chain checks from the root name, no rebinding of safe or
+    imported names, `sys.path`/`sys.modules`/`os.environ` writes and
+    mutating calls are findings, decoded hijack-var keys are findings, an
+    unparseable WHOLE file is a finding (only Edit fragments fall back to
+    regexes), one tree walk per statement plus a fast path for plain
+    `c.A.b = <literal>` lines."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -14464,8 +14483,9 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
                 return f[0]
             return ""
         text = "\n".join(o + "\n" + n for o, n, _ in edits)
-        return patterns.jupyter_config_dangerous_hit(text, is_py=is_py)
-    return patterns.jupyter_config_dangerous_hit("\n".join(_flatten_strings(a)), is_py=is_py)
+        return patterns.jupyter_config_dangerous_hit(text, is_py=is_py, whole=False)
+    return patterns.jupyter_config_dangerous_hit("\n".join(_flatten_strings(a)), is_py=is_py,
+                                                 whole=False)
 
 
 def _repl_rc_exec_allowed_by_policy(cfg: dict, text: str) -> bool:
