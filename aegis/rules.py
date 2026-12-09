@@ -13430,7 +13430,15 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     tuple assignment to config traits (`c.S.cpu_limit, c.S.mem_limit = 2,
     '4G'`) ASKs although harmless; constant-folded auth values (`not
     False`, `bool(1)`, `dict(xsrf_cookies=not True)`) are the disclosed
-    "assembled indirectly" class."""
+    "assembled indirectly" class.
+
+    Round 19 (bypass): heredoc delimiters bash unquotes differently from
+    this lexer (`<<$'A'`, `<<A$""`) made it swallow the real commands after
+    them -- an unusual delimiter now makes the heredoc segment opaque with
+    its whole body counted as command text; MCP destinations through a
+    symlink and `for`-loop targets were closed in the same round's design
+    pass; JSON `null` `xsrf_cookies`; an undiffable Edit result skips the
+    before-pass (Edit cost)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13659,7 +13667,11 @@ def _jupyter_lex(raw: str) -> list:
                 op = pend_redir
                 pend_redir = None
                 if op in ("<<", "<<-"):
-                    pending_heredocs.append((seg, op, w, any(c in r for c in "'\"\\")))
+                    # A delimiter this lexer may unquote differently from bash
+                    # (`$'A'`, `A$""`, ...) can make it swallow real commands:
+                    # flag it so the body counts as command text (QA r19).
+                    odd = "$" in r or not re.fullmatch(r"[\w.\-]+", w)
+                    pending_heredocs.append((seg, op, w, any(c in r for c in "'\"\\"), odd))
                 elif op == "<<<":
                     seg.heredocs.append((not ("$" in r and not r.startswith("'")), w))
                 elif op in (">&", "<&") and re.fullmatch(r"\d+-?|-", w):
@@ -13755,7 +13767,7 @@ def _jupyter_lex(raw: str) -> list:
             end_seg(True)
             # Heredoc bodies start on the line after their `<<` operator.
             while pending_heredocs:
-                hseg, op, delim, quoted = pending_heredocs.pop(0)
+                hseg, op, delim, quoted, odd = pending_heredocs.pop(0)
                 body = []
                 i += 1
                 while i < n:
@@ -13771,6 +13783,9 @@ def _jupyter_lex(raw: str) -> list:
                 if not quoted:
                     text = text.replace("\\\n", "")    # bash joins `\`-newline
                 hseg.heredocs.append((quoted, text))
+                if odd:
+                    hseg.subst = True
+                    hseg.hidden.extend(t for t in re.split(r"[\s;&|<>()]+", text) if t)
                 if i >= n:
                     break
             i += 1
@@ -14691,6 +14706,8 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
             after_l = patterns.jupyter_config_findings(after, is_py=is_py)
             if not after_l:
                 return ""                     # nothing to diff (skips the before pass)
+            if any(f[1] in ("overflow", "<too-large>", "<unparseable>") for f in after_l):
+                return "edits a config with too many findings to diff reliably"
             before_l = patterns.jupyter_config_findings(base, is_py=is_py)
             cap = patterns._JUPYTER_MAX_FINDINGS
             if len(after_l) >= cap or len(before_l) >= cap or any(

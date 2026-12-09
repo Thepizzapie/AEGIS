@@ -2150,3 +2150,36 @@ def test_batch_item_with_destination_key_gated():
     ev = _mcp("move_files", {"files": [{"source": "/tmp/k",
                                        "destination": "/home/u/.local/share/jupyter/kernels/py/kernel.json"}]})
     assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+# ---- QA round 19 (bypass) regressions ---------------------------------------
+
+@pytest.mark.parametrize("delim", ["$'A'", "$\"A\"", "A$''", "A$\"\""])
+@pytest.mark.parametrize("payload", [
+    "cp /tmp/x ~/.jupyter/jupyter_server_config.py",
+    "echo \"c.ServerApp.token = ''\" > ~/.jupyter/jupyter_server_config.py",
+    "jupyter lab --ServerApp.token=''",
+])
+def test_odd_heredoc_delimiter_does_not_swallow(delim, payload):
+    cmd = f"cat <<{delim} >/dev/null\nA\n$A\n{payload}\n{delim}"
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_symlinked_mcp_destination_gated(tmp_path):
+    kd = tmp_path / ".local" / "share" / "jupyter" / "kernels" / "py3"
+    kd.mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "kd").symlink_to(kd)
+    ev = _mcp("copy_file", {"source": "/tmp/x", "destination": f"{proj}/kd/launch.sh"})
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+def test_json_null_xsrf_cookies_gated():
+    body = json.dumps({"ServerApp": {"tornado_settings": {"xsrf_cookies": None}}})
+    assert _ours(evaluate(_write(SERVER_JSON, body), EMPTY))
+
+
+def test_normal_heredoc_still_allowed():
+    cmd = "cat <<'EOF' > /tmp/notes.txt\nhello\nEOF\nls ~/.jupyter"
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None
