@@ -1794,3 +1794,49 @@ def test_round15_gated(body):
 ])
 def test_round15_routine_allowed(body):
     assert not _gated(evaluate(_write(SERVER_CFG, "c = get_config()\n" + body), EMPTY)), body
+
+
+# ---- QA round 15 (design LOWs) ---------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tee -ia ~/.jupyter/jupyter_server_config.py <<'EOF'\nc.ServerApp.port = 1\nEOF",
+    "tee --ap ~/.jupyter/jupyter_server_config.py <<'EOF'\nc.ServerApp.port = 1\nEOF",
+    "jupyter labextension install /tmp/evil",
+    "jupyter labextension develop /tmp/evil --overwrite",
+    "jupyter nbextension install /tmp/evil --user",
+    "jupyter server extension enable evil",
+    "BROWSER='sh -c id' jupyter lab",
+    "ipython --ext=evil",
+])
+def test_round15_low_shell_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("body", [
+    "c.InteractiveShellApp.exec_lines = []\n",
+    "c.FileContentsManager.pre_save_hook = None\n",
+    "c.ServerApp.browser = ''\n",
+    "c.ServerApp.allow_origin_pat = ''\n",
+    "c.Application.logging_config = {}\n",
+    "c.TerminalInteractiveShell.editor = 'vi'\n",
+])
+def test_round15_inert_defaults_allowed(body):
+    assert not _gated(evaluate(_write(IPY_CFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "while True:\n    pass\n",
+    "x = 9**9**9\n",
+    "x = 'a' * 10000000000\n",
+])
+def test_round15_hang_constructs_gated(body):
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+def test_allow_as_string_is_one_pattern():
+    pol = Policy(jupyter_config_exec={"allow": "team"})
+    assert rule_jupyter_config_exec_protect(_write(KSPEC_USER, EVIL_KSPEC), pol) is not None
+
+
+def test_small_constant_power_allowed():
+    assert not _gated(evaluate(_write(SERVER_CFG, "c.ServerApp.max_body_size = 2 ** 30\n"), EMPTY))

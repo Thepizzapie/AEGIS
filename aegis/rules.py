@@ -12886,7 +12886,10 @@ def rule_ipython_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 def _jupyter_config_exec_allowed_by_policy(cfg: dict, text: str) -> bool:
-    for pat in (cfg.get("allow") or []):
+    allow = cfg.get("allow") or []
+    if isinstance(allow, str):
+        allow = [allow]                   # `allow: 'x'` is one pattern, not chars
+    for pat in allow:
         try:
             if re.search(str(pat), text, re.IGNORECASE):
                 return True
@@ -13044,8 +13047,9 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     common, legitimate `jupytext`/custom-manager case) -- the module must
     itself be planted; `jpserver_extensions` likewise; (a plain `import
     <module>` in a `.py` config IS gated unless on the import allowlist);
-    `nbconfig/*.json` `load_extensions` and installed nb/lab extensions are
-    out of scope; a `.py` config payload assembled indirectly (string
+    extensions installed by a package manager (`pip install some-extension`)
+    are out of scope (the extension DIRS and `jupyter labextension/
+    nbextension install|enable` are gated); a `.py` config payload assembled indirectly (string
     building) defeats the
     vocabulary; an Edit split across `old_string`/`new_string` is only
     caught when the target file is readable from the hook; `find`/glob path
@@ -13339,7 +13343,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     or escape-decoded in a pair -- mapping arguments must be constant-keyed
     literals and constant pair keys are hijack-checked; attributes of a
     call result (`Path(..).unlink` as a value, `os.environ.copy().update`)
-    must be a safe method that is called."""
+    must be a safe method that is called. The round-15 design review
+    returned the first PASS (no HIGH/MED); its LOW notes were also taken:
+    `tee -ia`/`--ap` heredoc appends, `jupyter labextension/nbextension
+    install|enable` and `server extension enable` gated, `BROWSER=` and
+    `ipython --ext` launch forms, inert generated defaults (`exec_lines =
+    []`, `editor = 'vi'`, empty `allow_origin_pat`) no longer ASK, hang-only
+    constructs (`while`, huge `**`/`*`) are findings, a string `allow` is
+    one pattern."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13735,6 +13746,11 @@ def _jupyter_install_cmd(raw: str) -> bool:
             joined = " ".join(w)
             if re.search(r"\bkernelspec\s+install\b", joined):
                 return True                       # jupyter / jupyter_core(.command)
+            # Browser/server extension installers from agent-chosen input.
+            if re.search(r"\b(?:labextension\s+(?:install|develop|link)|nbextension\s+"
+                         r"(?:install|enable)|serverextension\s+enable|server\s+extension\s+enable)\b",
+                         joined):
+                return True
             # API forms inside `python -c` code (QA round 11).
             if re.search(r"install_kernel_spec\s*\(|ipykernel\.kernelspec|kernelspecapp", joined) \
                     and re.search(r"\binstall", joined):
@@ -13933,6 +13949,8 @@ def _jupyter_visible_write(segs):
             ops = [w for w in flags if not re.fullmatch(r"-a|--append|-", w)]
             if base == "cat" and ops:
                 return None
+            if any(w.startswith("-") and w != "-" for w in ops):
+                return None                       # `tee -ia`, `--ap`: not a plain overwrite
             o = outs(seg)
             mode = _jupyter_redir_mode(o)
             if mode is None:
@@ -14029,6 +14047,8 @@ def _jupyter_override_hit(seg) -> str:
     for w in seg.words:
         if re.fullmatch(r"JUPYTER_TOKEN=", w) or w.startswith("JUPYTER_TOKEN_FILE="):
             return "sets the server token from an empty value or an agent-chosen file"
+        if w.startswith("BROWSER=") and re.search(r"[\s;|&$`%]", w[8:]):
+            return "sets BROWSER to a command template the server runs"
     # The launcher may sit behind a wrapper (`nohup`, `env`, `timeout 3600`,
     # `uv run`, `poetry run`, `conda run -n x` -- QA round 7): find it anywhere.
     start = None
@@ -14050,6 +14070,9 @@ def _jupyter_override_hit(seg) -> str:
     pairs, j = [], 0
     while j < len(raws):
         r, w = raws[j], words[j]
+        if w.split("=", 1)[0] == "--ext":
+            w = "--InteractiveShellApp.extra_extensions" + w[len("--ext"):]
+            r = "--InteractiveShellApp.extra_extensions" + (r[len("--ext"):] if r.startswith("--ext") else "")
         if w.split("=", 1)[0] == "--browser":
             # traitlets alias for ServerApp/NotebookApp.browser
             w = "--ServerApp.browser" + w[len("--browser"):]
@@ -14358,7 +14381,8 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
                    or bool(re.search(r"(?i)(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
                                      r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:\w+\.\w|browser\b)", cmd))
-                   or "jupyter_token" in cmd.lower()
+                   or "jupyter_token" in cmd.lower() or "browser=" in cmd.lower()
+                   or bool(re.search(r"(?i)ipython\S{0,64}\s[^|;&\n]{0,200}?--ext\b", cmd))
                    or any(_jupyter_dir_like(m.group(1)) for m in
                           re.finditer(r"(?i)\b(?:cd|pushd)\s+(\S+)", cmd))
                    # A relative `jupyter/` / `ipython/` destination (`cd

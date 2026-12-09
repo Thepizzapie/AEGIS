@@ -5627,7 +5627,7 @@ JUPYTER_AUTH_OFF_RE = re.compile(
     + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[^\"'\n\s]{0,50}\*"
     # `allow_origin_pat` is re.match'ed: anything without an escaped-dot
     # domain (`.+`, `http`, `.*`) admits any origin.
-    + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'](?![^\"'\n]{0,300}\\\.)"
+    + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'](?=[^\"'\n])(?![^\"'\n]{0,300}\\\.)"
     # `tornado_settings = {'xsrf_cookies': False}` switches XSRF off too.
     + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV + r"(?:False|false|0|None)\b"
     + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",
@@ -5962,6 +5962,20 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                               ast.AsyncFor, ast.Global, ast.Nonlocal, ast.Import,
                               ast.ImportFrom) + _JUP_AST_MATCH):
                 return type(n).__name__           # `match`: capture names bind bare strs
+            # Availability: a config that never finishes loading hangs every
+            # launch (`while True`, `9**9**9`, `'a'*10**10` -- QA round 15).
+            if isinstance(n, ast.While):
+                return "while loop"
+            if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Pow, ast.LShift)) and not (
+                    isinstance(n.left, ast.Constant) and isinstance(n.right, ast.Constant)
+                    and isinstance(n.left.value, int) and isinstance(n.right.value, int)
+                    and abs(n.left.value) <= 1024 and 0 <= n.right.value <= 64):
+                return "power/shift expression"           # `2 ** 30` stays allowed
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) and any(
+                    isinstance(x, ast.Constant) and isinstance(x.value, int)
+                    and not isinstance(x.value, bool) and abs(x.value) > 100000
+                    for x in (n.left, n.right)):
+                return "huge repetition"
             if isinstance(n, ast.ExceptHandler) and n.name and (
                     n.name in safe_calls or n.name in mods or n.name in _JUP_PY_BUILTIN_NAMES):
                 return f"rebinds {n.name}"
@@ -6195,6 +6209,14 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
         name = m.group(0).strip(".\"' :").lower()
         window, done = _jupyter_value_window(text, m.end(), to_eol=is_py)
         if done and name in _JUPYTER_SAFE_WINDOW_TRAITS and _jupyter_window_safe(window):
+            continue
+        # Inert generated defaults (`exec_lines = []`, `pre_save_hook = None`,
+        # `browser = ''`, `editor = 'vi'`) -- uncommenting them runs nothing.
+        if done and re.fullmatch(r"""\s*[\]'"]?\s*(?:=|:)\s*(?:\[\]|\{\}|\(\)|''|""|None|null)\s*,?\s*""",
+                                 window):
+            continue
+        if done and name == "editor" and re.fullmatch(
+                r"""\s*(?:=|:)\s*['"][\w.-]{1,40}['"]\s*,?\s*""", window):
             continue
         # Snippet = the WHOLE value (or, past the cap, the whole remainder of
         # the file) so an Edit diff sees any change inside an existing
