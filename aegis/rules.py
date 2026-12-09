@@ -13039,11 +13039,11 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `--X.code_to_run=` override IS, since QA round 5);
     a kernelspec under a data dir with no `jupyter` path segment (a custom
     `JUPYTER_PATH` root) is not matched; the `*_class` traitlets
-    (`contents_manager_class`, `kernel_manager_class`, ...) and a plain
-    `import <module>` in a `.py` config import an arbitrary module by name
-    and are NOT gated (the common, legitimate `jupytext`/custom-manager
-    case) -- the imported module must itself be planted, which other guards
-    (`rule_pysite_protect`, workspace confinement) partially cover;
+    (`contents_manager_class`, `kernel_manager_class`, ...) given an import
+    STRING import an arbitrary module by name and are NOT gated (the
+    common, legitimate `jupytext`/custom-manager case) -- the module must
+    itself be planted; `jpserver_extensions` likewise; (a plain `import
+    <module>` in a `.py` config IS gated unless on the import allowlist);
     `nbconfig/*.json` `load_extensions` and installed nb/lab extensions are
     out of scope; a `.py` config payload assembled indirectly (string
     building) defeats the
@@ -13297,7 +13297,22 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     mutating calls are findings, decoded hijack-var keys are findings, an
     unparseable WHOLE file is a finding (only Edit fragments fall back to
     regexes), one tree walk per statement plus a fast path for plain
-    `c.A.b = <literal>` lines."""
+    `c.A.b = <literal>` lines.
+
+    Round 13: allowed calls still accepted dangerous VALUES -- builtins
+    passed as arguments (`sorted([...], key=exec)`, `max(.., key=eval)`) --
+    and protected objects could be aliased (`e = os.environ; e.update(..)`,
+    `p = sys.path; p += [..]`, walrus/for targets, `dict.update(os.environ,
+    ..)`, `list.insert(sys.path, ..)`); hijack env vars passed as KEYWORDS
+    (`dict(LD_PRELOAD=..)`, `.update(LD_PRELOAD=..)`) and `PYTHONWARNINGS`/
+    `PATH` keys were missed; IPython `user_aliases` (shell commands run on
+    `ls`) and `editor`/template/static/script path traits were not in the
+    vocabulary; a valueless `--X.disable_check_xsrf` flag; near-cap configs
+    cost ~0.5 s. Now: any builtin name other than the safe-call set used
+    anywhere is a finding, a protected object (`os.environ`, `sys.path`,
+    `sys.modules`, ...) may only be subscripted or have a method called on
+    it, hijack-var keyword names are findings, the vocabulary grows, and an
+    AST node budget (20k; real configs are far smaller) fails closed."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -14021,7 +14036,9 @@ def _jupyter_override_hit(seg) -> str:
                 name, val = r, raws[j + 1] if words[j + 1] else "''"
                 j += 1
             else:
+                # Valueless: `--X.token` (empty) or a Bool flag (`--X.disable_check_xsrf`).
                 name, val = r, "''"
+                pairs.append(name.lstrip("'\"").lstrip("-") + "=True")
             pairs.append(name.lstrip("'\"").lstrip("-") + "=" + val)
         j += 1
     for pr in pairs:

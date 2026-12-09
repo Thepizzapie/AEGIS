@@ -4,6 +4,7 @@ Regex, not naive globs. These back the built-in rules in
 ``aegis.rules`` that ship secure-by-default.
 """
 import ast
+import builtins as _builtins
 import fnmatch
 import os
 import functools
@@ -5566,9 +5567,11 @@ _JUPYTER_DISTINCT_TRAIT = (
     r"|terminado_settings|shell_command|pre_save_hook|post_save_hook"
     r"|pre_spawn_hook|post_stop_hook|post_auth_hook|logging_config|extra_extensions?"
     r"|extra_labextensions_path|extra_nbextensions_path|labextensions_path"
+    r"|user_aliases|default_aliases|script_paths|extra_template_paths|extra_static_paths"
+    r"|kernel_dirs|template_paths|static_paths"
 )
 # Common English words: only when trait-shaped (`.cmd`, `'cmd'`, `"cmd"`).
-_JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions"
+_JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions|editor"
 JUPYTER_EXEC_TRAIT_RE = re.compile(
     r"(?<![\w$])(?:" + _JUPYTER_DISTINCT_TRAIT + r")(?![\w])"
     + r"|\.(?:" + _JUPYTER_WORD_TRAIT + r")(?![\w])"
@@ -5793,19 +5796,57 @@ _JUP_PY_READONLY_METHODS = frozenset(("get", "copy", "keys", "values", "items", 
 _JUP_HIJACK_ENV_RE = re.compile(
     r"LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w+|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME"
     r"|PYTHONINSPECT|PYTHONUSERBASE|BASH_ENV|ENV|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT"
-    r"|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|PROMPT_COMMAND|GIT_SSH_COMMAND|LESSOPEN|PAGER|EDITOR")
+    r"|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|PROMPT_COMMAND|GIT_SSH_COMMAND|LESSOPEN|PAGER|EDITOR"
+    r"|PYTHONWARNINGS|PYTHONBREAKPOINT|PYTHONEXECUTABLE|PYTHONPYCACHEPREFIX|IPYTHONDIR"
+    r"|JUPYTER_PATH|JUPYTER_CONFIG_DIR|JUPYTER_CONFIG_PATH|JUPYTER_DATA_DIR|PATH")
+# Builtins a config may reference at all (QA round 13: `sorted([...],
+# key=exec)` passed `exec` as a VALUE to an allowed call).
+_JUP_PY_BUILTIN_NAMES = frozenset(dir(_builtins))
+_JUP_PY_SAFE_BUILTIN_VALUES = frozenset(("True", "False", "None", "Ellipsis",
+                                         "NotImplemented"))
 
 
-def _jup_plain_config_assign(st) -> bool:
-    """`c.A.b = <number/bool/None/short non-hijack string>` -- by far the
-    commonest statement; skip the full walk for it."""
-    if not (isinstance(st, ast.Assign) and len(st.targets) == 1
-            and isinstance(st.value, ast.Constant)):
+def _jup_pure_literal(node, budget=None) -> bool:
+    """A literal tree (numbers/strings/bools/None in lists/tuples/sets/
+    dicts) with no hijack-var or dunder string anywhere -- iterative."""
+    stack = [node]
+    seen = 0
+    while stack:
+        n = stack.pop()
+        seen += 1
+        if seen > 100000:
+            return False
+        if isinstance(n, ast.Constant):
+            v = n.value
+            if isinstance(v, str) and (_JUP_HIJACK_ENV_RE.fullmatch(v) or v.startswith("__")):
+                return False
+            continue
+        if isinstance(n, (ast.List, ast.Tuple, ast.Set)):
+            stack.extend(n.elts)
+            continue
+        if isinstance(n, ast.Dict):
+            if any(k is None for k in n.keys):
+                return False
+            stack.extend(n.keys)
+            stack.extend(n.values)
+            continue
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)) \
+                and isinstance(n.operand, ast.Constant):
+            continue
         return False
-    v = st.value.value
-    if isinstance(v, str) and (_JUP_HIJACK_ENV_RE.fullmatch(v) or v.startswith("__")):
+    return True
+
+
+def _jup_plain_config_assign(st, reserved=frozenset()) -> bool:
+    """`c.A.b = <literal>` / `name = <literal>` -- by far the commonest
+    statements; skip the full walk for them."""
+    if not (isinstance(st, ast.Assign) and len(st.targets) == 1
+            and _jup_pure_literal(st.value)):
         return False
     t = st.targets[0]
+    if isinstance(t, ast.Name):
+        return not t.id.startswith("__") and t.id not in reserved \
+            and t.id not in _JUP_PY_BUILTIN_NAMES
     depth = 0
     while isinstance(t, ast.Attribute):
         if t.attr.startswith("__"):
@@ -5813,6 +5854,11 @@ def _jup_plain_config_assign(st) -> bool:
         t = t.value
         depth += 1
     return isinstance(t, ast.Name) and t.id == "c" and depth >= 1
+
+
+# Real configs are a few thousand AST nodes; past this, fail closed rather
+# than spend >0.3 s walking (QA round 13: 125 KB of `[a,a,...]` took 0.5 s).
+_JUP_PY_NODE_BUDGET = 20000
 
 
 def _jup_attr_chain(node):
@@ -5842,13 +5888,19 @@ def _jupyter_py_findings(text: str, whole: bool = True):
         return None
     why = "contains Python beyond plain config assignments (the file is executed)"
     mods = set()          # names bound to imported modules / imported objects
+    sys_aliases = set()   # `import sys as s`
     objs = set()          # names bound to imported non-module objects (classes)
     safe_calls = set(_JUP_PY_SAFE_CALLS)
     out = []
 
+    budget = [_JUP_PY_NODE_BUDGET]
+
     def check_stmt(st) -> str:
         parents = {}
         for n in ast.walk(st):                    # BFS: parents set before children
+            budget[0] -= 1
+            if budget[0] < 0:
+                return "too large/complex to inspect"
             for ch in ast.iter_child_nodes(n):
                 parents[ch] = n
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
@@ -5867,9 +5919,15 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                                     else ast.Subscript)) or (
                         isinstance(par, ast.Call) and n in par.args[:1]):
                     return f"sets env var {n.value}"
+            if isinstance(n, ast.keyword) and n.arg and _JUP_HIJACK_ENV_RE.fullmatch(n.arg):
+                return f"sets env var {n.arg}"         # dict(LD_PRELOAD=..), .update(..=)
             if isinstance(n, ast.Name):
                 if n.id.startswith("__"):
                     return n.id
+                if n.id in _JUP_PY_BUILTIN_NAMES and n.id not in _JUP_PY_SAFE_BUILTIN_VALUES:
+                    par = parents.get(n)
+                    if not (n.id in safe_calls and isinstance(par, ast.Call) and par.func is n):
+                        return f"builtin {n.id} used"
                 if isinstance(n.ctx, (ast.Store, ast.Del)) and (
                         n.id in safe_calls or n.id in mods):
                     return f"rebinds {n.id}"
@@ -5889,7 +5947,17 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                 par = parents.get(n)
                 if isinstance(par, ast.Attribute) and par.value is n:
                     continue                       # judge the full chain at its top
+                par = parents.get(n)
                 root, attrs = _jup_attr_chain(n)
+                # `e = os.environ` / `p = sys.path`: a protected object may
+                # only be read through a subscript or a method call on it.
+                if root in mods and attrs and (
+                        attrs[-1] in _JUP_PY_PROTECTED_ATTRS
+                        or (root == "sys" or root in sys_aliases) and attrs[-1] == "path") \
+                        and isinstance(n.ctx, ast.Load) \
+                        and not isinstance(par, ast.Subscript):
+                    if not (isinstance(par, ast.Attribute) and par.value is n):
+                        return f"aliases {root}.{'.'.join(attrs)}"
                 if root in mods:
                     if root in objs:
                         return f"attribute of imported object {root}.{'.'.join(attrs)}"
@@ -5901,8 +5969,7 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     return f"writes {root}.{'.'.join(attrs)}"
             if isinstance(n, (ast.Subscript,)) and isinstance(n.ctx, (ast.Store, ast.Del)):
                 root, attrs = _jup_attr_chain(n.value)
-                if set(attrs) & _JUP_PY_PROTECTED_ATTRS or (root in mods) or \
-                        (attrs and attrs[-1] == "path" and root in mods):
+                if set(attrs) & _JUP_PY_PROTECTED_ATTRS or root in mods:
                     return f"writes {root}.{'.'.join(attrs)}[...]"
             if isinstance(n, ast.AugAssign):
                 root, attrs = _jup_attr_chain(n.target)
@@ -5925,7 +5992,7 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                             set(attrs[:-1]) & _JUP_PY_PROTECTED_ATTRS
                             or (root in mods and attrs[:-1] == ["path"] and root != "os")
                             or (root in mods and attrs[:-1] and attrs[0] == "path"
-                                and root == "sys")):
+                                and (root == "sys" or root in sys_aliases))):
                         return f"mutates {root}.{'.'.join(attrs[:-1])}"
                 else:
                     return "computed call"
@@ -5944,8 +6011,12 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                 if bound in safe_calls or bound in ("c", "get_config"):
                     reason = f"import shadows {bound}"
                 mods.add(bound)
+                if root == "sys":
+                    sys_aliases.add(bound)
         elif isinstance(st, ast.ImportFrom):
             root = (st.module or "").split(".")[0]
+            # (`_JUP_PY_RISKY_MODS` is a deliberate tripwire: it must never
+            # overlap the allowlist, so a future allowlist edit can't admit one.)
             if root not in _JUP_PY_SAFE_IMPORT_ROOTS or root in _JUP_PY_RISKY_MODS \
                     or st.level or any(a.name == "*" for a in st.names):
                 reason = f"from {st.module} import ..."
@@ -5966,7 +6037,7 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                     objs.add(bound)                # ecosystem class: value use only
         elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
             continue                               # docstring
-        elif _jup_plain_config_assign(st):
+        elif _jup_plain_config_assign(st, frozenset(safe_calls | mods)):
             continue                               # fast path: `c.A.b = <literal>`
         else:
             reason = check_stmt(st)
