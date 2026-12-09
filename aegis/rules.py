@@ -13477,6 +13477,13 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     `--target-directory=`), fd redirects (`3>x`, `1<>x`), dequoted words and
     brace alternatives, runs on every non-Jupyter-cwd command, and once a
     word reaches Jupyter through a link only pure reads are allowed.
+    Round 22 (bypass): a `\\<newline>` continuation or an ANSI-C `$'j'`
+    inside the keyword, link names glued to operators (`cat p>kj`, `cd
+    x;cp ..`, `{fd}>kj`), attached short options (`-tkdir`, `-okj`) and
+    >128 filler words (the pre-filter cap failed open) all passed. Bash's
+    word decoding is now mirrored (continuations joined, `$'..'` decoded
+    into the lexed word), the pre-filter splits on operators and checks
+    every distinct word of the (20,000-char-capped) command, no cap.
 
     Accepted trade-off: any write under `lab/user-settings/` asks, even a
     plain theme change -- JupyterLab settings can load extensions and run
@@ -13611,7 +13618,7 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
         # Bash drops backslashes and quotes inside a word: `jup\yter`,
         # `ipy''thon` name the real path (QA round 21).
         if re.search(r"[\\'\"]", _cmd(ev)[:_JUP_MAX_RAW]):
-            low += " " + re.sub(r"[\\'\"]", "", _cmd(ev)[:_JUP_MAX_RAW]).lower()
+            low += " " + _jupyter_dequote(_cmd(ev)[:_JUP_MAX_RAW]).lower()
         link_hit = False
         if not cwd_jup:
             link_hit = _jupyter_symlinked_words(_cmd(ev)[:_JUP_MAX_RAW], ev.cwd)
@@ -13698,6 +13705,27 @@ class _JupSeg:
         self.words, self.raws, self.redirs, self.heredocs = [], [], [], []
         self.hidden = []        # tokens inside arithmetic/`$'..'` (mention checks only)
         self.subst = self.group = self.expand = False
+
+
+_JUP_ANSI_SIMPLE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b",
+                    "E": "\x1b", "f": "\f", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _jupyter_ansi_c(body: str) -> str:
+    """Decode the body of a Bash `$'...'` string (simple, hex, octal and
+    unicode escapes; anything else kept as-is)."""
+    def rep(m):
+        e = m.group(1)
+        try:
+            if e[0] in "xuU":
+                return chr(int(e[1:], 16))
+            if e[0].isdigit():
+                return chr(int(e, 8))
+        except (ValueError, OverflowError):
+            return m.group(0)
+        return _JUP_ANSI_SIMPLE.get(e, m.group(0))
+    return re.sub(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|.)",
+                  rep, body)
 
 
 def _jupyter_lex(raw: str) -> list:
@@ -13804,7 +13832,9 @@ def _jupyter_lex(raw: str) -> list:
             while j < n and raw[j] != "'":
                 j += 2 if raw[j] == "\\" else 1
             chunk = raw[i:j + 1]
-            word.append(chunk); wraw.append(chunk); in_word = True
+            # The word carries the DECODED text so path checks see what Bash
+            # writes to (`~/.$'j'upyter/...` -- QA round 22); still opaque.
+            word.append(_jupyter_ansi_c(chunk[2:-1])); wraw.append(chunk); in_word = True
             seg.subst = True
             seg.hidden.append(re.sub(r"\\x([0-9a-fA-F]{2})",
                                      lambda m: chr(int(m.group(1), 16)), chunk[2:-1]))
@@ -14194,27 +14224,36 @@ def _jupyter_via_symlink(cur: str, t: str) -> bool:
                                          or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + real))
 
 
+def _jupyter_dequote(raw: str) -> str:
+    """What Bash makes of the quoting inside words: line continuations
+    joined, the `$` of `$'..'`/`$"..."` dropped, quotes and backslashes
+    removed (QA rounds 21-22)."""
+    t = raw.replace("\\\n", "")
+    t = re.sub(r"\$(?=['\"])", "", t)
+    return re.sub(r"[\\'\"]", "", t)
+
+
 def _jupyter_symlinked_words(raw: str, cwd) -> bool:
-    """Pre-filter helper: does any path-like word of the command resolve,
-    through a symlink, into a Jupyter location? Bounded to 64 words."""
-    n = 0
+    """Pre-filter helper: does any word of the command resolve, through a
+    symlink, into a Jupyter location? The caller caps `raw` at 20,000
+    chars, so every distinct word is checked (no fail-open cap -- QA r22)."""
     base = str(cwd) if cwd else "?"
-    for w0 in raw.split():
-        # Bash removes quotes/backslashes inside a word (`k'j'`, `k\j`); a
-        # destination may follow `=` (`of=kj`, `--target-directory=kdir`) or
-        # an fd redirect (`3>kj`, `1<>kj`), or sit in braces (`{kj,}`). Bare
-        # words count too: `cd x` with `x` -> ~/.jupyter (QA round 21).
-        w = re.sub(r"[\\'\"]", "", w0).strip(";&|()")
-        w = re.sub(r"^\d*(?:<>|>>|>\||>&|<&|>|<)", "", w)
+    seen = set()
+    # Dequote first (`k'j'`, `k\\j`, `\\<newline>`), then split on shell
+    # operators too (`cat p>kj`, `cd x;cp ..`, `{fd}>kj` -- QA rounds 21-22).
+    for w in re.split(r"[\s;&|<>()]+", _jupyter_dequote(raw)):
+        # A destination may follow `=` (`of=kj`, `--target-directory=kdir`),
+        # be attached to a short option (`-tkdir`, `-okj`), or sit in braces
+        # (`{kj,}`). Bare words count too: `cd x` with `x` -> ~/.jupyter.
         cands = {w, w.rsplit("=", 1)[-1]}
+        if re.match(r"-[A-Za-z]", w):
+            cands |= {w[k:] for k in range(2, min(len(w), 6))}
         if "{" in w and len(w) <= 256:
             cands |= set(_jupyter_brace_expand_cached(w)[:16])
         for c in cands:
-            if not c or c.startswith(("-", "$", "`")) or "=" in c:
+            if not c or c in seen or c.startswith(("-", "$", "`")) or "=" in c:
                 continue
-            n += 1
-            if n > 128:
-                return False
+            seen.add(c)
             if _jupyter_via_symlink(base, c):
                 return True
     return False
@@ -14649,7 +14688,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None,
     the event's own working directory (Claude Code keeps it across calls)."""
     cwd_start = bool(cwd and (_JUP_CWD_RE.search(str(cwd) + "/")
                               or _JUP_CWD_RE.search(_jupyter_realpath_cached(str(cwd)) + "/")))
-    raw_norm = re.sub(r"[\\'\"]", "", raw).lower()
+    raw_norm = _jupyter_dequote(raw).lower()
     if "{" in raw_norm and len(raw_norm) <= _JUP_MAX_RAW:
         raw_norm += " " + " ".join(e for w in raw_norm.split() if "{" in w
                                    for e in _jupyter_brace_expand_cached(w))
