@@ -13386,7 +13386,21 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     -- a regression. Replaced with no offset arithmetic at all: the regexes
     see the original text plus `ast.unparse(tree)` (Python's own canonical
     rendering, literals decoded); decoding is skipped above the code-size
-    cap, where the file is already a finding (restoring Write/Edit cost)."""
+    cap, where the file is already a finding (restoring Write/Edit cost).
+
+    Round 17 (bypass): abbreviated link options (`cp --li`, `--sym`,
+    `rsync --link-dest=`) were treated as plain copies -- any GNU-prefix of
+    `--link`/`--symbolic-link` is now a link (both sides judged, option
+    values included); a Write THROUGH a symlink into a Jupyter location is
+    judged by its real target; bundled `python -mipykernel ...` installers;
+    argparse prefixes of the `--app-dir`/`--browser` aliases; MCP edits in
+    unrecognised formats (`old_text`, `oldString`, `search/replace`, a
+    `diff` payload) now fail closed instead of fragment-matching;
+    `JupyterHub.proxy_cmd`, `popen_kwargs`, `unit_extra_properties`,
+    `batch_script`, `static_custom_path`, `matplotlib = 'module://..'` and
+    `%aimport` of non-allowlisted modules are gated; JupyterLab `lab/static|
+    extensions|schemas|themes` and nbconvert/voila `templates` dirs are
+    any-write surfaces."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13441,6 +13455,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         if ev.cwd and not os.path.isabs(p) and not re.match(r"^[A-Za-z]:[/\\]|^~", p):
             p = posixpath.join(str(ev.cwd), p)      # relative to the event cwd (QA r16)
         p = _jupyter_norm_path(p)
+        try:
+            real = os.path.realpath(os.path.expanduser(p))
+            if real != os.path.abspath(os.path.expanduser(p)) and (
+                    _jupyter_mention(real) or _JUPYTER_ANYWRITE_RE.search(real)
+                    or patterns.JUPYTER_CONFIG_PATH_RE.search(" " + real)):
+                p = real                 # a symlink into a Jupyter location (QA r17)
+        except (OSError, ValueError):
+            pass
         # A kernelspec dir name may contain spaces (`kernels/My Kernel/`).
         if (patterns.JUPYTER_KERNELSPEC_PATH_RE.search(p)
                 or patterns.JUPYTER_KERNELSPEC_PATH_RE.search(p.replace(" ", "_"))):
@@ -13781,6 +13803,8 @@ def _jupyter_install_cmd(raw: str) -> bool:
     for segs in _jupyter_lex(raw):
         for seg in segs:
             w = [x.lower() for x in seg.words]
+            # `python -mipykernel ...`, `-Imipykernel`: split the bundled module.
+            w += [m.group(1) for m in (re.match(r"-[a-z]*m(\S+)", x) for x in list(w)) if m]
             joined = " ".join(w)
             if re.search(r"\bkernelspec\s+install\b", joined):
                 return True                       # jupyter / jupyter_core(.command)
@@ -14123,16 +14147,17 @@ def _jupyter_override_hit(seg) -> str:
     pairs, j = [], 0
     while j < len(raws):
         r, w = raws[j], words[j]
-        if w.split("=", 1)[0] == "--app-dir":
-            w = "--LabApp.app_dir" + w[len("--app-dir"):]
+        nm = w.split("=", 1)[0]
+        if len(nm) >= 6 and "--app-dir".startswith(nm):          # argparse prefixes (QA r17)
+            w = "--LabApp.app_dir" + w[len(nm):]
             r = w
         if w.split("=", 1)[0] == "--ext":
             w = "--InteractiveShellApp.extra_extensions" + w[len("--ext"):]
             r = "--InteractiveShellApp.extra_extensions" + (r[len("--ext"):] if r.startswith("--ext") else "")
-        if w.split("=", 1)[0] == "--browser":
+        if len(w.split("=", 1)[0]) >= 5 and "--browser".startswith(w.split("=", 1)[0]):
             # traitlets alias for ServerApp/NotebookApp.browser
-            w = "--ServerApp.browser" + w[len("--browser"):]
-            r = "--ServerApp.browser" + r[len("--browser"):] if r.startswith("--browser") else w
+            w = "--ServerApp.browser" + w[len(w.split("=", 1)[0]):]
+            r = w
         if re.match(r"^--?[A-Za-z]", w) and "." in w.split("=", 1)[0]:
             if "=" in w:
                 # Name from the LEXED word (backslashes/quotes removed, QA r16);
@@ -14169,7 +14194,8 @@ _JUPYTER_ANYWRITE_RE = re.compile(
     # kernel+terminal API access -- the custom.js threat on the dominant
     # front end (QA r11).
     r"|(?:[/\\]\.jupyter|(?:share|etc|Library|Roaming|ProgramData)[/\\]+jupyter)[/\\]+"
-    r"(?:labextensions|nbextensions|nbconfig|lab[/\\]+(?:settings|user-settings))[/\\]")
+    r"(?:labextensions|nbextensions|nbconfig|lab[/\\]+(?:settings|user-settings|static|extensions"
+    r"|schemas|themes)|nbconvert[/\\]+templates|voila[/\\]+templates)[/\\]")
 # A redirect into a Jupyter tree may only be a log-ish file (QA r6: an
 # opaque `cat x > ~/.ipython/profile_default/startup/00.py` is not a log).
 _JUP_LOGLIKE_RE = re.compile(r"(?i)\.(?:log|txt|out|err|pid|lock)$")
@@ -14261,10 +14287,16 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool, cur: str = "?") -
     Jupyter location, computed (`$`), or cwd-relative inside one; or a link
     (ln, cp -s/-l) with a Jupyter path on EITHER side (write-through)."""
     shorts = "".join(a[1:] for a in args if re.fullmatch(r"-[A-Za-z]+", a))
+    # GNU getopt accepts unique prefixes: `--li`, `--sym` (QA r17); rsync
+    # `--link-dest=` hard-links from a reference tree.
+    longs = [a.split("=", 1)[0] for a in args if a.startswith("--") and len(a.split("=", 1)[0]) >= 4]
     linky = base in ("ln", "gln") or (base in ("cp", "gcp") and (
-        re.search(r"[sl]", shorts) or any(a in ("--link", "--symbolic-link") for a in args)))
+        re.search(r"[sl]", shorts) or any("--link".startswith(x) or "--symbolic-link".startswith(x)
+                                          for x in longs))) or (
+        base == "rsync" and any("--link-dest".startswith(x) for x in longs))
     ops = [a for a in args if not a.startswith("-")]
-    if linky and any(_jupyter_mention(a) or re.search(r"(?i)jupyter|ipython", a) for a in ops):
+    if linky and any(_jupyter_mention(x) or re.search(r"(?i)jupyter|ipython", x)
+                     for x in ops + [a.split("=", 1)[1] for a in args if "=" in a]):
         return True
     # GNU tools accept options AFTER operands (`cp a cfg -S .bak`), so the
     # last word need not be the destination: ASK when a Jupyter path is an
@@ -14442,7 +14474,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
                 "and cannot be fully inspected")
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
                    or bool(re.search(r"(?i)(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
-                                     r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:[\w\\{},]+\.[\w\\{]|browser\b|app-dir\b)",
+                                     r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:[\w\\{},]+\.[\w\\{]|brow\w*|app-d\w*)",
                                      cmd))
                    or "jupyter_token" in cmd.lower() or "browser=" in cmd.lower()
                    or bool(re.search(r"(?i)ipython\S{0,64}\s[^|;&\n]{0,200}?--ext\b", cmd))
@@ -14588,7 +14620,9 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
         return patterns.jupyter_config_dangerous_hit(literal, is_py=is_py)
     edits = _npmrc_edit_list(a)
     # Text-editor-style tools: top-level old_str/new_str, old/new, oldText/newText.
-    for ok, nk in (("old_str", "new_str"), ("old", "new"), ("oldText", "newText")):
+    for ok, nk in (("old_str", "new_str"), ("old", "new"), ("oldText", "newText"),
+                   ("old_text", "new_text"), ("oldString", "newString"), ("search", "replace"),
+                   ("find", "replacement")):
         if ok in a or nk in a:
             edits.append((_npmrc_str(a.get(ok)), _npmrc_str(a.get(nk)), False))
     if edits:
@@ -14623,6 +14657,10 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
             return ""
         text = "\n".join(o + "\n" + n for o, n, _ in edits)
         return patterns.jupyter_config_dangerous_hit(text, is_py=is_py, whole=False)
+    # A change in a format this guard can't apply (`diff`/patch payloads,
+    # unknown MCP key names): its effect is unknown -- fail closed (QA r17).
+    if ev.action == ActionClass.MCP or ev.action == ActionClass.EDIT:
+        return "changes a config in an edit format this guard cannot apply"
     return patterns.jupyter_config_dangerous_hit("\n".join(_flatten_strings(a)), is_py=is_py,
                                                  whole=False)
 

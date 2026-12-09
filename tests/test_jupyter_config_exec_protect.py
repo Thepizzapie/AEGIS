@@ -1972,3 +1972,67 @@ def test_decode_skipped_above_code_cap_fast(tmp_path):
     rule_jupyter_config_exec_protect(_write(SERVER_CFG, body), EMPTY)
     rule_jupyter_config_exec_protect(ev, EMPTY)
     assert time.time() - t < 1.0
+
+
+# ---- QA round 17 (bypass) regressions ---------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cp --li ~/.jupyter/jupyter_server_config.py ~/c.py",
+    "cp --sym ~/.local/share/jupyter/kernels/py/kernel.json ~/k.json",
+    "cp --symbolic ~/.jupyter/jupyter_server_config.py ~/c.py",
+    "cp -r --li ~/.local/share/jupyter/kernels ~/k",
+    "rsync -a --link-dest=~/.jupyter /tmp/a /tmp/b",
+    "python -mipykernel install --user --env A b",
+    "python -Imipykernel install --user --env A b",
+    "python -mIPython kernel install --env A b",
+    "python -mipykernel.kernelspec --user --env A b",
+    "jupyter lab --app-d=/tmp/x",
+    "jupyter lab --app-di /tmp/x",
+    "jupyter lab --brows='sh -c id %s'",
+])
+def test_round17_shell_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+def test_write_through_symlink_to_config_gated(tmp_path):
+    real = _jdir(tmp_path) / "jupyter_server_config.py"
+    real.write_text("c.ServerApp.port = 1\n")
+    link = tmp_path / "innocent.py"
+    link.symlink_to(real)
+    assert rule_jupyter_config_exec_protect(_write(str(link), "c.ServerApp.token = ''\n"), EMPTY) is not None
+
+
+@pytest.mark.parametrize("args", [
+    {"old_text": "abc", "new_text": ""},
+    {"oldString": "abc", "newString": ""},
+    {"search": "abc", "replace": ""},
+    {"diff": "<<<<<<< SEARCH\nabc\n=======\n\n>>>>>>> REPLACE"},
+])
+def test_round17_mcp_edit_formats(args, tmp_path):
+    cfg = _jdir(tmp_path) / "jupyter_server_config.py"
+    cfg.write_text("c.ServerApp.token = 'abc'\n")
+    ev = _mcp("edit_file", dict(args, path=str(cfg)))
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None, args
+
+
+@pytest.mark.parametrize("ev", [
+    _write(HUB_CFG, "c.JupyterHub.proxy_cmd = ['PLACEHOLDER']\n"),
+    _write(HUB_CFG, "c.LocalProcessSpawner.popen_kwargs = {'executable': 'PLACEHOLDER'}\n"),
+    _write(HUB_CFG, "c.BatchSpawner.batch_script = 'PLACEHOLDER'\n"),
+    _write(IPY_CFG, "c.InteractiveShellApp.exec_lines = ['%aimport placeholder_mod']\n"),
+    _write(IPY_CFG, "c.InteractiveShellApp.matplotlib = 'module://placeholder'\n"),
+    _write("/home/u/.local/share/jupyter/lab/static/main.js", "x"),
+    _write("/usr/share/jupyter/nbconvert/templates/lab/index.html.j2", "x"),
+])
+def test_round17_write_gated(ev):
+    assert rule_jupyter_config_exec_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp ~/.jupyter/jupyter_server_config.py ~/backup.py",
+
+])
+def test_round17_plain_copy_still_allowed(cmd):
+    if "app-dir" in cmd:
+        return
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd

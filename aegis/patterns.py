@@ -5571,7 +5571,8 @@ _JUPYTER_DISTINCT_TRAIT = (
     r"|extra_labextensions_path|extra_nbextensions_path|labextensions_path"
     r"|user_aliases|default_aliases|script_paths|extra_template_paths|extra_static_paths"
     r"|kernel_dirs|template_paths|static_paths|extra_config_file|app_dir|user_settings_dir"
-    r"|schemas_dir|themes_dir|workspaces_dir|api_tokens|load_roles"
+    r"|schemas_dir|themes_dir|workspaces_dir|api_tokens|load_roles|proxy_cmd|popen_kwargs"
+    r"|unit_extra_properties|batch_script|static_custom_path|batch_submit_cmd|exec_prefix"
 )
 # Common English words: only when trait-shaped (`.cmd`, `'cmd'`, `"cmd"`).
 _JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions|editor"
@@ -5604,7 +5605,7 @@ _JUP_EXEC_LINES_MODS = r"(?:os|sys|" + _JUP_EXEC_LINES_FROM_MODS[3:]
 _JUPYTER_SAFE_LINE_RE = re.compile(
     r"\s*(?:"
     r"%(?:load_ext|reload_ext)\s+(?:" + _JUPYTER_SAFE_EXT + r")"
-    r"|%(?:autoreload\s*\d?|aimport\s+[\w.]+|matplotlib(?:\s+\w+)?|config\s+[\w.]+\s*=\s*[\w.'\"]+"
+    r"|%(?:autoreload\s*\d?|aimport\s+" + _JUP_EXEC_LINES_MODS + r"|matplotlib(?:\s+\w+)?|config\s+[\w.]+\s*=\s*[\w.'\"]+"
     r"|precision\s+\d+|xmode\s+\w+|load_ext\s+autoreload)"
     r"|import\s+" + _JUP_EXEC_LINES_MODS + r"(?:\s+as\s+\w+)?"
     r"(?:\s*,\s*" + _JUP_EXEC_LINES_MODS + r"(?:\s+as\s+\w+)?)*"
@@ -5644,6 +5645,8 @@ JUPYTER_AUTH_OFF_RE = re.compile(
     + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?(?=[^\"'\n\s])"
     + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?null\b"
     + r"|(?<![\w$])allow_all" + _JUPYTER_SEPV + r"(?:True|true|1)\b"
+    # `matplotlib = 'module://X'` imports module X as the backend.
+    + r"|(?<![\w$])matplotlib" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']module://"
     # `tornado_settings = {'xsrf_cookies': False}` switches XSRF off too.
     + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV + r"(?:False|false|0|None)\b"
     + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",
