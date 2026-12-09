@@ -13376,7 +13376,17 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `allow_origin_pat` (alternations/optional groups match everything),
     `allow_origin = 'null'` and `allow_all = True` are auth-off; `from
     ipykernel import kernelspec` installs, `labextension enable`, and
-    relative Write paths under a Jupyter cwd are covered."""
+    relative Write paths under a Jupyter cwd are covered.
+
+    Round 17 (design) found the round-16 string decoder itself unsafe: it
+    spliced decoded literals back by line/column computed with
+    `str.splitlines()`, which also splits on control characters Python's
+    tokenizer does not, so one such character in a comment shifted every
+    replacement and HID an empty token / `allow_origin='*'` / `Spawner.cmd`
+    -- a regression. Replaced with no offset arithmetic at all: the regexes
+    see the original text plus `ast.unparse(tree)` (Python's own canonical
+    rendering, literals decoded); decoding is skipped above the code-size
+    cap, where the file is already a finding (restoring Write/Edit cost)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
