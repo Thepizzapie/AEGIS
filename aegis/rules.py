@@ -12940,31 +12940,38 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
        - a MENTION (any syntax: `=`, `.append/.extend/+=`, `c['A']['t']`,
          `setattr`, JSON key) of a traitlet that runs code/commands:
          `exec_lines`/`exec_files`/`code_to_run`/`file_to_run`/
-         `module_to_run`/`extensions`/`extra_extension` (run or imported at
+         `module_to_run`/`extensions`/`extra_extensions` (run or imported at
          every IPython/kernel start), `kernel_cmd`, `terminado_settings`/
          `shell_command`, `browser`, `pre_save_hook`/`post_save_hook`,
          JupyterHub `cmd`/`pre_spawn_hook`/`post_stop_hook`/`post_auth_hook`/
          a service `command`, `logging_config` (dictConfig's `"()"` factory
          calls any callable). The everyday-English names (`cmd`, `command`,
          `browser`, `extensions`) only as an attribute or quoted key.
-         `exec_lines`/`extensions`/`extra_extension` whose value lists only
-         well-known magics/extensions (`%load_ext autoreload`, `%matplotlib
-         inline`, `line_profiler`, ...) and plain imports of non-process
-         modules are exempt -- that is the common, benign content;
-       - auth-off: an empty `token` (any string prefix, any syntax),
-         `disable_check_xsrf`/`allow_unauthenticated_access` = True,
-         `allow_origin(_pat)` = '*', a dummy/null JupyterHub
-         `authenticator_class` -- each turns the server into an
+         `exec_lines`/`extensions`/`extra_extensions` whose value -- the
+         whole logical line, so `['%autoreload 2'] + ['!id']` or `+ L` is
+         not exempt -- is only string literals that are well-known magics/
+         extensions (`%load_ext autoreload`, `%matplotlib inline`,
+         `line_profiler`, ...) or plain imports of non-process modules are
+         exempt -- that is the common, benign content;
+       - auth-off: an empty `token` (any string prefix, any syntax, or an
+         `os.environ.get(..., '')` default), `disable_check_xsrf`/
+         `allow_unauthenticated_access` = True, `allow_origin` containing
+         `*`, an `allow_origin_pat` with no escaped-dot domain (`.+`,
+         `http`), a dummy/null JupyterHub `authenticator_class` (quoted or
+         the bare class name) -- each turns the server into an
          unauthenticated (or cross-origin-drivable) code-exec endpoint.
          (`allow_root`/`allow_remote_access` do not disable auth and are
          not gated.);
        - a loader/interpreter-hijack env var name as a quoted key
          (`Spawner.environment = {'LD_PRELOAD': ...}`);
        - `.py` only: any process/code/network call (`_CONFTEST_EXEC_CALL`
-         vocabulary, word-bounded, anywhere -- a hook function defined here
-         IS the payload), `load_subconfig(`/`execfile(`/`compile(`/
-         `runpy.run_path(`, or `import subprocess/pty/socket/ctypes/
-         multiprocessing/runpy`. `import os` alone is not gated.
+         vocabulary plus `os.exec*/spawn*/posix_spawn*/startfile/fork*`,
+         word-bounded, anywhere -- a hook function defined here IS the
+         payload), a bare call to a name imported `from subprocess/os/pty
+         import ...`, `load_subconfig(`/`execfile(`/`compile(`/
+         `runpy.run_path(`, `from os import system/popen/exec*/spawn*`, or
+         `import subprocess/pty/socket/ctypes/multiprocessing/runpy`.
+         `import os` alone is not gated.
        JSON `\\uXXXX` escapes are decoded and full-line `#` comments
        stripped before matching. Routine config (`c.ServerApp.port`,
        `c.InlineBackend.figure_format`, extension enable maps,
@@ -12972,14 +12979,24 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
 
     IMPLEMENTATION: Write/MCP write -- the whole new content is judged. Edit/
     MultiEdit/MCP edit -- the on-disk file with the edits applied is diffed
-    against the file before (finding multisets), so a payload added inside
-    an existing `exec_lines` list is seen while a routine edit to a file
-    that already carries a finding is not re-asked; unreadable file ->
-    old+new strings judged together. Shell -- content-visible writes (echo/
-    printf/heredoc redirect, `sed -i`) are judged on the de-obfuscated whole
-    command; an opaque write into a config path (`cp`/`mv`/`ln`/rsync/tar,
-    `cat staged.py > cfg`) ASKs since its content can't be judged. Both path
-    patterns are also registered with the fetch-to-file backstop.
+    against the file before (finding multisets; a trait finding's key is
+    its whole value, a call finding's its whole line), so a payload added
+    inside an existing `exec_lines` list, or new arguments to an existing
+    `check_call(...)`, are seen while a routine edit elsewhere in a file
+    that already carries a finding is not re-asked; an oversized (>1 MB)
+    file fails closed; an unreadable one -> old+new strings judged
+    together. Shell -- the path only counts as a write DESTINATION (redirect
+    /`tee` target, last operand or `-t` of cp/mv/ln/install/rsync, tar/unzip
+    `-C`/`-d`, `dd of=`, an in-place editor's operand), judged per command
+    list on every rendering of the de-obfuscated surface, so backups/reads
+    (`cp cfg /tmp/bak`, `grep x cfg > out`) are not gated. A config write
+    is content-judged only when its content is literally in that same
+    command list (echo/printf with no `$`-expansion, printf format
+    directive or `echo -e`/printf escape; a quoted-delimiter heredoc, or an
+    unquoted one with no expansion anywhere; `sed -i` with s/// commands
+    only); anything else (`cp`/`mv`/`ln`/rsync/tar, `cat staged.py > cfg`,
+    `echo "$(cat x)"`, `sed -i 'r file'`, `perl -pi`) ASKs as opaque. Both
+    path patterns are also registered with the fetch-to-file backstop.
 
     Config (`policy.jupyter_config_exec`): `mode` (deny|ask|monitor|off,
     default ask), `allow` (regexes on the path/command that skip the gate).
@@ -13010,7 +13027,11 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     branch scans the whole command, so an unrelated `.browser`/`'cmd'`
     token in a command that also writes a config file can false-ASK; a
     repo that ships an example kernelspec under a `jupyter/kernels/` path
-    ASKs on every write to it (use `allow`).
+    ASKs on every write to it (use `allow`); the standard JupyterHub
+    `c.Spawner.cmd = [...]` and idle-culler `services=[{'command': ...}]`
+    ASK by design (privileged-server exec config, reviewed once); writers
+    outside the recognised destination grammar (`python -c "open(cfg,'w')"`,
+    an unlisted copy tool) are not destination-parsed.
 
     QA history: round 1 ran two independent agents in parallel
     (bypass-hunting; design/consistency). Design review confirmed wiring
@@ -13031,7 +13052,24 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     same pass (mention-based trait matching with a value-window benign
     exemption, edit diffing against disk, whole-kernelspec-dir gating,
     opaque-write ASK) with regression tests for each, plus a findings cap
-    that keeps adversarial repeat-the-trait input linear."""
+    that keeps adversarial repeat-the-trait input linear.
+
+    Round 2 (fresh agents, same two roles) found: the benign window stopped
+    at the first closing bracket (`['%autoreload 2'] + ['!id']` / `+ L`
+    passed -- HIGH); any `echo`/`printf` anywhere in a command made an
+    opaque redirect look visible, and `$(...)`/`$VAR`/printf `%s`/`echo -e
+    \\x65` assembled content was trusted; `sed -i 'r file'` reads were
+    trusted; backups/reads of a config (`cp cfg /tmp/bak`) false-ASKed
+    (path matched anywhere, not as destination); Edit-diff keys were too
+    coarse (call token only; first 300 chars of a value) so rewriting an
+    existing `check_call(...)` or appending to a long existing list passed;
+    oversized-file Edits fell back to old+new; missing `os.spawn*/exec*`,
+    `from os import system`, bare calls via `from subprocess import`, the
+    unquoted `DummyAuthenticator`, `allow_origin_pat = '.+'`, the real
+    `extra_extensions` name and `token = os.environ.get(.., '')`; false
+    ASKs on `import os/sys` in exec_lines and `from os.path import`. All
+    fixed with regression tests (destination-aware shell parsing per
+    command list, per-list visibility, full-line/full-value diff keys)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13078,35 +13116,21 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                                        "ipcluster", "ipengine", "ipcontroller", "voila")):
             return None
         why = ""
-        if patterns.JUPYTER_KERNELSPEC_INSTALL_RE.search(cmd):
+        if (any(k in low for k in ("kernelspec", "install_kernel_spec", "--env"))
+                and patterns.JUPYTER_KERNELSPEC_INSTALL_RE.search(cmd)):
             why = ("a command installs a kernelspec from agent-controlled input "
                    "(`jupyter kernelspec install <dir>` / `ipykernel install --env`) -- "
                    + _JUPYTER_KERNELSPEC_WHY)
         else:
-            redirect = bool(patterns.WRITE_REDIRECT_RE.search(cmd))
-            opaque = bool(patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
-                          or patterns.FORCED_LINK_WRITE_RE.search(cmd)
-                          or patterns.COPY_WRITE_VERB_RE.search(cmd)
-                          or patterns.ARCHIVE_SYNC_VERB_RE.search(cmd))
-            inplace = bool(patterns.INPLACE_WRITE_RE.search(cmd))
-            if not (redirect or opaque or inplace):
+            if not (patterns.WRITE_REDIRECT_RE.search(cmd)
+                    or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
+                    or patterns.FORCED_LINK_WRITE_RE.search(cmd)
+                    or patterns.COPY_WRITE_VERB_RE.search(cmd)
+                    or patterns.ARCHIVE_SYNC_VERB_RE.search(cmd)
+                    or patterns.INPLACE_WRITE_RE.search(cmd)
+                    or re.search(r"\bdd\b", cmd)):
                 return None
-            if (patterns.JUPYTER_KERNELSPEC_PATH_RE.search(cmd)
-                    or patterns.JUPYTER_KERNELS_DIR_RE.search(cmd)):
-                why = "a Jupyter kernelspec is being written -- " + _JUPYTER_KERNELSPEC_WHY
-            elif patterns.JUPYTER_CONFIG_PATH_RE.search(cmd):
-                hit = patterns.jupyter_config_dangerous_hit(
-                    cmd, is_py=bool(patterns.JUPYTER_CONFIG_PY_RE.search(cmd)))
-                if hit:
-                    why = ("an IPython/Jupyter config file (loaded on every launch "
-                           f"of its app) is being written, and the command {hit}")
-                elif opaque or (redirect and not inplace
-                                and not _JUPYTER_VISIBLE_WRITE_RE.search(_cmd(ev))):
-                    # cp/mv/ln/rsync/tar, or `cat staged.py > cfg`: the new
-                    # content isn't in the command, so it can't be judged.
-                    why = ("an IPython/Jupyter config file (executed/loaded on every "
-                           "launch of its app) is being replaced with content this "
-                           "command does not show")
+            why = _jupyter_shell_why(cmd, _jupyter_dest_surface(_cmd(ev)))
         if not why:
             return None
         if (_override_allowed(ev) or _env_ok()
@@ -13119,9 +13143,158 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     return None
 
 
-# A redirect whose written content is literally in the command (echo/printf
-# text or a heredoc body) can be content-judged; anything else is opaque.
-_JUPYTER_VISIBLE_WRITE_RE = re.compile(r"\b(?:echo|printf)\b|<<")
+# ---- shell-branch destination analysis -------------------------------------
+# A path only matters as a write DESTINATION: a redirect/`tee` target, the
+# last operand (or `-t DIR`) of cp/mv/ln/install/rsync/scp, tar/unzip
+# `-C`/`-d`, `dd of=`, or any operand of an in-place editor (`sed -i`,
+# `perl -i`, ...). Reading/backing up a config (`cp cfg /tmp/bak`,
+# `grep x cfg > out`) is not a write to it.
+_JUP_LIST_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\n|(?<![<>|&])&(?![>&]))\s*")
+_JUP_PIPE_SPLIT_RE = re.compile(r"(?<![|>])\|(?![|&])")
+_JUP_REDIR_RE = re.compile(r"(?:^|[^<>&\d])(?:\d|&)?>>?\|?\s*([^\s;&|<>]+)")
+_JUP_COPY_CMDS = frozenset(("cp", "mv", "ln", "install", "rsync", "scp", "gcp", "gmv",
+                            "ditto", "copy", "move", "xcopy", "robocopy", "copy-item",
+                            "move-item", "cpio", "rclone"))
+_JUP_INPLACE_CMDS = frozenset(("sed", "gsed", "perl", "ruby", "awk", "gawk", "ex", "vi",
+                               "vim", "nvim", "ed", "sponge", "truncate", "touch",
+                               "set-content", "add-content", "out-file", "jq", "yq",
+                               "crudini", "dasel"))
+_JUP_EXPANSION_RE = re.compile(r"\$[({A-Za-z_]|`")
+# printf format directives / echo -e / printf escapes can assemble a trait
+# name the content check never sees literally (`%s%s` exec_ lines, `\x65`).
+_JUP_ENCODED_RE = re.compile(r"\\(?:x[0-9a-fA-F]|u[0-9a-fA-F]|[0-7])|%(?!%)[-+ #0-9.]*[a-zA-Z]")
+# A sed script made only of s/// commands (no r/R/e/w file reads/execs).
+_JUP_SED_S_ONLY_RE = re.compile(r"^(?:\s*(?:\d+|\$|/[^/]*/)?\s*s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gIi0-9p]*\s*;?)+$")
+
+
+def _jupyter_write_visible(lst: str, first_word: str, whole: str) -> bool:
+    """True when the content this command list writes is literally present
+    in it (so the content check over the command is meaningful)."""
+    if _JUP_EXPANSION_RE.search(lst):
+        return False
+    if first_word in ("touch", "truncate"):
+        return True
+    if "<<" in lst:
+        # Quoted delimiter: the body is literal. Unquoted: the body expands
+        # `$(...)`/`$VAR`/backticks, which may live on any later line.
+        if re.search(r"<<-?\s*['\"\\]", lst):
+            return True
+        return not _JUP_EXPANSION_RE.search(whole)
+    if first_word in ("echo", "printf"):
+        pipe0 = _JUP_PIPE_SPLIT_RE.split(lst)[0]
+        if first_word == "printf" or re.search(r"\becho\s+-\w*e", pipe0):
+            return not _JUP_ENCODED_RE.search(pipe0)
+        return True
+    if first_word in ("sed", "gsed"):
+        toks = _jupyter_tokens(_JUP_PIPE_SPLIT_RE.split(lst)[0])[1:]
+        scripts = []
+        for i, t in enumerate(toks):
+            if t in ("-e", "--expression") and i + 1 < len(toks):
+                scripts.append(toks[i + 1])
+            elif t.startswith("--expression="):
+                scripts.append(t.split("=", 1)[1])
+        if not scripts:
+            ops = [t for t in toks if not t.startswith("-")]
+            scripts = ops[:1]
+        if any(t in ("-f", "--file") or t.startswith("--file=") for t in toks):
+            return False
+        return bool(scripts) and all(_JUP_SED_S_ONLY_RE.match(sc) for sc in scripts)
+    return False
+
+
+def _jupyter_tokens(seg: str) -> list:
+    try:
+        return shlex.split(seg, comments=False, posix=True)
+    except ValueError:
+        return seg.split()
+
+
+def _jupyter_dests(pipeline: str) -> list:
+    """Destination operands written by one pipeline (a `|`-joined run of
+    simple commands)."""
+    out = [m.group(1) for m in _JUP_REDIR_RE.finditer(pipeline)]
+    for part in _JUP_PIPE_SPLIT_RE.split(pipeline):
+        toks = _jupyter_tokens(_JUP_REDIR_RE.sub(" ", part))
+        # Skip env assignments / wrappers to find the command word.
+        while toks and (re.match(r"^\w+=", toks[0]) or toks[0] in (
+                "sudo", "doas", "env", "command", "builtin", "exec", "nohup",
+                "time", "nice", "xargs", "busybox")):
+            toks = toks[1:]
+        if not toks:
+            continue
+        word = os.path.basename(toks[0]).lower()
+        args = toks[1:]
+        ops = [t for t in args if not t.startswith("-")]
+        for i, t in enumerate(args):
+            if t in ("-t", "--target-directory", "-C", "--directory", "-d",
+                     "-Destination", "-destination") and i + 1 < len(args):
+                out.append(args[i + 1])
+            elif re.match(r"^(?:--target-directory|--directory|-Destination|of)=", t, re.I):
+                out.append(t.split("=", 1)[1])
+            elif re.match(r"^-[CdtD].+", t) and word in ("tar", "bsdtar", "gtar", "unzip", "cp", "mv",
+                                                       "install", "ln"):
+                out.append(t[2:])
+        if word == "tee" or word in _JUP_INPLACE_CMDS:
+            out.extend(ops)
+        elif word in _JUP_COPY_CMDS and ops:
+            out.append(ops[-1])
+        elif word in ("tar", "bsdtar", "gtar", "unzip", "7z", "bsdcpio") and "-C" not in args:
+            out.extend(o for o in ops if patterns.JUPYTER_KERNELS_DIR_RE.search(" " + o))
+        elif word == "dd":
+            out.extend(t[3:] for t in args if t.startswith("of="))
+    return out
+
+
+def _jupyter_dest_surface(raw: str) -> str:
+    """Scan surface for destination analysis: every rendering on its own
+    line, minus the top-level quote-stripped copy of the raw command (it
+    re-tokenizes `sed -i 's/a = b/c/' f` into garbage and would make a
+    visible write look opaque; the raw form carries the same destinations).
+    Decoded payloads (`base64 -d | sh`, `bash -c`, `-enc`) are kept."""
+    surface = normalize.scan_surface(raw, sep="\n")
+    try:
+        c = normalize._LINE_CONT_RE.sub(" ", str(raw)[:normalize._MAX])
+        stripped = normalize._QUOTE_SPLIT_RE.sub(
+            "", normalize._ANSIC_MARKER_RE.sub("", normalize._decode_ansic(c)))
+        if stripped and stripped != c and surface.startswith(c + "\n" + stripped):
+            surface = c + surface[len(c) + 1 + len(stripped):]
+    except Exception:
+        pass
+    return surface
+
+
+def _jupyter_shell_why(cmd: str, surface: str) -> str:
+    """Reason the shell command writes a kernelspec or planted/opaque Jupyter
+    config content, or ''. ``surface`` is the de-obfuscated scan surface with
+    each rendering on its own line (so a decoded `base64 | sh` payload is its
+    own command list, never glued onto the raw command's last one); ``cmd``
+    is the space-joined surface the content check reads."""
+    for lst in _JUP_LIST_SPLIT_RE.split(surface):
+        if not lst.strip():
+            continue
+        for d in _jupyter_dests(lst):
+            d = re.sub(r"[\'\"`]|\$(?=[\'\"])", "", d)
+            probe = " " + d
+            if (patterns.JUPYTER_KERNELSPEC_PATH_RE.search(probe)
+                    or patterns.JUPYTER_KERNELS_DIR_RE.search(probe)):
+                return "a Jupyter kernelspec is being written -- " + _JUPYTER_KERNELSPEC_WHY
+            if not patterns.JUPYTER_CONFIG_PATH_RE.search(probe):
+                continue
+            is_py = bool(patterns.JUPYTER_CONFIG_PY_RE.search(d))
+            hit = patterns.jupyter_config_dangerous_hit(cmd, is_py=is_py)
+            if hit:
+                return ("an IPython/Jupyter config file (loaded on every launch of "
+                        f"its app) is being written, and the command {hit}")
+            first = _jupyter_tokens(_JUP_PIPE_SPLIT_RE.split(lst)[0])
+            first_word = os.path.basename(first[0]).lower() if first else ""
+            visible = _jupyter_write_visible(lst, first_word, surface)
+            if not visible:
+                # cp/mv/ln/rsync/tar, `cat staged.py > cfg`, `echo "$(cat x)"`:
+                # the new content isn't in the command, so it can't be judged.
+                return ("an IPython/Jupyter config file (executed/loaded on every "
+                        "launch of its app) is being written with content this "
+                        "command does not show")
+    return ""
 
 
 def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
@@ -13139,6 +13312,16 @@ def _jupyter_config_new_findings(ev: Event, p: str, a: dict) -> str:
     if edits:
         fp = _npmrc_resolve(ev, p)
         base = _claude_file_suggestion_read(fp)
+        if base is None and fp:
+            try:
+                too_big = (os.path.isfile(fp)
+                           and os.path.getsize(fp) > _CLAUDE_FILE_SUGGESTION_MAX_FILE)
+            except OSError:
+                too_big = False
+            if too_big:
+                # Fail closed: an oversized config can't be diffed, and the
+                # edit may land inside an existing exec_lines list (QA r2).
+                return "edits a config file too large to inspect"
         after = _npmrc_apply_edits(base, edits) if base is not None else None
         if after is not None:
             before_f = collections.Counter(

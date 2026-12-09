@@ -5563,7 +5563,7 @@ JUPYTER_CONFIG_PY_RE = re.compile(_JUPYTER_CFG_NAME + r"\.py" + _JUPYTER_ADS + _
 _JUPYTER_DISTINCT_TRAIT = (
     r"exec_lines|exec_files|code_to_run|file_to_run|module_to_run|kernel_cmd"
     r"|terminado_settings|shell_command|pre_save_hook|post_save_hook"
-    r"|pre_spawn_hook|post_stop_hook|post_auth_hook|logging_config|extra_extension"
+    r"|pre_spawn_hook|post_stop_hook|post_auth_hook|logging_config|extra_extensions?"
 )
 # Common English words: only when trait-shaped (`.cmd`, `'cmd'`, `"cmd"`).
 _JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions"
@@ -5582,7 +5582,7 @@ _JUPYTER_SAFE_EXT = (
     r"|lab_black|nb_black|jupyter_black|dotenv|snakeviz|cython|autotime|ipython_autotime"
     r"|tensorboard|pyinstrument|jupyternotify|kedro\.ipython|blackcellmagic|jupyter_ai_magics"
 )
-_JUPYTER_RISKY_MOD = r"(?:os|subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins|sys)"
+_JUPYTER_RISKY_MOD = r"(?:subprocess|pty|socket|ctypes|multiprocessing|runpy|importlib|builtins)"
 _JUPYTER_SAFE_LINE_RE = re.compile(
     r"\s*(?:"
     r"%(?:load_ext|reload_ext)\s+(?:" + _JUPYTER_SAFE_EXT + r")"
@@ -5596,16 +5596,21 @@ _JUPYTER_SAFE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _JUPYTER_STR_RE = re.compile(r"[rbuf]{0,2}(?:'([^'\\\n]{0,500})'|\"([^\"\\\n]{0,500})\")", re.IGNORECASE)
-_JUPYTER_SAFE_WINDOW_TRAITS = {"exec_lines", "extensions", "extra_extension"}
+_JUPYTER_SAFE_WINDOW_TRAITS = {"exec_lines", "extensions", "extra_extension", "extra_extensions"}
 
 _JUPYTER_SEPV = r"[\"']?\s*(?:\]\s*)?(?:=(?!=)|:|,)\s*"
 _JUPYTER_EMPTY = r"[rbuf]{0,2}(?:''|\"\"|\\\"\\\"|\\'\\')"
 JUPYTER_AUTH_OFF_RE = re.compile(
     r"(?<![\w$])token" + _JUPYTER_SEPV + _JUPYTER_EMPTY
+    # `token = os.environ.get('X', '')` -- empty whenever the var is unset.
+    + r"|(?<![\w$])token" + _JUPYTER_SEPV + r"[^\n]{0,200}?,\s*" + _JUPYTER_EMPTY + r"\s*\)"
     + r"|(?<![\w$])(?:disable_check_xsrf|allow_unauthenticated_access)" + _JUPYTER_SEPV
     + r"(?:True|true|1)\b"
-    + r"|(?<![\w$])allow_origin(?:_pat)?" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']\.?\*"
-    + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'][^\"'\n]{0,100}(?:dummy|null)",
+    + r"|(?<![\w$])allow_origin" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'][^\"'\n]{0,50}\*"
+    # `allow_origin_pat` is re.match'ed: anything without an escaped-dot
+    # domain (`.+`, `http`, `.*`) admits any origin.
+    + r"|(?<![\w$])allow_origin_pat" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"'](?![^\"'\n]{0,300}\\\.)"
+    + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",
     re.IGNORECASE,
 )
 # Loader/interpreter-hijack env var names as a quoted key anywhere in a
@@ -5624,6 +5629,8 @@ JUPYTER_ENV_KEY_RE = re.compile(
 JUPYTER_PY_EXEC_RE = re.compile(
     r"(?<![\w.])" + _CONFTEST_EXEC_CALL + r"\s*\("
     + r"|(?<![\w.])(?:load_subconfig|execfile|compile|run_path|run_module)\s*\("
+    + r"|\bos\s*\.\s*(?:exec\w*|spawn\w*|posix_spawnp?|startfile|fork\w*)\s*\("
+    + r"|^\s*from\s+os\s+import\s+[^\n]*\b(?:system|popen|exec\w*|spawn\w*|posix_spawnp?|startfile)\b"
     + r"|^\s*(?:import|from)\s+(?:subprocess|pty|socket|ctypes|multiprocessing|runpy)\b"
     + r"|\bgetattr\s*\(\s*(?:os|subprocess|__builtins__|builtins)\b",
     re.IGNORECASE | re.MULTILINE,
@@ -5640,6 +5647,9 @@ JUPYTER_KERNELSPEC_INSTALL_RE = re.compile(
     r"|\bipykernel(?:\.kernelspec)?\b[^|;&\n]{0,200}?\binstall\b[^|;&\n]{0,400}?(?<!\S)--env\b",
     re.IGNORECASE,
 )
+_JUPYTER_FROM_IMPORT_RE = re.compile(
+    r"^\s*from\s+(?:subprocess|os|pty|commands|asyncio\.subprocess)\s+import\s+([^\n#]{1,400})",
+    re.MULTILINE)
 _JUPYTER_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _JUPYTER_COMMENT_RE = re.compile(r"^[ \t]*#[^\n]*$", re.MULTILINE)
 
@@ -5651,35 +5661,48 @@ def _jupyter_prep(content: str) -> str:
     return _JUPYTER_COMMENT_RE.sub("", content)
 
 
-def _jupyter_value_window(text: str, end: int) -> str:
-    """Text after a trait mention up to the end of its value: through the
-    bracket group that opens first, else to end of line. A closing quote /
-    bracket of the key itself (`'exec_lines']`) is skipped."""
-    tail = text[end:end + 2000]
+def _jupyter_value_window(text: str, end: int, to_eol: bool = True):
+    """(window, terminated): text after a trait mention up to the end of its
+    value. Python (``to_eol``): the whole logical line -- bracket groups may
+    span lines, and anything after the first group (`['%autoreload 2'] +
+    ['!id']`, `+ L`) stays in the window so it fails the benign check (QA
+    round 2). JSON: through the first bracket group only (sibling keys
+    follow; a JSON value can't concatenate). A closing quote / bracket of
+    the key itself (`'exec_lines']`) is skipped. ``terminated`` is False
+    when the cap was hit before the value ended."""
+    tail = text[end:end + _JUPYTER_WINDOW_CAP]
     tail = tail[1:] if tail[:1] in ("'", '"') else tail
     depth = 0
+    prev = ""
     for i, ch in enumerate(tail):
         if ch in "[({":
             depth += 1
         elif ch in "])}":
             if depth == 0:
+                prev = ch
                 continue
             depth -= 1
-            if depth == 0:
-                return tail[:i + 1]
-        elif ch == "\n" and depth == 0:
-            return tail[:i]
-    return tail
+            if depth == 0 and not to_eol:
+                return tail[:i + 1], True
+        elif ch == "\n" and depth == 0 and prev != "\\":
+            return tail[:i], True
+        if not ch.isspace():
+            prev = ch
+    return tail, end + _JUPYTER_WINDOW_CAP >= len(text)
+
+
+_JUPYTER_WINDOW_CAP = 16000
 
 
 def _jupyter_window_safe(window: str) -> bool:
     lits = [a or b for a, b in _JUPYTER_STR_RE.findall(window)]
     if not lits:
         return False
-    # Every non-literal token must be plain list/call punctuation.
-    rest = _JUPYTER_STR_RE.sub("", window)
-    if re.search(r"[^\s\[\](),=:+.\"'\w]", rest) or re.search(
-            r"\b(?!append\b|extend\b|insert\b|prepend\b|c\b)[A-Za-z_]\w*\s*\(", rest):
+    # Outside the literals only list/call punctuation and the LazyConfigValue
+    # list methods may appear -- no names (`+ L`), no calls, no comprehension.
+    rest = _JUPYTER_STR_RE.sub(" ", window)
+    rest = re.sub(r"\b(?:append|extend|insert|prepend)\b|\b\d+\b", " ", rest)
+    if not re.fullmatch(r"[\s\[\](){},=:+.\\]*", rest):
         return False
     return all(_JUPYTER_SAFE_LINE_RE.fullmatch(l) for l in lits)
 
@@ -5706,11 +5729,14 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
                         "overflow"))
             break
         name = m.group(0).strip(".\"' :").lower()
-        window = _jupyter_value_window(text, m.end())
-        if name in _JUPYTER_SAFE_WINDOW_TRAITS and _jupyter_window_safe(window):
+        window, done = _jupyter_value_window(text, m.end(), to_eol=is_py)
+        if done and name in _JUPYTER_SAFE_WINDOW_TRAITS and _jupyter_window_safe(window):
             continue
+        # Snippet = the WHOLE value (or, past the cap, the whole remainder of
+        # the file) so an Edit diff sees any change inside an existing
+        # unsafe value, not just its first few hundred chars (QA round 2).
         out.append(("sets a traitlet that runs code/commands (" + name + ")",
-                    name + window[:300]))
+                    name + (window if done else text[m.end():])))
         if first_only:
             return out
     groups = [(JUPYTER_AUTH_OFF_RE, "switches off the Jupyter server's own auth/XSRF/origin check"),
@@ -5718,12 +5744,30 @@ def jupyter_config_findings(content: str, *, is_py: bool, first_only: bool = Fal
     if is_py:
         groups.append((JUPYTER_PY_EXEC_RE, "contains a process/code-exec/network call "
                                            "(the file is executed as Python)"))
+        # `from subprocess import check_call` ... `check_call([...])`: calls
+        # through an imported name are bare (QA round 2 -- an Edit that
+        # rewrites such a call's arguments must be a new finding).
+        names = set()
+        for im in _JUPYTER_FROM_IMPORT_RE.finditer(text):
+            for part in re.split(r"[,\s()]+", im.group(1)):
+                if re.fullmatch(r"[A-Za-z_]\w*", part) and part != "as":
+                    names.add(part)
+            if len(names) > 50:
+                break
+        if names:
+            groups.append((re.compile(r"(?<![\w.])(?:" + "|".join(sorted(names)) + r")\s*\("),
+                           "calls a process/code-exec function imported from "
+                           "subprocess/os/pty (the file is executed as Python)"))
     for rx, why in groups:
         for i, m in enumerate(rx.finditer(text)):
             if i >= _JUPYTER_MAX_FINDINGS:
                 out.append((why, "overflow"))
                 break
-            out.append((why, m.group(0)))
+            # Snippet = the whole physical line, so an Edit that rewrites the
+            # arguments of an existing call (`check_call([...])`) is new.
+            ls = text.rfind("\n", 0, m.start()) + 1
+            le = text.find("\n", m.end())
+            out.append((why, text[ls:le if le >= 0 else len(text)]))
             if first_only:
                 return out
     return out
