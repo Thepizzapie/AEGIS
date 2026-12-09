@@ -13047,7 +13047,11 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     caught when the target file is readable from the hook; `find`/glob path
     indirection and shell-computed paths/commands (`$j kernelspec install`)
     are not resolved; `curl -so <path>` (bundled short flags) slips the
-    fetch-to-file backstop (that guard's own disclosed gap); the
+    fetch-to-file backstop (that guard's own disclosed gap);
+    `c.ServerApp.token = str()` or a token passed through a variable (`t =
+    ''; c.ServerApp.token = t`) is the "assembled indirectly" class (plain
+    aliasing like `import os as o; o.system()` IS caught by the AST
+    allowlist); the
     fail-closed shell branch ASKs on unrecognised-but-harmless commands that
     mention a Jupyter path (`sh -c 'cat cfg'`, `printf '%s' x > cfg`,
     any `>>`/`sed -i` on a config, later commands after leaving a Jupyter
@@ -13057,7 +13061,10 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `c.Spawner.cmd = [...]` and idle-culler `services=[{'command': ...}]`
     ASK by design (privileged-server exec config, reviewed once); writers
     outside the recognised destination grammar (`python -c "open(cfg,'w')"`,
-    an unlisted copy tool) ASK rather than being judged; a shell command
+    an unlisted copy tool) ASK rather than being judged; copying a tree
+    that only CONTAINS a Jupyter dir without naming one (`cp -r
+    stage/.local ~/`, `tar -C /opt/conda`, `rsync stage/ .venv/`) is not
+    seen -- that is generic home/prefix tampering, outside this guard; a shell command
     over 20,000 characters that mentions Jupyter ASKs outright (it cannot be
     fully lexed).
 
@@ -13253,7 +13260,25 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     PATH_MAX fail closed and sticky state short-circuits; trailing `#`
     comments no longer void the benign exec_lines/extensions exemption; a
     NUL in a cd target fails closed instead of raising; the unknown-cwd
-    placeholder is no longer read as a glob."""
+    placeholder is no longer read as a glob.
+
+    Round 11: the `.py` exec check was still a denylist, defeated by plain
+    aliasing (`import os as o; o.system()`, `from os import *`, `s =
+    os.system`, `posix.system`, `vars(os)['system']`, `pdb.run`) -- `.py`
+    configs are now judged by an AST ALLOWLIST (`patterns.
+    _jupyter_py_findings`, Python's own parser, i.e. exactly what traitlets
+    executes): config assignments, benign imports, a small set of side-
+    effect-free calls and module attributes; function/class/lambda defs,
+    other calls, dunder access, a module used as a value, and any write to
+    `os.environ` (inherited by every kernel) are findings; unparseable
+    fragments fall back to the regexes. Also: launch overrides inside `-c`
+    strings / `echo ... | sh` and `-mjupyterlab`; API-form and
+    `jupyter_core kernelspec install`; more MCP key names and batch
+    `files: [...]`; JupyterLab `labextensions/`, classic `nbextensions/`/
+    `nbconfig/` and lab settings (browser JS with kernel access) are any-
+    write surfaces and `extra_labextensions_path`-style traitlets are
+    gated; `sed -n Np` reads, `| python -m json.tool`, and same-dir `.bak`
+    backups no longer false-ASK; wall-clock test thresholds loosened."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13271,11 +13296,22 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         return bool(os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC"))
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
-        p = _path(ev)
         a = ev.args or {}
+        p = _path(ev) or str(a.get("filepath") or a.get("file_name") or a.get("fileName")
+                             or a.get("output_path") or a.get("outputPath") or "")
+        # Batch writes (`files: [{path, content}, ...]`): judge each one.
+        if isinstance(a.get("files"), list):
+            for item in a["files"][:200]:
+                if isinstance(item, dict) and (item.get("path") or item.get("file_path")):
+                    sub = Event.make(ev.event, tool=ev.tool, action=ev.action, args=item, cwd=ev.cwd)
+                    d = rule_jupyter_config_exec_protect(sub, policy)
+                    if d is not None:
+                        return d
         # MCP move/copy tools name the target under a destination key (QA r6).
         dests = [str(a.get(k2)) for k2 in ("destination", "dest", "dst", "target", "to", "new_path",
                                             "targetDir", "target_dir", "destDir", "dest_dir",
+                                            "dest_path", "destPath", "output_path", "outputPath",
+                                            "to_path", "toPath",
                                             "newPath", "destination_path", "destinationPath",
                                             "target_path", "targetPath") if a.get(k2)]
         for d in dests:
@@ -13398,7 +13434,7 @@ _JUP_META_CMDS = frozenset(("rm", "unlink", "rmdir", "mkdir", "chmod", "chown", 
 _JUP_INERT_CONSUMERS = frozenset((
     "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "jq",
     "column", "cut", "tr", "nl", "od", "hexdump", "strings", "md5sum", "sha256sum",
-    "diff", "cmp", "bat", "batcat", "gzip", "xz", "zstd", "bzip2"))
+    "diff", "cmp", "bat", "batcat", "gzip", "xz", "zstd", "bzip2", "less", "more"))
 # `jupyter <sub>` launches/inspections that write no config/kernelspec.
 _JUP_JUPYTER_SUBCMDS = frozenset(("lab", "notebook", "server", "console", "qtconsole",
                                   "nbclassic", "troubleshoot", "--version", "--paths",
@@ -13636,7 +13672,11 @@ def _jupyter_install_cmd(raw: str) -> bool:
         for seg in segs:
             w = [x.lower() for x in seg.words]
             joined = " ".join(w)
-            if re.search(r"\bjupyter(?:-|\s+)kernelspec\s+install", joined):
+            if re.search(r"\bkernelspec\s+install\b", joined):
+                return True                       # jupyter / jupyter_core(.command)
+            # API forms inside `python -c` code (QA round 11).
+            if re.search(r"install_kernel_spec\s*\(|ipykernel\.kernelspec|kernelspecapp", joined) \
+                    and re.search(r"\binstall", joined):
                 return True
             ipyk = any(x.startswith("ipykernel") for x in w) or (
                 "kernel" in w and any(os.path.basename(x).startswith("ipython") for x in w))
@@ -13899,6 +13939,22 @@ def _jupyter_effect_why(content: str, tgts: list, mode: str) -> str:
     return ""
 
 
+def _jupyter_nested_override_hit(seg, depth: int = 0) -> str:
+    """Launch overrides inside a quoted argument that is itself a command
+    (`bash -c "jupyter lab --ServerApp.token=''"`, `echo "..." | sh`), one
+    level deep (QA round 11)."""
+    if depth > 1:
+        return ""
+    for w in seg.words:
+        if " " in w and len(w) < 4000 and re.search(r"(?i)jupyter|ipython|voila|notebook|-m", w):
+            for segs in _jupyter_lex(w):
+                for sg in segs:
+                    hit = _jupyter_override_hit(sg) or _jupyter_nested_override_hit(sg, depth + 1)
+                    if hit:
+                        return hit
+    return ""
+
+
 _JUP_LAUNCH_MODULES = frozenset(("jupyterlab", "notebook", "nbclassic", "jupyter_server",
                                  "ipykernel", "ipykernel_launcher", "IPython", "voila",
                                  "jupyter", "jupyterhub"))
@@ -13923,6 +13979,9 @@ def _jupyter_override_hit(seg) -> str:
         if w == "-m" and k + 1 < len(seg.words) and \
                 seg.words[k + 1].split(".")[0] in _JUP_LAUNCH_MODULES:
             start = k + 2
+            break
+        if w.startswith("-m") and len(w) > 2 and w[2:].split(".")[0] in _JUP_LAUNCH_MODULES:
+            start = k + 1                         # `python3 -mjupyterlab`
             break
     if start is None:
         return ""
@@ -13958,7 +14017,13 @@ def _jupyter_override_hit(seg) -> str:
 # custom.js/custom.css, IPython profile extension dirs (QA r6). Any write.
 _JUPYTER_ANYWRITE_RE = re.compile(
     r"(?i)[/\\]\.jupyter[/\\]+custom[/\\]+custom\.js\b"
-    r"|[/\\]\.ipython[/\\]+(?:extensions|nbextensions)[/\\]")
+    r"|[/\\]\.ipython[/\\]+(?:extensions|nbextensions)[/\\]"
+    # JupyterLab prebuilt extensions / classic nbextensions / nbconfig load
+    # lists / lab settings: browser JS auto-loaded every session with
+    # kernel+terminal API access -- the custom.js threat on the dominant
+    # front end (QA r11).
+    r"|(?:[/\\]\.jupyter|(?:share|etc|Library|Roaming|ProgramData)[/\\]+jupyter)[/\\]+"
+    r"(?:labextensions|nbextensions|nbconfig|lab[/\\]+(?:settings|user-settings))[/\\]")
 # A redirect into a Jupyter tree may only be a log-ish file (QA r6: an
 # opaque `cat x > ~/.ipython/profile_default/startup/00.py` is not a log).
 _JUP_LOGLIKE_RE = re.compile(r"(?i)\.(?:log|txt|out|err|pid|lock)$")
@@ -14073,7 +14138,13 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool, cur: str = "?") -
         bn = os.path.basename(a.rstrip("/\\.").rstrip("/\\")).lower()
         if bn in ("jupyter", "kernels") and (root_like or home_like):
             return True
-        if bn in (".jupyter", ".ipython") and home_like:
+        if bn in (".jupyter", ".ipython", ".local") and home_like:
+            return True
+        # A `share`/`etc` tree copied into an env prefix carries
+        # share/jupyter/kernels with it (`cp -r stage/share .venv/`).
+        if bn in ("share", "etc") and re.search(
+                r"(?i)(?:^|/)(?:\.?venv|env|conda|miniconda\d*|anaconda\d*|opt|usr|local)(?:/|$)",
+                dest_res):
             return True
     cands = [ops[-1]] if ops else []
     for j, a in enumerate(args):
@@ -14088,6 +14159,11 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool, cur: str = "?") -
             if m:
                 cands.append(m.group(1))
     for d in cands:
+        # A backup copy beside the original (`cp cfg cfg.bak`) is not loaded.
+        if re.search(r"(?i)(?:\.(?:bak|orig|old|backup|save|sav)|~)$", d) and \
+                _jupyter_mention(d) in ("tree", "") and not _JUPYTER_ANYWRITE_RE.search(
+                    _jupyter_resolve(cur, d)):
+            continue
         res = _jupyter_resolve(cur, d)
         if (_jupyter_mention(d) or _jupyter_is_jup(res) or "$" in d
                 or (res.startswith("?") and _jupyter_dir_like(d))
@@ -14141,7 +14217,8 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
         # prefix assignment can turn a reader into an exec (QA round 5).
         return False
     if not mentioned and not cwd_jup and not loose:
-        if list_mention and base not in _JUP_INERT_CONSUMERS | _JUP_STRICT_READ | {"tee"}:
+        if list_mention and base not in _JUP_INERT_CONSUMERS | _JUP_STRICT_READ | {"tee"} \
+                and not (re.fullmatch(r"python[\d.]*", base) and args == ["-m", "json.tool"]):
             return False
         if jup_var and seg.expand and base not in _JUP_STRICT_READ | _JUP_META_CMDS:
             return False
@@ -14176,6 +14253,13 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
                 and not patterns.jupyter_config_dangerous_hit(" ".join(args), is_py=False))
     if base in _JUP_META_CMDS:
         return True
+    if base in ("sed", "gsed"):
+        # `sed -n 1,20p cfg`: a pure print-range read (no -i, no w/r/e).
+        ops = [a for a in args if not a.startswith("-")]
+        return (all(re.fullmatch(r"-n|--quiet|--silent|-E|-r", a)
+                    for a in args if a.startswith("-"))
+                and "-n" in args and bool(ops)
+                and re.fullmatch(r"(?:\d+|\$)(?:,(?:\d+|\$))?p", ops[0]) is not None)
     if re.fullmatch(r"python[\d.]*", base) and args[:2] == ["-m", "json.tool"]:
         # One input file only: a second operand is json.tool's OUTPUT file.
         return len([a for a in args[2:] if not a.startswith("-")]) <= 1
@@ -14209,8 +14293,8 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
         return ("a command over 20,000 characters mentions IPython/Jupyter locations "
                 "and cannot be fully inspected")
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
-                   or bool(re.search(r"(?i)\b(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
-                                     r"\S*\s[^|;&\n]{0,400}?--?(?:\w+\.\w|browser\b)", cmd))
+                   or bool(re.search(r"(?i)(?:jupyter|ipython|voila|notebook|nbclassic|ipykernel)"
+                                     r"\S{0,256}\s[^|;&\n]{0,400}?--?(?:\w+\.\w|browser\b)", cmd))
                    or "jupyter_token" in cmd.lower()
                    or any(_jupyter_dir_like(m.group(1)) for m in
                           re.finditer(r"(?i)\b(?:cd|pushd)\s+(\S+)", cmd))
@@ -14235,7 +14319,7 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     # `jupyter console --X.code_to_run=...`) carry the config-file risk.
     for segs in lexed:
         for seg in segs:
-            hit = _jupyter_override_hit(seg)
+            hit = _jupyter_override_hit(seg) or _jupyter_nested_override_hit(seg)
             if hit:
                 return ("a Jupyter/IPython launch passes a command-line traitlet "
                         f"override that {hit}")
