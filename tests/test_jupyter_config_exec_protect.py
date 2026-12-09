@@ -2579,3 +2579,46 @@ def test_round24_many_words_under_link_fast(tmp_path):
         t = time.time()
         assert rule_jupyter_config_exec_protect(_shell_cwd(cmd[:20000], deep), EMPTY) is None
         assert time.time() - t < 1.0
+
+
+# --- QA round 25 -----------------------------------------------------------
+
+def test_round25_glob_budget_not_exhaustible(tmp_path):
+    w = _r24_sandbox(tmp_path)
+    for i in range(300):
+        (w / f"a{i}").write_text("")
+    cmd = "cat " + " ".join(["a*"] * 16) + "; tee k*/kernel.json < /tmp/e"
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, w), EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", ["tee */kernel.json < /tmp/e", "sed -i s/a/b/ */kernel.json"])
+def test_round25_link_past_many_glob_matches(cmd, tmp_path):
+    w = _r24_sandbox(tmp_path)
+    for i in range(30):
+        (w / f"a{i:02d}").mkdir()
+        (w / f"a{i:02d}" / "kernel.json").write_text("{}")
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, w), EMPTY) is not None
+
+
+def test_round25_absolute_glob_unknown_cwd(tmp_path):
+    w = _r24_sandbox(tmp_path)
+    assert rule_jupyter_config_exec_protect(_shell(f"echo x > {w}/k?/kernel.json"), EMPTY) is not None
+
+
+def test_round25_nomatch_glob_bounded(tmp_path):
+    import time
+    from aegis.rules import _jupyter_glob
+    for i in range(50):
+        (tmp_path / f"d{i}").mkdir()
+        for j in range(50):
+            (tmp_path / f"d{i}" / f"e{j}").mkdir()
+    assert _jupyter_glob(str(tmp_path) + "/*/*/nomatch", [1000]) is None   # budget ran out
+    t = time.time()
+    rule_jupyter_config_exec_protect(_shell_cwd("ls /*/*/*/*/*/*/nomatch", tmp_path), EMPTY)
+    assert time.time() - t < 2.0
+
+
+def test_round25_backslash_cwd_no_crash(tmp_path):
+    d = tmp_path / "we\\gird"
+    d.mkdir()
+    assert rule_jupyter_config_exec_protect(_shell_cwd("echo x > a.txt; ls $PWD/a.txt", d), EMPTY) is None

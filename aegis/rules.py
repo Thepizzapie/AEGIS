@@ -13498,6 +13498,13 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     a keyword pre-check keeps many words under a benign link fast.
     Still not covered: backtick/`$(...)`-computed link names and
     variables (disclosed shell-computed-path gap).
+    Round 25 (review): glob expansion was capped by MATCHES (a link past
+    the 16th match, or after 256 matches spent by earlier words, went
+    unchecked) and a no-match `/*/*/*/*/*/x` walked the filesystem for
+    seconds. Globs are now expanded by `_jupyter_glob` with a budget of
+    directory entries scanned per command, and running out fails closed;
+    absolute globs expand with an unknown cwd; the `$PWD` substitution no
+    longer treats the cwd as a regex template.
 
     Accepted trade-off: any write under `lab/user-settings/` asks, even a
     plain theme change -- JupyterLab settings can load extensions and run
@@ -14345,34 +14352,70 @@ def _jupyter_symlinked_words(raw: str, cwd) -> bool:
         return True
 
 
+def _jupyter_glob(pattern: str, budget: list):
+    """Bounded expansion of an absolute glob pattern (dotfiles included --
+    a superset of Bash's matches is the safe side). `budget[0]` counts
+    directory entries scanned across the command; None when it runs out or
+    the pattern is too large to expand."""
+    if len(pattern) > 1024:
+        return None
+    frontier = ["/"]
+    for comp in pattern.split("/"):
+        if comp in ("", "."):
+            continue
+        if not re.search(r"[*?\[]", comp):
+            frontier = [posixpath.join(d, comp) for d in frontier]
+            continue
+        nxt = []
+        for d in frontier:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        budget[0] -= 1
+                        if budget[0] < 0:
+                            return None
+                        if fnmatch.fnmatchcase(e.name, comp):
+                            nxt.append(posixpath.join(d, e.name))
+            except (OSError, ValueError):
+                continue
+        if len(nxt) > 4096:
+            return None
+        frontier = nxt
+        if not frontier:
+            return []
+    return frontier
+
+
 def _jupyter_symlinked_words_impl(raw: str, cwd) -> bool:
     base = str(cwd) if cwd else "?"
     if base != "?":
         base = _jupyter_realpath_cached(base)   # cwd links resolved once
     rmap: dict = {}
     seen = set()
-    globbed = 0
+    budget = [20000]
     prev = ""
     for w in _jupyter_shell_words(raw):
         # A destination may follow `=` (`of=kj`, `--target-directory=kdir`),
         # be attached to a short option bundle (`-tkdir`, `-rvfptkd`), or
         # sit in braces (`{kj,}`). Bare words count: `cd x` -> ~/.jupyter.
-        w = re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)", base if base != "?" else "$PWD", w)
+        w = re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)",
+                   lambda m: base if base != "?" else "$PWD", w)
         cands = {w, w.rsplit("=", 1)[-1]}
         if re.match(r"-[A-Za-z]", w):
             cands |= {w[k:] for k in range(2, min(len(w), 64))}
         if "{" in w and len(w) <= 256:
             cands |= set(_jupyter_brace_expand_cached(w)[:16])
         for c in list(cands):
-            # Globs the shell would expand (`k?/kernel.json`) -- bounded.
-            if re.search(r"[*?\[]", c) and globbed < 256 and base != "?" and len(c) <= 1024:
-                try:
-                    for g in itertools.islice(glob.iglob(c if c.startswith("/") else
-                                                         posixpath.join(base, c)), 16):
-                        cands.add(g)
-                        globbed += 1
-                except Exception:
-                    pass
+            # Globs the shell would expand (`k?/kernel.json`, `*/kernel.json`):
+            # expanded with a budget on directory ENTRIES SCANNED (not matches)
+            # shared by the whole command; running out fails closed (QA r25:
+            # a match cap let a link hide past it, and a no-match glob over
+            # `/*/*/*/*` walked the filesystem for seconds).
+            if re.search(r"[*?\[]", c) and (c.startswith("/") or base != "?"):
+                got = _jupyter_glob(c if c.startswith("/") else posixpath.join(base, c), budget)
+                if got is None:
+                    return True
+                cands.update(got)
         for c in cands:
             if not c or c in seen or c.startswith(("-", "$", "`")) or len(c) > 4096:
                 continue                    # (> PATH_MAX: can't be opened)
