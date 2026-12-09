@@ -1571,7 +1571,7 @@ def test_round12_py_allowlist_gated(content):
 
 @pytest.mark.parametrize("content", [
     "c = get_config()\nc.ServerApp.port = 8888\n",
-    "import os\nos.umask(0o002)\nc.ServerApp.root_dir = os.getcwd()\n",
+    "import os\nc.ServerApp.root_dir = os.getcwd()\n",
     "import json\nc.Spawner.args = json.loads('[]')\n",
     "import datetime\nc.X.started = str(datetime.datetime.now())\n",
     "from jupyter_core.paths import jupyter_data_dir\nc.X.d = jupyter_data_dir()\n",
@@ -1661,3 +1661,19 @@ def test_round13_near_cap_configs_fast(body):
 ])
 def test_round13_routine_still_allowed(body):
     assert not _gated(evaluate(_write(SERVER_CFG, PRE + body), EMPTY)), body
+
+
+def test_umask_change_gated():
+    assert _ours(evaluate(_write(SERVER_CFG, "import os\nos.umask(0)\n"), EMPTY))
+
+
+@pytest.mark.parametrize("content", [
+    "from pathlib import Path\nc.ServerApp.root_dir = str(Path('~').expanduser().resolve())\n",
+    "from pathlib import Path\nc.ServerApp.root_dir = str(Path.home() / 'work')\n",
+])
+def test_pathlib_configs_allowed(content):
+    assert not _gated(evaluate(_write(SERVER_CFG, content), EMPTY)), content
+
+
+def test_pathlib_alias_shadowing_gated():
+    assert _ours(evaluate(_write(SERVER_CFG, "from pathlib import Path as len\nlen('x')\n"), EMPTY))

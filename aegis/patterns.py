@@ -5780,7 +5780,7 @@ _JUP_PY_SAFE_MOD_ATTRS = frozenset((
     "devnull", "name", "getcwd", "cpu_count", "join", "expanduser", "expandvars", "exists",
     "dirname", "basename", "abspath", "realpath", "isdir", "isfile", "home", "Path",
     "version_info", "platform", "executable", "prefix", "argv", "splitext", "normpath",
-    "getpid", "getuid", "loads", "load", "dumps", "literal_eval", "umask", "now", "today",
+    "getpid", "getuid", "loads", "load", "dumps", "literal_eval", "now", "today",
     "utcnow", "datetime", "timedelta", "get", "copy", "keys", "values", "items",
     "getuser", "getpwnam", "pw_dir", "pw_name", "gethostname", "token_hex",
     "token_urlsafe", "uuid4", "hex", "jupyter_data_dir", "jupyter_config_dir",
@@ -6022,7 +6022,9 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                 reason = f"from {st.module} import ..."
             for a in st.names:
                 bound = a.asname or a.name
-                if bound in safe_calls or bound in ("c", "get_config"):
+                canonical = (root == "pathlib" and a.name == bound
+                             and bound in ("Path", "PurePath", "PosixPath"))
+                if (bound in safe_calls or bound in ("c", "get_config")) and not canonical:
                     reason = f"import shadows {bound}"
                     continue
                 if root in ("os", "pathlib", "json", "getpass", "secrets", "uuid",
