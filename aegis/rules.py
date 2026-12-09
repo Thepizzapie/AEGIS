@@ -13025,8 +13025,9 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     Honest scope (denylist trade-offs shared with every sibling guard):
     relocating Jupyter's search path (`JUPYTER_PATH`, `JUPYTER_CONFIG_DIR`,
     `JUPYTER_CONFIG_PATH`, `JUPYTER_DATA_DIR`, `IPYTHONDIR`) to an
-    attacker-written directory, a `--config=<file>` launch flag, and a
-    one-shot `jupyter server --ServerApp.token=''` launch are not covered;
+    attacker-written directory and a `--config=<file>` launch flag are not
+    covered (a one-shot `jupyter lab --ServerApp.token=''` /
+    `--X.code_to_run=` override IS, since QA round 5);
     a kernelspec under a data dir with no `jupyter` path segment (a custom
     `JUPYTER_PATH` root) is not matched; the `*_class` traitlets
     (`contents_manager_class`, `kernel_manager_class`, ...) and a plain
@@ -13133,7 +13134,25 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     slipped them; tar's archive operand was guessed. Fixed with a real tar
     argument walker (`_jupyter_tar_safe`), relative-destination surface
     hits, and `less -o/--log-file` rejection; tar `--create`, `-C` in
-    create mode and compressor pipe consumers no longer false-ASK."""
+    create mode and compressor pipe consumers no longer false-ASK.
+
+    Round 5 bypass hunt (re-run after the first attempt was cut short)
+    found: options after operands hiding the destination (`cp a cfg -S
+    .bak`, rsync/rclone/install/mv likewise) -- now ASK when any option
+    follows an operand and a Jupyter path is an operand; `$'...'` ANSI-C
+    targets and `((cmd) )` nested subshells lexed as opaque words -- now
+    opaque-with-hidden-tokens so their mentions still count; `cd -`/
+    `$OLDPWD`/`popd` back into a Jupyter dir; copying a dir NAMED
+    `jupyter`/`kernels` (or `.jupyter`/`.ipython` into a home dir) into a
+    parent; content decoded after the check (unquoted-heredoc
+    backslash-newline joins, GNU sed `\\x`/`\\o`/`\\d` replacement
+    escapes); pager/external-diff hooks in readers (`bat --pager`, `git
+    grep -O`, `git log --ext-diff`, prefix `GIT_EXTERNAL_DIFF=`/`PAGER=`
+    assignments, `rg --hostname-bin`); and command-line traitlet overrides
+    on `jupyter` launches (`--X.code_to_run=`, `--ServerApp.token=''`).
+    False ASKs on any project path containing `/jupyter/` are gone: a
+    `jupyter` directory only counts under `share|etc|Library|Roaming|
+    ProgramData`, plus `.jupyter`/`.ipython` anywhere."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13218,7 +13237,9 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
 _JUP_TREE_RE = re.compile(
     r"(?:^|[\s'\"=>{,:])(?:~[/\\])?\.(?:jupyter|ipython)" + r"[ .]*(?=[/\\]|\s|['\"]|$|[;&|)])"
     + r"|[/\\]\.(?:jupyter|ipython)[ .]*(?=[/\\]|\s|['\"]|$|[;&|)])"
-    + r"|[/\\]jupyter[ .]*(?=[/\\]|\s|['\"]|$|[;&|)])",
+    # A `jupyter` dir only where Jupyter actually reads one (data/config
+    # roots), not any project path that happens to contain `/jupyter/`.
+    + r"|(?:share|etc|Library|Roaming|ProgramData)[/\\]+jupyter[ .]*(?=[/\\]|\s|['\"]|$|[;&|)])",
     re.IGNORECASE)
 # Commands that cannot write a file named on their command line (stdout
 # only), with the per-command option exceptions handled in
@@ -13256,10 +13277,11 @@ _JUP_MAX_RAW = 20000
 
 
 class _JupSeg:
-    __slots__ = ("words", "raws", "redirs", "heredocs", "subst", "group", "expand")
+    __slots__ = ("words", "raws", "redirs", "heredocs", "subst", "group", "expand", "hidden")
 
     def __init__(self):
         self.words, self.raws, self.redirs, self.heredocs = [], [], [], []
+        self.hidden = []        # tokens inside arithmetic/`$'..'` (mention checks only)
         self.subst = self.group = self.expand = False
 
 
@@ -13348,8 +13370,24 @@ def _jupyter_lex(raw: str) -> list:
             e = raw.find("))", i + 2)
             e = n if e < 0 else e + 2
             word.append(raw[i:e]); wraw.append(raw[i:e]); in_word = True
-            seg.subst = True
+            seg.subst = seg.group = True
+            # `((cp a b) )` is nested subshells in bash, not arithmetic: keep
+            # the tokens visible to mention checks (QA round 5).
+            seg.hidden.extend(t for t in re.split(r"[\s()<>;&|]+", raw[i:e]) if t)
             i = e
+            continue
+        if raw.startswith("$'", i):
+            # ANSI-C quoting decodes escapes (`\x69`) the lexer does not:
+            # opaque, but its raw text still counts for mention checks.
+            j = i + 2
+            while j < n and raw[j] != "'":
+                j += 2 if raw[j] == "\\" else 1
+            chunk = raw[i:j + 1]
+            word.append(chunk); wraw.append(chunk); in_word = True
+            seg.subst = True
+            seg.hidden.append(re.sub(r"\\x([0-9a-fA-F]{2})",
+                                     lambda m: chr(int(m.group(1), 16)), chunk[2:-1]))
+            i = j + 1
             continue
         if ch == "$" and i + 1 < n and raw[i + 1] == "(":
             seg.subst = True
@@ -13375,7 +13413,10 @@ def _jupyter_lex(raw: str) -> list:
                         break
                     body.append(line)
                     i = e + 1
-                hseg.heredocs.append((quoted, "\n".join(body)))
+                text = "\n".join(body)
+                if not quoted:
+                    text = text.replace("\\\n", "")    # bash joins `\`-newline
+                hseg.heredocs.append((quoted, text))
                 if i >= n:
                     break
             i += 1
@@ -13530,6 +13571,9 @@ def _jupyter_visible_write(segs):
             if not inplace or not scripts or not all(
                     _JUP_SED_S_ONLY_RE.match(sc) for sc in scripts):
                 return None
+            # GNU sed decodes `\xHH`, `\oNNN`, `\dNNN`, `\cX` in replacements.
+            if any(re.search(r"\\(?![nt/\\&0-9.\[\]*^$])", sc) for sc in scripts):
+                return None
             return "\n".join(scripts), files
         return None
     if len(segs) == 2:
@@ -13624,6 +13668,14 @@ def _jupyter_tar_safe(args: list) -> bool:
                    for x in archives)
 
 
+def _jupyter_dir_like(t: str) -> bool:
+    """A `cd` target that puts the shell inside a Jupyter location."""
+    t = re.sub(r"[\'\"]", "", t or "")
+    return bool(_JUP_CWD_RE.search(t) or _jupyter_mention(t)
+                or re.fullmatch(r"(?i)\.?(?:jupyter|ipython)[/\\]?|kernels[/\\]?|"
+                                r"(?:\.?jupyter[/\\])?kernels[/\\].*|profile_[^/\\]+[/\\]?", t))
+
+
 def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool) -> bool:
     """A cp/mv/ln/install/rsync... whose destination (any candidate) is a
     Jupyter location, computed (`$`), or cwd-relative inside one; or a link
@@ -13634,6 +13686,22 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool) -> bool:
     ops = [a for a in args if not a.startswith("-")]
     if linky and any(_jupyter_mention(a) or re.search(r"(?i)jupyter|ipython", a) for a in ops):
         return True
+    # GNU tools accept options AFTER operands (`cp a cfg -S .bak`), so the
+    # last word need not be the destination: ASK when a Jupyter path is an
+    # operand and any option follows the first operand (QA round 5).
+    first_op = next((j for j, a in enumerate(args) if not a.startswith("-")), None)
+    if first_op is not None and any(a.startswith("-") for a in args[first_op + 1:]) and any(
+            _jupyter_mention(a) or re.search(r"(?i)jupyter|ipython", a) for a in ops):
+        return True
+    # A directory NAMED like a Jupyter root copied as a whole installs it
+    # wherever it lands (`cp -r stage/jupyter /opt/conda/share/`).
+    for a in ops[:-1]:
+        bn = os.path.basename(a.rstrip("/\\.").rstrip("/\\")).lower()
+        if bn in ("jupyter", "kernels"):
+            return True
+        if bn in (".jupyter", ".ipython") and re.fullmatch(
+                r"(?:~|\$HOME|\$\{HOME\}|/root|/home/[^/]+|/Users/[^/]+)/?", ops[-1] if ops else ""):
+            return True
     cands = [ops[-1]] if ops else []
     for j, a in enumerate(args):
         if a == "-t" and j + 1 < len(args):
@@ -13647,8 +13715,8 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool) -> bool:
             if m:
                 cands.append(m.group(1))
     for d in cands:
-        if (_jupyter_mention(d) or re.search(r"(?i)jupyter|ipython|kernels?[/\\]|kernel\.json", d)
-                or "$" in d):
+        if (_jupyter_mention(d) or _jupyter_dir_like(d)
+                or re.search(r"(?i)kernels?[/\\]|kernel\.json", d) or "$" in d):
             return True
         if cwd_jup and not d.startswith(("/", "~")):
             return True
@@ -13670,6 +13738,11 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
             return False
         if jup_var and "$" in r:
             return False
+    if any(_jupyter_mention(h) or re.search(r"(?i)jupyter|ipython", h) for h in seg.hidden):
+        return False
+    if (seg.subst or seg.group) and any(
+            _jupyter_mention(t) or _jupyter_mention(r) for _, t, r in seg.redirs):
+        return False
     if k >= len(seg.words):
         return True
     base = os.path.basename(seg.words[k]).lower()
@@ -13684,6 +13757,10 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
     # still be a Jupyter destination (`cp -r stage/kernels jupyter`).
     loose = base in _JUP_COPY_CMDS | _JUP_TAR_CMDS | {"unzip", "7z"} and any(
         re.search(r"(?i)jupyter|ipython", a) for a in args)
+    if mentioned and k > 0:
+        # `GIT_EXTERNAL_DIFF=... git diff cfg`, `PAGER=... less cfg`: a
+        # prefix assignment can turn a reader into an exec (QA round 5).
+        return False
     if not mentioned and not cwd_jup and not loose:
         if list_mention and base not in _JUP_INERT_CONSUMERS | _JUP_STRICT_READ | {"tee"}:
             return False
@@ -13701,7 +13778,9 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
     if base == "git":
         return (bool(args) and args[0] in ("diff", "log", "status", "show", "blame", "add",
                                            "ls-files", "grep", "rm")
-                and not any(a.startswith("--output") for a in args) and not cwd_jup)
+                and not any(a.startswith(("--output", "-O", "--open-files-in-pager",
+                                          "--ext-diff", "--textconv", "-c", "--exec"))
+                            for a in args[1:]) and not cwd_jup)
     if base in ("jupyter", "jupyter-lab", "jupyter-notebook", "jupyter-server"):
         if base != "jupyter":
             return not any(a.startswith("--output") for a in args)
@@ -13709,8 +13788,11 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
             return True
         if args[0] == "kernelspec":
             return len(args) > 1 and args[1] in ("list", "remove", "uninstall", "rm")
-        return args[0] in _JUP_JUPYTER_SUBCMDS and not any(
-            a.startswith("--output") for a in args)
+        # Traitlet overrides on the command line (`--X.code_to_run=...`,
+        # `--ServerApp.token=`) carry the same exec/auth-off risk as config.
+        return (args[0] in _JUP_JUPYTER_SUBCMDS
+                and not any(a.startswith("--output") for a in args)
+                and not patterns.jupyter_config_dangerous_hit(" ".join(args), is_py=False))
     if base in _JUP_META_CMDS:
         return True
     if re.fullmatch(r"python[\d.]*", base) and args[:2] == ["-m", "json.tool"]:
@@ -13723,7 +13805,9 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
             return False
         if base == "tree" and any(a == "-o" or a.startswith("-o") for a in args):
             return False
-        if base in ("rg", "ag") and any(a.startswith("--pre") for a in args):
+        if base in ("rg", "ag") and any(a.startswith(("--pre", "--hostname-bin")) for a in args):
+            return False
+        if base in ("bat", "batcat") and any(a.startswith("--pager") for a in args):
             return False
         if base in ("less", "more") and any(
                 re.fullmatch(r"-[A-Za-z]*[oO].*|--log-file.*|--LOG-FILE.*", a) for a in args):
@@ -13740,7 +13824,9 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd_start: bool = False) -> str:
         return ("a command over 20,000 characters mentions IPython/Jupyter locations "
                 "and cannot be fully inspected")
     surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
-                   or bool(re.search(r"(?i)\bcd\s+\S*(?:jupyter|ipython|kernels)", cmd))
+                   or bool(re.search(r"(?i)\b(?:jupyter|ipython|voila)\S*\s[^|;&\n]{0,400}?--\w+\.\w", cmd))
+                   or any(_jupyter_dir_like(m.group(1)) for m in
+                          re.finditer(r"(?i)\b(?:cd|pushd)\s+(\S+)", cmd))
                    # A relative `jupyter/` / `ipython/` destination (`cd
                    # ~/.local/share && cp -r stage/kernels jupyter/`).
                    or bool(re.search(r"(?i)(?:^|[\s'\"=])\.?(?:jupyter|ipython)[/\\]", cmd))
@@ -13757,21 +13843,36 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd_start: bool = False) -> str:
             "jupyter", "ipython", "voila", "ipcluster", "ipengine", "ipcontroller")):
         return opaque + " -- the target only appears once the command is decoded"
     lexed = _jupyter_lex(raw)
+    # One-shot traitlet overrides on a launch (`jupyter lab --ServerApp.token=''`,
+    # `jupyter console --X.code_to_run=...`) carry the config-file risk.
+    for segs in lexed:
+        for seg in segs:
+            k = _jupyter_cmd_index(seg)
+            if k < len(seg.words) and os.path.basename(seg.words[k]).lower().startswith(
+                    ("jupyter", "ipython", "voila")):
+                hit = patterns.jupyter_config_dangerous_hit(" ".join(seg.raws[k + 1:]), is_py=False)
+                if hit:
+                    return ("a Jupyter/IPython launch passes a command-line traitlet "
+                            f"override that {hit}")
     # A Jupyter path stashed in a variable (`D=~/.jupyter; cp x "$D"`).
     jup_var = any(
         _jupyter_mention(w.split("=", 1)[1]) or re.search(r"(?i)jupyter|ipython", w.split("=", 1)[1])
         for segs in lexed for seg in segs for w in seg.words if re.match(r"^[A-Za-z_]\w*=", w))
-    cwd_jup = cwd_start
+    cwd_jup = ever_jup = cwd_start
     for segs in lexed:
         first = segs[0]
         k0 = _jupyter_cmd_index(first)
-        if k0 < len(first.words) and first.words[k0] in ("cd", "pushd"):
+        if k0 < len(first.words) and first.words[k0] in ("cd", "pushd", "popd"):
             tgt = first.words[k0 + 1] if k0 + 1 < len(first.words) else ""
-            if (_jupyter_mention(tgt) or re.search(r"(?i)jupyter|ipython|kernels", tgt)
-                    or (jup_var and first.expand)):
+            if first.words[k0] == "popd" or tgt in ("-", "+1", "-1") or "OLDPWD" in tgt \
+                    or first.subst:
+                # Back to a previous dir: inside Jupyter if it ever was.
+                cwd_jup = cwd_jup or ever_jup
+            elif _jupyter_dir_like(tgt) or (jup_var and first.expand):
                 cwd_jup = True
             elif tgt.startswith(("/", "~")) or tgt == "":
                 cwd_jup = False
+            ever_jup = ever_jup or cwd_jup
             continue
         targets_kinds = []
         for seg in segs:

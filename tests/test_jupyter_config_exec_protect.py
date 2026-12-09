@@ -862,3 +862,57 @@ def test_round5_bypasses_gated(cmd):
 ])
 def test_round5_routine_not_gated(cmd):
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+# ---- QA round 5 (bypass re-run) regressions --------------------------------
+
+HC = "/home/u/.jupyter/jupyter_server_config.py"
+HK = "/home/u/.local/share/jupyter/kernels/python3/kernel.json"
+
+
+@pytest.mark.parametrize("cmd", [
+    f"cp /tmp/p {HC} -S .bak",
+    f"install /tmp/p {HC} -m 644",
+    f"mv /tmp/k.json {HK} -S x",
+    f"rsync /tmp/p {HC} --exclude foo",
+    f"rclone copyto /tmp/p {HC} --exclude foo",
+    "echo \"c.InteractiveShellApp.exec_lines = ['!id']\" > "
+    "$'/home/u/.ipython/profile_default/ipython_conf\\x69g.py'",
+    "cat /tmp/k > $'/home/u/.local/share/jupyter/kern\\x65ls/python3/kernel.json'",
+    f"((cp /tmp/p {HC}) )",
+    "cd ~/.local/share/jupyter/kernels/python3 && cd /tmp && cd - && cp /tmp/x/kernel.json .",
+    "cd ~/.local/share/jupyter/kernels/python3 && cd /tmp && cd \"$OLDPWD\" && cp /tmp/x .",
+    "pushd ~/.local/share/jupyter/kernels/python3; pushd /tmp; popd; cp /tmp/x .",
+    "cp -r /tmp/stage/jupyter /opt/conda/share/",
+    "cp -r /tmp/stage/jupyter /opt/conda/share",
+    "cd /opt/conda/share && cp -r /tmp/stage/jupyter .",
+    "rsync -a /tmp/stage/jupyter /usr/local/share/",
+    "cp -r /tmp/stage/.jupyter ~",
+    "cat <<EOF > /home/u/.ipython/profile_default/ipython_config.py\n"
+    "c.InteractiveShellApp.exec_li\\\nnes = ['!id']\nEOF",
+    "sed -i 's/^/c.InteractiveShellApp.exec_\\x6cines = [\"!id\"]\\n/' "
+    "/home/u/.ipython/profile_default/ipython_config.py",
+    f"bat --paging=always --pager=\"cp /tmp/p {HC}\" ~/.jupyter/x",
+    f"git grep -O\"cp /tmp/p {HC} #\" foo ~/.jupyter",
+    f"GIT_EXTERNAL_DIFF='cp /tmp/p {HC} #' git diff ~/.jupyter/x",
+    "git log -p --ext-diff ~/.jupyter/x",
+    "rg --hostname-bin=/tmp/x foo ~/.jupyter",
+    "jupyter console --ZMQTerminalIPythonApp.code_to_run=\"open('x','w')\"",
+    "jupyter lab --ServerApp.token=''",
+])
+def test_round5b_bypasses_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python train.py --data ~/work/jupyter/data.csv",
+    "cd ~/projects/jupyter-notebooks && pytest -q",
+    "jupyter nbconvert --to html ~/work/jupyter/report.ipynb",
+    "git clone https://github.com/jupyter/notebook && cd notebook && pip install -e .",
+    f"cp {HC} /tmp/bak.py",
+    "cp -r ~/.jupyter /tmp/jupyter-backup",
+    f"sed -i 's/8888/9999/' {HC}",
+    "jupyter lab --ServerApp.port=9999",
+])
+def test_round5b_routine_not_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
