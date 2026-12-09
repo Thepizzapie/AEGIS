@@ -2287,3 +2287,121 @@ def test_round20_cwd_tracker_fast():
 ])
 def test_round20_literal_writes_still_allowed(cmd):
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+# --- QA round 21 -----------------------------------------------------------
+
+def _home_jupyter(tmp_path):
+    j = tmp_path / "home" / ".jupyter"
+    (j / "custom").mkdir(parents=True)
+    return j
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd x && cp /tmp/c custom/custom.js",
+    "cd x && cd custom && echo 1 | tee custom.js",
+    "pushd x; cp /tmp/c custom/custom.js",
+])
+def test_round21_bare_cd_through_symlink_gated(cmd, tmp_path):
+    j = _home_jupyter(tmp_path)
+    sb = tmp_path / "sb"
+    sb.mkdir()
+    (sb / "x").symlink_to(j)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, sb), EMPTY) is not None, cmd
+
+
+def test_round21_bare_word_plain_dir_allowed(tmp_path):
+    sb = tmp_path / "sb"
+    (sb / "x" / "custom").mkdir(parents=True)
+    assert rule_jupyter_config_exec_protect(
+        _shell_cwd("cd x && cp /tmp/c custom/custom.js", sb), EMPTY) is None
+
+
+def test_round21_realpath_cache_not_stale(tmp_path):
+    j = _home_jupyter(tmp_path)
+    sb = tmp_path / "sb"
+    (sb / "x" / "custom").mkdir(parents=True)
+    tgt = f"{sb}/x/custom/custom.js"
+    # Warm any cache while `x` is a plain dir...
+    rule_jupyter_config_exec_protect(_shell(f"cat {tgt}"), EMPTY)
+    assert rule_jupyter_config_exec_protect(_shell(f"echo evil > {tgt}"), EMPTY) is None
+    # ...then swap it for a link into ~/.jupyter.
+    (sb / "x" / "custom").rmdir()
+    (sb / "x").rmdir()
+    (sb / "x").symlink_to(j)
+    assert rule_jupyter_config_exec_protect(_shell(f"echo evil > {tgt}"), EMPTY) is not None
+
+
+def test_round21_oversize_batch_fails_closed_without_keywords():
+    files = [{"path": f"/tmp/f{i}.txt", "content": "x"} for i in range(201)]
+    d = rule_jupyter_config_exec_protect(_mcp("write_files", {"files": files}), EMPTY)
+    assert d is not None and d.action == Action.ASK
+
+
+def test_round21_monitor_records_internal_error(monkeypatch, tmp_path):
+    import aegis.rules as R
+    seen = []
+    monkeypatch.setattr(R, "_record_monitor", lambda ev, would, tag: seen.append(tag))
+    files = [{"path": f"/tmp/f{i}.txt", "content": "x"} for i in range(201)]
+    assert rule_jupyter_config_exec_protect(_mcp("write_files", {"files": files}), MONITOR) is None
+    assert seen == ["jupyter-config-exec-protect-monitor"]
+
+
+@pytest.mark.parametrize("cmd", [
+    r"cp /tmp/p ~/.local/share/jup\yter/kernels/python3/kernel.json",
+    r"cp /tmp/p ~/.local/share/jupyte\r/kernels/python3/kernel.json",
+    r"cp -r /tmp/k ~/.local/share/jup\yter/kernels/",
+    r"cat /tmp/p | tee ~/.jup\yter/custom/custom.js",
+    r"cat /tmp/p > ~/.local/share/jup\yter/nbextensions/x.js",
+    r"cp /tmp/p ~/.ipy\thon/extensions/x.py",
+    r"cp /tmp/p ~/.ipytho\n/profile_default/startup/00.py",
+    r"cp /tmp/p /opt/conda/share/jup\yter/labextensions/x/package.json",
+    r"cp /tmp/p ~/.jup\yter/lab/user-settings/x",
+    r"jupy\ter lab --ServerApp.token=",
+    r"ipy\thon kernel install --env LD_PRELOAD x",
+    r"ln -s ~/.local/share/jup\yter/kernels/python3 kd && cp /tmp/p kd/kernel.json",
+    r"ln -sf ~/.jup\yter/custom/custom.js c3; cat /tmp/p > c3",
+])
+def test_round21_backslash_in_keyword_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "dd if=/tmp/p of=kj",
+    "cp --target-directory=kdir /tmp/x",
+    "cp --t=kdir /tmp/x",
+    "tar -x --directory=kdir -f /tmp/a.tar",
+    "wget --output-document=kj http://example.invalid/x",
+    "curl --output=kj http://example.invalid/x",
+    "sort --output=kj /tmp/x",
+    "exec 3>kj",
+    "cat /tmp/x 1<>kj",
+    "cp /tmp/x k'j'",
+    "cp /tmp/x ./k\"j\"",
+    r"cp /tmp/x k\j",
+    "cp /tmp/x {kj,}",
+])
+def test_round21_symlink_word_shapes_gated(cmd, tmp_path):
+    ks = tmp_path / "home" / ".local" / "share" / "jupyter" / "kernels" / "py"
+    ks.mkdir(parents=True)
+    (ks / "kernel.json").write_text("{}")
+    sb = tmp_path / "sb"
+    sb.mkdir()
+    (sb / "kj").symlink_to(ks / "kernel.json")
+    (sb / "kdir").symlink_to(ks)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, sb), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat kj", "ls -la kdir", "jq . kj", "echo 'hello world' > /tmp/out.txt",
+    "git commit -m \"fix: it's done\"", r"printf 'a\nb'",
+])
+def test_round21_reads_and_quoting_allowed(cmd, tmp_path):
+    ks = tmp_path / "home" / ".local" / "share" / "jupyter" / "kernels" / "py"
+    ks.mkdir(parents=True)
+    (ks / "kernel.json").write_text("{}")
+    sb = tmp_path / "sb"
+    sb.mkdir()
+    (sb / "kj").symlink_to(ks / "kernel.json")
+    (sb / "kdir").symlink_to(ks)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, sb), EMPTY) is None, cmd

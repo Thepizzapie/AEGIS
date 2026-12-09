@@ -434,7 +434,10 @@ class Policy:
     # (kernel.json's argv is exec'd on every notebook open), `jupyter
     # kernelspec install`/`ipykernel install --env`, or an exec/auth-off/
     # loader-env traitlet (or, in a `.py` config, Python outside an AST allowlist)
-    # in an ipython_*/jupyter_*_config file. See
+    # in an ipython_*/jupyter_*_config file; also writes into Jupyter
+    # extension/front-end dirs (labextensions, nbextensions, nbconfig,
+    # custom/custom.js, lab static/user-settings, nbconvert templates).
+    # Shell writes are followed through symlinks. See
     # rules.rule_jupyter_config_exec_protect.
     jupyter_config_exec: dict = field(default_factory=dict)
     # Debugger/REPL startup rc auto-exec protection: {mode:

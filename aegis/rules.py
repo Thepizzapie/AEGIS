@@ -13461,7 +13461,27 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     falsy `xsrf_cookies` spellings (`-0`, `0e0`, `0j`, `b''`) and the
     `--ServerApp.tornado_settings xsrf_cookies=` launch form; MCP batches
     over 200 items fail closed; the cwd tracker caches path checks and caps
-    tracked paths at 1 KB (a pathological `cd` chain took ~9 s)."""
+    tracked paths at 1 KB (a pathological `cd` chain took ~9 s).
+
+    Round 21: the symlink pre-filter skipped bare words, so `cd x && cp c
+    custom/custom.js` (with `x` -> ~/.jupyter) passed -- every non-option
+    word (up to 64) is now resolved; the realpath cache is cleared on each
+    call (it held stale filesystem state in a long-running embedder); an
+    oversize batch fails closed even when it names nothing Jupyter; and an
+    internal error in monitor mode is recorded rather than dropped.
+    Round 21 (bypass): a backslash/quote inside the keyword (`jup\\yter`,
+    `ipy''thon`) slipped the keyword pre-filter although Bash removes it --
+    the pre-filter and the surface check now also look at the dequoted
+    command (which also closes `ln -s ~/.jup\\yter/... x && cp p x`); the
+    symlink pre-filter now resolves `=`-joined values (`of=`,
+    `--target-directory=`), fd redirects (`3>x`, `1<>x`), dequoted words and
+    brace alternatives, runs on every non-Jupyter-cwd command, and once a
+    word reaches Jupyter through a link only pure reads are allowed.
+
+    Accepted trade-off: any write under `lab/user-settings/` asks, even a
+    plain theme change -- JupyterLab settings can load extensions and run
+    code via plugin settings, and telling the harmless keys apart was judged
+    not worth the bypass risk (QA round 11)."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13588,13 +13608,17 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
         # Code keeps the cwd across Bash calls: `cd` in one, write in the next).
         if not cwd_jup and ev.cwd and _jupyter_via_symlink(str(ev.cwd), "."):
             cwd_jup = True                    # cwd is a symlink into Jupyter (QA r20)
+        # Bash drops backslashes and quotes inside a word: `jup\yter`,
+        # `ipy''thon` name the real path (QA round 21).
+        if re.search(r"[\\'\"]", _cmd(ev)[:_JUP_MAX_RAW]):
+            low += " " + re.sub(r"[\\'\"]", "", _cmd(ev)[:_JUP_MAX_RAW]).lower()
         link_hit = False
-        if not cwd_jup and not any(k in low for k in (
+        if not cwd_jup:
+            link_hit = _jupyter_symlinked_words(_cmd(ev)[:_JUP_MAX_RAW], ev.cwd)
+        if not cwd_jup and not link_hit and not any(k in low for k in (
                 "jupyter", "ipython", "ipykernel", "kernelspec", "notebook", "nbclassic",
                 "ipcluster", "ipengine", "ipcontroller", "voila")):
-            link_hit = _jupyter_symlinked_words(_cmd(ev)[:_JUP_MAX_RAW], ev.cwd)
-            if not link_hit:
-                return None
+            return None
         why = ""
         if ((any(k in low for k in ("kernelspec", "install_kernel_spec", "--env"))
                 and patterns.JUPYTER_KERNELSPEC_INSTALL_RE.search(cmd))
@@ -14175,15 +14199,24 @@ def _jupyter_symlinked_words(raw: str, cwd) -> bool:
     through a symlink, into a Jupyter location? Bounded to 64 words."""
     n = 0
     base = str(cwd) if cwd else "?"
-    for w in raw.split():
-        w = w.strip("'\";&|()<>")
-        if "/" not in w and not w.endswith((".json", ".py", ".js")):
-            continue
-        n += 1
-        if n > 64:
-            break
-        if _jupyter_via_symlink(base, w):
-            return True
+    for w0 in raw.split():
+        # Bash removes quotes/backslashes inside a word (`k'j'`, `k\j`); a
+        # destination may follow `=` (`of=kj`, `--target-directory=kdir`) or
+        # an fd redirect (`3>kj`, `1<>kj`), or sit in braces (`{kj,}`). Bare
+        # words count too: `cd x` with `x` -> ~/.jupyter (QA round 21).
+        w = re.sub(r"[\\'\"]", "", w0).strip(";&|()")
+        w = re.sub(r"^\d*(?:<>|>>|>\||>&|<&|>|<)", "", w)
+        cands = {w, w.rsplit("=", 1)[-1]}
+        if "{" in w and len(w) <= 256:
+            cands |= set(_jupyter_brace_expand_cached(w)[:16])
+        for c in cands:
+            if not c or c.startswith(("-", "$", "`")) or "=" in c:
+                continue
+            n += 1
+            if n > 128:
+                return False
+            if _jupyter_via_symlink(base, c):
+                return True
     return False
 
 
@@ -14536,6 +14569,11 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
     loose = base in _JUP_COPY_CMDS | _JUP_TAR_CMDS | {"unzip", "7z"} and any(
         re.search(r"(?i)jupyter|ipython", a) or _jupyter_via_symlink(cur, a)
         for a in args[:64] if not a.startswith("-"))
+    # Any operand that reaches a Jupyter location only through a symlink
+    # makes a non-read command opaque (`tee x/custom/custom.js` -- QA r21).
+    if base not in _JUP_STRICT_READ | _JUP_META_CMDS and any(
+            _jupyter_via_symlink(cur, a) for a in args[:64] if not a.startswith("-")):
+        return False
     if mentioned and k > 0:
         # `GIT_EXTERNAL_DIFF=... git diff cfg`, `PAGER=... less cfg`: a
         # prefix assignment can turn a reader into an exec (QA round 5).
@@ -14633,6 +14671,25 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None,
                                      r"bsdtar|gtar|unzip|7z)\b", cmd)
                            and re.search(r"(?i)(?:^|[\s'\"=/\\])\.?(?:jupyter|ipython)"
                                          r"(?=[/\\\s'\";&|)]|$)", cmd)))
+    if link_hit:
+        # A word reaches a Jupyter location only through a symlink. Allow only
+        # pure reads with no write redirections; anything else (dd of=, exec
+        # 3>, --target-directory=, ...) is opaque (QA round 21).
+        for segs in _jupyter_lex(raw):
+            for seg in segs:
+                k = _jupyter_cmd_index(seg)
+                b = os.path.basename(seg.words[k]).lower() if k < len(seg.words) else ""
+                if (seg.group or seg.subst or seg.hidden
+                        or (b and (b == "find" or b not in _JUP_STRICT_READ | _JUP_META_CMDS | {"cd", "pushd", "popd"}))
+                        or any(op != "<" and t != "/dev/null" for op, t, _ in seg.redirs)):
+                    return ("a command writes through a symlink into an IPython/Jupyter "
+                            "location in a way this guard cannot verify")
+        return ""
+    if not surface_hit:
+        if re.search(r"[\\'\"]", raw) and _jupyter_mention(raw_norm) != "":
+            surface_hit = True        # `jup\yter` / `ipy''thon` (QA round 21)
+        elif re.search(r"[\\'\"]", raw) and re.search(r"(?:jupyter|ipython)", raw_norm):
+            surface_hit = True
     if not surface_hit:
         return ""
     opaque = ("a command writes into IPython/Jupyter config or kernelspec locations "
@@ -14747,8 +14804,12 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None,
                 # Literal content into profile startup/: rule_ipython_startup_
                 # protect judges that content; only OPAQUE writes there are ours.
                 continue
-            if vis is not None and not kinds - {""} and not real_kinds - {""}:
-                continue
+            if vis is not None and not kinds - {""} and not real_kinds - {""} and not any(
+                    _jupyter_via_symlink(cur, t)
+                    or (cwd_jup and not t.startswith(("/", "~")) and t != "/dev/null")
+                    for t in tgts):
+                continue          # (a target reached through a symlink or a
+                                  # Jupyter cwd falls to the segment check -- QA r21)
         list_mention = any(
             any(_jupyter_word_mention(sg, j) for j in range(len(sg.words)))
             or any(_jupyter_mention(b) or re.search(r"(?i)jupyter|ipython", b)
@@ -14844,30 +14905,45 @@ def _jupyter_realpaths(paths: list, cwd) -> list:
 
 
 def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    # Symlink resolutions are filesystem state: never reuse them across
+    # calls (a long-running embedder would see a stale answer once a plain
+    # dir is swapped for a link -- QA round 21).
+    _jupyter_realpath_cached.cache_clear()
     try:
         return _rule_jupyter_config_exec_impl(ev, policy)
-    except Exception:            # incl. RecursionError
+    except Exception as exc:     # incl. RecursionError
         # The engine treats a raising rule as "no decision" (fail OPEN), so
         # any unexpected error on a call that touches Jupyter fails CLOSED
         # here instead (QA round 20).
         cfg = getattr(policy, "jupyter_config_exec", None) or {}
         raw_mode = cfg.get("mode", "ask")
-        if str(raw_mode).lower() in ("off", "false", "monitor") or raw_mode is False:
+        if str(raw_mode).lower() in ("off", "false") or raw_mode is False:
             return None
         if os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC"):
             return None
-        try:
-            blob = json.dumps(ev.args, default=str)[:200000].lower()
-        except Exception:
-            blob = str(ev.args)[:200000].lower()
-        if not any(k in blob for k in ("jupyter", "ipython", "kernel", "voila", "ipykernel")) \
-                and not (ev.cwd and _JUP_CWD_RE.search(str(ev.cwd) + "/")):
-            return None
+        # An oversize batch can't be inspected at all: fail closed whatever
+        # it names (its risky item may be an unnamed symlink -- QA round 21).
+        oversize = "batch too large" in str(exc)
+        if not oversize:
+            try:
+                blob = json.dumps(ev.args, default=str)[:200000].lower()
+            except Exception:
+                blob = str(ev.args)[:200000].lower()
+            if not any(k in blob for k in ("jupyter", "ipython", "kernel", "voila", "ipykernel")) \
+                    and not (ev.cwd and _JUP_CWD_RE.search(str(ev.cwd) + "/")):
+                return None
         action = Action.ASK if str(raw_mode).lower() == "ask" else Action.DENY
-        return Decision(action, "jupyter-config-exec-protect",
-                        "This call touches IPython/Jupyter locations but could not be fully "
-                        "analysed, so it is held for review. Confirm with "
-                        "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot.")
+        would = Decision(action, "jupyter-config-exec-protect",
+                         "This call touches IPython/Jupyter locations but could not be fully "
+                         "analysed, so it is held for review. Confirm with "
+                         "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot.")
+        if str(raw_mode).lower() == "monitor":
+            try:
+                _record_monitor(ev, would, "jupyter-config-exec-protect-monitor")
+            except Exception:
+                pass
+            return None
+        return would
 
 
 rule_jupyter_config_exec_protect.__doc__ = _rule_jupyter_config_exec_impl.__doc__
