@@ -5573,6 +5573,7 @@ _JUPYTER_DISTINCT_TRAIT = (
     r"|kernel_dirs|template_paths|static_paths|extra_config_file|app_dir|user_settings_dir"
     r"|schemas_dir|themes_dir|workspaces_dir|api_tokens|load_roles|proxy_cmd|popen_kwargs"
     r"|unit_extra_properties|batch_script|static_custom_path|batch_submit_cmd|exec_prefix"
+    r"|add_user_cmd"
 )
 # Common English words: only when trait-shaped (`.cmd`, `'cmd'`, `"cmd"`).
 _JUPYTER_WORD_TRAIT = r"cmd|command|browser|extensions|editor"
@@ -5648,7 +5649,10 @@ JUPYTER_AUTH_OFF_RE = re.compile(
     # `matplotlib = 'module://X'` imports module X as the backend.
     + r"|(?<![\w$])matplotlib" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']module://"
     # `tornado_settings = {'xsrf_cookies': False}` switches XSRF off too.
-    + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV + r"(?:False|false|0|None)\b"
+    + r"|(?<![\w$])xsrf_cookies" + _JUPYTER_SEPV
+    + r"(?:False\b|false\b|0\b|None\b|''|\"\"|\[\s*\]|\{\s*\}|\(\s*\))"
+    # a token override smuggled through Spawner.args / a launch-args list
+    + r"|[\"']--?[\w.]*\.token=(?:''|\"\")?[\"']"
     + r"|(?<![\w$])authenticator_class" + _JUPYTER_SEPV + r"[rbuf]{0,2}[\"']?[\w.]{0,100}(?:dummy|null)",
     re.IGNORECASE,
 )
@@ -6177,6 +6181,24 @@ def _jupyter_py_findings(text: str, whole: bool = True):
                 root, attrs = _jup_attr_chain(n.target)
                 if root in mods:
                     return f"augments {root}.{'.'.join(attrs)}"
+                if _jup_is_c_chain(n.target):
+                    # `c.X.disable_check_xsrf |= True` (QA r18): judge-able
+                    # only as a plain `=`; configs don't need augmented ops.
+                    return "augmented assignment to a config trait"
+            # Tuple / chained targets (`c.X.token, c.X.port = '', 1`,
+            # `c.X.token = c.X.password = ''`) hide which value lands on
+            # which trait from the line-shape regexes (QA r18).
+            if isinstance(n, ast.Assign) and (len(n.targets) > 1 or any(
+                    isinstance(t, (ast.Tuple, ast.List)) for t in n.targets)):
+                def _has_c(t):
+                    if isinstance(t, (ast.Tuple, ast.List)):
+                        return any(_has_c(e) for e in t.elts)
+                    if isinstance(t, ast.Starred):
+                        return _has_c(t.value)
+                    return _jup_is_c_chain(t) or (isinstance(t, ast.Subscript)
+                                                  and _jup_is_c_chain(t.value))
+                if any(_has_c(t) for t in n.targets):
+                    return "tuple/chained assignment to a config trait"
             if isinstance(n, ast.Call):
                 f = n.func
                 if isinstance(f, ast.Name):

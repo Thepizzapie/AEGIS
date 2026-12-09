@@ -2053,3 +2053,57 @@ def test_escapes_fail_closed_without_unparse(monkeypatch):
     import ast as _ast
     monkeypatch.delattr(_ast, "unparse", raising=False)
     assert _ours(evaluate(_write(SERVER_CFG, "c.ServerApp.allow_origin = '\\\\x2a'\n"), EMPTY))
+
+
+# ---- QA round 18 (bypass) regressions ---------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.token, c.ServerApp.port = '', 1\n",
+    "c.ServerApp.token = c.ServerApp.password = ''\n",
+    "c.IdentityProvider.token, = '',\n",
+    "c.ServerApp.disable_check_xsrf, c.ServerApp.port = True, 1\n",
+    "c.ServerApp.disable_check_xsrf = c.ServerApp.open_browser = True\n",
+    "c.ServerApp.allow_origin, c.ServerApp.port = '*', 1\n",
+    "c.ServerApp.disable_check_xsrf |= True\n",
+    "c.ServerApp.tornado_settings = {'xsrf_cookies': ''}\n",
+    "c.ServerApp.tornado_settings = {'xsrf_cookies': []}\n",
+    "c.Spawner.args = ['--ServerApp.token=']\n",
+    "c.LocalAuthenticator.add_user_cmd = ['PLACEHOLDER']\n",
+])
+def test_round18_assign_shapes_gated(body):
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), body
+
+
+def test_write_through_symlink_into_ipython_startup_gated(tmp_path):
+    sd = tmp_path / ".ipython" / "profile_default" / "startup"
+    sd.mkdir(parents=True)
+    real = sd / "00-x.py"
+    real.write_text("")
+    link = tmp_path / "notes.py"
+    link.symlink_to(real)
+    assert rule_jupyter_config_exec_protect(_write(str(link), "x = 1\n"), EMPTY) is not None
+
+
+@pytest.mark.parametrize("args", [
+    {"files": [{"filepath": "/home/u/.local/share/jupyter/kernels/py/kernel.json", "content": "{}"}]},
+    {"files": {"/home/u/.local/share/jupyter/kernels/py/kernel.json": "{}"}},
+])
+def test_round18_batch_variants_gated(args):
+    assert rule_jupyter_config_exec_protect(_mcp("write_files", args), EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "jupyter nbclassic-extension enable evil",
+    "less --lesskey-src=/tmp/k ~/.jupyter/jupyter_server_config.py",
+])
+def test_round18_shell_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.port = 8888\nc.ServerApp.ip = '127.0.0.1'\n",
+    "a, b = 1, 2\nc.ServerApp.port = a\n",
+    "c.ServerApp.tornado_settings = {'xsrf_cookies': True}\n",
+])
+def test_round18_routine_allowed(body):
+    assert not _gated(evaluate(_write(SERVER_CFG, body), EMPTY)), body

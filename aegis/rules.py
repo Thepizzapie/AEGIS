@@ -13407,7 +13407,17 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     shared `_CAR_MCP_READONLY_RE`) are now skipped up front; on Python <3.9
     (no `ast.unparse`) a `.py` config with escaped string literals fails
     closed instead of regressing to regex-only matching; README/skills rows
-    cover the round-17 scope."""
+    cover the round-17 scope.
+
+    Round 18 (bypass): tuple / chained / augmented assignments to a `c.*`
+    trait (`c.X.token, c.X.port = '', 1`, `c.X.token = c.X.password = ''`,
+    `c.X.disable_check_xsrf |= True`) hid which value lands on which trait
+    -- each is now a finding (configs never need them); a write THROUGH a
+    symlink into `.ipython/profile_*/startup/` (which the startup guard
+    doesn't resolve) ASKs; falsy `xsrf_cookies` values (`''`, `[]`), token
+    overrides inside `Spawner.args`, `add_user_cmd`, `nbclassic-extension
+    install|enable`, `less --lesskey-src`, and more MCP batch shapes
+    (`filepath` keys, `files: {path: content}`) are covered."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13431,9 +13441,12 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         p = _path(ev) or str(a.get("filepath") or a.get("file_name") or a.get("fileName")
                              or a.get("output_path") or a.get("outputPath") or "")
         # Batch writes (`files: [{path, content}, ...]`): judge each one.
+        if isinstance(a.get("files"), dict):          # `files: {path: content}`
+            a = dict(a, files=[{"path": k, "content": v} for k, v in list(a["files"].items())[:200]])
         if isinstance(a.get("files"), list):
             for item in a["files"][:200]:
-                if isinstance(item, dict) and (item.get("path") or item.get("file_path")):
+                if isinstance(item, dict) and any(item.get(k) for k in (
+                        "path", "file_path", "filepath", "filePath", "file_name", "fileName")):
                     sub = Event.make(ev.event, tool=ev.tool, action=ev.action, args=item, cwd=ev.cwd)
                     d = rule_jupyter_config_exec_protect(sub, policy)
                     if d is not None:
@@ -13468,8 +13481,18 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
             real = os.path.realpath(os.path.expanduser(p))
             if real != os.path.abspath(os.path.expanduser(p)) and (
                     _jupyter_mention(real) or _JUPYTER_ANYWRITE_RE.search(real)
-                    or patterns.JUPYTER_CONFIG_PATH_RE.search(" " + real)):
+                    or patterns.JUPYTER_CONFIG_PATH_RE.search(" " + real)
+                    or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + real)):
                 p = real                 # a symlink into a Jupyter location (QA r17)
+                if patterns.IPYTHON_STARTUP_PATH_RE.search(" " + real) and not (
+                        _env_ok() or _jupyter_config_exec_allowed_by_policy(cfg, real)):
+                    # The startup guard doesn't resolve links: any write here
+                    # through one runs at every IPython start (QA r18).
+                    return _finish(Decision(action, "jupyter-config-exec-protect",
+                                     f"'{p}' is reached through a symlink: an IPython "
+                                     "profile startup file runs on every IPython/kernel "
+                                     "start. Review it, then confirm with "
+                                     "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
         except (OSError, ValueError):
             pass
         # A kernelspec dir name may contain spaces (`kernels/My Kernel/`).
@@ -13818,7 +13841,8 @@ def _jupyter_install_cmd(raw: str) -> bool:
             if re.search(r"\bkernelspec\s+install\b", joined):
                 return True                       # jupyter / jupyter_core(.command)
             # Browser/server extension installers from agent-chosen input.
-            if re.search(r"\b(?:labextension\s+(?:install|develop|link|enable)|nbextension\s+"
+            if re.search(r"\b(?:labextension\s+(?:install|develop|link|enable)|(?:nbclassic-)?nbextension\s+"
+                         r"(?:install|enable)|nbclassic-extension\s+(?:install|enable)|nbextension\s+"
                          r"(?:install|enable)|serverextension\s+enable|server\s+extension\s+enable)\b",
                          joined):
                 return True
@@ -14464,7 +14488,7 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
         if base in ("bat", "batcat") and any(a.startswith("--pager") for a in args):
             return False
         if base in ("less", "more") and any(
-                re.fullmatch(r"-[A-Za-z]*[oO].*|--log-file.*|--LOG-FILE.*", a) for a in args):
+                re.fullmatch(r"-[A-Za-z]*[oO].*|--log-file.*|--LOG-FILE.*|--lesskey.*", a) for a in args):
             return False
         return True
     return False
