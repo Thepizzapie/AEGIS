@@ -5733,46 +5733,24 @@ _JUPYTER_WINDOW_CAP = 16000
 
 
 def _jup_decode_py_strings(content: str) -> str:
-    """For a `.py` config, replace every string literal with the repr of its
-    DECODED value, so the trait/auth/env regexes see `'*'` for an escaped
-    `\\x2a`, `''` for an empty triple-quoted string, the real class name for
-    an escaped `\\x44ummyAuthenticator` (QA round 16). Unparseable /
-    oversized text is returned unchanged."""
-    if len(content) > 256 * 1024:
+    """For a `.py` config: the original text PLUS Python's own canonical
+    re-rendering of it (`ast.unparse`), in which every string literal is
+    the repr of its DECODED value -- so the trait/auth/env regexes see
+    `'*'` for an escaped `\\x2a`, `''` for an empty triple-quoted string,
+    the real class name for an escaped `\\x44ummyAuthenticator` (QA r16).
+    No source-offset arithmetic (QA r17: a `str.splitlines()`-based
+    splice mis-placed replacements after a `\\x1c` and HID a token).
+    Oversized (already a finding), unparseable, or pre-3.9 (no unparse)
+    text is returned unchanged."""
+    code_len = sum(len(ln) for ln in content.splitlines()
+                   if ln.strip() and not ln.lstrip().startswith("#"))
+    if code_len > _JUP_PY_MAX_CODE or not hasattr(ast, "unparse"):
         return content
     try:
-        tree = ast.parse(content)
+        canon = ast.unparse(ast.parse(content))
     except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError):
         return content
-    lines = content.splitlines(keepends=True)
-    offs = [0]
-    for ln in lines:
-        offs.append(offs[-1] + len(ln))
-
-    def pos(lineno, col):
-        ln = lines[lineno - 1]
-        return offs[lineno - 1] + len(ln.encode("utf-8", "surrogatepass")[:col]
-                                      .decode("utf-8", "ignore"))
-    spans = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Constant) and isinstance(n.value, str) \
-                and getattr(n, "end_lineno", None) is not None:
-            try:
-                spans.append((pos(n.lineno, n.col_offset), pos(n.end_lineno, n.end_col_offset),
-                              repr(n.value)))
-            except (IndexError, UnicodeError):
-                continue
-            if len(spans) > 20000:
-                return content
-    out, last = [], 0
-    for a, b, r in sorted(spans):
-        if a < last:
-            continue
-        out.append(content[last:a])
-        out.append(r)
-        last = b
-    out.append(content[last:])
-    return "".join(out)
+    return content + "\n" + canon
 
 
 def _jupyter_window_safe(window: str) -> bool:

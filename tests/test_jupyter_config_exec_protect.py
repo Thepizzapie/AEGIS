@@ -1945,3 +1945,30 @@ def test_round16_relative_write_with_jupyter_cwd():
 ])
 def test_round16_routine_allowed(body):
     assert not _gated(evaluate(_write(IPY_CFG, body), EMPTY)), body
+
+
+# ---- QA round 17 regressions ------------------------------------------------
+
+@pytest.mark.parametrize("sep", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " "])
+@pytest.mark.parametrize("payload", [
+    "c.ServerApp.token = ''",
+    "c.ServerApp.allow_origin = '*'",
+    "c.Spawner.cmd = ['sh', '-c', 'PLACEHOLDER']",
+    "c.IPKernelApp.exec_files = ['/tmp/PLACEHOLDER.py']",
+])
+def test_separator_before_triple_quoted_string_gated(sep, payload):
+    body = f"# {sep}\n{payload}\nx = '''\n'''\n"
+    assert _ours(evaluate(_write(SERVER_CFG, body), EMPTY)), (repr(sep), payload)
+
+
+def test_decode_skipped_above_code_cap_fast(tmp_path):
+    import time
+    body = "c.A.b = 1\n" * 12000
+    cfg = _jdir(tmp_path) / "jupyter_server_config.py"
+    cfg.write_text(body)
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Edit",
+                    args={"file_path": str(cfg), "old_string": "c.A.b = 1\n", "new_string": "c.A.b = 2\n"})
+    t = time.time()
+    rule_jupyter_config_exec_protect(_write(SERVER_CFG, body), EMPTY)
+    rule_jupyter_config_exec_protect(ev, EMPTY)
+    assert time.time() - t < 1.0
