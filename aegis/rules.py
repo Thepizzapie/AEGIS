@@ -13490,6 +13490,14 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     in `~x` made expanduser raise and the guard fail open), and walks path
     prefixes with one memoised lstat each, resolving only when a prefix is
     a link (a deep cwd made 20k-char commands take >1 s).
+    Round 24 (review): `link/..` was normalised away before realpath (shell
+    and Write paths now resolve the un-normalised join, and the pre-filter
+    walks each word component by component from the real cwd, like
+    realpath); `$"..."` words regressed and are decoded again; `cd X` inside
+    the command, `$PWD`/`~+` prefixes and glob words (bounded) are followed;
+    a keyword pre-check keeps many words under a benign link fast.
+    Still not covered: backtick/`$(...)`-computed link names and
+    variables (disclosed shell-computed-path gap).
 
     Accepted trade-off: any write under `lab/user-settings/` asks, even a
     plain theme change -- JupyterLab settings can load extensions and run
@@ -14231,9 +14239,31 @@ def _jupyter_via_symlink(cur: str, t: str) -> bool:
         # Undecidable word: fail closed. (A `<jupvar>` tracked cwd is already
         # treated as a Jupyter cwd by the caller.)
         return not cur.startswith("<")
-    real = _jupyter_realpath_cached(res)
+    real = _jupyter_realpath_cached(_jupyter_join_raw(cur, t) or res)
     if real == res or real == os.path.abspath(res):
         return False
+    return _jupyter_real_is_jup(real)
+
+
+def _jupyter_join_raw(cur: str, t: str) -> str:
+    """`cur`/`t` joined WITHOUT normalising `..` (realpath must see `link/..`
+    through the link -- QA round 24); '' when undecidable."""
+    try:
+        t = os.path.expanduser(t) if t.startswith("~") else t
+    except Exception:
+        return ""
+    if t.startswith("/"):
+        return t
+    if not cur or cur.startswith(("?", "<")):
+        return ""
+    return cur.rstrip("/") + "/" + t
+
+
+def _jupyter_real_is_jup(real: str) -> bool:
+    low = real.lower()
+    if not any(k in low for k in ("jupyter", "ipython", "ipcluster", "ipengine",
+                                  "ipcontroller", "voila")):
+        return False                    # every pattern below needs one of these
     return _jupyter_is_jup(real) or bool(_JUPYTER_ANYWRITE_RE.search(real)
                                          or patterns.IPYTHON_STARTUP_PATH_RE.search(" " + real))
 
@@ -14252,9 +14282,9 @@ def _jupyter_dequote(raw: str) -> str:
 
 
 _JUP_WORD_RE = re.compile(
-    r"(?:\$'(?:[^'\\]|\\.)*'|'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^\s;&|<>()\\'\"])+", re.S)
+    r"(?:\$'(?:[^'\\]|\\.)*'|\$\"(?:[^\"\\]|\\.)*\"|'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^\s;&|<>()\\'\"])+", re.S)
 _JUP_PIECE_RE = re.compile(
-    r"\$'((?:[^'\\]|\\.)*)'|'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|\\(.)|([^\\'\"$]+|\$)", re.S)
+    r"\$'((?:[^'\\]|\\.)*)'|\$(?=\")|'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|\\(.)|([^\\'\"$]+|\$)", re.S)
 
 
 def _jupyter_shell_words(raw: str):
@@ -14274,30 +14304,34 @@ def _jupyter_shell_words(raw: str):
             elif esc is not None:
                 out.append(esc)
             else:
-                out.append(plain)
+                out.append(plain or "")       # (`$` of a `$"..."` -> nothing)
         yield "".join(out)
 
 
-def _jupyter_link_prefix(path: str, memo: dict) -> bool:
-    """Does any existing component of absolute `path` (or the path itself)
-    sit on a symlink? One lstat per NEW prefix, memoised per call (QA r23:
-    a full realpath per word re-walked a deep cwd thousands of times).
-    memo: prefix -> True (link at/above) | False (clean) | "missing"."""
-    path = path.rstrip("/") or "/"
-    todo = []
-    p = path
-    while p not in memo and p not in ("", "/"):
-        todo.append(p)
-        p = p[:p.rfind("/")]
-    state = memo.get(p, False)
-    for q in reversed(todo):
-        if state is False:
+def _jupyter_walk_real(start: str, word: str, rmap: dict) -> str:
+    """Real path of `word` taken from the REAL directory `start`, resolving
+    one component at a time exactly like realpath (`link/..` goes through
+    the link). Each step costs one memoised lstat (a link: one realpath of a
+    path whose parent is already real), so neither a deep cwd nor many words
+    under a link re-walk the whole path (QA rounds 23-24)."""
+    cur = "/" if word.startswith("/") else start
+    for comp in word.split("/"):
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            cur = posixpath.dirname(cur) or "/"
+            continue
+        key = (cur.rstrip("/") + "/" + comp)
+        nxt = rmap.get(key)
+        if nxt is None:
             try:
-                state = stat.S_ISLNK(os.lstat(q).st_mode)
+                is_link = stat.S_ISLNK(os.lstat(key).st_mode)
             except Exception:
-                state = "missing"
-        memo[q] = state
-    return state is True
+                is_link = False
+            nxt = os.path.realpath(key) if is_link else key
+            rmap[key] = nxt
+        cur = nxt
+    return cur
 
 
 def _jupyter_symlinked_words(raw: str, cwd) -> bool:
@@ -14315,29 +14349,58 @@ def _jupyter_symlinked_words_impl(raw: str, cwd) -> bool:
     base = str(cwd) if cwd else "?"
     if base != "?":
         base = _jupyter_realpath_cached(base)   # cwd links resolved once
+    rmap: dict = {}
     seen = set()
-    memo: dict = {}
+    globbed = 0
+    prev = ""
     for w in _jupyter_shell_words(raw):
         # A destination may follow `=` (`of=kj`, `--target-directory=kdir`),
         # be attached to a short option bundle (`-tkdir`, `-rvfptkd`), or
         # sit in braces (`{kj,}`). Bare words count: `cd x` -> ~/.jupyter.
+        w = re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)", base if base != "?" else "$PWD", w)
         cands = {w, w.rsplit("=", 1)[-1]}
         if re.match(r"-[A-Za-z]", w):
             cands |= {w[k:] for k in range(2, min(len(w), 64))}
         if "{" in w and len(w) <= 256:
             cands |= set(_jupyter_brace_expand_cached(w)[:16])
+        for c in list(cands):
+            # Globs the shell would expand (`k?/kernel.json`) -- bounded.
+            if re.search(r"[*?\[]", c) and globbed < 256 and base != "?" and len(c) <= 1024:
+                try:
+                    for g in itertools.islice(glob.iglob(c if c.startswith("/") else
+                                                         posixpath.join(base, c)), 16):
+                        cands.add(g)
+                        globbed += 1
+                except Exception:
+                    pass
         for c in cands:
             if not c or c in seen or c.startswith(("-", "$", "`")) or len(c) > 4096:
                 continue                    # (> PATH_MAX: can't be opened)
             seen.add(c)
-            res = _jupyter_resolve(base, c)
-            if not res.startswith("/"):
-                if res.startswith("<"):
-                    return True             # NUL / oversize word: fail closed
+            if "\x00" in c:
+                return True
+            if c.startswith("~"):
+                try:
+                    c = os.path.expanduser(c)
+                except Exception:
+                    return True             # lone surrogate, ...: fail closed
+            if not c.startswith("/") and base == "?":
                 continue                    # unknown cwd: realpath can't help
-            if ".." in c.split("/") or _jupyter_link_prefix(res, memo):
-                if _jupyter_via_symlink(base, c):
-                    return True
+            real = _jupyter_walk_real(base, c, rmap)
+            naive = posixpath.normpath(c if c.startswith("/") else posixpath.join(base, c))
+            if real != naive and _jupyter_real_is_jup(real):
+                return True
+        # Track `cd X` / `pushd X` within the command (QA round 24).
+        if prev in ("cd", "pushd") and w and not w.startswith("-"):
+            try:
+                t = os.path.expanduser(w) if w.startswith("~") else w
+                if t.startswith("/") or base != "?":
+                    nb = _jupyter_walk_real(base, t, rmap)
+                    if os.path.isdir(nb):
+                        base = nb
+            except Exception:
+                return True
+        prev = os.path.basename(w)
     return False
 
 
