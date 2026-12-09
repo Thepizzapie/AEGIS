@@ -645,7 +645,7 @@ C3 = "~/.ipython/profile_default/ipython_config.py"
     f"env -i cp -r /tmp/k {K3}",
     f"timeout 5 cp -r /tmp/k {K3}",
     f"echo /tmp/k | xargs -I{{}} cp -r {{}} {K3}",
-    f"find /tmp/k -name kernel.json -exec cp {{}} {K3}/kernel.json \;",
+    f"find /tmp/k -name kernel.json -exec cp {{}} {K3}/kernel.json \\;",
     f"nice -n 5 cp /tmp/x {C3}",
     f"stdbuf -o0 cp /tmp/x {C3}",
     f"cat /tmp/x | sudo -u me tee {C3}",
