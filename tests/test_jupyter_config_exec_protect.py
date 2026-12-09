@@ -1221,3 +1221,46 @@ def test_literal_word_regex_linear_on_failure():
     cmd2 = "echo c.X.exec_li{nes,x}\"=['%run /tmp/p.py'];\" > ~/.ipython/profile_default/ipython_config.py"
     rule_jupyter_config_exec_protect(_shell(cmd2), EMPTY)
     assert time.time() - t < 0.5
+
+
+# ---- QA round 9 regressions -------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'c.ServerApp.token=\"\"' > jupyter_{server,}_config.py",
+    "echo 'c.ServerApp.token=\"\"' | tee jupyter_{server,}_config.py",
+    "echo 'c.ServerApp.token=\"\"' > jupyter_server_config.{py,}",
+    "printf 'c.ServerApp.token=\"\"' | tee jup{yter_server,}_config.py",
+    "cat > jupyter_{server,}_config.py <<'EOF'\nc.ServerApp.token = ''\nEOF",
+    "cp /tmp/x ~/.jupyter/jupyter_server_conf?g.py",
+    "cp /tmp/x ~/.jupyter/jupyter_*_config.py",
+    "cp /tmp/x ~/.local/share/jupyter/kernels/{py3,}/kernel.json",
+])
+def test_round9_brace_glob_targets_gated(cmd, tmp_path):
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path / "proj"), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls *.ipynb",
+    "cp notebooks/{a,b}.ipynb /tmp/",
+    "jupyter nbconvert --to html *.ipynb",
+])
+def test_round9_routine_globs_not_gated(cmd, tmp_path):
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path / "proj"), EMPTY) is None, cmd
+
+
+def test_brace_expand_bounded():
+    from aegis.rules import _jupyter_brace_expand
+    assert sorted(_jupyter_brace_expand("a{b,c}d")) == ["abd", "acd"]
+    assert len(_jupyter_brace_expand("{a,b}" * 30)) <= 64
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls ~/.jupyter " + "{a,b}" * 3000,
+    "ls ~/.jupyter " + "{a,b} " * 3000,
+    "echo x > " + "{a," * 5000 + "b" + "}" * 5000,
+])
+def test_brace_heavy_commands_fast(cmd):
+    import time
+    t = time.time()
+    rule_jupyter_config_exec_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 0.5

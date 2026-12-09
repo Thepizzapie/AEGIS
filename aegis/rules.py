@@ -13215,7 +13215,16 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     quoted string, or a glob-free bareword); `--ServerApp.token=$VAR` (empty
     when unset) is gated. The new literal-word regex was itself written
     with a nested quantifier and caught as catastrophic backtracking by its
-    own regression test before commit -- fixed to a linear form."""
+    own regression test before commit -- fixed to a linear form.
+
+    Round 9 (fresh agents): a brace group in a WRITE TARGET (`> jupyter_
+    {server,}_config.py`, `| tee jup{yter_server,}_config.py`) is expanded
+    by bash to the real config but was matched literally -- path mentions
+    now brace-expand each word (bounded: <=512 chars, <=8 groups, <=64
+    results; a first whole-surface version took 86 s on 3,000 groups and
+    was caught by a perf probe before commit), glob characters next to a
+    Jupyter-ish name count as a config mention, and the keyword pre-filters
+    see brace-expanded words."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13281,6 +13290,11 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         if len(_cmd(ev)) > _JUP_MAX_RAW:
             # The scan surface is truncated; look at the whole raw command.
             low += " " + _cmd(ev).lower()
+        elif "{" in low:
+            # `jup{yter_server,}_config.py` only names Jupyter once expanded.
+            low += " " + " ".join(
+                e for w in low.replace("'", " ").replace('"', " ").split()[:4000] if "{" in w
+                for e in _jupyter_brace_expand(w))
         cwd_jup = bool(ev.cwd and _JUP_CWD_RE.search(str(ev.cwd)))
         # Cheap pre-filter: every path/command regex below needs one of these
         # -- unless the shell already sits inside a Jupyter location (Claude
@@ -13559,8 +13573,65 @@ def _jupyter_lex(raw: str) -> list:
     return lists
 
 
+def _jupyter_brace_expand(text: str, limit: int = 64) -> list:
+    """Bash brace expansion (`a{b,c}d` -> abd, acd; nested ok), bounded:
+    only for one short word with few groups (a real path never needs more;
+    anything bigger is returned unexpanded)."""
+    if len(text) > 512 or text.count("{") > 8:
+        return [text]
+    out, todo = [], [text]
+    while todo and len(out) < limit:
+        t = todo.pop()
+        m = None
+        depth, start = 0, -1
+        for i, ch in enumerate(t):
+            if ch == "{":
+                if depth == 0:
+                    start = i
+                depth += 1
+            elif ch == "}" and depth:
+                depth -= 1
+                if depth == 0:
+                    m = (start, i)
+                    break
+        if not m or "," not in t[m[0]:m[1]]:
+            out.append(t)
+            continue
+        inner, parts, d2, cur = t[m[0] + 1:m[1]], [], 0, ""
+        for ch in inner:
+            if ch == "," and d2 == 0:
+                parts.append(cur); cur = ""
+                continue
+            d2 += ch == "{"
+            d2 -= ch == "}"
+            cur += ch
+        parts.append(cur)
+        for prt in parts[:limit]:
+            if len(todo) + len(out) >= limit:
+                break
+            todo.append(t[:m[0]] + prt + t[m[1] + 1:])
+    return out
+
+
 def _jupyter_mention(text: str) -> str:
-    """'kernel' | 'config' | 'tree' | '' for one word/target."""
+    """'kernel' | 'config' | 'tree' | '' for one word/target. Brace groups
+    are expanded and glob characters near a Jupyter-ish name count as a
+    config mention (QA round 9: `> jupyter_{server,}_config.py`)."""
+    if not text:
+        return ""
+    if re.search(r"[{*?\[]", text) and len(text) < 2000:
+        kinds = {_jupyter_mention_plain(e) for e in _jupyter_brace_expand(text)}
+        for kd in ("kernel", "config", "tree"):
+            if kd in kinds:
+                return kd
+        if re.search(r"(?i)jupyter|ipython|kernel|_config|voila|ipcluster|ipengine|ipcontroller",
+                     text) and re.search(r"[*?\[]", text):
+            return "config"
+        return ""
+    return _jupyter_mention_plain(text)
+
+
+def _jupyter_mention_plain(text: str) -> str:
     if not text:
         return ""
     probe = " " + text
@@ -14025,6 +14096,9 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None) -> str:
     the event's own working directory (Claude Code keeps it across calls)."""
     cwd_start = bool(cwd and _JUP_CWD_RE.search(str(cwd) + "/"))
     raw_norm = re.sub(r"[\\'\"]", "", raw).lower()
+    if "{" in raw_norm and len(raw_norm) <= _JUP_MAX_RAW:
+        raw_norm += " " + " ".join(e for w in raw_norm.split() if "{" in w
+                                   for e in _jupyter_brace_expand(w))
     if len(raw) > _JUP_MAX_RAW:
         return ("a command over 20,000 characters mentions IPython/Jupyter locations "
                 "and cannot be fully inspected")
