@@ -13050,9 +13050,9 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     `c.Spawner.cmd = [...]` and idle-culler `services=[{'command': ...}]`
     ASK by design (privileged-server exec config, reviewed once); writers
     outside the recognised destination grammar (`python -c "open(cfg,'w')"`,
-    an unlisted copy tool) ASK rather than being judged; commands over
-    20,000 characters are judged on a truncated scan surface (a systemic,
-    engine-wide limit, `normalize._MAX`).
+    an unlisted copy tool) ASK rather than being judged; a shell command
+    over 20,000 characters that mentions Jupyter ASKs outright (it cannot be
+    fully lexed).
 
     QA history: round 1 ran two independent agents in parallel
     (bypass-hunting; design/consistency). Design review confirmed wiring
@@ -13119,7 +13119,21 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     per-command exceptions above, comment/arithmetic lexing, heredoc/pipe/
     variable awareness, all destination candidates, link handling and a raw
     pre-filter for long commands, each with a regression test. Glob path
-    indirection (`jup?ter/`) remains a disclosed gap."""
+    indirection (`jup?ter/`) remains a disclosed gap.
+
+    Round 5 (design review; the bypass hunt is re-run separately) found
+    the event's own cwd ignored -- Claude Code keeps the shell cwd across
+    Bash calls, so `cd ~/.jupyter` in one call and `cp /tmp/x
+    jupyter_server_config.py` in the next passed -- now a cwd inside a real
+    Jupyter location (`.jupyter`, `.ipython`, `share|etc|Library|Roaming|
+    ProgramData/jupyter`) starts the command in that state; relative
+    `jupyter/` destinations (`cd ~/.local/share && cp -r stage/kernels
+    jupyter/`) never reached the classifier; a `--file=` argument disabled
+    tar's exec-option checks and getopt abbreviations (`--checkpoint-a=`)
+    slipped them; tar's archive operand was guessed. Fixed with a real tar
+    argument walker (`_jupyter_tar_safe`), relative-destination surface
+    hits, and `less -o/--log-file` rejection; tar `--create`, `-C` in
+    create mode and compressor pipe consumers no longer false-ASK."""
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -13164,9 +13178,13 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         if len(_cmd(ev)) > _JUP_MAX_RAW:
             # The scan surface is truncated; look at the whole raw command.
             low += " " + _cmd(ev).lower()
-        # Cheap pre-filter: every path/command regex below needs one of these.
-        if not any(k in low for k in ("jupyter", "ipython", "ipykernel", "kernelspec",
-                                       "ipcluster", "ipengine", "ipcontroller", "voila")):
+        cwd_jup = bool(ev.cwd and _JUP_CWD_RE.search(str(ev.cwd)))
+        # Cheap pre-filter: every path/command regex below needs one of these
+        # -- unless the shell already sits inside a Jupyter location (Claude
+        # Code keeps the cwd across Bash calls: `cd` in one, write in the next).
+        if not cwd_jup and not any(k in low for k in (
+                "jupyter", "ipython", "ipykernel", "kernelspec",
+                "ipcluster", "ipengine", "ipcontroller", "voila")):
             return None
         why = ""
         if (any(k in low for k in ("kernelspec", "install_kernel_spec", "--env"))
@@ -13175,7 +13193,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
                    "(`jupyter kernelspec install <dir>` / `ipykernel install --env`) -- "
                    + _JUPYTER_KERNELSPEC_WHY)
         else:
-            why = _jupyter_shell_why(cmd, _cmd(ev))
+            why = _jupyter_shell_why(cmd, _cmd(ev), cwd_jup)
         if not why:
             return None
         if (_override_allowed(ev) or _env_ok()
@@ -13223,7 +13241,7 @@ _JUP_META_CMDS = frozenset(("rm", "unlink", "rmdir", "mkdir", "chmod", "chown", 
 _JUP_INERT_CONSUMERS = frozenset((
     "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "jq",
     "column", "cut", "tr", "nl", "od", "hexdump", "strings", "md5sum", "sha256sum",
-    "diff", "cmp", "bat", "batcat"))
+    "diff", "cmp", "bat", "batcat", "gzip", "xz", "zstd", "bzip2"))
 # `jupyter <sub>` launches/inspections that write no config/kernelspec.
 _JUP_JUPYTER_SUBCMDS = frozenset(("lab", "notebook", "server", "console", "qtconsole",
                                   "nbclassic", "troubleshoot", "--version", "--paths",
@@ -13531,6 +13549,81 @@ def _jupyter_visible_write(segs):
     return None
 
 
+_JUP_CWD_RE = re.compile(
+    r"(?i)(?:[/\\]\.(?:jupyter|ipython)|(?:share|etc|Library|Roaming|ProgramData)[/\\]jupyter)"
+    r"(?:[/\\]|$)")
+_JUP_TAR_CMDS = frozenset(("tar", "bsdtar", "gtar"))
+# tar long options that extract, run a program, or write a side file. Any
+# abbreviation of one (GNU getopt accepts unique prefixes) is treated as it.
+_JUP_TAR_DANGER_LONG = (
+    "--extract", "--get", "--to-command", "--use-compress-program", "--info-script",
+    "--new-volume-script", "--checkpoint-action", "--transform", "--xform", "--rsh-command",
+    "--rmt-command", "--index-file", "--listed-incremental", "--volno-file", "--to-stdout",
+    "--backup", "--overwrite", "--unlink-first", "--recursive-unlink")
+_JUP_TAR_SAFE_LONG = frozenset((
+    "--create", "--list", "--file", "--gzip", "--gunzip", "--bzip2", "--xz", "--zstd",
+    "--lzma", "--auto-compress", "--verbose", "--exclude", "--exclude-from", "--directory",
+    "--files-from", "--exclude-vcs", "--totals", "--dereference", "--null", "--no-recursion",
+    "--one-file-system", "--sort", "--owner", "--group", "--mtime", "--numeric-owner"))
+# Short tar options that consume the next word (old-style letters too).
+_JUP_TAR_ARG_SHORT = "bfCTXgIFHKLNV"
+
+
+def _jupyter_tar_safe(args: list) -> bool:
+    """tar that only creates/lists, runs nothing, and whose archive file is
+    not a Jupyter location (QA round 5: per-argument option checks, getopt
+    abbreviations, real archive-operand parsing, `-C` allowed in create)."""
+    mode, archives, j = "", [], 0
+    while j < len(args):
+        a = args[j]
+        if a.startswith("--"):
+            name, _, val = a.partition("=")
+            if name in _JUP_TAR_SAFE_LONG:
+                if name == "--create":
+                    mode += "c"
+                elif name == "--list":
+                    mode += "t"
+                elif name == "--file":
+                    if not val and j + 1 < len(args):
+                        j += 1
+                        val = args[j]
+                    archives.append(val)
+                elif not val and name in ("--directory", "--exclude", "--exclude-from",
+                                          "--files-from", "--owner", "--group", "--mtime",
+                                          "--sort") and j + 1 < len(args):
+                    j += 1
+            elif len(name) <= 2 or any(d.startswith(name) for d in _JUP_TAR_DANGER_LONG):
+                return False
+            elif any(s_.startswith(name) and s_ != name for s_ in ("--create", "--file", "--list")):
+                return False        # ambiguous abbreviation: be conservative
+            j += 1
+            continue
+        if a.startswith("-") and len(a) > 1 or (j == 0 and re.fullmatch(r"[A-Za-z]+", a)):
+            letters = a[1:] if a.startswith("-") else a
+            old_style = not a.startswith("-")
+            for li, ch in enumerate(letters):
+                mode += ch
+                if ch in _JUP_TAR_ARG_SHORT:
+                    if not old_style and li + 1 < len(letters):
+                        val = letters[li + 1:]      # -fARCHIVE / -C/dir
+                    else:
+                        j += 1
+                        val = args[j] if j < len(args) else ""
+                    if ch == "f":
+                        archives.append(val)
+                    if not old_style and li + 1 < len(letters):
+                        break
+            j += 1
+            continue
+        j += 1
+    if re.search(r"[xIFgV]", mode) or not re.search(r"[ct]", mode):
+        return False
+    if "c" not in mode:
+        return True                     # list only: the archive is read
+    return not any(_jupyter_mention(x) or re.search(r"(?i)jupyter|ipython", x) or "$" in x
+                   for x in archives)
+
+
 def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool) -> bool:
     """A cp/mv/ln/install/rsync... whose destination (any candidate) is a
     Jupyter location, computed (`$`), or cwd-relative inside one; or a link
@@ -13554,7 +13647,8 @@ def _jupyter_copy_unsafe(base: str, args: list, cwd_jup: bool) -> bool:
             if m:
                 cands.append(m.group(1))
     for d in cands:
-        if _jupyter_mention(d) or re.search(r"(?i)jupyter|ipython|kernel", d) or "$" in d:
+        if (_jupyter_mention(d) or re.search(r"(?i)jupyter|ipython|kernels?[/\\]|kernel\.json", d)
+                or "$" in d):
             return True
         if cwd_jup and not d.startswith(("/", "~")):
             return True
@@ -13586,7 +13680,11 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
            for _, body in seg.heredocs) and base not in ("cat", "tee"):
         return False
     mentioned = [j for j in range(k + 1, len(seg.words)) if _jupyter_word_mention(seg, j)]
-    if not mentioned and not cwd_jup:
+    # A bare/relative `jupyter`/`.ipython` operand of a copy/extract tool may
+    # still be a Jupyter destination (`cp -r stage/kernels jupyter`).
+    loose = base in _JUP_COPY_CMDS | _JUP_TAR_CMDS | {"unzip", "7z"} and any(
+        re.search(r"(?i)jupyter|ipython", a) for a in args)
+    if not mentioned and not cwd_jup and not loose:
         if list_mention and base not in _JUP_INERT_CONSUMERS | _JUP_STRICT_READ | {"tee"}:
             return False
         if jup_var and seg.expand and base not in _JUP_STRICT_READ | _JUP_META_CMDS:
@@ -13598,27 +13696,8 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
         return not _jupyter_copy_unsafe(base, args, cwd_jup)
     if cwd_jup and base not in _JUP_STRICT_READ | _JUP_META_CMDS | {"tar", "git"}:
         return False
-    if base in ("tar", "bsdtar", "gtar"):
-        if cwd_jup:
-            return False
-        mode = (args[0] if args and not args[0].startswith("-") else "") + "".join(
-            a[1:] for a in args if re.fullmatch(r"-[A-Za-z]+", a))
-        if "x" in mode or "c" not in mode and "t" not in mode:
-            return False
-        if any(re.match(r"--(?:extract|get|directory|to-command|use-compress-program|"
-                        r"info-script|new-volume-script|checkpoint-action|transform|"
-                        r"file)", a) or a in ("-C", "-I", "-F") for a in args):
-            if not any(a.startswith("--file=") and not _jupyter_mention(a[7:]) for a in args):
-                return False
-        # The archive (operand after an `f` cluster / `-f`) must not be a Jupyter path.
-        ops = [a for a in args if not a.startswith("-")]
-        if "f" in mode and ops:
-            arch = ops[1] if ops[0] == (args[0] if args else None) and len(ops) > 1 else ops[0]
-            if args and not args[0].startswith("-") and len(ops) > 1:
-                arch = ops[1]
-            if _jupyter_mention(arch):
-                return False
-        return True
+    if base in _JUP_TAR_CMDS:
+        return not cwd_jup and _jupyter_tar_safe(args)
     if base == "git":
         return (bool(args) and args[0] in ("diff", "log", "status", "show", "blame", "add",
                                            "ls-files", "grep", "rm")
@@ -13646,34 +13725,43 @@ def _jupyter_seg_safe(seg, cwd_jup: bool, list_mention: bool = False,
             return False
         if base in ("rg", "ag") and any(a.startswith("--pre") for a in args):
             return False
+        if base in ("less", "more") and any(
+                re.fullmatch(r"-[A-Za-z]*[oO].*|--log-file.*|--LOG-FILE.*", a) for a in args):
+            return False
         return True
     return False
 
 
-def _jupyter_shell_why(cmd: str, raw: str) -> str:
-    """Fail-closed shell judgement; see the block comment above."""
+def _jupyter_shell_why(cmd: str, raw: str, cwd_start: bool = False) -> str:
+    """Fail-closed shell judgement; see the block comment above.
+    ``cwd_start``: the event's own cwd is already inside a Jupyter location."""
     raw_norm = re.sub(r"[\\'\"]", "", raw).lower()
     if len(raw) > _JUP_MAX_RAW:
         return ("a command over 20,000 characters mentions IPython/Jupyter locations "
                 "and cannot be fully inspected")
-    surface_hit = (_jupyter_mention(cmd) != ""
-                   or bool(re.search(r"(?i)\bcd\s+\S*(?:jupyter|ipython|kernels)", cmd)))
+    surface_hit = (cwd_start or _jupyter_mention(cmd) != ""
+                   or bool(re.search(r"(?i)\bcd\s+\S*(?:jupyter|ipython|kernels)", cmd))
+                   # A relative `jupyter/` / `ipython/` destination (`cd
+                   # ~/.local/share && cp -r stage/kernels jupyter/`).
+                   or bool(re.search(r"(?i)(?:^|[\s'\"=])\.?(?:jupyter|ipython)[/\\]", cmd))
+                   or bool(re.search(r"(?i)\b(?:cp|mv|ln|install|rsync|scp|ditto|rclone|tar|"
+                                     r"bsdtar|gtar|unzip|7z)\b", cmd)
+                           and re.search(r"(?i)(?:^|[\s'\"=/\\])\.?(?:jupyter|ipython)"
+                                         r"(?=[/\\\s'\";&|)]|$)", cmd)))
     if not surface_hit:
         return ""
     opaque = ("a command writes into IPython/Jupyter config or kernelspec locations "
               "in a way whose content this guard cannot verify (copy/move/extract/"
               "wrapper/subshell/expansion)")
-    if not any(k in raw_norm for k in ("jupyter", "ipython", "voila", "ipcluster",
-                                        "ipengine", "ipcontroller")):
+    if not cwd_start and not any(k in raw_norm for k in (
+            "jupyter", "ipython", "voila", "ipcluster", "ipengine", "ipcontroller")):
         return opaque + " -- the target only appears once the command is decoded"
-    if len(raw) > _JUP_MAX_RAW:
-        return opaque
     lexed = _jupyter_lex(raw)
     # A Jupyter path stashed in a variable (`D=~/.jupyter; cp x "$D"`).
     jup_var = any(
         _jupyter_mention(w.split("=", 1)[1]) or re.search(r"(?i)jupyter|ipython", w.split("=", 1)[1])
         for segs in lexed for seg in segs for w in seg.words if re.match(r"^[A-Za-z_]\w*=", w))
-    cwd_jup = False
+    cwd_jup = cwd_start
     for segs in lexed:
         first = segs[0]
         k0 = _jupyter_cmd_index(first)

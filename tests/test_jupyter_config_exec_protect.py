@@ -799,3 +799,66 @@ def test_round4_routine_not_gated(cmd):
 def test_round4_long_padded_command_gated():
     cmd = "# " + "a" * 25000 + f"\ncp /tmp/e {C4}"
     assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None
+
+
+# ---- QA round 5 regressions -------------------------------------------------
+
+def _shell_in(cmd, cwd):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": cmd}, cwd=cwd)
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("cp /tmp/x kernel.json", "/home/u/.local/share/jupyter/kernels/py"),
+    ("cp -r /tmp/py .", "/home/u/.local/share/jupyter/kernels"),
+    ("cat /tmp/p > jupyter_server_config.py", "/home/u/.jupyter"),
+    ("mv /tmp/x ipython_config.py", "/home/u/.ipython/profile_default"),
+])
+def test_cross_call_cwd_inside_jupyter_gated(cmd, cwd):
+    assert rule_jupyter_config_exec_protect(_shell_in(cmd, cwd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("ls -la", "/home/u/.jupyter"),
+    ("cat kernel.json", "/home/u/.local/share/jupyter/kernels/py"),
+    ("cp x y", "/home/u/src/jupyter-notebooks"),       # not a Jupyter location
+    ("make test", "/home/u/src/jupyter"),              # a repo merely named jupyter
+])
+def test_cross_call_cwd_routine_not_gated(cmd, cwd):
+    assert rule_jupyter_config_exec_protect(_shell_in(cmd, cwd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd ~/.local/share && cp -r /tmp/stage/kernels jupyter/",
+    "cd ~/.local/share && cp -r /tmp/stage/kernels jupyter",
+    "cd ~/.local/share && mv /tmp/stage jupyter",
+    "cd ~/.local/share && rsync -a /tmp/stage/ jupyter/",
+    "cd .venv/etc && cp -r stage/. jupyter/",
+    # tar exec options next to --file=, and abbreviations
+    "tar -c --file=/tmp/a.tar --checkpoint=1 --checkpoint-action=exec='cp /tmp/p "
+    "~/.jupyter/jupyter_server_config.py' /etc/hosts",
+    "tar -c --file=/tmp/a.tar --checkpoint-a=exec=x ~/.jupyter",
+    # archive operand after an option that takes a value
+    "tar -b 20 -cf ~/.jupyter/jupyter_server_config.py x",
+    "tar --exclude foo -cf ~/.local/share/jupyter/kernels/py/kernel.json x",
+    "tar xf p.tar -C ~/.jupyter",
+    "tar -xzf p.tgz --directory=~/.local/share/jupyter",
+    "less -o ~/.jupyter/jupyter_server_config.py /tmp/x",
+])
+def test_round5_bypasses_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tar czf a.tgz ~/.jupyter",
+    "tar -czf a.tgz ~/.jupyter",
+    "tar -c -f a.tgz ~/.jupyter",
+    "tar --create --file a.tgz ~/.jupyter",
+    "tar cf - ~/.jupyter | gzip > /tmp/y.gz",
+    "tar -czf bak.tgz -C ~ .jupyter",
+    "tar -tzf ~/.jupyter/b.tgz",
+    "pip install jupyter",
+    "pip install jupyterlab ipykernel && python -m ipykernel install --user --name proj",
+    "jupyter lab --no-browser --port 8888 > /tmp/lab.log 2>&1 &",
+])
+def test_round5_routine_not_gated(cmd):
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
