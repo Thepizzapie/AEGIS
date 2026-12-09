@@ -13505,6 +13505,13 @@ def _rule_jupyter_config_exec_impl(ev: Event, policy=None, _depth: int = 0) -> O
     directory entries scanned per command, and running out fails closed;
     absolute globs expand with an unknown cwd; the `$PWD` substitution no
     longer treats the cwd as a regex template.
+    Round 26 (review): Bash-only bracket syntax (`[^x]`, `[[:alpha:]]`,
+    `[[=j=]]`, `[[.j.]]`) matched nothing in fnmatch; `~` globs were never
+    expanded; a cwd named like a pattern (`proj[v2]`) broke relative globs.
+    Brackets are translated (classes widened to `?`), `~` is expanded
+    before globbing, and relative globs expand from the real cwd. Accepted
+    trade-off: a non-read command whose globs exceed the scan budget (e.g.
+    a monorepo-wide `packages/*/src/*.ts` > 4096 matches) asks.
 
     Accepted trade-off: any write under `lab/user-settings/` asks, even a
     plain theme change -- JupyterLab settings can load extensions and run
@@ -14352,21 +14359,37 @@ def _jupyter_symlinked_words(raw: str, cwd) -> bool:
         return True
 
 
-def _jupyter_glob(pattern: str, budget: list):
+def _jupyter_bash_bracket(comp: str) -> str:
+    """Bash bracket syntax fnmatch lacks: `[^x]` is `[!x]`; a bracket with a
+    POSIX class/equivalence/collating element (`[[:alpha:]]`, `[[=j=]]`,
+    `[[.j.]]`) becomes `?` -- matching more is the safe side (QA r26)."""
+    comp = comp.replace("[^", "[!")
+    if re.search(r"\[[:=.]", comp):
+        comp = re.sub(r"\[!?\]?(?:\[[:=.][^\]]*?[:=.]\]|[^\]])*\]", "?", comp)
+    return comp
+
+
+def _jupyter_glob(start: str, pattern: str, budget: list):
     """Bounded expansion of an absolute glob pattern (dotfiles included --
     a superset of Bash's matches is the safe side). `budget[0]` counts
     directory entries scanned across the command; None when it runs out or
     the pattern is too large to expand."""
     if len(pattern) > 1024:
         return None
-    frontier = ["/"]
+    # A relative pattern expands FROM the (real) cwd, whose own name is never
+    # a pattern (`proj[v2]` -- QA r26).
+    frontier = ["/" if pattern.startswith("/") else start]
     for comp in pattern.split("/"):
         if comp in ("", "."):
+            continue
+        if comp == "..":
+            frontier = [posixpath.join(d, "..") for d in frontier]
             continue
         if not re.search(r"[*?\[]", comp):
             frontier = [posixpath.join(d, comp) for d in frontier]
             continue
         nxt = []
+        pat = _jupyter_bash_bracket(comp)
         for d in frontier:
             try:
                 with os.scandir(d) as it:
@@ -14374,7 +14397,7 @@ def _jupyter_glob(pattern: str, budget: list):
                         budget[0] -= 1
                         if budget[0] < 0:
                             return None
-                        if fnmatch.fnmatchcase(e.name, comp):
+                        if fnmatch.fnmatchcase(e.name, pat):
                             nxt.append(posixpath.join(d, e.name))
             except (OSError, ValueError):
                 continue
@@ -14411,8 +14434,13 @@ def _jupyter_symlinked_words_impl(raw: str, cwd) -> bool:
             # shared by the whole command; running out fails closed (QA r25:
             # a match cap let a link hide past it, and a no-match glob over
             # `/*/*/*/*` walked the filesystem for seconds).
+            if re.search(r"[*?\[]", c) and c.startswith("~"):
+                try:
+                    c = os.path.expanduser(c)       # `~/w*/kj` (QA r26)
+                except Exception:
+                    return True
             if re.search(r"[*?\[]", c) and (c.startswith("/") or base != "?"):
-                got = _jupyter_glob(c if c.startswith("/") else posixpath.join(base, c), budget)
+                got = _jupyter_glob(base, c, budget)
                 if got is None:
                     return True
                 cands.update(got)
@@ -14910,7 +14938,8 @@ def _jupyter_shell_why(cmd: str, raw: str, cwd: Optional[str] = None,
                         or (b and (b == "find" or b not in _JUP_STRICT_READ | _JUP_META_CMDS | {"cd", "pushd", "popd"}))
                         or any(op != "<" and t != "/dev/null" for op, t, _ in seg.redirs)):
                     return ("a command writes through a symlink into an IPython/Jupyter "
-                            "location in a way this guard cannot verify")
+                            "location (or uses globs too large to check for one) in a way "
+                            "this guard cannot verify")
         return ""
     if not surface_hit:
         if re.search(r"[\\'\"]", raw) and _jupyter_mention(raw_norm) != "":

@@ -2612,7 +2612,7 @@ def test_round25_nomatch_glob_bounded(tmp_path):
         (tmp_path / f"d{i}").mkdir()
         for j in range(50):
             (tmp_path / f"d{i}" / f"e{j}").mkdir()
-    assert _jupyter_glob(str(tmp_path) + "/*/*/nomatch", [1000]) is None   # budget ran out
+    assert _jupyter_glob("/", str(tmp_path) + "/*/*/nomatch", [1000]) is None   # budget ran out
     t = time.time()
     rule_jupyter_config_exec_protect(_shell_cwd("ls /*/*/*/*/*/*/nomatch", tmp_path), EMPTY)
     assert time.time() - t < 2.0
@@ -2622,3 +2622,35 @@ def test_round25_backslash_cwd_no_crash(tmp_path):
     d = tmp_path / "we\\gird"
     d.mkdir()
     assert rule_jupyter_config_exec_protect(_shell_cwd("echo x > a.txt; ls $PWD/a.txt", d), EMPTY) is None
+
+
+# --- QA round 26 -----------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tee k[^x]/kernel.json </tmp/e", "tee k[[:alpha:]]/kernel.json", "tee [[:alpha:]]j/kernel.json",
+    "tee k[[=j=]]/kernel.json", "tee k[[.j.]]/kernel.json",
+])
+def test_round26_bash_bracket_syntax_gated(cmd, tmp_path):
+    w = _r24_sandbox(tmp_path)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, w), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tee ~/work/k?/kernel.json", "tee ~/w*/kj/kernel.json"])
+def test_round26_tilde_globs_gated(cmd, tmp_path, monkeypatch):
+    _r24_sandbox(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert rule_jupyter_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tee k?/kernel.json", "tee */kernel.json"])
+def test_round26_bracket_named_cwd_gated(cmd, tmp_path):
+    w = _r24_sandbox(tmp_path)
+    odd = tmp_path / "proj[v2]"
+    w.rename(odd)
+    assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, odd), EMPTY) is not None, cmd
+
+
+def test_round26_bracket_glob_no_false_positive(tmp_path):
+    (tmp_path / "a1.txt").write_text("")
+    for cmd in ("rm a[^x]1.txt", "cp [[:alpha:]]1.txt /tmp/", "ls ~/*"):
+        assert rule_jupyter_config_exec_protect(_shell_cwd(cmd, tmp_path), EMPTY) is None, cmd
