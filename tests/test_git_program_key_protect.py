@@ -605,3 +605,17 @@ def test_qa3_continuation_is_linear():
 ])
 def test_qa3_common_values_pass(content):
     assert _only(_write("/home/u/.gitconfig", content)) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo core.pager | xargs -I{} git config {} evil",
+    "echo core.pager | xargs -I@ git config @ evil",
+    "echo core.pager evil | xargs -I{} sh -c \"git config {}\"",
+])
+def test_qa4_xargs_placeholder_closed(cmd):
+    assert _only(_shell(cmd)) is not None, cmd
+
+
+def test_qa4_xargs_without_program_key_passes():
+    assert _only(_shell("git ls-files | xargs grep TODO")) is None
+    assert _only(_shell("echo user.name | xargs -I{} git config {} bob")) is None

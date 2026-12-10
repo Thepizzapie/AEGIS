@@ -22973,6 +22973,12 @@ def _gitpk_variant_pairs(variant: str) -> list:
     if toks is None:
         toks = variant.split()
     pairs = _gitpk_cli_pairs(toks)
+    # Any `xargs` feeding a command that mentions git (`xargs -I{} git
+    # config {} x`, `xargs -I{} sh -c "git config {}"`): the key may come
+    # from stdin through a placeholder, so judge every program-key-shaped
+    # word in the command (QA round 4).
+    if any(t.replace("\\", "/").rsplit("/", 1)[-1] == "xargs" for t in toks):
+        pairs.append(("<xargs>", None))
     if ("<xargs>", None) in pairs:
         # Key fed through xargs: any program-key-shaped word in the command.
         pairs.extend((w, None) for t in toks for w in t.split()
@@ -23314,6 +23320,9 @@ def rule_git_program_key_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``&>`` redirects splitting into a fake ``&`` separator (hiding the git
     command), quadratic ``\``-continuation parsing (a timeout fails open),
     and xargs input with the key inside one quoted word -- all fixed.
+    Round 4 confirmed those and found an ``xargs -I{}`` placeholder key --
+    fixed (any ``xargs`` in a git-mentioning command triggers the
+    key-shaped-word scan).
 
     Honest scope: a value assembled at runtime (``git config core.pager
     "$X"`` -- gated, since ``$`` is a metacharacter, but ``X`` itself is not
