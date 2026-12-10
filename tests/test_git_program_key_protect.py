@@ -619,3 +619,15 @@ def test_qa4_xargs_placeholder_closed(cmd):
 def test_qa4_xargs_without_program_key_passes():
     assert _only(_shell("git ls-files | xargs grep TODO")) is None
     assert _only(_shell("echo user.name | xargs -I{} git config {} bob")) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "printf 'core.pager\\0evil\\0' | xargs -0 git config",
+    "printf 'core.pager\\0' | xargs -0 -I{} git config {} evil",
+    "printf 'core.pager\\nevil\\n' | xargs git config",
+    "printf 'core.pager\\tevil' | xargs git config",
+    "echo -e 'core.pager\\tevil' | xargs git config",
+    "printf 'core.pager\\n' | xargs -I{} git config {} evil",
+])
+def test_qa5_xargs_escape_glued_key_closed(cmd):
+    assert _only(_shell(cmd)) is not None, cmd

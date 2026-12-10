@@ -22947,6 +22947,7 @@ def _gitpk_pair_findings(pairs: list, _depth: int = 0) -> list:
 _GITPK_SEG_SPLIT_RE = re.compile(r"\n")
 
 
+_GITPK_XARGS_SPLIT_RE = re.compile(r"\s+|\\(?:[0abcefnrtv]|x[0-9a-fA-F]{1,2}|[0-7]{1,3})")
 _GITPK_MAX_CMD = 100000
 _GITPK_CONFIGISH_RE = re.compile(r"\bconfig\b|GIT_CONFIG|(?<!\S)-c\s*\S+=|--config-env", re.I)
 _GITPK_TOO_LARGE = ("<command>", "too large to inspect")
@@ -22981,7 +22982,9 @@ def _gitpk_variant_pairs(variant: str) -> list:
         pairs.append(("<xargs>", None))
     if ("<xargs>", None) in pairs:
         # Key fed through xargs: any program-key-shaped word in the command.
-        pairs.extend((w, None) for t in toks for w in t.split()
+        # Split on real whitespace AND on literal printf/echo -e escapes
+        # (`printf 'core.pager\\0evil' | xargs -0 git config` -- QA round 5).
+        pairs.extend((w, None) for t in toks for w in _GITPK_XARGS_SPLIT_RE.split(t)
                      if (lambda p: p and _gitpk_family(*p))(_gitpk_split_key(w)))
     return pairs + _gitpk_env_pairs(variant)
 
@@ -23322,7 +23325,10 @@ def rule_git_program_key_protect(ev: Event, policy=None) -> Optional[Decision]:
     and xargs input with the key inside one quoted word -- all fixed.
     Round 4 confirmed those and found an ``xargs -I{}`` placeholder key --
     fixed (any ``xargs`` in a git-mentioning command triggers the
-    key-shaped-word scan).
+    key-shaped-word scan). Round 5 confirmed that and found keys glued to a
+    literal printf escape (``core.pager\0evil``) -- fixed. Accepted (LOW,
+    ask direction): a read-only ``xargs ... git config --get {}`` naming a
+    program key also asks.
 
     Honest scope: a value assembled at runtime (``git config core.pager
     "$X"`` -- gated, since ``$`` is a metacharacter, but ``X`` itself is not
