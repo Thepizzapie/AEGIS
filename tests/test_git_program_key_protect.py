@@ -559,3 +559,49 @@ def test_qa2_common_values_pass(content):
 def test_huge_command_without_config_shape_not_failed_closed():
     tail = " ".join(["ln"] * 4000) + " " + " ".join(["word"] * 20000)
     assert _only(_shell("echo .git/hooks/pre-commit " + tail)) is None
+
+
+# ---- QA round 3 regressions --------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "2>&1 git config core.pager /tmp/x",
+    ">/dev/null 2>&1 git config core.pager /tmp/x",
+    ">&2 git config core.pager /tmp/x",
+    "<&0 git config core.pager /tmp/x",
+    "&>/dev/null git config core.pager /tmp/x",
+    "2>&1 git -c core.pager=/tmp/x log",
+    "2>&1 git config --global include.path /tmp/evil",
+    "git config 2>&1 core.pager /tmp/x",
+    "git 2>&1 config core.pager /tmp/x",
+    "git config >&2 core.pager /tmp/x",
+    "git -c x=y 2>/dev/null config core.pager /tmp/x",
+    "git config core.pager /tmp/x 2>&1 | tee log",
+    "echo 'core.pager /tmp/x' > a; xargs git config < a",
+])
+def test_qa3_shell_bypasses_closed(cmd):
+    assert _only(_shell(cmd)) is not None, cmd
+
+
+def test_qa3_backgrounded_git_still_parsed():
+    assert _only(_shell("sleep 1 & git config core.pager /tmp/x")) is not None
+    assert _only(_shell("git log 2>&1 | less")) is None
+
+
+def test_qa3_continuation_is_linear():
+    import time
+    content = "[core]\npager = a" + "a\\\n" * 60000 + "\n"
+    t = time.time()
+    assert _only(_write("/h/.gitconfig", content)) is not None
+    assert time.time() - t < 1.0
+    cmd = "echo '[core]\npager = a" + "a\\\n" * 30000 + "' >> .git/config"
+    t = time.time()
+    assert _only(_shell(cmd)) is not None
+    assert time.time() - t < 2.0
+
+
+@pytest.mark.parametrize("content", [
+    "[pager]\n\tlog = diff-highlight | less\n",
+    "[core]\n\tpager = delta --features=decorations\n",
+    "[core]\n\teditor = '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code' --wait\n",
+])
+def test_qa3_common_values_pass(content):
+    assert _only(_write("/home/u/.gitconfig", content)) is None

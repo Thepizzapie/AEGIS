@@ -22362,7 +22362,8 @@ _GITPK_LEAVES = frozenset(l for (_, l) in list(_GITPK_PLAIN) + list(_GITPK_SUB)
 # program from the family's list (optionally under a system bin dir),
 # followed only by that program's known-inert flags.
 _GITPK_TRUSTED_DIRS = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/",
-                       "/opt/local/bin/", "/snap/bin/", "/usr/local/MacGPG2/bin/")
+                       "/opt/local/bin/", "/snap/bin/", "/usr/local/MacGPG2/bin/",
+                       "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/")
 _GITPK_WIN_TRUSTED_RE = re.compile(r"^[a-z]:[/\\]program files(?: \(x86\))?[/\\]", re.I)
 _GITPK_LETTER_FLAGS = re.compile(r"^-[A-Za-z]{1,8}$|^--[a-z][a-z-]{1,40}$")
 _GITPK_SAFE_PROGRAMS = {
@@ -22377,7 +22378,8 @@ _GITPK_SAFE_PROGRAMS = {
         "more": re.compile(r"^$"), "most": re.compile(r"^$"), "cat": re.compile(r"^-[vA]$"),
         "delta": re.compile(r"^--(?:dark|light|side-by-side|line-numbers|navigate|"
                             r"color-only|hyperlinks|no-gitconfig|diff-highlight|"
-                            r"diff-so-fancy)$|^-[sn]$|^--paging=(?:never|always|auto)$"),
+                            r"diff-so-fancy)$|^-[sn]$|^--paging=(?:never|always|auto)$"
+                            r"|^--features=[A-Za-z0-9_-]{1,40}$"),
         "diff-so-fancy": re.compile(r"^--patch$"),
         "diff-highlight": re.compile(r"^$"),
         "bat": re.compile(r"^--(?:plain|color=always)$|^-p$"),
@@ -22499,7 +22501,7 @@ def _gitpk_value_safe(fam: str, value) -> bool:
         return bool(re.fullmatch(r"[A-Za-z0-9.-]{1,253}", v))
     if fam in (_GITPK_PAGER, _GITPK_PAGER_BOOL):
         # diff-so-fancy's documented setup: `diff-so-fancy | less --tabs=4 -RFX`.
-        m = re.fullmatch(r"diff-so-fancy\s*\|\s*(less(?:\s+\S+)*)", v)
+        m = re.fullmatch(r"diff-(?:so-fancy|highlight)\s*\|\s*(less(?:\s+\S+)*)", v)
         if m:
             return _gitpk_value_safe(_GITPK_PAGER, m.group(1))
     if fam == _GITPK_GPG and v in _GITPK_GPG_EXACT:
@@ -22617,11 +22619,19 @@ def _gitpk_ini_entries(text: str, unknown_section: bool = False,
             # git joins a `\`-continued line only inside a VALUE, never in a
             # comment (QA round 2: a comment ending in `\` must not swallow
             # the next key).
-            while li < len(lines) and _gitpk_value_continues(rawval):
+            # Linear: only each newly appended line is scanned, with the
+            # quote state carried forward (QA round 3: re-scanning the whole
+            # accumulated value was quadratic -- a hook timeout fails open).
+            pieces = []
+            cont, q = _gitpk_value_continues(rawval, False)
+            while li < len(lines) and cont:
+                pieces.append(rawval.rstrip("\r")[:-1])
                 nxt = lines[li]
                 li += 1
-                rawval = rawval.rstrip("\r")[:-1] + (nxt[:-1] if nxt.endswith("\r") else nxt)
-            val = _gitpk_parse_value(rawval)
+                rawval = nxt[:-1] if nxt.endswith("\r") else nxt
+                cont, q = _gitpk_value_continues(rawval, q)
+            pieces.append(rawval)
+            val = _gitpk_parse_value("".join(pieces))
         else:
             val = None
         out.append((cur[0], cur[1], leaf, val))
@@ -22631,22 +22641,23 @@ def _gitpk_ini_entries(text: str, unknown_section: bool = False,
 _GITPK_UNREAD = "<unreadable-header>"
 
 
-def _gitpk_value_continues(rawval: str) -> bool:
-    """True when a raw value line ends in an unescaped backslash outside a comment."""
-    q, i, s = False, 0, rawval.rstrip("\r")
+def _gitpk_value_continues(rawval: str, q: bool):
+    """(continues, quote-state-after) for one raw value line: it continues
+    when it ends in an unescaped backslash outside a comment."""
+    i, s = 0, rawval.rstrip("\r")
     while i < len(s):
         c = s[i]
         if c == "\\":
             if i == len(s) - 1:
-                return True
+                return True, q
             i += 2
             continue
         if c == '"':
             q = not q
         elif not q and c in "#;":
-            return False
+            return False, q
         i += 1
-    return False
+    return False, q
 
 
 def _gitpk_leaf_families(leaf: str) -> set:
@@ -22706,7 +22717,24 @@ _GITPK_CFG_SUBCMDS_READ = frozenset(("get", "list", "unset", "remove-section", "
 _GITPK_OPS = frozenset((";", "&&", "||", "|", "&", "(", ")", "\n", "|&", ";;", "{", "}"))
 
 
+_GITPK_AMP = "\x01"
+# `2>&1`, `>&2`, `<&0`, `>&-`, `&>file`, `&>>file`: keep the `&` inside the
+# redirect word so shlex doesn't split it into a command separator (QA round 3).
+_GITPK_DUP_REDIR_RE = re.compile(r"(\d*[<>])&(?=\d|-|\S)|&(>>?)")
+
+
+def _gitpk_is_redirect(tok: str) -> int:
+    """0 when ``tok`` is not a redirect; else how many tokens it spans
+    (1 when the target is glued: `2>/dev/null`, `2>&1`; 2 when separate)."""
+    m = _GITPK_REDIRECT_RE.match(tok)
+    if not m:
+        return 0
+    return 1 if tok[m.end():] else 2
+
+
 def _gitpk_tokens(seg: str):
+    seg = _GITPK_DUP_REDIR_RE.sub(
+        lambda m: (m.group(1) + _GITPK_AMP) if m.group(1) else (_GITPK_AMP + m.group(2)), seg)
     try:
         lex = shlex.shlex(seg, posix=True, punctuation_chars=";&|()")
         lex.whitespace_split = True
@@ -22746,8 +22774,8 @@ def _gitpk_cli_pairs(toks: list) -> list:
             # after a wrapper (`sudo -u bob`, `timeout -s KILL 5`, `flock
             # /tmp/l`, `xargs`) any later `git` word in the same simple
             # command is the real command (QA round 1).
-            if at_cmd and _GITPK_REDIRECT_RE.match(t0):
-                i += 1 if re.search(r"[<>]&?\S", t0) else 2
+            if at_cmd and _gitpk_is_redirect(t0):
+                i += _gitpk_is_redirect(t0)
                 continue
             if at_cmd and _GITPK_WRAPPER_RE.match(t0):
                 wrapped = True
@@ -22763,6 +22791,9 @@ def _gitpk_cli_pairs(toks: list) -> list:
         sub = None
         while i < n and toks[i] not in _GITPK_OPS:
             t = toks[i]
+            if _gitpk_is_redirect(t):
+                i += _gitpk_is_redirect(t)
+                continue
             if t == "-c" and i + 1 < n:
                 out.append(_gitpk_pairs_from_c(toks[i + 1]))
                 i += 2
@@ -22791,6 +22822,9 @@ def _gitpk_cli_pairs(toks: list) -> list:
         pos, read_only, rename = [], False, False
         while i < n and toks[i] not in _GITPK_OPS:
             t = toks[i]
+            if _gitpk_is_redirect(t):
+                i += _gitpk_is_redirect(t)
+                continue
             if pos and pos[0].lower() not in _GITPK_CFG_SUBCMDS_READ | {"set", "rename-section"}:
                 # Legacy `git config` stops option parsing at the first
                 # non-option: a trailing `--unset`/`--get`/`-l` is just the
@@ -22833,7 +22867,7 @@ def _gitpk_cli_pairs(toks: list) -> list:
 
 
 _GITPK_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_GITPK_REDIRECT_RE = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&|>\|)")
+_GITPK_REDIRECT_RE = re.compile(r"^(?:\d*|\x01)(?:>>?|<<?<?|>\|)\x01?")
 _GITPK_WRAPPER_RE = re.compile(
     r"^(?:.*/)?(?:sudo|doas|env|command|exec|builtin|nice|nohup|time|timeout|"
     r"stdbuf|ionice|chrt|taskset|xargs|setsid|unbuffer|caffeinate|flock|"
@@ -22941,8 +22975,8 @@ def _gitpk_variant_pairs(variant: str) -> list:
     pairs = _gitpk_cli_pairs(toks)
     if ("<xargs>", None) in pairs:
         # Key fed through xargs: any program-key-shaped word in the command.
-        pairs.extend((t, None) for t in toks
-                     if (lambda p: p and _gitpk_family(*p))(_gitpk_split_key(t)))
+        pairs.extend((w, None) for t in toks for w in t.split()
+                     if (lambda p: p and _gitpk_family(*p))(_gitpk_split_key(w)))
     return pairs + _gitpk_env_pairs(variant)
 
 
@@ -23275,7 +23309,11 @@ def rule_git_program_key_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``ext::`` for a human fetch, and ``instaweb.httpd``/``svn.authorsProg``/
     ``[delta "feature"] pager`` -- all fixed; common dotfile values
     (``less --tabs=4``, ``nano -w``, ``diff-so-fancy | less``, ``difft``,
-    1Password's ``op-ssh-sign``) added to the benign set.
+    1Password's ``op-ssh-sign``) added to the benign set. Round 3
+    (re-verification) confirmed every earlier fix and found ``2>&1``/``>&2``/
+    ``&>`` redirects splitting into a fake ``&`` separator (hiding the git
+    command), quadratic ``\``-continuation parsing (a timeout fails open),
+    and xargs input with the key inside one quoted word -- all fixed.
 
     Honest scope: a value assembled at runtime (``git config core.pager
     "$X"`` -- gated, since ``$`` is a metacharacter, but ``X`` itself is not
