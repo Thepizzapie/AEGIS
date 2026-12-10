@@ -254,6 +254,14 @@ class Policy:
     # git_config_exec's bang-only value check can't reach (no `!` required).
     # See rules.rule_git_attributes_exec_protect.
     git_attributes_exec: dict = field(default_factory=dict)
+    # Git program-key protection: {mode: deny|ask|monitor|off, allow: [regex
+    # on path/command]}. Empty -> defaults (mode=ask) apply. Covers git-config
+    # keys whose value git runs as a program with no `!` marker -- core.pager/
+    # pager.<cmd>, core.editor/sequence.editor, diff.external, gpg.program,
+    # core.askPass, include.path/includeIf, remote.<n>.uploadpack, ... -- set
+    # to anything but a known-benign program. See
+    # rules.rule_git_program_key_protect.
+    git_program_key: dict = field(default_factory=dict)
     # .gitmodules submodule-hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask) apply.
     # Covers a submodule `url` using the `ext::`/`file://` scheme

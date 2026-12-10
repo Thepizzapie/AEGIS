@@ -520,8 +520,10 @@ def test_bang_mid_value_not_gated():
     boundary and match a `!` buried inside the value's own content."""
     assert not _gated(evaluate(_shell(
         "git config alias.checkfail \"log --grep='fixed !important'\""), EMPTY))
-    assert not _gated(evaluate(_shell(
-        "git config core.pager 'less -R  !weird-but-not-a-shell-cmd'"), EMPTY))
+    # Scoped to this rule: git-program-key-protect separately (and
+    # deliberately) asks on any non-benign core.pager value, `!` included.
+    d = evaluate(_shell("git config core.pager 'less -R  !weird-but-not-a-shell-cmd'"), EMPTY)
+    assert d.rule != "git-config-exec-protect"
 
 
 def test_bang_value_still_gated_with_flags_between_key_and_config():

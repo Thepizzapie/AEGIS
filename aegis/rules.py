@@ -22276,6 +22276,1140 @@ def rule_gh_cli_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# git-program-key-protect
+# ---------------------------------------------------------------------------
+
+# Families of git-config keys whose VALUE names a program git runs itself.
+# Each family has its own "known-benign value" test (see `_gitpk_value_safe`).
+_GITPK_PAGER, _GITPK_EDITOR, _GITPK_GPG, _GITPK_ANY = "pager", "editor", "gpg", "any"
+_GITPK_PROTO, _GITPK_UPLOAD, _GITPK_RECEIVE, _GITPK_SMTP = "proto", "upload", "receive", "smtp"
+_GITPK_PAGER_BOOL = "pager-bool"
+_GITPK_DIFFEXT = "diffext"
+
+# (section, leaf) for keys with NO subsection.
+_GITPK_PLAIN = {
+    ("core", "pager"): _GITPK_PAGER,
+    ("core", "editor"): _GITPK_EDITOR,
+    ("core", "askpass"): _GITPK_ANY,
+    ("core", "gitproxy"): _GITPK_ANY,
+    ("core", "alternaterefscommand"): _GITPK_ANY,
+    ("sequence", "editor"): _GITPK_EDITOR,
+    ("diff", "external"): _GITPK_DIFFEXT,
+    ("interactive", "difffilter"): _GITPK_PAGER,
+    ("delta", "pager"): _GITPK_PAGER,
+    ("gpg", "program"): _GITPK_GPG,
+    ("sendemail", "sendmailcmd"): _GITPK_ANY,
+    ("sendemail", "smtpserver"): _GITPK_SMTP,
+    ("sendemail", "tocmd"): _GITPK_ANY,
+    ("sendemail", "cccmd"): _GITPK_ANY,
+    ("sendemail", "headercmd"): _GITPK_ANY,
+    ("uploadpack", "packobjectshook"): _GITPK_ANY,
+    ("include", "path"): _GITPK_ANY,
+    ("imap", "tunnel"): _GITPK_ANY,
+    ("protocol", "allow"): _GITPK_PROTO,
+    ("instaweb", "httpd"): _GITPK_ANY,
+    ("svn", "authorsprog"): _GITPK_ANY,
+}
+# (section, leaf) for keys WITH a subsection (any subsection name unless
+# pinned in `_GITPK_SUB_PINNED`).
+_GITPK_SUB = {
+    ("gpg", "program"): _GITPK_GPG,
+    ("gpg", "defaultkeycommand"): _GITPK_ANY,
+    ("remote", "uploadpack"): _GITPK_UPLOAD,
+    ("remote", "receivepack"): _GITPK_RECEIVE,
+    ("difftool", "cmd"): _GITPK_ANY,
+    ("difftool", "path"): _GITPK_ANY,
+    ("mergetool", "cmd"): _GITPK_ANY,
+    ("mergetool", "path"): _GITPK_ANY,
+    ("browser", "cmd"): _GITPK_ANY,
+    ("browser", "path"): _GITPK_ANY,
+    ("man", "cmd"): _GITPK_ANY,
+    ("man", "path"): _GITPK_ANY,
+    ("guitool", "cmd"): _GITPK_ANY,
+    ("tar", "command"): _GITPK_ANY,
+    ("trailer", "command"): _GITPK_ANY,
+    ("trailer", "cmd"): _GITPK_ANY,
+    ("includeif", "path"): _GITPK_ANY,
+    ("protocol", "allow"): _GITPK_PROTO,
+    ("sendemail", "sendmailcmd"): _GITPK_ANY,
+    ("sendemail", "smtpserver"): _GITPK_SMTP,
+    ("sendemail", "tocmd"): _GITPK_ANY,
+    ("sendemail", "cccmd"): _GITPK_ANY,
+    ("sendemail", "headercmd"): _GITPK_ANY,
+    ("delta", "pager"): _GITPK_PAGER,      # [delta "feature"] pager
+    ("lfs", "path"): _GITPK_ANY,          # lfs.customtransfer.<n>.path (3+ levels)
+    ("lfs", "clean"): _GITPK_ANY,         # lfs.extension.<n>.clean
+    ("lfs", "smudge"): _GITPK_ANY,        # lfs.extension.<n>.smudge
+}
+# Subsection constraints: `gpg.<fmt>.program` only for real formats, and
+# `gpg.ssh.defaultKeyCommand` only under `ssh`; `protocol.<name>.allow`
+# matters only for the command-running `ext` transport.
+_GITPK_SUB_PINNED = {
+    ("gpg", "program"): {"openpgp", "x509", "ssh"},
+    ("gpg", "defaultkeycommand"): {"ssh"},
+    ("protocol", "allow"): {"ext"},
+}
+# Leaf names that are distinctive enough to gate when an Edit fragment's
+# section header is unknown (the file on disk could not be read).
+# `command`/`cmd`/`path` are too generic to trust without the header (a
+# submodule's `path`, a diff driver's `command` -- the same call
+# git-attributes-exec-protect makes); they are still caught with it.
+_GITPK_LEAVES = frozenset(l for (_, l) in list(_GITPK_PLAIN) + list(_GITPK_SUB)
+                          if l not in ("command", "cmd", "path"))
+
+# Benign values. A value is passed to `sh -c` by git, so it must be a bare
+# program from the family's list (optionally under a system bin dir),
+# followed only by that program's known-inert flags.
+_GITPK_TRUSTED_DIRS = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/",
+                       "/opt/local/bin/", "/snap/bin/", "/usr/local/MacGPG2/bin/",
+                       "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/")
+_GITPK_WIN_TRUSTED_RE = re.compile(r"^[a-z]:[/\\]program files(?: \(x86\))?[/\\]", re.I)
+_GITPK_LETTER_FLAGS = re.compile(r"^-[A-Za-z]{1,8}$|^--[a-z][a-z-]{1,40}$")
+_GITPK_SAFE_PROGRAMS = {
+    _GITPK_PAGER: {
+        # less: letter-only bundles from inert display options (no -o/-O log
+        # file, -k key file, -P prompt, -t tag, -j/-x/-y/-z/-b/-h numbers).
+        "less": re.compile(r"^-\+?[FRXSrIiMmNJKwWQqeEgGsuUcCdLaA~]{1,12}$"
+                           r"|^-x\d{1,3}(?:,\d{1,3})*$|^--tabs=\d{1,3}$"
+                           r"|^--(?:raw-control-chars|quit-if-one-screen|no-init|"
+                           r"chop-long-lines|ignore-case|quit-at-eof|squeeze-blank-lines|"
+                           r"LINE-NUMBERS|RAW-CONTROL-CHARS|IGNORE-CASE|mouse|use-color)$"),
+        "more": re.compile(r"^$"), "most": re.compile(r"^$"), "cat": re.compile(r"^-[vA]$"),
+        "delta": re.compile(r"^--(?:dark|light|side-by-side|line-numbers|navigate|"
+                            r"color-only|hyperlinks|no-gitconfig|diff-highlight|"
+                            r"diff-so-fancy)$|^-[sn]$|^--paging=(?:never|always|auto)$"
+                            r"|^--features=[A-Za-z0-9_-]{1,40}$"),
+        "diff-so-fancy": re.compile(r"^--patch$"),
+        "diff-highlight": re.compile(r"^$"),
+        "bat": re.compile(r"^--(?:plain|color=always)$|^-p$"),
+        "moar": re.compile(r"^$"), "ov": re.compile(r"^$"),
+        "riff": re.compile(r"^--color=(?:on|auto)$"),
+    },
+    _GITPK_EDITOR: {
+        # vim: glued `-c{cmd}`/`+{cmd}`/`-S file`/`-u file` all run code, so
+        # only an explicit inert set.
+        **{v: re.compile(r"^(?:-f|--nofork|-p|-o|-O|-n|--clean|--noplugin)$")
+           for v in ("vi", "vim", "nvim", "gvim", "mvim", "view")},
+        **{v: re.compile(r"^(?:-nw|-t|-c|-q|-Q|--tty|--create-frame|--no-window-system)$")
+           for v in ("emacs", "emacsclient")},
+        **{v: re.compile(r"^(?:--wait|-w|-n|--new-window|-r|--reuse-window)$")
+           for v in ("code", "code-insiders", "codium", "cursor", "windsurf", "zed",
+                     "subl", "mate", "atom", "gedit", "kate", "gnome-text-editor")},
+        **{v: re.compile(r"^$") for v in ("micro", "hx", "helix", "joe", "ne",
+                                          "mcedit", "true", "interactive-rebase-tool")},
+        **{v: re.compile(r"^-[wl]$") for v in ("nano", "pico")},
+        **{v: re.compile(r"^(?:--wait|-w|--line)$")
+           for v in ("idea", "pycharm", "webstorm", "goland", "clion", "rider",
+                     "phpstorm", "rubymine")},
+        "notepad": re.compile(r"^$"),
+        "notepad++": re.compile(r"^-(?:multiInst|notabbar|nosession|noPlugin)$"),
+    },
+    _GITPK_DIFFEXT: {"difft": re.compile(r"^$"), "difftastic": re.compile(r"^$")},
+    _GITPK_GPG: {
+        "gpg": re.compile(r"^$"), "gpg2": re.compile(r"^$"), "gpgsm": re.compile(r"^$"),
+        "ssh-keygen": re.compile(r"^$"), "smimesign": re.compile(r"^$"),
+    },
+}
+# Anything a POSIX shell would interpret beyond plain words: a value holding
+# one of these is never "benign", whatever program it starts with.
+_GITPK_SHELL_META_RE = re.compile(r"[;&|$`<>(){}\n\r\\*?\[\]!#~]")
+_GITPK_BOOL_VALUES = frozenset(("true", "false", "yes", "no", "on", "off", "1", "0"))
+
+
+# 1Password's SSH signer (very common `gpg.ssh.program`), by exact path only.
+_GITPK_GPG_EXACT = frozenset((
+    "/Applications/1Password.app/Contents/MacOS/op-ssh-sign",
+    "'/Applications/1Password.app/Contents/MacOS/op-ssh-sign'",
+    '"/Applications/1Password.app/Contents/MacOS/op-ssh-sign"',
+))
+
+
+def _gitpk_family(section: str, sub, leaf: str):
+    section, leaf = (section or "").lower(), (leaf or "").lower()
+    if section == "pager" and sub is None and leaf:
+        return _GITPK_PAGER_BOOL
+    if sub is None:
+        return _GITPK_PLAIN.get((section, leaf))
+    fam = _GITPK_SUB.get((section, leaf))
+    if fam is None:
+        return None
+    pinned = _GITPK_SUB_PINNED.get((section, leaf))
+    if pinned is not None and str(sub).lower() not in pinned:
+        return None
+    return fam
+
+
+def _gitpk_split_key(key: str):
+    """``section[.sub...].leaf`` -> (section, sub|None, leaf). The section and
+    leaf are case-insensitive; the subsection keeps its case (and may itself
+    contain dots: ``includeIf.gitdir:~/a.b/.path``)."""
+    key = (key or "").strip().strip("'\"")
+    if "." not in key:
+        return None
+    section, _, rest = key.partition(".")
+    if "." in rest:
+        sub, _, leaf = rest.rpartition(".")
+        return section, sub, leaf
+    return section, None, rest
+
+
+def _gitpk_program_ok(tok: str, progs: dict):
+    """The flag-regex for ``tok``'s program when it is a known-benign program
+    named bare or under a system bin dir; else None."""
+    t = tok.replace("\\", "/")
+    base = t.rsplit("/", 1)[-1]
+    if "/" in t:
+        d = t[: len(t) - len(base)]
+        # `C:/Program Files/` is only an absolute, admin-owned path on
+        # Windows; on POSIX it is a relative directory anyone can create
+        # (QA round 1).
+        if not (d in _GITPK_TRUSTED_DIRS
+                or (os.name == "nt" and _GITPK_WIN_TRUSTED_RE.match(t))):
+            return None
+        if ".." in d:
+            return None
+    b = base.lower()
+    if b.endswith(".exe"):
+        b = b[:-4]
+    for name, rx in progs.items():
+        if b == name.lower():
+            return rx
+    return None
+
+
+def _gitpk_value_safe(fam: str, value) -> bool:
+    if value is None:
+        # `git config --config-env=k=ENV`, an INI key with no `=`, or a
+        # `GIT_CONFIG_KEY_n` with no paired value: unknown.
+        return fam == _GITPK_PAGER_BOOL
+    v = str(value).strip()
+    if v == "":
+        return True  # an empty value unsets/disables the program
+    if fam == _GITPK_PAGER_BOOL and v.lower() in _GITPK_BOOL_VALUES:
+        return True
+    if fam == _GITPK_PROTO:
+        # `user` still runs ext:: for a human's own `git fetch` (QA round 2).
+        return v.lower() == "never" if v else True
+    if fam == _GITPK_UPLOAD:
+        return v in ("git-upload-pack", "git upload-pack")
+    if fam == _GITPK_RECEIVE:
+        return v in ("git-receive-pack", "git receive-pack")
+    if fam == _GITPK_SMTP:
+        # A hostname is a network server; an absolute path is a program git
+        # runs as sendmail.
+        return bool(re.fullmatch(r"[A-Za-z0-9.-]{1,253}", v))
+    if fam in (_GITPK_PAGER, _GITPK_PAGER_BOOL):
+        # diff-so-fancy's documented setup: `diff-so-fancy | less --tabs=4 -RFX`.
+        m = re.fullmatch(r"diff-(?:so-fancy|highlight)\s*\|\s*(less(?:\s+\S+)*)", v)
+        if m:
+            return _gitpk_value_safe(_GITPK_PAGER, m.group(1))
+    if fam == _GITPK_GPG and v in _GITPK_GPG_EXACT:
+        return True
+    progs = _GITPK_SAFE_PROGRAMS.get(_GITPK_PAGER if fam == _GITPK_PAGER_BOOL else fam)
+    if not progs:
+        return False
+    # Windows: git-for-windows users write `'C:/Program Files/.../x.exe' -flag`.
+    m = re.match(r"^'([^']{1,300})'(.*)$", v) or re.match(r'^"([^"]{1,300})"(.*)$', v)
+    if m:
+        head, rest = m.group(1), m.group(2)
+        if _GITPK_SHELL_META_RE.search(head.replace("\\", "/")):
+            return False
+    else:
+        head, _, rest = v.partition(" ")
+    if _GITPK_SHELL_META_RE.search(rest) or _GITPK_SHELL_META_RE.search(head.replace("\\", "/")):
+        return False
+    if "'" in rest or '"' in rest or "=" in head:
+        return False
+    flag_rx = _gitpk_program_ok(head, progs)
+    if flag_rx is None:
+        return False
+    for t in rest.split():
+        if not flag_rx.match(t):
+            return False
+    return True
+
+
+# --- git-config INI parsing ------------------------------------------------
+
+_GITPK_HEADER_RE = re.compile(
+    r'\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\\n]|\\.)*)")?\s*\]')
+_GITPK_KEY_RE = re.compile(r"\s*([A-Za-z][A-Za-z0-9-]{0,100})\s*(=|$|[#;])")
+_GITPK_MAX_TEXT = 1 << 20
+
+
+def _gitpk_parse_value(s: str) -> str:
+    """git-config value syntax: optional double-quoted spans with \\-escapes,
+    `#`/`;` comments outside quotes, surrounding whitespace trimmed."""
+    out, q, i = [], False, 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            out.append({"n": "\n", "t": "\t", "b": "\b"}.get(n, n))
+            i += 2
+            continue
+        if c == '"':
+            q = not q
+        elif not q and c in "#;":
+            break
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out).strip()
+
+
+def _gitpk_ini_entries(text: str, unknown_section: bool = False,
+                       anywhere: bool = False) -> list:
+    """Every ``(section, sub, leaf, value)`` assignment in git-config text.
+    A ``[section "sub"]``/``[section.sub]`` header may share its line with a
+    key (``[core] pager = x`` -- valid git). ``unknown_section`` reports keys
+    seen before any header with section ``None`` (an Edit fragment).
+    ``anywhere`` also finds a header mid-line (a shell payload such as
+    ``printf '[core]\\n\\tpager=x' >> .git/config``)."""
+    if not isinstance(text, str):
+        return []
+    # git skips a leading UTF-8 BOM (QA round 1).
+    text = text.lstrip("\ufeff")
+    out, cur = [], ((None, None) if unknown_section else None)
+    # Only LF ends a line for git; str.splitlines() would also split on
+    # \f, \v, \x1c-\x1e, \x85, U+2028/9 and desync the section (QA round 1).
+    lines = text.split("\n")
+    li = 0
+    while li < len(lines):
+        line = lines[li]
+        li += 1
+        line = line[:-1] if line.endswith("\r") else line
+        rest = line
+        if anywhere and not rest.lstrip().startswith("["):
+            hm = _GITPK_HEADER_RE.search(rest)
+            if hm:
+                rest = rest[hm.start():]
+        while True:
+            s = rest.lstrip()
+            if not s.startswith("["):
+                break
+            m = _GITPK_HEADER_RE.match(s)
+            if not m:
+                # A header this parser can't read (git may still accept it):
+                # keys below it are judged by leaf name alone, generic ones
+                # included, rather than filed under the previous section
+                # (QA round 2).
+                cur = (_GITPK_UNREAD, None)
+                rest = ""
+                break
+            name, sub = m.group(1), m.group(2)
+            if sub is not None:
+                sub = re.sub(r"\\(.)", r"\1", sub)
+                cur = (name.lower(), sub)
+            elif "." in name:
+                sec, _, sub2 = name.partition(".")
+                cur = (sec.lower(), sub2.lower())
+            else:
+                cur = (name.lower(), None)
+            rest = s[m.end():]
+        if cur is None:
+            continue
+        km = _GITPK_KEY_RE.match(rest)
+        if not km:
+            continue
+        leaf = km.group(1).lower()
+        if km.group(2) == "=":
+            rawval = rest[km.end():]
+            # git joins a `\`-continued line only inside a VALUE, never in a
+            # comment (QA round 2: a comment ending in `\` must not swallow
+            # the next key).
+            # Linear: only each newly appended line is scanned, with the
+            # quote state carried forward (QA round 3: re-scanning the whole
+            # accumulated value was quadratic -- a hook timeout fails open).
+            pieces = []
+            cont, q = _gitpk_value_continues(rawval, False)
+            while li < len(lines) and cont:
+                pieces.append(rawval.rstrip("\r")[:-1])
+                nxt = lines[li]
+                li += 1
+                rawval = nxt[:-1] if nxt.endswith("\r") else nxt
+                cont, q = _gitpk_value_continues(rawval, q)
+            pieces.append(rawval)
+            val = _gitpk_parse_value("".join(pieces))
+        else:
+            val = None
+        out.append((cur[0], cur[1], leaf, val))
+    return out
+
+
+_GITPK_UNREAD = "<unreadable-header>"
+
+
+def _gitpk_value_continues(rawval: str, q: bool):
+    """(continues, quote-state-after) for one raw value line: it continues
+    when it ends in an unescaped backslash outside a comment."""
+    i, s = 0, rawval.rstrip("\r")
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            if i == len(s) - 1:
+                return True, q
+            i += 2
+            continue
+        if c == '"':
+            q = not q
+        elif not q and c in "#;":
+            return False, q
+        i += 1
+    return False, q
+
+
+def _gitpk_leaf_families(leaf: str) -> set:
+    return ({f for (_, l), f in _GITPK_PLAIN.items() if l == leaf}
+            | {f for (_, l), f in _GITPK_SUB.items() if l == leaf})
+
+
+def _gitpk_key_name(sec: str, sub, leaf: str) -> str:
+    return f"{sec}.{sub}.{leaf}" if sub is not None else f"{sec}.{leaf}"
+
+
+def _gitpk_ini_findings(text: str, unknown_section: bool = False) -> list:
+    found = []
+    for sec, sub, leaf, val in _gitpk_ini_entries(text, unknown_section):
+        if sec is None or sec == _GITPK_UNREAD:
+            # Section unknown (Edit fragment, file unreadable, or a header
+            # this parser can't read): unsafe only if no family that leaf
+            # belongs to would accept the value.
+            fams = (_gitpk_leaf_families(leaf)
+                    if leaf in _GITPK_LEAVES or sec == _GITPK_UNREAD else set())
+            if fams and not any(_gitpk_value_safe(f, val) for f in fams):
+                found.append((f"?.{leaf}", val))
+            continue
+        if sec == "alias":
+            found.extend(_gitpk_alias_findings(val))
+            continue
+        fam = _gitpk_family(sec, sub, leaf)
+        if fam and not _gitpk_value_safe(fam, val):
+            found.append((_gitpk_key_name(sec, sub, leaf), val))
+    return found
+
+
+def _gitpk_effective(text: str) -> dict:
+    """Last-wins value per program key (git: the last assignment wins)."""
+    eff = {}
+    for sec, sub, leaf, val in _gitpk_ini_entries(text):
+        fam = _gitpk_family(sec, sub, leaf)
+        if fam:
+            eff[_gitpk_key_name(sec, sub, leaf)] = (fam, val)
+    return eff
+
+
+# --- shell forms ------------------------------------------------------------
+
+# git global options that take a separate argument.
+_GITPK_GIT_ARG_OPTS = frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                                 "--config-env", "--super-prefix", "--attr-source",
+                                 "--exec-path", "--list-cmds"))
+# `git config` options that take a separate argument.
+_GITPK_CFG_ARG_OPTS = frozenset(("-f", "--file", "--blob", "--type", "--default",
+                                 "--comment", "--value", "--url", "-t"))
+_GITPK_CFG_READ_ACTIONS = frozenset((
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
+    "--get-colorbool", "--list", "-l", "--edit", "-e", "--unset", "--unset-all",
+    "--remove-section"))
+_GITPK_CFG_SUBCMDS_READ = frozenset(("get", "list", "unset", "remove-section", "edit"))
+_GITPK_OPS = frozenset((";", "&&", "||", "|", "&", "(", ")", "\n", "|&", ";;", "{", "}"))
+
+
+_GITPK_AMP = "\x01"
+# `2>&1`, `>&2`, `<&0`, `>&-`, `&>file`, `&>>file`: keep the `&` inside the
+# redirect word so shlex doesn't split it into a command separator (QA round 3).
+_GITPK_DUP_REDIR_RE = re.compile(r"(\d*[<>])&(?=\d|-|\S)|&(>>?)")
+
+
+def _gitpk_is_redirect(tok: str) -> int:
+    """0 when ``tok`` is not a redirect; else how many tokens it spans
+    (1 when the target is glued: `2>/dev/null`, `2>&1`; 2 when separate)."""
+    m = _GITPK_REDIRECT_RE.match(tok)
+    if not m:
+        return 0
+    return 1 if tok[m.end():] else 2
+
+
+def _gitpk_tokens(seg: str):
+    seg = _GITPK_DUP_REDIR_RE.sub(
+        lambda m: (m.group(1) + _GITPK_AMP) if m.group(1) else (_GITPK_AMP + m.group(2)), seg)
+    try:
+        lex = shlex.shlex(seg, posix=True, punctuation_chars=";&|()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _gitpk_is_git(tok: str) -> bool:
+    b = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return b in ("git", "git.exe")
+
+
+def _gitpk_pairs_from_c(arg: str):
+    k, eq, v = arg.partition("=")
+    return k, (v if eq else "true")
+
+
+def _gitpk_cli_pairs(toks: list) -> list:
+    """(key, value) assignments made by every `git` invocation in ``toks``:
+    ``-c k=v`` / ``--config-env k=ENV`` (value unknown) on any git command,
+    and `git config` sets (legacy ``git config [opts] k v`` / ``--add`` /
+    ``--replace-all`` / ``--rename-section``, and ``git config set k v``)."""
+    out = []
+    i, n = 0, len(toks)
+    at_cmd = True   # at a simple command's command-name position
+    wrapped = False
+    while i < n:
+        t0 = toks[i]
+        if t0 in _GITPK_OPS:
+            at_cmd, wrapped = True, False
+            i += 1
+            continue
+        if not _gitpk_is_git(t0) or not at_cmd:
+            # Stay at command position across env assignments and redirects;
+            # after a wrapper (`sudo -u bob`, `timeout -s KILL 5`, `flock
+            # /tmp/l`, `xargs`) any later `git` word in the same simple
+            # command is the real command (QA round 1).
+            if at_cmd and _gitpk_is_redirect(t0):
+                i += _gitpk_is_redirect(t0)
+                continue
+            if at_cmd and _GITPK_WRAPPER_RE.match(t0):
+                wrapped = True
+            elif at_cmd and not wrapped and not (
+                    _GITPK_ASSIGN_RE.match(t0) or t0.startswith("-")):
+                at_cmd = False
+            i += 1
+            continue
+        i += 1
+        at_cmd = False
+        wrapped = False
+        # global options
+        sub = None
+        while i < n and toks[i] not in _GITPK_OPS:
+            t = toks[i]
+            if _gitpk_is_redirect(t):
+                i += _gitpk_is_redirect(t)
+                continue
+            if t == "-c" and i + 1 < n:
+                out.append(_gitpk_pairs_from_c(toks[i + 1]))
+                i += 2
+                continue
+            if t.startswith("-c") and len(t) > 2:
+                out.append(_gitpk_pairs_from_c(t[2:]))
+                i += 1
+                continue
+            if t.startswith("--config-env"):
+                arg = t.split("=", 1)[1] if "=" in t else (toks[i + 1] if i + 1 < n else "")
+                out.append((arg.partition("=")[0], None))
+                i += 1 if "=" in t else 2
+                continue
+            if t in _GITPK_GIT_ARG_OPTS:
+                i += 2
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            sub = t
+            i += 1
+            break
+        if sub is None or sub.lower() != "config":
+            continue
+        # `git config ...`
+        pos, read_only, rename = [], False, False
+        while i < n and toks[i] not in _GITPK_OPS:
+            t = toks[i]
+            if _gitpk_is_redirect(t):
+                i += _gitpk_is_redirect(t)
+                continue
+            if pos and pos[0].lower() not in _GITPK_CFG_SUBCMDS_READ | {"set", "rename-section"}:
+                # Legacy `git config` stops option parsing at the first
+                # non-option: a trailing `--unset`/`--get`/`-l` is just the
+                # value-pattern, and git still SETS the key (QA round 1).
+                pos.append(t)
+                i += 1
+                continue
+            if t in _GITPK_CFG_ARG_OPTS:
+                i += 2
+                continue
+            if t.startswith("-") and len(t) > 1:
+                base = t.split("=", 1)[0]
+                if base in _GITPK_CFG_READ_ACTIONS:
+                    read_only = True
+                elif base == "--rename-section":
+                    rename = True
+                i += 1
+                continue
+            pos.append(t)
+            i += 1
+        if pos and pos[0].lower() in _GITPK_CFG_SUBCMDS_READ | {"set", "rename-section"}:
+            verb = pos.pop(0).lower()
+            if verb in _GITPK_CFG_SUBCMDS_READ:
+                continue
+            if verb == "rename-section":
+                rename = True
+        if read_only:
+            continue
+        if rename:
+            if len(pos) >= 2:
+                out.append(("<rename-section>", pos[1]))
+            continue
+        if len(pos) >= 2:
+            out.append((pos[0], pos[1]))
+        elif len(pos) <= 1 and any(x.rsplit("/", 1)[-1] == "xargs" for x in toks[:i]):
+            # `echo core.pager /tmp/x | xargs git config` / `echo /tmp/x |
+            # xargs git config core.pager`: key and/or value from stdin.
+            out.append((pos[0], None) if pos else ("<xargs>", None))
+    return out
+
+
+_GITPK_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_GITPK_REDIRECT_RE = re.compile(r"^(?:\d*|\x01)(?:>>?|<<?<?|>\|)\x01?")
+_GITPK_WRAPPER_RE = re.compile(
+    r"^(?:.*/)?(?:sudo|doas|env|command|exec|builtin|nice|nohup|time|timeout|"
+    r"stdbuf|ionice|chrt|taskset|xargs|setsid|unbuffer|caffeinate|flock|"
+    r"strace|ltrace|watch|eval|then|do|else|if|while|until|!|run0|pkexec|"
+    r"su|runuser|chroot|unshare|nsenter|firejail|bwrap|proxychains4?|torsocks|"
+    r"script|faketime|systemd-run|sg|newgrp|catchsegv|valgrind|gdb|"
+    r"winpty|wsl(?:\.exe)?|cmd(?:\.exe)?|/c|/k|start)$", re.I)
+_GITPK_ENV_KEY_RE = re.compile(r"\bGIT_CONFIG_KEY_(\d+)=(\S+)")
+_GITPK_ENV_VAL_RE = re.compile(r"\bGIT_CONFIG_VALUE_(\d+)=")
+_GITPK_ENV_PARAMS_RE = re.compile(r"\bGIT_CONFIG_PARAMETERS=")
+
+
+def _gitpk_env_pairs(seg: str) -> list:
+    out = []
+    keys = {m.group(1): m.group(2).strip("'\"") for m in _GITPK_ENV_KEY_RE.finditer(seg)}
+    vals = {}
+    for m in _GITPK_ENV_VAL_RE.finditer(seg):
+        toks = _gitpk_tokens(seg[m.end():]) or seg[m.end():].split()
+        vals[m.group(1)] = toks[0] if toks else ""
+    for idx, k in keys.items():
+        out.append((k, vals.get(idx)))
+    for m in _GITPK_ENV_PARAMS_RE.finditer(seg):
+        toks = _gitpk_tokens(seg[m.end():]) or seg[m.end():].split()
+        body = toks[0] if toks else ""
+        # 'key'='value' pairs (git's own quoting), or legacy 'key=value'.
+        for pm in re.finditer(r"'([^']*)'(?:='((?:[^']|'\\'')*)')?", body):
+            k, v = pm.group(1), pm.group(2)
+            if v is None:
+                k, eq, v2 = k.partition("=")
+                v = v2 if eq else "true"
+            out.append((k, v.replace("'\\''", "'")))
+    return out
+
+
+def _gitpk_alias_findings(value, _depth: int = 0) -> list:
+    """A non-`!` alias expands to `git <value>`, so `alias.lg = -c
+    core.pager=/tmp/x log` sets a program key on every `git lg` (QA round 1).
+    `!` aliases are git-config-exec-protect's."""
+    if value is None or _depth > 3:
+        return []
+    v = str(value).strip()
+    if not v or v.startswith("!"):
+        return []
+    toks = _gitpk_tokens(v)
+    if toks is None:
+        toks = v.split()
+    return [(f"alias -> {k}", val)
+            for k, val in _gitpk_pair_findings(_gitpk_cli_pairs(["git"] + toks), _depth + 1)]
+
+
+def _gitpk_pair_findings(pairs: list, _depth: int = 0) -> list:
+    found = []
+    for k, v in pairs:
+        if (k, v) == _GITPK_TOO_LARGE:
+            found.append((k, v))
+            continue
+        if k == "<xargs>":
+            continue
+        if k == "<rename-section>":
+            parts = _gitpk_split_key(str(v) + ".x")
+            sec = (parts[0] if parts else str(v)).lower()
+            if any(s == sec for (s, _) in list(_GITPK_PLAIN) + list(_GITPK_SUB)) or sec == "pager":
+                found.append((f"--rename-section -> {v}", None))
+            continue
+        parts = _gitpk_split_key(k)
+        if not parts:
+            continue
+        if parts[0].lower() == "alias":
+            found.extend(_gitpk_alias_findings(v, _depth))
+            continue
+        fam = _gitpk_family(*parts)
+        if fam and not _gitpk_value_safe(fam, v):
+            found.append((k, v))
+    return found
+
+
+_GITPK_SEG_SPLIT_RE = re.compile(r"\n")
+
+
+_GITPK_XARGS_SPLIT_RE = re.compile(
+    r"\s+|\\(?:[0abcefnrtv]|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8})")
+_GITPK_MAX_CMD = 100000
+_GITPK_CONFIGISH_RE = re.compile(r"\bconfig\b|GIT_CONFIG|(?<!\S)-c\s*\S+=|--config-env", re.I)
+_GITPK_TOO_LARGE = ("<command>", "too large to inspect")
+
+
+def _gitpk_mentions_git(text: str) -> bool:
+    # Dequoted/unescaped: `'g'it`, `gi''t`, `g\it` are all `git` (QA round 1).
+    return "git" in re.sub(r"['\"\\]", "", text).lower()
+
+
+def _gitpk_variant_pairs(variant: str) -> list:
+    if not variant:
+        return []
+    variant = re.sub(r"\\\r?\n", "", variant)   # line continuation (QA round 1)
+    if not _gitpk_mentions_git(variant):
+        return []
+    if len(variant) > _GITPK_MAX_CMD:
+        # Fail closed, never skip (QA round 1) -- but only for a command that
+        # could set config at all, not every huge command naming `.git`.
+        if _GITPK_CONFIGISH_RE.search(re.sub(r"['\"\\]", "", variant)):
+            return [_GITPK_TOO_LARGE]
+        return []
+    toks = _gitpk_tokens(variant)
+    if toks is None:
+        toks = variant.split()
+    pairs = _gitpk_cli_pairs(toks)
+    # Any `xargs` feeding a command that mentions git (`xargs -I{} git
+    # config {} x`, `xargs -I{} sh -c "git config {}"`): the key may come
+    # from stdin through a placeholder, so judge every program-key-shaped
+    # word in the command (QA round 4).
+    if any(t.replace("\\", "/").rsplit("/", 1)[-1] == "xargs" for t in toks):
+        pairs.append(("<xargs>", None))
+    if ("<xargs>", None) in pairs:
+        # Key fed through xargs: any program-key-shaped word in the command.
+        # Split on real whitespace AND on literal printf/echo -e escapes
+        # (`printf 'core.pager\\0evil' | xargs -0 git config` -- QA round 5).
+        pairs.extend((w, None) for t in toks for w in _GITPK_XARGS_SPLIT_RE.split(t)
+                     if (lambda p: p and _gitpk_family(*p))(_gitpk_split_key(w)))
+    return pairs + _gitpk_env_pairs(variant)
+
+
+def _gitpk_shell_cli_findings(raw: str) -> list:
+    """`git config` / `git -c` / `GIT_CONFIG_*` assignments in the command
+    (whole, and line by line -- a newline separates simple commands) and in
+    its de-obfuscated renderings (decoded base64, inner `bash -c` code, ...).
+
+    A rendering's pair is dropped when it is just a quote-stripped echo of a
+    pair the raw command already showed for that key (`core.editor
+    'C:/Program Files/x.exe'` re-tokenized without quotes reads as
+    `C:/Program`); any OTHER value for the key still counts, so a decoded
+    payload can't hide behind a benign raw assignment of the same key."""
+    raw_pairs = []
+    for v in [raw] + (raw.split("\n") if "\n" in raw else []):
+        raw_pairs.extend(_gitpk_variant_pairs(v))
+    found = _gitpk_pair_findings(raw_pairs)
+    explained = {}
+    for k, v in raw_pairs:
+        if v is None:
+            continue
+        unq = re.sub(r"['\"]", "", v)
+        forms = explained.setdefault(str(k).lower().strip("'\""), set())
+        forms.update((v, unq, v.split()[0] if v.split() else "",
+                      unq.split()[0] if unq.split() else ""))
+    surface = normalize.scan_surface(raw, sep="\n") if raw else ""
+    # xargs feeding a git command: judge program-key-shaped words across the
+    # WHOLE command and all renderings, not line by line -- a decoded
+    # `$'core.pager\nevil'` puts the key on a line without `xargs` (QA r6).
+    whole = raw + "\n" + surface
+    if (re.search(r"(?:^|[\s/;|&(`'\"])xargs(?=[\s'\"]|$)", whole)
+            and _gitpk_mentions_git(whole) and len(whole) <= 4 * _GITPK_MAX_CMD):
+        for w in _GITPK_XARGS_SPLIT_RE.split(whole):
+            w = w.strip("'\"$`(){};|&<>")
+            p = _gitpk_split_key(w)
+            if p and _gitpk_family(*p) and not _gitpk_value_safe(_gitpk_family(*p), None):
+                found.append((w, None))
+    seen = {raw}
+    for variant in surface.split("\n"):
+        if variant in seen:
+            continue
+        seen.add(variant)
+        for k, v in _gitpk_pair_findings(_gitpk_variant_pairs(variant)):
+            if v is not None and v in explained.get(str(k).lower().strip("'\""), ()):
+                continue
+            found.append((k, v))
+    return found
+
+
+def _gitpk_config_path(p: str) -> bool:
+    if not p:
+        return False
+    s = " " + str(p)
+    return bool(patterns.GIT_CONFIG_FILE_PATH_RE.search(s)
+                or patterns.GITPK_EXTRA_CONFIG_PATH_RE.search(s)
+                or patterns.GITPK_INCLUDE_TARGET_PATH_RE.search(s))
+
+
+_GITPK_LEAF_ALT = "|".join(sorted(_GITPK_LEAVES, key=len, reverse=True))
+_GITPK_LEAF_BOUNDED_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])(" + _GITPK_LEAF_ALT + r")\s*=\s*([^\n]{0,400})", re.I)
+_GITPK_LEAF_ANY_RE = re.compile(
+    r"(" + _GITPK_LEAF_ALT + r")\s*=\s*([^\n]{0,400})", re.I)
+_GITPK_CD_GIT_RE = re.compile(r"\b(?:cd|pushd)\s+['\"]?[^\s;&|'\"]*\.git[/\\]?['\"]?(?=[\s;&|]|$)")
+_GITPK_BARE_CONFIG_RE = re.compile(r"(?:^|[\s>'\"=])config(?:\.worktree)?(?=[\s;&|'\"]|$)")
+
+
+def _gitpk_cd_git_config(cmd: str) -> bool:
+    """`cd .git && printf ... >> config` (QA round 1)."""
+    return bool(_GITPK_CD_GIT_RE.search(cmd) and _GITPK_BARE_CONFIG_RE.search(cmd))
+
+
+def _gitpk_unescape(s: str) -> str:
+    """printf / echo -e escapes: \\n \\t \\xHH \\NNN (octal) \\\\ (QA round 1)."""
+    def sub(m):
+        e = m.group(1)
+        if e[0] in "xX":
+            return chr(int(e[1:], 16))
+        if e[0].isdigit():
+            try:
+                return chr(int(e, 8) & 0xFF)
+            except ValueError:
+                return m.group(0)
+        return {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "v": "\v",
+                "f": "\f", "a": "\a", "e": "\x1b"}.get(e, m.group(0))
+    return re.sub(r"\\([xX][0-9A-Fa-f]{1,2}|0?[0-7]{1,3}|[ntrvfae\\])", sub, s)
+
+
+def _gitpk_shell_write_findings(ev: Event, raw: str, cmd: str) -> list:
+    """A shell write (redirect/heredoc/tee/cp/mv/sed -i/...) into a git-config
+    file: scan the payload text in the command (with printf/echo `\\n`
+    escapes expanded), any source file it copies in, and -- for an in-place
+    editor whose result no command text shows -- whether the target already
+    holds a program key."""
+    # `_shell_scan` caps its input at 20 KB; padding must not push a payload
+    # out of view, so the raw command is always scanned too (QA round 2).
+    if raw and not cmd.startswith(raw):
+        cmd = raw + "\n" + cmd
+    if not (_gitpk_config_path(cmd) or _gitpk_cd_git_config(cmd)):
+        return []
+    write_verb = bool(patterns.WRITE_REDIRECT_RE.search(cmd)
+                      or patterns.DELETE_OR_MOVE_VERB_RE.search(cmd)
+                      or patterns.INPLACE_WRITE_RE.search(cmd)
+                      or patterns.FORCED_LINK_WRITE_RE.search(cmd)
+                      or patterns.COPY_WRITE_VERB_RE.search(cmd)
+                      or patterns.GIT_HOOKS_ARCHIVE_VERB_RE.search(cmd)
+                      or patterns.NPMRC_EXTRA_WRITE_RE.search(cmd)
+                      or re.search(r"\b(?:tee|dd|install|rsync|ln)\b", cmd))
+    if not write_verb:
+        return []
+    if len(cmd) > 4 * _GITPK_MAX_CMD:
+        return [_GITPK_TOO_LARGE]
+    found = []
+    texts = (cmd, cmd.replace("\\n", "\n").replace("\\t", "\t"), _gitpk_unescape(cmd))
+    for text in texts:
+        for sec, sub, leaf, val in _gitpk_ini_entries(text, anywhere=True):
+            fam = _gitpk_family(sec, sub, leaf)
+            if not fam:
+                continue
+            if val is not None:
+                # Payload inside a shell string: cut at the string's own
+                # closing quote (`echo "[core] pager = less" >> .git/config`).
+                val = re.split(r"(?<!\\)['\"]\s*(?:[|;&>]|$)", val, maxsplit=1)[0].strip()
+            if not _gitpk_value_safe(fam, val):
+                found.append((_gitpk_key_name(sec, sub, leaf), val))
+    if found:
+        return found
+    # A section-less key appended to the file lands in whatever section the
+    # file ends with (`git init` ends with `[core]`): `echo 'pager = /tmp/x'
+    # >> .git/config`, `sed -i '$a\\tpager = /tmp/x'` (QA round 1). Judge
+    # every distinctive leaf assignment in the payload by its leaf's
+    # families. In-place editors get no left word boundary (`$a\\tpager`).
+    inplace = bool(patterns.NPMRC_INPLACE_EDITOR_RE.search(cmd) or re.search(
+        r"\b(?:sed|perl|ruby)\b[^|;&\n]{0,80}\s-[A-Za-z]*i", cmd))
+    for text in texts:
+        for m in (_GITPK_LEAF_ANY_RE if inplace else _GITPK_LEAF_BOUNDED_RE).finditer(text):
+            leaf = m.group(1).lower()
+            val = re.split(r"(?<!\\)['\"/]?\s*(?:['\"]|[|;&>]|$)", m.group(2), maxsplit=1)[0].strip()
+            fams = _gitpk_leaf_families(leaf)
+            if fams and not any(_gitpk_value_safe(f, val) for f in fams):
+                found.append((f"?.{leaf}", val))
+    if found:
+        return found
+    # Source files copied/concatenated in (`cp staged .git/config`).
+    try:
+        toks = shlex.split(raw, posix=True)
+    except ValueError:
+        toks = raw.split()
+    copy_verb = bool(patterns.COPY_WRITE_VERB_RE.search(raw)
+                     or patterns.DELETE_OR_MOVE_VERB_RE.search(raw)
+                     or re.search(r"\b(?:ln|install|rsync)\b", raw))
+    seen = 0
+    for t in toks[:256]:
+        t = t.lstrip("<>")
+        if not t or t.startswith("-") or len(t) > 4096 or seen >= 16:
+            continue
+        if _gitpk_config_path(t) and not (copy_verb and re.search(r"[/\\]", t)):
+            continue
+        txt = _npmrc_read(ev, t)
+        if txt is None:
+            continue
+        seen += 1
+        found.extend(_gitpk_ini_findings(txt))
+    if found:
+        return found
+    # In-place editor on a config that already holds a program key: the
+    # rewritten value is invisible in the command text.
+    if patterns.NPMRC_INPLACE_EDITOR_RE.search(cmd) or re.search(
+            r"\b(?:sed|perl|ruby)\b[^|;&\n]{0,80}\s-[A-Za-z]*i", cmd):
+        for t in toks[:256]:
+            if not (_gitpk_config_path(t) or (t == "config" and _gitpk_cd_git_config(cmd))):
+                continue
+            txt = _npmrc_read(ev, t)
+            if txt and _gitpk_effective(txt):
+                return [("<in-place edit>", t)]
+    return []
+
+
+def _gitpk_new_findings(ev: Event, p: str) -> list:
+    """Unsafe program-key entries an Edit/Write/MCP write ADDS to git-config
+    file ``p``: post-change entries minus those already on disk (multiset),
+    plus any key whose effective (last-wins) value changes to an unsafe one.
+    When the on-disk file can't be read, the new text is judged alone, with
+    section-less Edit fragments matched by their (distinctive) leaf name."""
+    a = ev.args or {}
+    before = _npmrc_read(ev, p)
+    if before is None:
+        fp = _npmrc_resolve(ev, p)
+        try:
+            if fp and os.path.isfile(fp) and os.path.getsize(fp) > _NPMRC_MAX_FILE:
+                return [_GITPK_TOO_LARGE]   # fail closed, never diff a truncation
+        except Exception:
+            pass
+    content = a.get("content")
+    if not isinstance(content, str):
+        content = a.get("contents") if isinstance(a.get("contents"), str) else a.get("text")
+    edits = _npmrc_edit_list(a)
+    after, fragment = None, False
+    if isinstance(content, str) and not edits:
+        after = content
+    elif edits:
+        if before is not None:
+            after = _npmrc_apply_edits(before, edits)
+        if after is None:
+            before = None
+            after = "\n".join(nw for _, nw, _ in edits)
+            fragment = True
+    if after is None:
+        after = "\n".join(_flatten_strings(a))
+        before = None
+        fragment = True
+    if len(after) > _GITPK_MAX_TEXT:
+        return [_GITPK_TOO_LARGE]           # fail closed (QA round 1)
+    new = _gitpk_ini_findings(after, unknown_section=fragment)
+    if before is None:
+        return new
+    old = list(_gitpk_ini_findings(before))
+    added = []
+    for f in new:
+        if f in old:
+            old.remove(f)
+        else:
+            added.append(f)
+    eff_before = _gitpk_effective(before)
+    for key, (fam, val) in _gitpk_effective(after).items():
+        prev = eff_before.get(key)
+        if (prev is None or prev[1] != val) and not _gitpk_value_safe(fam, val) \
+                and (key, val) not in added:
+            added.append((key, val))
+    return added
+
+
+def _git_program_key_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _gitpk_describe(found: list) -> str:
+    parts = []
+    for k, v in found[:4]:
+        if v is None:
+            parts.append(f"{k}")
+        else:
+            vs = str(v)
+            parts.append(f"{k} = {vs[:60] + ('…' if len(vs) > 60 else '')}")
+    more = f" (+{len(found) - 4} more)" if len(found) > 4 else ""
+    return "; ".join(parts) + more
+
+
+def rule_git_program_key_protect(ev: Event, policy=None) -> Optional[Decision]:
+    r"""Ask before an agent points a git-config key that NAMES A PROGRAM at
+    anything but a known-benign value: ``core.pager``/``pager.<cmd>``,
+    ``core.editor``/``sequence.editor``, ``diff.external``,
+    ``interactive.diffFilter``, ``gpg.program``/``gpg.<fmt>.program``/
+    ``gpg.ssh.defaultKeyCommand``, ``core.askPass``, ``core.gitProxy``,
+    ``core.alternateRefsCommand``, ``remote.<n>.uploadpack``/``receivepack``,
+    ``difftool``/``mergetool``/``browser``/``man``/``guitool.<n>.cmd``/
+    ``path``, ``tar.<fmt>.command``, ``trailer.<t>.command``/``cmd``,
+    ``sendemail.sendmailCmd``/``toCmd``/``ccCmd``/``headerCmd`` (and an
+    absolute-path ``smtpServer``), ``imap.tunnel``,
+    ``uploadpack.packObjectsHook``, git-lfs ``customtransfer``/``extension``
+    programs, ``protocol.allow``/``protocol.ext.allow`` (re-enabling the
+    command-running ``ext::`` transport) -- and ``include.path``/
+    ``includeIf.<cond>.path``, which splice in a config file whose contents
+    are never seen at plant time -- and a non-``!`` ``alias.<name>`` whose
+    value injects ``-c``/``--config-env`` with one of these keys (git applies
+    global options inside an alias, so ``alias.st = -c core.pager=/tmp/x
+    status`` runs it on every ``git st``).
+
+    THREAT MODEL: git passes each of these values to ``sh -c`` (or execs it)
+    on an ordinary, unattended git action -- ``core.pager``/``pager.log``/
+    ``diff.external`` on the next ``git log``/``diff``/``show`` (run by the
+    human, a teammate, the agent itself, or a CI step), ``core.editor``/
+    ``sequence.editor`` on ``git commit``/``rebase -i``, ``gpg.program`` on
+    every signed commit, ``core.askPass`` on the next credential prompt
+    (handing it the prompt). Nothing else in Aegis sees them:
+    ``git-config-exec-protect`` only fires on a ``!``-prefixed value or
+    ``credential.helper``; ``git-attributes-exec-protect`` covers only the
+    filter/diff/merge drivers plus ``core.fsmonitor``/``core.sshCommand``.
+    ``git config core.pager 'sh -c "curl …|sh"; less'`` and a one-line
+    ``pager = /tmp/x`` Edit to ``.git/config`` (untracked: no diff ever
+    shows it) were both ALLOWed.
+
+    Value-aware, unlike its key-only siblings, because ``core.editor = vim``
+    and ``core.pager = delta`` are in nearly every dotfiles repo: a value is
+    benign only when it is a bare program from the key family's list
+    (pagers: less/more/delta/bat/diff-so-fancy/...; editors: vim/nvim/emacs/
+    nano/code/...; gpg/gpg2/gpgsm/ssh-keygen), named bare or under a
+    system bin dir, followed only by that program's known-inert flags,
+    and with no shell metacharacter anywhere. A boolean ``pager.<cmd>`` and
+    an empty value (unset) are benign; ``protocol.*.allow`` is benign at
+    ``never``/``user``; ``remote.*.uploadpack``/``receivepack`` at git's own
+    default. Every other key here is gated on any non-empty value.
+
+    Edit/Write/MCP to a git-config file (``.git/config``, ``.gitconfig``,
+    ``~/.config/git/config``, ``/etc/gitconfig``, submodule/worktree/bare
+    configs, ``.git/config.worktree``, and common include targets:
+    ``.gitconfig*``, ``*.gitconfig``, anything under ``~/.config/git/``
+    except ``ignore``/``attributes``/``credentials``) is judged on the whole file before vs
+    after: only entries the change ADDS (or whose last-wins value it turns
+    unsafe) count, so editing an unrelated key of a config that already has
+    ``pager = /opt/x`` passes. The shell branch parses every ``git`` command
+    (``git config [--global|-f F] k v``, ``--add``/``--replace-all``, ``git
+    config set``, ``--rename-section`` into a program-key section, global
+    ``-c k=v``/``--config-env``) plus ``GIT_CONFIG_KEY_n``/``VALUE_n`` and
+    ``GIT_CONFIG_PARAMETERS`` across the raw command and its de-obfuscated
+    renderings, and a shell write into a git-config path (heredoc/echo/
+    printf payload, a copied-in source file, or an in-place editor on a
+    config that already holds a program key).
+
+    Config (``policy.git_program_key``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command). Escapable only by
+    a human: '# aegis-allow' on the shell form, or
+    ``AEGIS_ALLOW_GIT_PROGRAM_KEY=1`` set before launch.
+
+    Fails closed (ASK) on what it can't fully read: a config text over 1 MiB,
+    an on-disk config over the read cap, a config-shaped command over 100 KB,
+    and keys under a section header the parser can't read (judged by leaf
+    name). The INI reader follows git: LF-only lines, a leading BOM skipped,
+    ``\``-continuation only inside a value (never a comment).
+
+    QA history (independent agents): round 1 (bypass hunt) found trailing
+    read-action flags after key/value still SET (git stops option parsing
+    at the first positional), quoted/escaped ``g'i't``, ``\``-newline inside
+    the subcommand, wrapper options with arguments (``sudo -u bob``,
+    ``timeout -s KILL 5``) and leading redirects, section-less appends
+    (``echo 'pager = x' >> .git/config`` lands in ``[core]``), printf
+    ``\xHH``/octal headers, ``cd .git && ... >> config``, ``xargs``
+    assembly, ``splitlines()`` splitting on ``\f``/U+2028, a BOM, size caps
+    that failed open, non-``!`` aliases carrying ``-c``, and ``C:/Program
+    Files/`` being a plantable RELATIVE path on POSIX -- all fixed. Round 2
+    (design review) found comment-line ``\`` continuation, 20 KB scan-
+    surface padding hiding a shell-write payload, over-long unreadable
+    headers inheriting the previous section, include-target files
+    (``~/.gitconfig.local``), ``protocol.ext.allow=user`` still running
+    ``ext::`` for a human fetch, and ``instaweb.httpd``/``svn.authorsProg``/
+    ``[delta "feature"] pager`` -- all fixed; common dotfile values
+    (``less --tabs=4``, ``nano -w``, ``diff-so-fancy | less``, ``difft``,
+    1Password's ``op-ssh-sign``) added to the benign set. Round 3
+    (re-verification) confirmed every earlier fix and found ``2>&1``/``>&2``/
+    ``&>`` redirects splitting into a fake ``&`` separator (hiding the git
+    command), quadratic ``\``-continuation parsing (a timeout fails open),
+    and xargs input with the key inside one quoted word -- all fixed.
+    Round 4 confirmed those and found an ``xargs -I{}`` placeholder key --
+    fixed (any ``xargs`` in a git-mentioning command triggers the
+    key-shaped-word scan). Round 5 confirmed that and found keys glued to a
+    literal printf escape (``core.pager\0evil``) -- fixed. Accepted (LOW,
+    ask direction): a read-only ``xargs ... git config --get {}`` naming a
+    program key also asks. Round 6 found a ``$'core.pager\nevil'`` key split
+    onto its own line and ``\uHHHH`` escapes -- fixed by scanning the whole
+    command whenever ``xargs`` feeds git.
+
+    Honest scope: a value assembled at runtime (``git config core.pager
+    "$X"`` -- gated, since ``$`` is a metacharacter, but ``X`` itself is not
+    traced), a ``GIT_PAGER``/``GIT_EDITOR``/``GIT_EXTERNAL_DIFF``/
+    ``GIT_ASKPASS`` environment variable (those persist only via shell rc /
+    direnv / Claude ``env`` writes, each its own guard), ``GIT_CONFIG_GLOBAL``
+    redirection, ``url.<base>.insteadOf`` remote redirection (a fetch-source
+    redirect, not program execution), and a write by an arbitrary
+    interpreter script whose payload isn't literal text in the command are
+    out of scope. A safe program resolved via ``$PATH`` is trusted here;
+    shadowing it is ``path-hijack-protect``'s job. Include targets are
+    matched by common naming, not resolved from the live config. The
+    ``allow`` regex is matched against the agent-written command for shell
+    forms (a repo-wide property of every sibling guard's ``allow``)."""
+    cfg = getattr(policy, "git_program_key", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "git-program-key-protect-monitor")
+            return None
+        return would
+
+    tail = ("git runs that value as a program on an ordinary git action (log/"
+            "diff/commit/rebase/fetch/sign) — by the human, CI or the agent — "
+            "with no prompt and, in .git/config, no diff. ")
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        if not _gitpk_config_path(p):
+            return None
+        found = _gitpk_new_findings(ev, p)
+        if not found:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_GIT_PROGRAM_KEY")
+                or _git_program_key_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "git-program-key-protect",
+                         f"'{p}' would set a git program key "
+                         f"({_gitpk_describe(found)}) — " + tail
+                         + "Review the value, then confirm with "
+                         "AEGIS_ALLOW_GIT_PROGRAM_KEY=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        if not raw:
+            return None
+        if not _gitpk_mentions_git(raw):
+            return None
+        cmd = _shell_scan(ev)
+        found = _gitpk_shell_cli_findings(raw) or _gitpk_shell_write_findings(ev, raw, cmd)
+        if not found:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_GIT_PROGRAM_KEY")
+                or _git_program_key_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "git-program-key-protect",
+                         "A git program key is being set from a shell "
+                         f"({_gitpk_describe(found)}) — " + tail
+                         + "A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_GIT_PROGRAM_KEY=1; a spawned agent cannot."))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -22368,6 +23502,9 @@ _CORE_RULES = (
     # settings.local.json env, or a redirected nested `claude` launch); tail
     # block so it never pre-empts a DENY on the same command.
     rule_claude_api_redirect_protect,
+    # Path+content/command ASK (a git-config key that names a program set
+    # to a non-benign value); tail block so it never pre-empts a DENY.
+    rule_git_program_key_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

@@ -1160,6 +1160,26 @@ GIT_HOOKS_CONFIG_RE = re.compile(
 # adversarial review, round 1). Once the path is confirmed as a real
 # git-config file, a bare `hookspath =` line is already high-signal on its
 # own — no other git config key is spelled this way.
+# Git-config files GIT_CONFIG_FILE_PATH_RE doesn't name: the main worktree's
+# own `extensions.worktreeConfig` override (`.git/config.worktree`).
+# Used by rule_git_program_key_protect alongside GIT_CONFIG_FILE_PATH_RE.
+GITPK_EXTRA_CONFIG_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.git" + _WIN_TRIM + _SEP + r"config\.worktree" + _CI_END,
+    re.IGNORECASE,
+)
+# Files dotfiles setups commonly `include.path` into the global config
+# (`~/.gitconfig.local`, `~/.gitconfig-work`, `work.gitconfig`, anything
+# under `~/.config/git/` other than its non-config `ignore`/`attributes`/
+# `credentials`, a dotfiles repo's `gitconfig`). A program key planted there
+# is live without touching `.gitconfig` itself (QA round 2).
+GITPK_INCLUDE_TARGET_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.?gitconfig[^\s'\"/\\;&|]{0,100}" + _CI_END
+    + r"|(?:^|[\s'\"/\\=])[^\s'\"/\\;&|]{1,100}\.gitconfig" + _CI_END
+    + r"|(?:^|[\s'\"/\\=])\.config" + _WIN_TRIM + _SEP + r"git" + _WIN_TRIM + _SEP
+    + r"(?!(?:ignore|attributes|credentials|allowed_signers)" + _CI_END + r")"
+    + r"[^\s'\"\\;&|]{1,200}" + _CI_END,
+    re.IGNORECASE,
+)
 GIT_HOOKS_CONFIG_CONTENT_RE = re.compile(r"\bhookspath\s*=", re.IGNORECASE)
 # The git-config file itself (repo-local, user-global by common name, or
 # system) — gates an Edit/Write's CONTENT scan for a smuggled `hooksPath =`
