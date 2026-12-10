@@ -1160,6 +1160,13 @@ GIT_HOOKS_CONFIG_RE = re.compile(
 # adversarial review, round 1). Once the path is confirmed as a real
 # git-config file, a bare `hookspath =` line is already high-signal on its
 # own — no other git config key is spelled this way.
+# Git-config files GIT_CONFIG_FILE_PATH_RE doesn't name: the main worktree's
+# own `extensions.worktreeConfig` override (`.git/config.worktree`).
+# Used by rule_git_program_key_protect alongside GIT_CONFIG_FILE_PATH_RE.
+GITPK_EXTRA_CONFIG_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=])\.git" + _WIN_TRIM + _SEP + r"config\.worktree" + _CI_END,
+    re.IGNORECASE,
+)
 GIT_HOOKS_CONFIG_CONTENT_RE = re.compile(r"\bhookspath\s*=", re.IGNORECASE)
 # The git-config file itself (repo-local, user-global by common name, or
 # system) — gates an Edit/Write's CONTENT scan for a smuggled `hooksPath =`

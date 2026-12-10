@@ -183,6 +183,19 @@
 #     allow: ['/team-repo/\.claude/settings\.local\.json$']
 #     # Unattended runs that should never redirect the model: mode: deny
 
+# Git program-key hijack (optional tuning). Built in and ON by default
+# (mode: ask): pointing a git-config key that git runs as a program --
+# core.pager/pager.<cmd>, core.editor/sequence.editor, diff.external,
+# gpg.program, core.askPass, include.path/includeIf, remote.<n>.uploadpack,
+# difftool/mergetool cmd, ... -- at anything but a known-benign program
+# (vim, code --wait, less -FRX, delta, gpg2, ssh-keygen, ...). git runs the
+# value on the next ordinary log/diff/commit/rebase/fetch. Human escapes:
+# AEGIS_ALLOW_GIT_PROGRAM_KEY=1 or a trailing '# aegis-allow'.
+#   git_program_key:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     # Skip the gate for a reviewed dotfiles repo (path, or whole command):
+#     allow: ['/dotfiles/gitconfig$']
+
 default_action: allow
 on_error: allow
 
