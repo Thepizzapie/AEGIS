@@ -631,3 +631,24 @@ def test_qa4_xargs_without_program_key_passes():
 ])
 def test_qa5_xargs_escape_glued_key_closed(cmd):
     assert _only(_shell(cmd)) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo $'core.pager\\nevil' | xargs git config",
+    "echo $'core.pager\\n' | xargs -I{} git config {} evil",
+    "printf 'core.pager\\u0000evil' | xargs -0 git config",
+    "printf 'core.pager\\u000aevil' | xargs git config",
+])
+def test_qa6_xargs_newline_and_unicode_escapes_closed(cmd):
+    assert _only(_shell(cmd)) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git ls-files | xargs grep TODO",
+    "find . -name '*.py' | xargs git add",
+    "echo user.name | xargs -I{} git config {} bob",
+    "printf 'user.name\\0bob' | xargs -0 git config",
+    "git ls-files -z | xargs -0 git add",
+])
+def test_qa6_everyday_xargs_still_pass(cmd):
+    assert _only(_shell(cmd)) is None, cmd

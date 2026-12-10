@@ -22947,7 +22947,8 @@ def _gitpk_pair_findings(pairs: list, _depth: int = 0) -> list:
 _GITPK_SEG_SPLIT_RE = re.compile(r"\n")
 
 
-_GITPK_XARGS_SPLIT_RE = re.compile(r"\s+|\\(?:[0abcefnrtv]|x[0-9a-fA-F]{1,2}|[0-7]{1,3})")
+_GITPK_XARGS_SPLIT_RE = re.compile(
+    r"\s+|\\(?:[0abcefnrtv]|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8})")
 _GITPK_MAX_CMD = 100000
 _GITPK_CONFIGISH_RE = re.compile(r"\bconfig\b|GIT_CONFIG|(?<!\S)-c\s*\S+=|--config-env", re.I)
 _GITPK_TOO_LARGE = ("<command>", "too large to inspect")
@@ -23012,6 +23013,17 @@ def _gitpk_shell_cli_findings(raw: str) -> list:
         forms.update((v, unq, v.split()[0] if v.split() else "",
                       unq.split()[0] if unq.split() else ""))
     surface = normalize.scan_surface(raw, sep="\n") if raw else ""
+    # xargs feeding a git command: judge program-key-shaped words across the
+    # WHOLE command and all renderings, not line by line -- a decoded
+    # `$'core.pager\nevil'` puts the key on a line without `xargs` (QA r6).
+    whole = raw + "\n" + surface
+    if (re.search(r"(?:^|[\s/;|&(`'\"])xargs(?=[\s'\"]|$)", whole)
+            and _gitpk_mentions_git(whole) and len(whole) <= 4 * _GITPK_MAX_CMD):
+        for w in _GITPK_XARGS_SPLIT_RE.split(whole):
+            w = w.strip("'\"$`(){};|&<>")
+            p = _gitpk_split_key(w)
+            if p and _gitpk_family(*p) and not _gitpk_value_safe(_gitpk_family(*p), None):
+                found.append((w, None))
     seen = {raw}
     for variant in surface.split("\n"):
         if variant in seen:
@@ -23328,7 +23340,9 @@ def rule_git_program_key_protect(ev: Event, policy=None) -> Optional[Decision]:
     key-shaped-word scan). Round 5 confirmed that and found keys glued to a
     literal printf escape (``core.pager\0evil``) -- fixed. Accepted (LOW,
     ask direction): a read-only ``xargs ... git config --get {}`` naming a
-    program key also asks.
+    program key also asks. Round 6 found a ``$'core.pager\nevil'`` key split
+    onto its own line and ``\uHHHH`` escapes -- fixed by scanning the whole
+    command whenever ``xargs`` feeds git.
 
     Honest scope: a value assembled at runtime (``git config core.pager
     "$X"`` -- gated, since ``$`` is a metacharacter, but ``X`` itself is not
