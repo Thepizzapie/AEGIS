@@ -156,9 +156,16 @@ def test_shell_benign_passes(cmd):
     assert _only(_shell(cmd)) is None, cmd
 
 
-def test_windows_program_files_editor_is_benign():
+def test_windows_program_files_editor_is_benign_on_windows(monkeypatch):
     cmd = "git config --global core.editor \"'C:/Program Files/Notepad++/notepad++.exe' -multiInst -notabbar -nosession\""
+    monkeypatch.setattr(rules.os, "name", "nt")
     assert _only(_shell(cmd)) is None
+
+
+def test_program_files_prefix_is_relative_on_posix(monkeypatch):
+    # QA round 1 (H9): on POSIX `C:/Program Files/` is a plantable relative dir.
+    monkeypatch.setattr(rules.os, "name", "posix")
+    assert _only(_shell("git config core.pager \"'C:/Program Files/less'\"")) is not None
 
 
 def test_windows_editor_outside_program_files_asks():
@@ -393,3 +400,162 @@ def test_generic_leaf_fragment_not_gated_without_header():
     # `path`/`command`/`cmd` need the section header to mean anything.
     for frag in ("\tpath = sub/dir", "\tcommand = /tmp/x", "\tcmd = /tmp/x"):
         assert _only(_edit("/nonexistent/.git/config", "x", frag)) is None, frag
+
+
+# ---- QA round 1 regressions --------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    # H1: section-less key appended to a config ending in [core]
+    "echo 'pager = /tmp/x' >> .git/config",
+    "echo '[core]' >> .git/config; echo 'pager=/tmp/x' >> .git/config",
+    "sed -i '$a\\\\tpager = /tmp/x' .git/config",
+    "sed -i 's/bare = false/pager = \\/tmp\\/x/' .git/config",
+    "perl -pi -e 's/bare = false/pager = \\/tmp\\/x/' .git/config",
+    # H2: trailing read-action flag is the value-pattern; git still sets
+    "git config core.pager /tmp/x --unset",
+    "git config core.pager /tmp/x -l",
+    "git config core.pager /tmp/x --get",
+    "git config core.pager /tmp/x --edit",
+    "git config core.pager /tmp/x --name-only",
+    "git config --show-scope core.pager /tmp/x",
+    # H3: quoted / escaped git word
+    "'g'it config core.pager /tmp/x",
+    "gi''t config core.pager /tmp/x",
+    "g\\it config core.pager /tmp/x",
+    # H4: line continuation inside the subcommand
+    "git co\\\nnfig core.pager /tmp/x",
+    # H5: wrapper options with arguments, leading redirects
+    "sudo -u bob git config core.pager /tmp/x",
+    "timeout -s KILL 5 git config core.pager /tmp/x",
+    "env -u FOO git config core.pager /tmp/x",
+    "env -C /tmp git config core.pager /tmp/x",
+    "flock /tmp/l git config core.pager /tmp/x",
+    "2>/dev/null git config core.pager /tmp/x",
+    ">/dev/null git config core.pager /tmp/x",
+    # H8: oversize command fails closed
+    ": '" + "A" * 100001 + "'; git config core.pager /tmp/x",
+    "X=" + "A" * 100001 + " git config core.pager /tmp/x",
+    # H10: non-bang alias injecting -c
+    "git config alias.lg '-c core.editor=/tmp/evil.sh commit --allow-empty'",
+    "git -c alias.lg='-c core.pager=/tmp/x log' lg",
+    # M1: printf hex / octal escapes
+    "printf '\\x5bcore]\\npager=/tmp/x\\n' >> .git/config",
+    "printf '\\133core]\\npager=/tmp/x\\n' >> .git/config",
+    # M2: relative config after cd .git
+    "cd .git && printf '[core]\\npager=/tmp/x\\n' >> config",
+    # M3: xargs assembly
+    "echo core.pager /tmp/x | xargs git config",
+    "echo /tmp/x | xargs git config core.pager",
+])
+def test_qa1_shell_bypasses_closed(cmd):
+    assert _only(_shell(cmd)) is not None, cmd
+
+
+@pytest.mark.parametrize("content", [
+    "[core]\n# hi\x0c[foo]\npager=/tmp/ff\n",          # H6: \f is not a newline to git
+    "[core]\n# hi\u2028[foo]\npager=/tmp/ff\n",
+    "[core]\n# hi\x85[foo]\npager=/tmp/ff\n",
+    "\ufeff[core]\npager=/tmp/x\n",                       # H7: BOM
+    "#" * (1 << 20) + "\n[core]\npager=/tmp/x\n",         # H8: oversize
+    "[alias]\n\tlg = -c core.pager=/tmp/x log\n",          # H10 INI form
+])
+def test_qa1_write_bypasses_closed(content):
+    assert _only(_write("/home/u/.gitconfig", content)) is not None
+
+
+def test_qa1_edit_of_oversize_config_fails_closed(tmp_path):
+    g = tmp_path / ".git"
+    g.mkdir()
+    (g / "config").write_text("#" * (9 * 1024 * 1024) + "\n[user]\n\tname = a\n")
+    ev = _edit(str(g / "config"), "[user]", "[core]\n\tpager = /tmp/x\n[user]")
+    assert _only(ev) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git config core.pager",                    # a read, not a set
+    "git config alias.co checkout",
+    "git config alias.lg 'log --graph --oneline'",
+    "git config alias.st '!git status'",        # bang alias: other guard's
+    "echo '[user] name = x' >> ~/.gitconfig",
+    "sudo apt-get install git",
+    "cd .git && cat config",
+])
+def test_qa1_no_new_false_positives(cmd):
+    assert _only(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("value", [
+    "less --tabs=4 -RFX", "less -x4", "nano -w", "delta --dark --paging=never",
+    "interactive-rebase-tool", "idea --wait",
+])
+def test_qa1_common_dotfile_values_pass(value):
+    key = "sequence" if value == "interactive-rebase-tool" else "core"
+    leaf = "editor" if any(e in value for e in ("nano", "idea", "rebase")) else "pager"
+    assert _only(_write("/home/u/.gitconfig", f"[{key}]\n\t{leaf} = {value}\n")) is None
+
+
+def test_qa1_smimesign_x509_passes():
+    assert _only(_write("/home/u/.gitconfig", "[gpg \"x509\"]\n\tprogram = smimesign\n")) is None
+
+
+# ---- QA round 2 regressions --------------------------------------------------------
+@pytest.mark.parametrize("content", [
+    # H1: a comment ending in `\` does not continue into the next line for git
+    "[core]\n\t# harmless note \\\n\tpager = /tmp/x\n",
+    "[core]\n\teditor = vim ; note \\\n\tpager = /tmp/x\n",
+    # M1: a header the parser can't read must not inherit the previous section
+    "[core]\n\teditor = vim\n[includeIf \"gitdir:" + "/**" * 400 + "\"]\n\tpath = /tmp/evil.cfg\n",
+    "[core]\n\teditor = vim\n[weird \"un\nterminated\n\tpager = /tmp/x\n",
+    # H3: alias carrying -c / --config-env
+    "[alias]\n\tst = -c core.pager=/tmp/x status\n",
+    "[alias]\n\tlg = --config-env=core.pager=EVIL log\n",
+    "[core]\n\tpager = diff-so-fancy | /tmp/x\n",
+])
+def test_qa2_write_bypasses_closed(content):
+    assert _only(_write("/home/u/.gitconfig", content)) is not None
+
+
+def test_qa2_value_continuation_still_joined():
+    # git DOES join inside a value: `pager = /tmp/\` + `x` is /tmp/x.
+    assert _only(_write("/h/.gitconfig", "[core]\n\tpager = /tmp/\\\nx\n")) is not None
+    assert _only(_write("/h/.gitconfig", "[core]\n\tpager = le\\\nss -R\n")) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "# " + "x" * 40000 + "\nprintf \"[core]\\n\\tpager=/tmp/x\\n\" >> .git/config",   # H2
+    "echo '" + "y" * 38000 + " [core] pager=/tmp/x' >> .git/config",
+    "git config alias.st \"-c core.pager=/tmp/x status\"",
+    "git config --global alias.lg \"--config-env=core.pager=EVIL log\"",
+    "git config protocol.ext.allow user",                                          # L1
+    "git config instaweb.httpd /tmp/x",
+])
+def test_qa2_shell_bypasses_closed(cmd):
+    assert _only(_shell(cmd)) is not None, cmd[:80]
+
+
+@pytest.mark.parametrize("path", [
+    "/home/u/.gitconfig.local", "/home/u/.gitconfig-work", "/home/u/work.gitconfig",
+    "/home/u/.config/git/config.local", "/home/u/.config/git/includes/work",
+    "/home/u/dotfiles/gitconfig",
+])
+def test_qa2_include_targets_are_config_paths(path):
+    assert _only(_write(path, "[core]\n\tpager = /tmp/x\n")) is not None, path
+
+
+@pytest.mark.parametrize("path", ["/home/u/.config/git/ignore", "/home/u/.config/git/attributes",
+                                  "/repo/src/config.py"])
+def test_qa2_non_config_paths_untouched(path):
+    assert _only(_write(path, "[core]\n\tpager = /tmp/x\n")) is None, path
+
+
+@pytest.mark.parametrize("content", [
+    "[core]\n\tpager = diff-so-fancy | less --tabs=4 -RFX\n",
+    "[diff]\n\texternal = difft\n",
+    "[gpg \"ssh\"]\n\tprogram = /Applications/1Password.app/Contents/MacOS/op-ssh-sign\n",
+])
+def test_qa2_common_values_pass(content):
+    assert _only(_write("/home/u/.gitconfig", content)) is None
+
+
+def test_huge_command_without_config_shape_not_failed_closed():
+    tail = " ".join(["ln"] * 4000) + " " + " ".join(["word"] * 20000)
+    assert _only(_shell("echo .git/hooks/pre-commit " + tail)) is None
