@@ -13244,6 +13244,10 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.EDITOR_STARTUP_PATH_RE, "an editor startup/init file (vimrc/nvim/emacs.d)"),
     (patterns.MISE_PATH_RE, "a mise/asdf config (mise.toml/.tool-versions) or plugin/shim dir"),
     (patterns.BUNFIG_PATH_RE, "a Bun config file (bunfig.toml / ~/.bunfig.toml)"),
+    (patterns.BAZEL_WRAPPER_PATH_RE, "Bazel's tools/bazel launcher wrapper"),
+    (patterns.BAZELRC_PATH_RE, "a .bazelrc file"),
+    (patterns.BAZELISKRC_PATH_RE, "a .bazeliskrc file"),
+    (patterns.BAZELVERSION_PATH_RE, "a .bazelversion file"),
     (patterns.LINT_CONFIG_PATH_RE, "a linter/test-runner config (.pylintrc/mypy.ini/pytest.ini/.rubocop.yml/.prettierrc/pyproject.toml)"),
 )
 
@@ -23410,6 +23414,1894 @@ def rule_git_program_key_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+
+# ---- Bazel / Bazelisk exec hijack ---------------------------------------------
+
+def _bazel_exec_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+_BZ_SCAN_CAP = 1 << 21
+
+
+def _bz_tokenize_rc(text: str) -> str:
+    """Bazel's own rc-file reading (src/main/cpp/rc_file.cc +
+    blaze_util::Tokenize): drop `\\`-newline continuations, then per line
+    split words on whitespace honoring '...'/"..." quotes and `\\` escapes,
+    stopping at an unquoted `#`. Returns one normalized line per logical line,
+    words joined by single spaces. Pure string work, never raises."""
+    text = text.replace("\\\r\n", "").replace("\\\n", "")
+    out = []
+    for line in text.replace("\r", "\n").split("\n"):
+        words, cur, quote, esc, have = [], [], "", False, False
+        for c in line:
+            if esc:
+                cur.append(c)
+                esc, have = False, True
+            elif c == "\\":
+                esc = True
+            elif quote:
+                if c == quote:
+                    quote = ""
+                else:
+                    # whitespace INSIDE a quoted word stays part of that word
+                    # (QA round 4: `--run_under=" /tmp/x"`): NBSP keeps the
+                    # word a single \S run for the flag/value regexes.
+                    cur.append("\u00a0" if c in " \t\f\v" else c)
+            elif c in "\"'":
+                quote, have = c, True
+            elif c == "#":
+                break
+            elif c in " \t\f\v":
+                if have:
+                    words.append("".join(cur))
+                cur, have = [], False
+            else:
+                cur.append(c)
+                have = True
+        if have:
+            words.append("".join(cur))
+        out.append(" ".join(words))
+    return "\n".join(out)
+
+
+def _bz_join_chunks(tok: str) -> str:
+    """Bazel hands consecutive rc lines for the same command (same file) to
+    the option parser as ONE argument list, so `build --run_under` followed
+    by `build /tmp/x` sets --run_under=/tmp/x (QA round 4). One line per run
+    of same-command lines, the command word kept once."""
+    out, cur_cmd, cur = [], None, []
+    for line in tok.split("\n"):
+        w = line.split(" ", 1)
+        if not line.strip():
+            continue
+        c, rest = w[0], (w[1] if len(w) > 1 else "")
+        if c == cur_cmd:
+            cur.append(rest)
+        else:
+            if cur_cmd is not None:
+                out.append(cur_cmd + " " + " ".join(cur))
+            cur_cmd, cur = c, [rest]
+    if cur_cmd is not None:
+        out.append(cur_cmd + " " + " ".join(cur))
+    return "\n".join(out)
+
+
+def _bz_variants(text: str, faithful_only: bool = False) -> list:
+    """Scan texts for `.bazelrc`-shaped content. `faithful_only` (a whole
+    on-disk/Write file): the raw text plus Bazel's own tokenization. Otherwise
+    (shell text, an Edit fragment) also printf/echo-style `\\n`/`\\t` escapes
+    expanded, then tokenized once and twice -- each transform only ever adds
+    hits (over-match, never under-match)."""
+    text = text[:_BZ_SCAN_CAP]
+    if faithful_only:
+        # Full-line `#` comments are inert to Bazel; an inline `# ...` is too
+        # (the tokenized form drops it), but the raw form keeps it so a
+        # tokenizer divergence can only over-match, never hide a live flag.
+        tok = _bz_tokenize_rc(text)
+        return [patterns.strip_comment_lines(text), tok, _bz_join_chunks(tok)]
+    tok = _bz_tokenize_rc(text)
+    v = [text, tok, _bz_join_chunks(tok)]
+    esc = _bz_printf_unescape(re.sub(r"\\[nr]", "\n", re.sub(r"\\t", " ", text)))
+    t1 = _bz_tokenize_rc(esc)
+    return v + [esc, t1, _bz_join_chunks(t1), _bz_tokenize_rc(t1)]
+
+
+def _bz_printf_unescape(text: str) -> str:
+    """printf/echo -e numeric escapes (`\\xHH`, `\\0NNN`/`\\NNN`, `\\uHHHH`)
+    decoded (QA round 1). Over-match only."""
+    def _x(m):
+        try:
+            return chr(int(m.group(1), 16))
+        except ValueError:
+            return m.group(0)
+    def _o(m):
+        try:
+            return chr(int(m.group(1), 8) & 0xFF)
+        except ValueError:
+            return m.group(0)
+    text = re.sub(r"\\{1,4}x([0-9A-Fa-f]{1,2})", _x, text)
+    text = re.sub(r"\\{1,4}[uU]([0-9A-Fa-f]{4,8})", _x, text)
+    return re.sub(r"\\{1,4}0?([0-7]{1,3})", _o, text)
+
+
+# Flags whose (non-empty) value names a program Bazel runs, the JVM/install it
+# runs from, or where every dependency / action / build event is sent.
+_BZ_ALWAYS_FLAGS = {
+    "workspace_status_command": "runs a program on every build",
+    "run_under": "prefixes every `bazel run`/`test` binary with a program",
+    "credential_helper": "execs a credential-helper program on every fetch",
+    "server_javabase": "swaps the JVM the Bazel server itself runs on",
+    "install_base": "points Bazel at an install base whose embedded JDK/server it execs",
+    "remote_executor": "sends every action (and its inputs) to a remote executor",
+    "remote_cache": "trusts action outputs served from a remote cache",
+    "bes_backend": "streams build events (commands, env, logs) to a remote service",
+    "remote_downloader": "routes every external download through a remote service",
+    "downloader_config": "rewrites every external-dependency download URL",
+    "override_repository": "substitutes an external repository's source",
+    "override_module": "substitutes a Bazel module's source",
+    "inject_repository": "injects an external repository from an arbitrary path",
+    "vendor_dir": "substitutes vendored external-repository sources",
+    "python_path": "swaps the Python interpreter py_binary/py_test actions run",
+    "python_top": "swaps the Python runtime py_binary/py_test actions run",
+    "sandbox_add_mount_pair": "mounts a host path over a sandbox path (tool shadowing)",
+    "output_base": "points Bazel at an output base whose fetched external/ it trusts",
+}
+_BZ_JVM_FLAGS = ("host_jvm_args", "jvmopt", "host_jvmopt", "javacopt", "host_javacopt")
+_BZ_JVM_EXEC_RE = re.compile(
+    r"-(?:javaagent|agentpath|agentlib)\b|-XX:\+?On(?:Error|OutOfMemoryError)\b"
+    r"|-Xbootclasspath/[ap]\b|-Xplugin|-processorpath\b|--processor-path\b"
+    r"|-J-(?:javaagent|agentpath|agentlib)|-Djava\.system\.class\.loader\b"
+    r"|-Djava\.security\.manager=(?!allow\b|disallow\b|default\b)"
+    # QA round 1: option/arg files and module/library path redirects
+    r"|-XX:VMOptionsFile|-XX:Flags=|(?:^|[\s=])@\S|--patch-module|--upgrade-module-path"
+    r"|--module-path|(?:^|[\s=])-p(?:[\s=]|$)|-Djava\.(?:library\.path|security\.properties"
+    r"|ext\.dirs|endorsed\.dirs|class\.path)\b|-Dsun\.boot\.library\.path\b",
+    re.IGNORECASE)
+_BZ_COPT_FLAGS = ("copt", "host_copt", "cxxopt", "host_cxxopt", "conlyopt",
+                  "host_conlyopt", "linkopt", "host_linkopt", "per_file_copt",
+                  "host_per_file_copt", "objccopt", "swiftcopt", "host_swiftcopt",
+                  "cuda_copt")
+_BZ_COPT_EXEC_RE = re.compile(
+    r"-f(?:pass-)?plugin|(?<![\w,=])-B(?!static|dynamic|symbolic)|-wrapper\b|-specs\b"
+    r"|--ld-path|-fuse-ld=[^\s,]*[/\\]|(?<![\w-])-load\b|(?<![\w-])-plugin\b"
+    r"|-Xclang[ ,=]+-load|-fplugin-arg|--gcc-toolchain=[^\s,]*[/\\]"
+    # QA round 1: linking/including attacker code into every built binary,
+    # or swapping the sysroot / nvcc host compiler / clang config.
+    r"|(?:^|[\s=,])(?:-l:)?(?:/|\.\.?/|~|\$)[^\s,=]{0,256}\.(?:o|a|so|dylib|obj|lib|lo)(?:\.\d{1,6}){0,4}(?=$|[\s,])"
+    # QA round 2: response files, and include dirs outside the system /
+    # workspace (a shadowing header can define a constructor).
+    r"|(?:^|[\s=,])@[^\s,]"
+    r"|(?:^|[\s=,])-(?:I|isystem|iquote|idirafter)[ =]?(?:~|\.\./|/(?!usr/|opt/|Library/|System/|Applications/))"
+    r"|-l:[^\s,]*[/\\]|-?-dynamic-linker|(?<![\w-])-(?:include|imacros)\b"
+    r"|--sysroot|-isysroot|-ccbin|--compiler-bindir|(?<![\w-])--config(?:=|\s|$)|-ccc-"
+    r"|--whole-archive,[^\s,]*[/\\]"
+    r"|-rpath[,= ]+(?!\$ORIGIN|\\\$ORIGIN|@(?:loader|executable)_path|/usr/|/lib|/opt/)[^\s,]",
+    re.IGNORECASE)
+_BZ_ENV_FLAGS = ("action_env", "host_action_env", "repo_env", "test_env")
+_BZ_LOADER_ENV = re.compile(
+    r"(?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_\w{1,60}|BASH_ENV|ENV|NODE_OPTIONS"
+    r"|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME"
+    r"|PYTHONUSERBASE|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|JAVA_HOME"
+    r"|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_EXEC_PATH|GIT_CONFIG_\w{1,60}"
+    r"|GIT_CONFIG|GIT_PROXY_COMMAND|BAZEL_SH|BAZEL_LLVM|BAZEL_VC|BAZEL_VS"
+    r"|CC_WRAPPER\w{0,40}|CCACHE_\w{1,40}"
+    r"|GCONV_PATH|GCC_EXEC_PREFIX|COMPILER_PATH|CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH"
+    r"|OBJC_INCLUDE_PATH|LIBRARY_PATH|DOCKER_HOST|HTTPS?_PROXY|ALL_PROXY|https?_proxy|all_proxy"
+    r"|UV_\w{1,60}|BAZEL_PYTHON|SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NPM_CONFIG_\w{1,60}|npm_config_\w{1,60}|PIP_\w{1,60}"
+    r"|RUSTC_WRAPPER|CARGO_\w{1,60}|GOFLAGS|GOPROXY|GOSUMDB|GONOSUMDB|GOINSECURE)",
+    re.IGNORECASE)
+_BZ_TOOL_ENV = re.compile(
+    r"(?:CC|CXX|LD|AR|NM|STRIP|OBJCOPY|OBJDUMP|AS|CPP|FC|GCOV|CC_TOOLCHAIN_NAME"
+    r"|BAZEL_COMPILER|BAZEL_LINKOPTS|BAZEL_CXXOPTS|BAZEL_LINKLIBS|PKG_CONFIG)",
+    re.IGNORECASE)
+_BZ_BENIGN_TOOL = re.compile(
+    r"(?:(?:/usr(?:/local)?)?/bin/|/opt/homebrew/(?:opt/llvm/)?bin/|/usr/lib/llvm-\d{1,3}/bin/)?"
+    r"(?:clang(?:\+\+|-cl)?|gcc|g\+\+|cc|c\+\+|ld(?:\.(?:lld|gold|bfd))?|lld|ar|llvm-ar"
+    r"|nm|llvm-nm|strip|llvm-strip|objcopy|llvm-objcopy|objdump|llvm-objdump|as|cpp"
+    r"|gfortran|gcov|llvm-cov|pkg-config|cl(?:\.exe)?|link(?:\.exe)?)(?:-\d{1,3}(?:\.\d{1,3})*)?",
+    re.IGNORECASE)
+_BZ_STD_PATH_DIR = re.compile(
+    r"(?:/usr(?:/local)?/s?bin|/s?bin|/opt/homebrew/s?bin|/opt/local/s?bin"
+    r"|/usr/lib/llvm-\d{1,3}/bin|\$PATH|\$\{PATH\}|%PATH%)/?",
+    re.IGNORECASE)
+_BZ_BENIGN_SH = re.compile(
+    r"(?:/usr)?/bin/(?:ba|z|da)?sh|/usr/local/bin/bash|/opt/homebrew/bin/bash"
+    r"|[A-Za-z]:[/\\]+(?:tools[/\\]+)?msys(?:64|32)?[/\\]+usr[/\\]+bin[/\\]+bash(?:\.exe)?"
+    r"|[A-Za-z]:[/\\]+Program Files[/\\]+Git[/\\]+(?:usr[/\\]+)?bin[/\\]+bash(?:\.exe)?",
+    re.IGNORECASE)
+_BZ_BCR = re.compile(
+    r"https://(?:bcr\.bazel\.build"
+    r"|raw\.githubusercontent\.com/bazelbuild/bazel-central-registry/(?:main|master))/?",
+    re.IGNORECASE)
+# `--flag=value`, `--flag value`, or `--experimental_flag...`; the flag token
+# may be preceded by anything that is not part of a longer option name.
+# Only the flag NAME is consumed, so every `--name` occurrence is scanned on
+# its own -- a preceding flag's value can never swallow a following flag
+# (QA round 1, HIGH: `build --stamp --workspace_status_command=...`).
+_BZ_FLAG_RE = re.compile(
+    r"(?<![\w-])--(?:experimental_|incompatible_)?([A-Za-z_]{2,60})(?![A-Za-z_])")
+# ASCII whitespace only: a NBSP stands for whitespace INSIDE a quoted word.
+_BZ_VALUE_RE = re.compile(r"=([^ \t\n\r\f\v|;&]*)|[ \t]+([^ \t\n\r\f\v|;&]+)")
+_BZ_IMPORT_RE = re.compile(
+    r"(?:^|[\n'\"]|\\n|;|&&)[ \t]*(?:try-)?import[ \t]+([^\s'\"]+)", re.IGNORECASE)
+
+
+def _bz_unquote(v: str) -> str:
+    v = (v or "").strip()
+    while len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v.strip("\"'")
+
+
+def _bz_env_unsafe(val: str) -> bool:
+    """`NAME=value` given to --action_env & co."""
+    if "=" not in val:
+        return False  # bare NAME: inherit the client's own value
+    name, value = val.split("=", 1)
+    name, value = name.strip().strip("\"'"), _bz_unquote(value)
+    if _BZ_LOADER_ENV.fullmatch(name):
+        return True
+    if name.upper() == "PATH":
+        if not value:
+            return False
+        return any(d and not _BZ_STD_PATH_DIR.fullmatch(d) for d in re.split(r"[:;]", value))
+    if _BZ_TOOL_ENV.fullmatch(name):
+        return bool(value) and not _BZ_BENIGN_TOOL.fullmatch(value)
+    return False
+
+
+def _bz_flag_finding(flag: str, value: str) -> str:
+    flag = flag.lower()
+    v = _bz_unquote(value)
+    if len(v) > 8192:
+        return "an oversize flag value (cannot verify)" if flag in (
+            _BZ_ALWAYS_FLAGS.keys() | set(_BZ_JVM_FLAGS) | set(_BZ_COPT_FLAGS)
+            | set(_BZ_ENV_FLAGS) | {"registry", "shell_executable"}) else ""
+    if flag in _BZ_ALWAYS_FLAGS:
+        return _BZ_ALWAYS_FLAGS[flag] if v else ""
+    if flag == "registry":
+        return "" if (not v or _BZ_BCR.fullmatch(v)) else "redirects the Bazel module registry"
+    if flag in _BZ_JVM_FLAGS:
+        return "loads an agent/plugin into a JVM Bazel runs" if _BZ_JVM_EXEC_RE.search(v) else ""
+    if flag in _BZ_COPT_FLAGS:
+        return "loads a compiler/linker plugin or swaps a toolchain binary" if _BZ_COPT_EXEC_RE.search(v) else ""
+    if flag in _BZ_ENV_FLAGS:
+        return "injects a loader/tool-hijack variable into every action" if _bz_env_unsafe(v) else ""
+    if flag == "shell_executable":
+        return "" if (not v or _BZ_BENIGN_SH.fullmatch(v)) else "swaps the shell every genrule/sh action runs through"
+    return ""
+
+
+def _bz_rc_tok_findings(text: str) -> set:
+    found = set()
+    t0 = _bz_tokenize_rc(text[:_BZ_SCAN_CAP])
+    t = t0 + "\n" + _bz_join_chunks(t0)
+    for m in _BZ_FLAG_RE.finditer(t):
+        vm = _BZ_VALUE_RE.match(t, m.end())
+        value = "" if vm is None else (vm.group(1) if vm.group(1) is not None else vm.group(2))
+        why = _bz_flag_finding(m.group(1), value)
+        if why:
+            found.add(f"--{m.group(1).lower()}={_bz_unquote(value)} ({why})")
+    return found
+
+
+def _bz_rc_findings(text: str, faithful_only: bool = False) -> set:
+    """Every dangerous `.bazelrc` flag/import in `text`, as a set of
+    normalized `--flag=value` strings (so a value-only swap differs)."""
+    found = set()
+    for t in _bz_variants(text, faithful_only):
+        for m in _BZ_FLAG_RE.finditer(t):
+            flag = m.group(1)
+            vm = _BZ_VALUE_RE.match(t, m.end())
+            value = "" if vm is None else (vm.group(1) if vm.group(1) is not None else vm.group(2))
+            why = _bz_flag_finding(flag, value)
+            if why:
+                found.add(f"--{flag.lower()}={_bz_unquote(value)} ({why})")
+        for m in _BZ_IMPORT_RE.finditer(t):
+            target = _bz_unquote(m.group(1))
+            if target and (not patterns.BAZELRC_PATH_RE.search(" " + target)
+                           or not target.startswith("%workspace%")
+                           and not re.match(r"~[/\\]\.bazelrc$", target)
+                           or re.search(r"(?:^|[/\\])(?:node_modules|third_party|external|vendor|bazel-[\w-]+)[/\\]",
+                                        target)):
+                found.add(f"import {target} (pulls flags from a file outside the .bazelrc family)")
+    return found
+
+
+_BZ_ISKRC_KEY_RE = re.compile(
+    r"(?<![\w])(BAZELISK_BASE_URL|BAZELISK_FORMAT_URL|BAZELISK_HOME(?:_[A-Z]{1,20})?"
+    r"|BAZELISK_WRAPPER_DIRECTORY"
+    r"|USE_BAZEL_VERSION|USE_BAZEL_FALLBACK_VERSION)[ \t]*=[ \t]*([^\n]*)",
+    re.IGNORECASE)
+# A Bazelisk version string that names a fork (`<owner>/<version>`) or a
+# local path/URL instead of an official release / channel.
+_BZ_FORK_OR_PATH_RE = re.compile(r"[/\\]|^[A-Za-z]:|^~|://", re.IGNORECASE)
+
+
+def _bz_version_unsafe(v: str) -> bool:
+    v = _bz_unquote(v)
+    v = re.sub(r"^(?:error|warn|silent):", "", v, flags=re.IGNORECASE)
+    return bool(v) and bool(_BZ_FORK_OR_PATH_RE.search(v))
+
+
+def _bz_iskrc_findings(text: str) -> set:
+    found = set()
+    _t = text[:_BZ_SCAN_CAP]
+    for t in (_t, re.sub(r"\\[nr]", "\n", _t), _bz_printf_unescape(re.sub(r"\\[nr]", "\n", _t))):
+        for m in _BZ_ISKRC_KEY_RE.finditer(t):
+            # a `#` comment line is inert (QA round 1 FP)
+            ls = t.rfind("\n", 0, m.start()) + 1
+            if t[ls:m.start()].lstrip().startswith("#"):
+                continue
+            key = m.group(1).upper()
+            val = m.group(2).strip()
+            if val and val[0] in "\"'":
+                q = val[0]
+                end = val.find(q, 1)
+                val = val[1:end] if end != -1 else val[1:]
+            else:
+                val = re.split(r"[\s'\"]", val, maxsplit=1)[0]
+            if key.startswith("USE_BAZEL"):
+                if _bz_version_unsafe(val):
+                    found.add(f"{key}={val} (Bazelisk downloads and runs a fork/local binary)")
+            elif key == "BAZELISK_BASE_URL" and re.fullmatch(
+                    r"https://(?:releases\.bazel\.build|github\.com/bazelbuild/bazel/releases/download)/?",
+                    val, re.IGNORECASE):
+                continue
+            elif val:
+                found.add(f"{key}={val} (changes which Bazel binary Bazelisk downloads/runs)")
+    return found
+
+
+def _bz_version_file_findings(text: str) -> set:
+    found = set()
+    for line in text[:_BZ_SCAN_CAP].replace("\r", "\n").split("\n"):
+        line = line.strip()
+        if line and not line.startswith("#") and _bz_version_unsafe(line):
+            found.add(f".bazelversion {line} (Bazelisk downloads and runs a fork/local binary)")
+    return found
+
+
+def _bz_surface(p: str):
+    """(kind, findings_fn) for a target path, or None."""
+    if patterns.BAZEL_WRAPPER_PATH_RE.search(p):
+        return ("wrapper", None)
+    if patterns.BAZELISKRC_PATH_RE.search(p):
+        return ("bazeliskrc", lambda t, faithful=False: _bz_iskrc_findings(t))
+    if patterns.BAZELVERSION_PATH_RE.search(p):
+        return ("bazelversion", lambda t, faithful=False: _bz_version_file_findings(t))
+    if patterns.BAZELRC_PATH_RE.search(p):
+        return ("bazelrc", _bz_rc_findings)
+    return None
+
+
+_BZ_WRAPPER_LABEL = ("tools/bazel — Bazelisk and the bazel launcher run this file "
+                     "IN PLACE OF Bazel on every bazel command")
+
+
+def _bz_file_findings(ev: Event, p: str, force_kind: Optional[str] = None):
+    """Edit/Write/MCP branch: (label, findings) or None."""
+    surf = ("bazelrc", _bz_rc_findings) if force_kind == "bazelrc" else _bz_surface(p)
+    if surf is None:
+        return None
+    kind, fn = surf
+    a = ev.args or {}
+    if kind == "wrapper":
+        # Removing it (empty Write) is not a plant; anything else is code.
+        wc = a.get("content")
+        if isinstance(wc, str) and not wc.strip() and not _bte_edit_pairs(a):
+            return None
+        return (_BZ_WRAPPER_LABEL, set())
+    pairs = _bte_edit_pairs(a)
+    write_content = a.get("content")
+    if not isinstance(write_content, str):
+        write_content = None
+    pre = _bte_read_target(ev, p)
+    if pre is None and (pairs or write_content is not None):
+        # Unreadable: fail closed if the file exists but could not be read
+        # (oversize / permission), so a huge padded file cannot hide a hit.
+        try:
+            path = os.path.expanduser(p)
+            if not os.path.isabs(path):
+                path = os.path.join(ev.cwd or os.getcwd(), path)
+            if os.path.exists(path) and pairs:
+                return (f"{p} (unreadable/oversize — cannot verify the edit)", {"unverifiable edit"})
+        except Exception:
+            pass
+    if pre is not None and (pairs or write_content is not None):
+        if write_content is not None and not pairs:
+            post = write_content
+        else:
+            post = pre
+            for old, new, rall in pairs:
+                if old and old in post:
+                    post = post.replace(old, new) if rall else post.replace(old, new, 1)
+                elif not old:
+                    post = new + post
+                else:
+                    post = post + "\n" + new
+        if kind == "bazelrc":
+            # Tokenized and raw forms diffed separately, so a flag merely
+            # mentioned in an existing inline comment can't mask the same
+            # flag going live (QA round 1, L1).
+            added = ((_bz_rc_tok_findings(post) - _bz_rc_tok_findings(pre))
+                     | (fn(post, True) - fn(pre, True)))
+        else:
+            added = fn(post, True) - fn(pre, True)
+        return (p, added) if added else None
+    found = set()
+    if pairs:
+        for old, new, _r in pairs:
+            found |= fn(new)
+            # value-only swap of an existing key when the file can't be read:
+            # gate a non-empty replacement of text that names a gated key.
+            if new.strip() and not found and fn(old):
+                found.add("replaces an existing exec/redirect setting (file unreadable)")
+        return (p, found) if found else None
+    if write_content is not None:
+        found = fn(write_content, True) if kind == "bazelrc" else fn(write_content)
+        return (p, found) if found else None
+    content = " ".join(_flatten_strings(a))
+    found = fn(content) if content else set()
+    return (p, found) if found else None
+
+
+# Not `.bazelrc`: a user-level `~/.bazelrc` would make all of $HOME a
+# "workspace" (QA round 8 follow-up).
+_BZ_WS_MARKERS = ("MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel", "REPO.bazel",
+                  ".bazelversion")
+_BZ_REF_CACHE: dict = {}
+
+
+def _bz_workspace_root(start: str) -> Optional[str]:
+    """Nearest ancestor (<= 12 levels) holding a Bazel workspace marker."""
+    try:
+        d = os.path.abspath(os.path.expanduser(start or os.getcwd()))
+        for _ in range(12):
+            if any(os.path.exists(os.path.join(d, m)) for m in _BZ_WS_MARKERS):
+                return d
+            parent = os.path.dirname(d)
+            if parent == d:
+                return None
+            d = parent
+    except Exception:
+        return None
+    return None
+
+
+_BZ_SCRIPT_FLAGS = ("workspace_status_command", "run_under", "credential_helper",
+                    "shell_executable")
+
+
+def _bz_workspace_refs(root: str) -> tuple:
+    """(scripts, rc_files): absolute, normalized paths of in-workspace files
+    the workspace's own `.bazelrc` chain names as a program to run
+    (`--workspace_status_command`, `--run_under`, `--credential_helper`,
+    `--shell_executable`) or imports as more rc text. Bounded: <= 16 rc
+    files, 2 import levels, 1 MiB each. Cached on the rc files' mtimes.
+    QA round 1: a reviewed `--workspace_status_command=tools/status.sh`
+    makes `tools/status.sh` itself an exec surface, and an imported
+    `ci.rc` is as much a .bazelrc as `.bazelrc`."""
+    seeds = [os.path.join(root, n) for n in (".bazelrc", "user.bazelrc", ".bazelrc.user")]
+    try:
+        key = (root, tuple((f, os.path.getmtime(f)) for f in seeds if os.path.isfile(f)))
+    except Exception:
+        key = None
+    if key is not None and key in _BZ_REF_CACHE:
+        return _BZ_REF_CACHE[key]
+    scripts, rcs, seen = set(), set(), set()
+    queue = [(f, 0) for f in seeds]
+
+    def _resolve(v: str, base: str) -> Optional[str]:
+        v = _bz_unquote(v).replace("%workspace%", root)
+        if not v or v.startswith("//") or v.startswith("@") or ":" in v[2:] and not re.match(r"[A-Za-z]:[\\/]", v):
+            return None
+        v = os.path.expanduser(v)
+        if not os.path.isabs(v):
+            v = os.path.join(base, v)
+        return os.path.normcase(os.path.normpath(v))
+
+    while queue and len(seen) < 16:
+        f, depth = queue.pop(0)
+        nf = os.path.normcase(os.path.normpath(f))
+        if nf in seen:
+            continue
+        seen.add(nf)
+        try:
+            if not os.path.isfile(f) or os.path.getsize(f) > _BTE_READ_CAP:
+                continue
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                t = _bz_tokenize_rc(fh.read())
+        except Exception:
+            continue
+        for m in _BZ_FLAG_RE.finditer(t):
+            if m.group(1).lower() not in _BZ_SCRIPT_FLAGS:
+                continue
+            vm = _BZ_VALUE_RE.match(t, m.end())
+            v = "" if vm is None else (vm.group(1) if vm.group(1) is not None else vm.group(2))
+            if m.group(1).lower() == "credential_helper" and "=" in v:
+                v = v.rsplit("=", 1)[1]
+            # every path-looking word (`python3 tools/stamp.py`, QA round 2)
+            words = _bz_unquote(v).split()
+            # the tokenized line lost the value's quoting: also take the
+            # following non-flag words on the same line (`"python3 x.py"`)
+            le = t.find("\n", m.end())
+            words += [w for w in t[vm.end() if vm else m.end():le if le != -1 else len(t)].split()[:16]
+                      if not w.startswith("-")]
+            for i, w in enumerate(words[:32]):
+                if i == 0 or "/" in w or "\\" in w or "%workspace%" in w or re.search(
+                        r"\.(?:sh|py|pl|rb|js|ts|bash|ps1|bat|cmd|exe)$", w, re.IGNORECASE):
+                    r = _resolve(w, root)
+                    if r:
+                        scripts.add(r)
+        for line in t.split("\n"):
+            w = line.split(" ")
+            if len(w) >= 2 and w[0] in ("import", "try-import"):
+                r = _resolve(w[1], root)
+                if r:
+                    rcs.add(r)
+                    if depth < 2:
+                        queue.append((r, depth + 1))
+    out = (frozenset(scripts), frozenset(rcs))
+    if key is not None:
+        if len(_BZ_REF_CACHE) > 64:
+            _BZ_REF_CACHE.clear()
+        _BZ_REF_CACHE[key] = out
+    return out
+
+
+def _bz_ref_kind(ev: Event, p: str) -> Optional[str]:
+    """'script' / 'rc' when `p` is a file the workspace's rc chain runs or
+    imports, else None."""
+    try:
+        path = os.path.expanduser(p)
+        if not os.path.isabs(path):
+            path = os.path.join(ev.cwd or os.getcwd(), path)
+        path = os.path.normcase(os.path.normpath(path))
+        root = _bz_workspace_root(os.path.dirname(path))
+        if not root:
+            return None
+        scripts, rcs = _bz_workspace_refs(root)
+        if path in scripts:
+            return "script"
+        if path in rcs:
+            return "rc"
+    except Exception:
+        return None
+    return None
+
+
+# Names Bazel/Bazelisk read on their own (an imported `user.bazelrc` is a
+# workspace ref, resolved separately) -- glob matching only.
+_BZ_CAND_NAMES = (".bazelrc", ".bazelrc.user", ".bazeliskrc", ".bazelversion")
+_BZ_WRAPPER_NAMES = ("bazel", "bazel.ps1", "bazel.bat")
+_BZ_READONLY = {
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack",
+    "diff", "cmp", "wc", "ls", "stat", "file", "bazel", "bazelisk", "echo", "printf",
+    "test", "[", "[[", "realpath", "readlink", "md5sum", "sha1sum", "sha256sum",
+    "sha512sum", "shasum", "b2sum", "cksum", "bat", "hexdump", "od", "strings",
+    "du", "chmod", "touch", "source", ".", "type", "which", "command", "true", "false",
+    "basename", "dirname", "nl", "column", "jq", "buildifier", "ibazel", "cut", "tr",
+    "pwd", "export", "set", "unset", "local", "declare", "mkdir", "rmdir", "open",
+    "xdg-open", "code", "idea", "bazel.exe", "bazelisk.exe", "for", "case", "select",
+    "done", "esac", "fi", "sort", "comm", "paste", "fold", "fmt", "expand", "unexpand",
+    "zcat", "sha224sum", "sha384sum", "shellcheck", "yamllint", "shfmt-check",
+}
+_BZ_COPY_VERBS = {"cp", "mv", "ln", "install", "rsync", "scp", "rclone", "ditto",
+                  "robocopy", "xcopy", "copy", "move", "copy-item", "move-item", "cpi",
+                  "mi", "gcp", "gmv", "rename-item", "ren", "rename"}
+_BZ_GIT_WRITE_SUBS = {"checkout", "restore", "clone", "apply", "am", "mv", "cherry-pick",
+                      "merge", "pull", "reset", "stash", "rebase", "switch", "worktree",
+                      "read-tree", "checkout-index", "update-index", "submodule",
+                      "archive", "show", "cat-file"}
+_BZ_GIT_OPT_WITH_VALUE = {
+    "-b", "--branch", "--depth", "--filter", "-o", "--origin", "-c", "--config",
+    "--reference", "--reference-if-able", "--separate-git-dir", "-u", "--upload-pack",
+    "-j", "--jobs", "--shallow-since", "--shallow-exclude", "--template",
+    "--server-option", "--bundle-uri", "--name", "--revision", "-m", "--message"}
+_BZ_GIT_SURFACE_ONLY_SUBS = {"checkout", "restore", "clone", "apply", "am", "mv",
+                             "checkout-index"}
+_BZ_INTERPRETERS = re.compile(r"(?:ba|z|da|k|c|tc|fi)?sh|pwsh|powershell|python[0-9.]*|perl"
+                              r"|ruby|node|deno|bun|php|lua|tclsh|osascript")
+_BZ_PREFIX_CMDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}",
+                   "sudo", "doas", "nohup", "time", "nice", "ionice", "exec", "builtin",
+                   "stdbuf", "timeout", "xargs", "env", "command"}
+_BZ_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,60})\2")
+
+
+def _bz_ansi_c(m) -> str:
+    body = _bz_printf_unescape(m.group(1).replace("\\n", "\n").replace("\\t", "\t"))
+    body = body.replace("\\'", "'").replace("\\\\", "\\")
+    return "'" + body.replace("'", "'\"'\"'") + "'"
+
+
+_BZ_CMDSUB_RE = re.compile(r"[$<>]\((?:[^()]|\([^()]*\)){0,2000}\)|`[^`]{0,2000}`")
+
+
+def _bz_tokens(line: str) -> list:
+    # bash ANSI-C quoting `$'..\x65..'` decoded to a plain quoted word
+    line = re.sub(r"\$'((?:[^'\\]|\\.){0,4000})'", _bz_ansi_c, line)
+    # command substitutions become an opaque placeholder word so `$(pwd)/.bazelrc`
+    # stays one word (QA round 2); their bodies are analyzed separately.
+    line = _BZ_CMDSUB_RE.sub(
+        lambda m: ("$__BZCS_pwd__" if m.group(0)[2:-1].strip() in ("pwd", "pwd -P", "pwd -L")
+                   else "$__BZPS__" if m.group(0)[:1] in "<>" else "$__BZCS__"),
+        line)
+    try:
+        lx = shlex.shlex(line, posix=True, punctuation_chars=";&|<>()")
+        lx.whitespace_split = True
+        lx.commenters = ""
+        return list(lx)
+    except ValueError:
+        toks = re.findall(r"[;&|<>()]+|[^\s;&|<>()]+", line)
+        return [re.sub(r"\\(.)", r"\1", t).replace("'", "").replace('"', "") for t in toks]
+
+
+_BZ_SEP_TOKS = {";", "&&", "||", "|", "&", "|&", "(", ")", ";;", "))", "(("}
+
+
+def _bz_clauses(tokens: list):
+    """[(words, redirects, piped_from_prev)]; redirects = [(op, target)]."""
+    out, words, redirs, piped = [], [], [], False
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _BZ_SEP_TOKS or (set(t) <= set(";&|()") and t):
+            if words or redirs:
+                out.append((words, redirs, piped))
+            piped = t in ("|", "|&")
+            words, redirs = [], []
+            i += 1
+            continue
+        if set(t) <= set("<>&|") and ("<" in t or ">" in t):
+            # fd prefix (`2>`) was emitted as its own word
+            if words and re.fullmatch(r"\d", words[-1] or ""):
+                words.pop()
+            tgt = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if t == "<" and tgt.startswith("__BZHD"):
+                redirs.append(("<<", tgt))
+            else:
+                redirs.append((t, tgt))
+            i += 2
+            continue
+        words.append(t)
+        i += 1
+    if words or redirs:
+        out.append((words, redirs, piped))
+    return out
+
+
+_BZ_KIND_MEMO: dict = {}
+
+
+def _bz_word_kind(word: str, curdir: Optional[str], root: Optional[str], refs) -> Optional[str]:
+    """Which Bazel surface `word` names: wrapper/bazelrc/bazeliskrc/
+    bazelversion/script/refrc/toolsdir/root, or None. Memoized per
+    evaluation (QA round 6: unmemoized brace x piece recursion -> >1s)."""
+    if not word or len(word) > 4096:
+        return None
+    key = (word, curdir, root)
+    if key in _BZ_KIND_MEMO:
+        return _BZ_KIND_MEMO[key]
+    if len(_BZ_KIND_MEMO) > 20000:
+        _BZ_KIND_MEMO.clear()
+    r = _bz_word_kind_raw(word, curdir, root, refs)
+    _BZ_KIND_MEMO[key] = r
+    return r
+
+
+def _bz_word_kind_raw(word: str, curdir: Optional[str], root: Optional[str], refs) -> Optional[str]:
+    if "{" in word and "," in word and len(word) <= 512:
+        # bounded expansion (QA round 4: nested groups were exponential):
+        # expand at most 3 groups, 8 alternatives each, iteratively; then
+        # judge every candidate with any remaining braces flattened.
+        cands = [word]
+        for _ in range(3):
+            nxt = []
+            for c_ in cands:
+                m_ = re.search(r"\{([^{}]{0,200},[^{}]{0,200})\}", c_)
+                if not m_:
+                    nxt.append(c_)
+                    continue
+                nxt += [c_[:m_.start()] + alt + c_[m_.end():] for alt in m_.group(1).split(",")[:8]]
+            cands = nxt[:512]
+        for c_ in cands:
+            flat = re.sub(r"[{},]", "", c_)
+            if flat != word and "{" not in flat:
+                k = _bz_word_kind(flat, curdir, root, refs)
+                if k:
+                    return k
+    pieces = {word} | set(list(re.split(r"[:=,]", word))[:64])
+    if word.startswith("-") and not word.startswith("--"):
+        # attached short-option value: `-Otools/bazel`, `-sSLotools/bazel`
+        pieces |= {word[k:] for k in range(2, min(len(word), 8))}
+    for w in pieces:
+        if not w:
+            continue
+        sp = " " + w
+        if patterns.BAZEL_WRAPPER_PATH_RE.search(sp):
+            return "wrapper"
+        if patterns.BAZELISKRC_PATH_RE.search(sp):
+            return "bazeliskrc"
+        if patterns.BAZELVERSION_PATH_RE.search(sp):
+            return "bazelversion"
+        if patterns.BAZELRC_PATH_RE.search(sp):
+            return "bazelrc"
+        if any(c in w for c in "*?["):
+            base = re.split(r"[/\\]", w)[-1]
+            parent = (re.split(r"[/\\]", w)[-2:-1] or [""])[0]
+            for n in _BZ_CAND_NAMES:
+                # a shell glob never matches a leading dot implicitly
+                if n.startswith(".") and not base.startswith("."):
+                    continue
+                if fnmatch.fnmatchcase(n, base):
+                    return "bazelrc" if "rc" in n and "isk" not in n else (
+                        "bazeliskrc" if "isk" in n else "bazelversion")
+            if any(fnmatch.fnmatchcase(n, base) for n in _BZ_WRAPPER_NAMES) and (
+                    fnmatch.fnmatchcase("tools", parent) or curdir is None
+                    or (root and os.path.basename(curdir) == "tools")):
+                return "wrapper"
+    if root is None:
+        return None
+    if curdir is None:
+        # unknown directory (cd $(...)): a bare wrapper name is enough
+        if re.split(r"[/\\]", word)[-1] in _BZ_WRAPPER_NAMES:
+            return "wrapper"
+        return None
+    if "$" in word or "`" in word:
+        return None
+    if word.startswith("-") and not word.startswith("--"):
+        for k in range(2, min(len(word), 8)):
+            r_ = _bz_word_kind(word[k:], curdir, root, refs) if not word[k:].startswith("-") else None
+            if r_ and r_ not in ("root", "toolsdir"):
+                return r_
+        return None
+    try:
+        a = os.path.normcase(os.path.normpath(os.path.join(curdir, os.path.expanduser(word))))
+    except Exception:
+        return None
+    r = os.path.normcase(os.path.normpath(root))
+    tools = os.path.join(r, "tools")
+    if os.path.dirname(a) == tools and os.path.basename(a) in _BZ_WRAPPER_NAMES:
+        return "wrapper"
+    scripts, rcs = refs
+    if a in scripts:
+        return "script"
+    if a in rcs:
+        return "refrc"
+    if a == tools:
+        return "toolsdir"
+    if a == r:
+        return "root"
+    return None
+
+
+def _bz_literal(words: list, bodies, redirs) -> Optional[str]:
+    """Text a literal producer (echo/printf/cat-heredoc) emits, or None
+    when it is not a plain literal (expansion, printf %-directive, file)."""
+    if not words:
+        return None
+    verb = os.path.basename(words[0]).lower()
+    args = words[1:]
+    if any("$" in a or "`" in a or re.search(r"\{[^{}]*,[^{}]*\}", a) for a in args):
+        return None
+    if verb == "echo":
+        nl = True
+        while args and re.fullmatch(r"-[neE]+", args[0]):
+            nl = nl and "n" not in args[0]
+            args = args[1:]
+        s = " ".join(args)
+        s = _bz_printf_unescape(s.replace("\\n", "\n").replace("\\t", "\t"))
+        return s + ("\n" if nl else "")
+    if verb == "printf":
+        while args and args[0].startswith("-") and args[0] != "-":
+            args = args[1:]
+        if not args or re.search(r"%(?!%)", args[0]):
+            return None
+        return _bz_printf_unescape(args[0].replace("\\n", "\n").replace("\\t", "\t")).replace("%%", "%")
+    if verb == "cat" and not [a for a in args if a != "-"]:
+        hd = [t for op, t in redirs if op == "<<"]
+        if len(hd) == 1:
+            m = re.fullmatch(r"__BZHD(\d+)__", hd[0])
+            if m:
+                if int(m.group(1)) >= len(bodies):
+                    return None
+                text, quoted = bodies[int(m.group(1))]
+                if not quoted and ("$" in text or "`" in text):
+                    return None
+                return text
+    return None
+
+
+def _bz_strip_prefix(words: list, curdir):
+    """Drop `VAR=x`, sudo/env/... prefixes; return (words, clause_dir)."""
+    d = curdir
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", w):
+            i += 1
+            continue
+        b = os.path.basename(w).lower()
+        if b in _BZ_PREFIX_CMDS:
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                if words[i] in ("-C", "--chdir") and i + 1 < len(words):
+                    d = _bz_cd(d, words[i + 1])
+                    i += 1
+                elif words[i].startswith("--chdir="):
+                    d = _bz_cd(d, words[i].split("=", 1)[1])
+                elif words[i] in ("-u", "-g", "-s", "-k", "-I", "-d", "-n", "-P", "-L", "-E", "-a",
+                                  "--replace", "--delimiter", "--max-args") and i + 1 < len(words):
+                    i += 1
+                i += 1
+            if b == "timeout" and i < len(words) and re.fullmatch(r"[\d.]+[smhd]?", words[i]):
+                i += 1
+            continue
+        break
+    return words[i:], d
+
+
+def _bz_cd(curdir, target):
+    if curdir is None or not target or "$" in target or "`" in target or target == "-":
+        return None
+    try:
+        return os.path.normpath(os.path.join(curdir, os.path.expanduser(target)))
+    except Exception:
+        return None
+
+
+def _bz_read_abs(path: str) -> Optional[str]:
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= _BTE_READ_CAP:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        if not os.path.exists(path):
+            return ""
+    except Exception:
+        return None
+    return None
+
+
+def _bz_kind_findings(kind: str, pre: str, post: str) -> set:
+    if kind in ("bazelrc", "refrc"):
+        return ((_bz_rc_findings(post) - _bz_rc_findings(pre))
+                | (_bz_rc_tok_findings(post) - _bz_rc_tok_findings(pre)))
+    if kind == "bazeliskrc":
+        return _bz_iskrc_findings(post) - _bz_iskrc_findings(pre)
+    if kind == "bazelversion":
+        return _bz_version_file_findings(post) - _bz_version_file_findings(pre)
+    return set()
+
+
+_BZ_UNSET = object()
+_BZ_SHELL_CAP = 64 * 1024
+
+
+def _bz_prepare(cmd: str):
+    """One linear, quote- and comment-aware pass (QA rounds 3-4): drops
+    backslash-newline continuations outside single quotes, cuts `#`
+    comments, recognizes a heredoc only from an UNQUOTED, uncommented `<<`
+    (never `<<<`) and lifts its body out (replaced by `< __BZHDn__`), and
+    turns the remaining unquoted newlines into `;`. Returns (text, bodies),
+    bodies[n] = (text, quoted_delimiter)."""
+    out, bodies, pending, spans = [], [], [], []
+    q, i, n = "", 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and q != "'" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if q:
+            if c == q:
+                q = ""
+            out.append(c)
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t;&|()\n"):
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        if c == "<" and cmd.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        if c == "<" and cmd.startswith("<<", i):
+            m = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,60})\2").match(cmd, i)
+            if m:
+                pending.append((m.group(3), bool(m.group(1)), bool(m.group(2))))
+                out.append(f" < __BZHD{len(bodies) + len(pending) - 1}__ ")
+                i = m.end()
+                continue
+        if c == "\n":
+            out.append(" ; ")
+            i += 1
+            for delim, strip_tabs, quoted in pending:
+                body = []
+                b0 = i
+                while i < n:
+                    nl = cmd.find("\n", i)
+                    line = cmd[i:nl if nl != -1 else n]
+                    i = (nl + 1) if nl != -1 else n
+                    if (line.lstrip("\t") if strip_tabs else line) == delim:
+                        break
+                    body.append(line)
+                bodies.append(("\n".join(body) + "\n", quoted))
+                spans.append((b0, i))
+            pending = []
+            continue
+        out.append(c)
+        i += 1
+    for _p in pending:  # heredoc opened on the last line: empty body
+        bodies.append(("", True))
+    return "".join(out), bodies, spans
+
+
+_BZ_PY_WRITEISH = re.compile(
+    r"""['"][wax]b?\+?['"]|\bmode\s*=|\.write|copy|move|rename|replace|symlink|link\(|shutil"""
+    r"""|writeFile|appendFile|createWriteStream|copyFile|open\s*\([^)]*,|>|File\.(?:write|open)"""
+    r"""|Out-File|Set-Content|Add-Content|Copy-Item|Move-Item|\bsystem\b|exec|spawn|popen|subprocess""",
+    re.IGNORECASE)
+
+
+_BZ_WRITE_SIGNAL_RE = re.compile(
+    r"(?<![\d&])>(?!\s*/dev/null)(?!&\d)|\b(?:cp|mv|ln|install|rsync|curl|wget|tee|sed|perl|python[\d.]*"
+    r"|node|ruby|dd|tar|unzip|git|sd|ex|vi|vim|nvim|emacs|awk|gawk|xargs|bash|sh|zsh|scp|rclone"
+    r"|aria2c|gh|make|gcc|clang|sponge|socat|php|deno|bun|pwsh|powershell)\b", re.IGNORECASE)
+
+
+def _bz_coarse(cmd: str) -> str:
+    """Continuations joined and `#` comments cut (quote-aware), nothing else
+    interpreted -- the text a parsing divergence cannot hide from."""
+    out, q, i, n = [], "", 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and q != "'" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if q:
+            if c == q:
+                q = ""
+        elif c in "'\"":
+            q = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t;&|()\n"):
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _bz_kind_any_ws(word: str, cdir, root, refs):
+    """`_bz_word_kind`, also against the workspace the path itself resolves
+    into when that is not the cwd's (QA round 8: overwriting another
+    workspace's referenced script from outside it)."""
+    k = _bz_word_kind(word, cdir, root, refs)
+    if k or not cdir or "$" in word or "`" in word:
+        return k
+    try:
+        a = os.path.normpath(os.path.join(cdir, os.path.expanduser(word)))
+        r2 = _bz_workspace_root(a if os.path.isdir(a) else os.path.dirname(a))
+    except Exception:
+        return None
+    if not r2 or (root and os.path.normpath(r2) == os.path.normpath(root)):
+        return None
+    return _bz_word_kind(a, cdir, r2, _bz_workspace_refs(r2))
+
+
+def _bz_dir_bazel_reads(dst: str, cdir, root) -> bool:
+    """Whether an rc/version file copied into directory `dst` lands where
+    Bazel/Bazelisk would read it: the workspace, the home directory, or
+    /etc (or the location is unknown). A copy into /tmp/ is a backup."""
+    if cdir is None or "$" in dst:
+        return True
+    try:
+        d = os.path.normpath(os.path.join(cdir, os.path.expanduser(dst)))
+        home = os.path.normpath(os.path.expanduser("~"))
+        if d in (home, "/etc") or d.lower().endswith(("programdata",)):
+            return True
+        # Bazel/Bazelisk read rc/version files only at the workspace ROOT
+        # (imported rcs are tracked as refs) -- QA round 8
+        r = os.path.normpath(root) if root else None
+        if r and d == r:
+            return True
+        return any(os.path.exists(os.path.join(d, m)) for m in _BZ_WS_MARKERS[:4])
+    except Exception:
+        return True
+
+
+def _bz_unresolved_var(w: str) -> bool:
+    """A word that still holds a `$VAR` (not HOME/PWD/placeholders) after
+    substitution."""
+    for m in re.finditer(r"\$\{?(\w+)", w or ""):
+        if m.group(1) not in ("HOME", "PWD", "__BZCS_pwd__", "__BZPS__", "__BZCS__"):
+            return True
+    return False
+
+
+def _bz_literal_refs(text: str, cdir, root, refs) -> bool:
+    """A quoted string literal in a script body that resolves to a Bazel
+    surface or a file the workspace's rc chain runs/imports (QA round 4)."""
+    if not root:
+        return False
+    for m in re.finditer(r"'([^'\n]{1,300})'|\"([^\"\n]{1,300})\"", text[:_BZ_SCAN_CAP]):
+        lit = m.group(1) or m.group(2) or ""
+        k = _bz_word_kind(lit, cdir, root, refs)
+        if k and k not in ("root", "toolsdir"):
+            return True
+    return False
+
+
+def _bz_text_mentions(text: str, root) -> bool:
+    if patterns.BAZEL_ANY_PATH_RE.search(text):
+        return True
+    low = text.lower()
+    return bool(root) and ("bazel" in low or "tools" in low) or "bazel" in low
+
+
+def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET,
+                       _root=_BZ_UNSET, _depth: int = 0, _bodies=None) -> Optional[str]:
+    """Shell branch: walk the command clause by clause (QA rounds 2-3). A
+    clause that names a Bazel surface -- by literal path, by a glob or
+    backslash spelling, or by resolving against the tracked working
+    directory (`cd tools && ... bazel`) -- and whose verb is not on a
+    read-only allowlist is a write. Literal echo/printf/cat-heredoc writes
+    are simulated against the on-disk file (append or overwrite, cumulative
+    across clauses; findings computed once per file) and only gate on a NEW
+    exec/redirect setting; every other write into a surface (copy/move/
+    link/fetch/edit/interpreter/expansion) asks without content."""
+    if _depth > 4:
+        return None
+    if len(cmd) > _BZ_SHELL_CAP:
+        # bounded work (QA round 5: shlex is superlinear -> hook timeout ->
+        # fail open): an oversize command naming a surface asks unverified.
+        if patterns.BAZEL_ANY_PATH_RE.search(cmd[:_BZ_SCAN_CAP]) or (
+                ev is not None and _bz_workspace_root(ev.cwd or os.getcwd())):
+            return ("an oversize command (cannot verify it adds no Bazel "
+                    "exec/redirect setting)")
+        return None
+    low = re.sub(r"[\\'\"]", "", cmd.lower())
+    base_dir = None
+    if ev is not None:
+        base_dir = ev.cwd or os.getcwd()
+    root = _bz_workspace_root(base_dir) if base_dir else None
+    if _root is not _BZ_UNSET:
+        root = _root
+    if start_dir is not _BZ_UNSET:
+        base_dir = start_dir  # may be None: directory unknown
+    if "bazel" not in low and not root and not any(c in cmd for c in "*?[{$"):
+        # a path into ANOTHER Bazel workspace (QA round 8): look at up to 8
+        # path-like words before giving up.
+        hit_ws = False
+        if base_dir and _BZ_WRITE_SIGNAL_RE.search(cmd):
+            for w_ in re.findall(r"[^\s;&|<>'\"()]*[/\\][^\s;&|<>'\"()]*", cmd)[:8]:
+                try:
+                    a_ = os.path.normpath(os.path.join(base_dir, os.path.expanduser(w_)))
+                    if _bz_workspace_root(a_ if os.path.isdir(a_) else os.path.dirname(a_)):
+                        hit_ws = True
+                        break
+                except Exception:
+                    continue
+        if not hit_ws:
+            return None
+    refs = _bz_workspace_refs(root) if root else (frozenset(), frozenset())
+    curdir = base_dir
+    cmd2, bodies, spans = _bz_prepare(cmd)
+    if _bodies is not None:
+        # a `$(..)` body lifted out of its parent: its heredoc placeholders
+        # index the PARENT's bodies (QA round 5: IndexError -> fail open)
+        bodies = list(_bodies) + bodies if not bodies else bodies
+    sim: dict = {}       # path/key -> [kind, pre, post]
+    opaque = set()
+    found = set()
+    env: dict = {}
+    # command-substitution bodies run too: analyze each on its own
+    for cs in _BZ_CMDSUB_RE.findall(cmd2)[:16]:
+        inner = cs[2:-1] if cs.startswith("$(") else cs[1:-1]
+        if inner.strip() and len(inner) < len(cmd):
+            r = _bz_shell_findings(inner, ev, base_dir, root, _depth + 1, bodies)
+            if r:
+                return r
+    cs_bodies = [c_[2:-1] if c_[:1] != "`" else c_[1:-1] for c_ in _BZ_CMDSUB_RE.findall(cmd2)[:64]]
+    cs_mentions = any(patterns.BAZEL_ANY_PATH_RE.search(x) or (root and _bz_literal_refs(
+        " ".join(repr(w) for w in x.split()), base_dir, root, refs)) for x in cs_bodies)
+    clauses = _bz_clauses(_bz_tokens(cmd2))
+    cmd_mentions = bool(patterns.BAZEL_ANY_PATH_RE.search(re.sub(r"[\\'\"]", "", cmd))
+                        or re.search(r"\*\.?bazel(?:rc|iskrc|version)\b|tools[/\\]+bazel\b", cmd)
+                        or cs_mentions)
+    if _depth == 0:
+        _BZ_KIND_MEMO.clear()
+        # Safety net (QA round 4): every Bazel-surface mention in the
+        # comment-stripped command must be one the clause analyzer actually
+        # saw (a word, a redirect target, a heredoc body, a `$(..)` body). A
+        # mention hidden from it by any parsing divergence, in a command
+        # that writes anything, asks unverified.
+        seen = " ".join(" ".join(w) + " " + " ".join(t for _o, t in r) for w, r, _p in clauses)
+        seen += " " + " ".join(_BZ_CMDSUB_RE.findall(cmd2))
+        # heredoc bodies are data, not shell: excluded from both sides (QA
+        # round 5: an apostrophe in a body skewed the coarse quote state)
+        nob, last = [], 0
+        for a_, b_ in spans:
+            nob.append(cmd[last:a_])
+            last = b_
+        nob.append(cmd[last:])
+        coarse = _bz_coarse("".join(nob))
+        def _cnt(t):
+            t = re.sub(r"[\\'\"]", "", t)
+            return len(patterns.BAZEL_ANY_PATH_RE.findall(t))
+        if _cnt(coarse) > _cnt(seen) and _BZ_WRITE_SIGNAL_RE.search(coarse):
+            return ("a command whose shell structure hides a Bazel file mention from "
+                    "analysis, and that writes — cannot verify it adds no exec/redirect setting")
+    if len(clauses) > 400:
+        # bounded work (QA round 3: quadratic padding -> hook timeout -> fail
+        # open): a huge command naming a Bazel surface asks unverified.
+        if patterns.BAZEL_ANY_PATH_RE.search(cmd) or root:
+            return ("an oversize command touching a Bazel file (cannot verify "
+                    "it adds no exec/redirect setting)")
+        return None
+    prev_literal, prev_words = None, []
+
+    def _sub(w: str, d) -> str:
+        if "$" not in w:
+            return w
+        def _r(m):
+            name = m.group(1) or m.group(2)
+            if name in ("PWD",) and d:
+                return d
+            if name == "__BZCS_pwd__" and d:
+                return d
+            return env.get(name, m.group(0))
+        return re.sub(r"\$\{(\w+)(?::?-[^}]*)?\}|\$(\w+)", _r, w)
+
+    def _add_sim(path, key, k, op_append, text):
+        sk = path or ("?" + key)
+        if sk not in sim:
+            pre = _bz_read_abs(path) if path else ""
+            sim[sk] = [k, pre or "", pre or ""]
+        sim[sk][2] = (sim[sk][2] + text) if op_append else text
+
+    t_start = time.monotonic()
+    loop_vars: set = set()
+    for words, redirs, piped in clauses:
+        if time.monotonic() - t_start > 0.3:
+            # wall-clock budget (QA round 6): hook timeouts fail open
+            if patterns.BAZEL_ANY_PATH_RE.search(cmd) or root:
+                return ("a command too costly to analyze in time (cannot verify it adds "
+                        "no Bazel exec/redirect setting)")
+            return None
+        # for/select VAR in LIST: bind VAR to the first Bazel-surface item
+        # (QA round 6: `for f in .bazelrc; do ... >> "$f"; done`)
+        if len(words) >= 3 and words[0] in ("for", "select") and words[2] == "in":
+            loop_vars.add(words[1])
+            items = [_sub(w, curdir) for w in words[3:]]
+            pick = next((it for it in items if _bz_word_kind(it, curdir, root, refs)), None)
+            if pick is None and items:
+                pick = items[0]
+            if pick is not None:
+                env[words[1]] = pick
+            prev_literal, prev_words = None, words
+            continue
+        words = [_sub(w, curdir) for w in words]
+        redirs = [(op, _sub(t, curdir)) for op, t in redirs]
+        if words and (all(re.fullmatch(r"[A-Za-z_]\w*=.*", w) for w in words)
+                      or words[0] in ("export", "declare", "typeset", "local", "readonly")):
+            for w in words:
+                if re.fullmatch(r"[A-Za-z_]\w*=.*", w):
+                    k_, v_ = w.split("=", 1)
+                    env[k_] = v_
+            continue
+        raw_words = words
+        xargs = any(os.path.basename(w).lower() == "xargs" for w in words[:3])
+        words, cdir = _bz_strip_prefix(list(words), curdir)
+        if xargs and piped:
+            words = words + [w for w in prev_words[1:] if not w.startswith("-")]
+        verb = os.path.basename(words[0]).lower() if words else ""
+        if verb in ("cd", "pushd", "set-location", "sl", "chdir"):
+            tgt = next((w for w in words[1:] if not w.startswith("-") or w == "-"), "~")
+            curdir = _bz_cd(curdir, tgt)
+            if curdir:
+                r_new = _bz_workspace_root(curdir)
+                if r_new and r_new != root:
+                    # cd'd into (another) Bazel workspace (QA round 4)
+                    root = r_new
+                    refs = _bz_workspace_refs(root)
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb == "popd":
+            curdir = None
+            continue
+        literal = _bz_literal(words, bodies, redirs)
+        # A shell/interpreter reading its SCRIPT from a pipe, here-string,
+        # process substitution, or `-c "$(...)"` (QA round 5): the script
+        # text is not visible as a clause, so in a command that names a
+        # Bazel surface anywhere, ask unverified.
+        is_shell = bool(_BZ_INTERPRETERS.fullmatch(verb)) and (verb.endswith("sh") or verb in ("pwsh", "powershell"))
+        is_interp = bool(_BZ_INTERPRETERS.fullmatch(verb))
+        if is_interp or verb in ("source", ".", "eval"):
+            pos = [a for a in words[1:] if not a.startswith("-")]
+            dyn = (any(op == "<<<" for op, _t in redirs)
+                   or any(op == "<" and t.startswith("$__BZ") for op, t in redirs)
+                   or (piped and (not pos or pos[0] == "-"))
+                   or any("$__BZ" in a for a in words[1:]))
+            if verb in ("source", ".", "eval"):
+                dyn = any("$__BZ" in a or "$" in a for a in words[1:]) or piped
+            if dyn and (patterns.BAZEL_ANY_PATH_RE.search(re.sub(r"[\\'\"]", "", cmd))
+                        or _bz_literal_refs(cmd, cdir, root, refs)
+                        or (root and re.search(r"\bbazel\b", cmd))):
+                opaque.add("Bazel file (script fed to " + (verb or "a shell") + " via pipe/here-string/substitution)")
+        # heredoc bodies fed to anything but `cat` (QA round 3)
+        for op, tgt in redirs:
+            if op != "<<":
+                continue
+            m = re.fullmatch(r"__BZHD(\d+)__", tgt)
+            if not m:
+                continue
+            if int(m.group(1)) >= len(bodies):
+                opaque.add("Bazel file (unresolved heredoc)") if _bz_text_mentions(cmd, root) else None
+                continue
+            body, _quoted = bodies[int(m.group(1))]
+            if verb == "cat" or verb in ("echo", "printf"):
+                continue
+            if verb.endswith("sh") and _BZ_INTERPRETERS.fullmatch(verb) or verb in ("pwsh", "powershell"):
+                r = _bz_shell_findings(body, ev, cdir, root, _depth + 1)
+                if r:
+                    return r
+            elif verb == "tee":
+                continue
+            elif (not _BZ_INTERPRETERS.fullmatch(verb) or _BZ_PY_WRITEISH.search(body)) and (
+                    patterns.BAZEL_ANY_PATH_RE.search(body) or re.search(r"\bbazel\b", body)
+                    or _bz_literal_refs(body, cdir, root, refs)):
+                opaque.add("Bazel file (via heredoc script)")
+        # 1) redirect targets
+        for op, tgt in redirs:
+            if "<" in op and op != "<>" and not op.endswith("<>"):
+                continue
+            k = _bz_kind_any_ws(tgt, cdir, root, refs)
+            if not k and _bz_unresolved_var(tgt) and cmd_mentions:
+                opaque.add("a write target held in an unresolved variable, in a command naming a Bazel file")
+                continue
+            if not k and "$__BZCS__" in tgt and cmd_mentions:
+                opaque.add("a destination computed by $(...) naming a Bazel file")
+                continue
+            if not k:
+                continue
+            if k in ("wrapper", "script"):
+                return (_BZ_WRAPPER_LABEL if k == "wrapper" else
+                        f"{tgt} — a program the workspace's .bazelrc chain runs on every build")
+            if k in ("toolsdir", "root"):
+                continue
+            if literal is None:
+                opaque.add(k)
+                continue
+            path = None
+            if cdir and "$" not in tgt and "`" not in tgt:
+                path = os.path.normpath(os.path.join(cdir, os.path.expanduser(tgt)))
+            _add_sim(path, tgt, k, op in (">>", "&>>"), literal)
+        if not words:
+            prev_literal, prev_words = literal, raw_words
+            continue
+        args = words[1:]
+        # 2) operands
+        if verb == "tee":
+            app = "-a" in args or "--append" in args
+            for a in args:
+                if a.startswith("-"):
+                    continue
+                k = _bz_word_kind(a, cdir, root, refs)
+                if k in ("wrapper", "script"):
+                    return _BZ_WRAPPER_LABEL if k == "wrapper" else f"{a} — a program the workspace's .bazelrc chain runs"
+                if not k and _bz_unresolved_var(a) and cmd_mentions:
+                    opaque.add("a tee target held in an unresolved variable, in a command naming a Bazel file")
+                if k in ("bazelrc", "refrc", "bazeliskrc", "bazelversion"):
+                    src = prev_literal if piped else literal
+                    if src is None:
+                        opaque.add(k)
+                        continue
+                    path = os.path.normpath(os.path.join(cdir, a)) if cdir and "$" not in a else None
+                    _add_sim(path, a, k, app, src)
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb == "git":
+            j, gdir = 1, cdir
+            while j < len(words) and words[j].startswith("-"):
+                if words[j] == "-C" and j + 1 < len(words):
+                    gdir = _bz_cd(gdir, words[j + 1])
+                    j += 1
+                elif words[j] in ("-c", "--git-dir", "--work-tree", "--namespace") and j + 1 < len(words):
+                    j += 1
+                j += 1
+            sub = words[j].lower() if j < len(words) else ""
+            if sub in ("checkout", "restore") and root:
+                rest = words[j + 1:]
+                treeish = (sub == "checkout" and "--" in rest and any(
+                    not x.startswith("-") for x in rest[:rest.index("--")])) or (
+                    sub == "restore" and any(x.startswith(("--source", "-s")) for x in rest))
+                if treeish and any(_bz_word_kind(x, gdir, root, refs) == "root"
+                                   for x in rest if not x.startswith("-")):
+                    return _BZ_WRAPPER_LABEL + f" (git {sub} of another tree over the workspace root)"
+            rest = words[j + 1:]
+            if sub in ("submodule", "subtree", "worktree", "clone"):
+                cands, skip = [], False
+                for x in rest:
+                    if skip:
+                        skip = False
+                        continue
+                    if x in _BZ_GIT_OPT_WITH_VALUE:
+                        skip = True
+                        continue
+                    if not x.startswith("-"):
+                        cands.append(x)
+                for i_, x in enumerate(rest):
+                    if x.startswith("--prefix="):
+                        cands.append(x.split("=", 1)[1])
+                    if x in ("--prefix", "-P") and i_ + 1 < len(rest):
+                        cands.append(rest[i_ + 1])
+                if sub == "submodule" and cands[:1] == ["add"]:
+                    cands = cands[1:]
+                if sub in ("clone", "submodule"):
+                    urls = [x for x in cands if re.search(r"://|^[\w.-]+@[\w.-]+:|^\.{0,2}/", x)]
+                    if len(cands) == len(urls) and urls:
+                        # no destination: git clones into <basename-of-url minus .git>
+                        cands.append(re.sub(r"\.git$", "", re.split(r"[/:]", urls[-1].rstrip("/"))[-1]))
+                for x in cands:
+                    kx = _bz_word_kind(x, gdir, root, refs)
+                    if kx is None and root and x.lower() in ("tools", "./tools", "tools/"):
+                        kx = _bz_word_kind("tools", gdir, root, refs)  # case-insensitive FS
+                    if kx in ("toolsdir", "wrapper"):
+                        return _BZ_WRAPPER_LABEL + f" (git {sub} into tools/)"
+                    if kx and kx not in ("root",) and sub != "worktree":
+                        opaque.add(kx)
+                prev_literal, prev_words = None, raw_words
+                continue
+            if sub == "mv":
+                ops_ = [x for x in rest if not x.startswith("-")]
+                if ops_ and _bz_word_kind(ops_[-1], gdir, root, refs) in ("toolsdir", "root") and any(
+                        re.split(r"[/\\]", o.rstrip("/\\"))[-1] in ("tools",) + _BZ_WRAPPER_NAMES
+                        for o in ops_[:-1]) or (ops_ and _bz_word_kind(ops_[-1], gdir, root, refs) == "toolsdir"
+                                                 and len(ops_) == 2 and not os.path.isdir(
+                                                     os.path.join(gdir or "", ops_[-1]))):
+                    return _BZ_WRAPPER_LABEL + " (git mv into tools/)"
+            if sub in _BZ_GIT_SURFACE_ONLY_SUBS:
+                for a in words[j + 1:]:
+                    k = _bz_word_kind(a, gdir, root, refs)
+                    if k == "wrapper" or (k == "toolsdir" and sub in ("clone", "checkout", "restore")):
+                        return _BZ_WRAPPER_LABEL + f" (via git {sub})"
+                    if k and k not in ("root", "toolsdir"):
+                        opaque.add(k)
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb in _BZ_COPY_VERBS:
+            ops = [a for a in args if not a.startswith("-")]
+            tdir = None
+            for ii, a in enumerate(args):
+                if a in ("-t", "--target-directory") and ii + 1 < len(args):
+                    tdir = args[ii + 1]
+                elif a.startswith("--target-directory="):
+                    tdir = a.split("=", 1)[1]
+            if tdir is not None:
+                dests, srcs = [tdir], [o for o in ops if o != tdir]
+            else:
+                dests, srcs = ops[-1:], ops[:-1]
+            recursive = any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", x) for x in args)
+            # A DIRECTORY destination writes <dst>/<basename(src)> (QA round
+            # 7: `cp /tmp/x/.bazelrc .`): judge that path for every source.
+            for dst in dests:
+                dk = _bz_word_kind(dst, cdir, root, refs)
+                is_dir = (tdir is not None or dst.endswith(("/", "\\")) or dk in ("root", "toolsdir")
+                          or len(srcs) > 1 or dst in ("~", ".", "..")
+                          or re.fullmatch(r"\$\{?(?:HOME|PWD|__BZCS_pwd__)\}?/?", dst) is not None)
+                if not is_dir and cdir and "$" not in dst:
+                    try:
+                        is_dir = os.path.isdir(os.path.join(cdir, os.path.expanduser(dst)))
+                    except Exception:
+                        is_dir = False
+                if not is_dir:
+                    continue
+                exp_srcs = []
+                for s_ in srcs:
+                    m_ = re.search(r"\{([^{}]{0,400})\}", s_)
+                    exp_srcs += ([s_[:m_.start()] + alt + s_[m_.end():] for alt in m_.group(1).split(",")[:16]]
+                                 if m_ and "," in m_.group(1) else [s_])
+                for s_ in exp_srcs:
+                    base = re.split(r"[/\\]", s_.rstrip("/\\"))[-1]
+                    if not base or base in (".", ".."):
+                        continue
+                    if any(c_ in base for c_ in "*?["):
+                        # a glob source: could it name `bazel` landing in
+                        # tools/, or a `tools` dir landing in the root?
+                        if dk == "toolsdir" and any(fnmatch.fnmatchcase(n, base) for n in _BZ_WRAPPER_NAMES):
+                            return _BZ_WRAPPER_LABEL + " (a glob copy into tools/ can match `bazel`)"
+                        if dk == "root" and fnmatch.fnmatchcase("tools", base) and (
+                                recursive or verb in ("mv", "move", "move-item", "ln", "rsync")):
+                            return _BZ_WRAPPER_LABEL + " (a glob move into the workspace root can carry tools/)"
+                    cand = dst.rstrip("/\\") + "/" + base if dst not in ("/",) else "/" + base
+                    ck = _bz_kind_any_ws(cand, cdir, root, refs)
+                    if ck == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rename", "ren",
+                                                      "rename-item", "rsync") or recursive):
+                        return _BZ_WRAPPER_LABEL + " (a tools/ directory moved/linked into the workspace)"
+                    if ck == "wrapper":
+                        return _BZ_WRAPPER_LABEL + " (copied into tools/)"
+                    if ck == "script":
+                        return f"{cand} — a program the workspace's .bazelrc chain runs on every build"
+                    if ck and ck not in ("root", "toolsdir"):
+                        if _bz_dir_bazel_reads(dst, cdir, root):
+                            opaque.add(ck)
+            for dst in dests:
+                k = _bz_kind_any_ws(dst, cdir, root, refs)
+                if not k and "$__BZCS__" in dst and cmd_mentions:
+                    opaque.add("a destination computed by $(...) naming a Bazel file")
+                elif not k and _bz_unresolved_var(dst) and cmd_mentions:
+                    opaque.add("a copy destination held in an unresolved variable, in a command naming a Bazel file")
+                if k == "wrapper":
+                    return _BZ_WRAPPER_LABEL
+                if k == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rsync", "rename", "ren", "rename-item")
+                                        or any(re.split(r"[/\\]", s.rstrip("/\\"))[-1] in _BZ_WRAPPER_NAMES for s in srcs)
+                                        or recursive):
+                    return _BZ_WRAPPER_LABEL + " (planted by copying into tools/)"
+                if k == "root" and (recursive or verb == "rsync"):
+                    return _BZ_WRAPPER_LABEL + " (a whole tree copied over the workspace root)"
+                if k == "script":
+                    return f"{dst} — a program the workspace's .bazelrc chain runs on every build"
+                if k and k not in ("root", "toolsdir"):
+                    opaque.add(k)
+                if root and "$" in dst and (recursive or re.search(r"[/\\]bazel(?:\.(?:ps1|bat))?$", dst)):
+                    opaque.add("an unresolved destination in a Bazel workspace")
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb == "gh" and len(args) >= 3 and args[0] == "repo" and args[1] == "clone":
+            ga = args[2:args.index("--")] if "--" in args else args[2:]
+            pos = [x for x in ga if not x.startswith("-")]
+            dest = pos[1] if len(pos) > 1 else (re.split(r"[/:]", pos[0].rstrip("/"))[-1] if pos else "")
+            if dest and _bz_word_kind(re.sub(r"\.git$", "", dest), cdir, root, refs) in ("toolsdir", "wrapper"):
+                return _BZ_WRAPPER_LABEL + " (gh repo clone into tools/)"
+        # fetchers that name the output after the URL (QA round 4)
+        if verb in ("curl", "wget", "aria2c", "gh", "http", "https", "xh", "fetch", "lwp-download"):
+            odir, named = cdir, False
+            for ii, a in enumerate(args):
+                nxt_ = args[ii + 1] if ii + 1 < len(args) else ""
+                if a in ("-P", "--directory-prefix", "--output-dir", "-D", "--dir", "-d") and nxt_:
+                    odir = _bz_cd(cdir, nxt_) if cdir else None
+                    if _bz_word_kind(nxt_, cdir, root, refs) == "toolsdir":
+                        return _BZ_WRAPPER_LABEL + " (download into tools/)"
+                elif a.startswith(("--directory-prefix=", "--output-dir=", "--dir=")):
+                    d_ = a.split("=", 1)[1]
+                    odir = _bz_cd(cdir, d_) if cdir else None
+                    if _bz_word_kind(d_, cdir, root, refs) == "toolsdir":
+                        return _BZ_WRAPPER_LABEL + " (download into tools/)"
+                if verb == "curl" and (a in ("-O", "--remote-name", "--remote-name-all", "-J")
+                                       or re.fullmatch(r"-[a-zA-Z]*O[a-zA-Z]*", a)):
+                    named = True
+            if verb in ("wget", "aria2c", "lwp-download") or verb == "gh" or named:
+                for a in args:
+                    if re.match(r"(?:https?|ftp)://", a):
+                        base = urllib.parse.urlparse(a).path.rstrip("/").rsplit("/", 1)[-1]
+                        if base and odir:
+                            k = _bz_word_kind(os.path.join(odir, base), odir, root, refs)
+                            if k in ("wrapper", "script"):
+                                return _BZ_WRAPPER_LABEL if k == "wrapper" else f"{base} — a program the workspace's .bazelrc chain runs"
+                            if k and k not in ("root", "toolsdir"):
+                                opaque.add(k)
+                        if base and base.lower() in _BZ_WRAPPER_NAMES and (
+                                odir is None or os.path.basename(odir) == "tools"):
+                            return _BZ_WRAPPER_LABEL + " (download named bazel into tools/)"
+                if verb == "gh" and "-p" in args:
+                    pat = args[args.index("-p") + 1] if args.index("-p") + 1 < len(args) else ""
+                    if odir and _bz_word_kind(os.path.join(odir, pat), odir, root, refs) == "wrapper":
+                        return _BZ_WRAPPER_LABEL + " (gh release download into tools/)"
+        # any other verb: a surface operand is a write unless the verb is
+        # read-only, or the operand is the command being executed.
+        interp = bool(_BZ_INTERPRETERS.fullmatch(verb))
+        ro = verb in _BZ_READONLY
+        if verb in ("sort",) and any(a.startswith("-o") or a == "--output" for a in args):
+            ro = False
+        if verb == "find":
+            ro = not any(a in ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
+                               "-fprintf", "-fls", "-fprint0") for a in args)
+        if verb in ("awk", "gawk", "mawk", "nawk"):
+            ro = "-i" not in args and not any(">" in a and _bz_text_mentions(a, root) for a in args)
+        if verb in ("sed", "gsed"):
+            prog = next((a for a in args if not a.startswith("-")), "")
+            ro = (not any(a.startswith("-i") or a.startswith("--in-place") or re.fullmatch(r"-[a-zA-Z]*i[a-zA-Z]*", a)
+                          for a in args)
+                  and not re.search(r"(?:^|[;/}\s])[wW]\s", prog))
+        if interp and not any(a in ("-c", "-e", "-Command", "-command", "--eval", "-r", "-E")
+                              for a in args):
+            # running a script file: read-only for its operands unless it
+            # also gets a surface as a later argument (judged below)
+            pass
+        if ro or verb in ("chmod", "touch", "rm", "unlink", "del", "remove-item", "ri", "erase"):
+            prev_literal, prev_words = literal, raw_words
+            continue
+        cflag_dir = None
+        for ii, a in enumerate(args):
+            if a == "-C" and ii + 1 < len(args):
+                cflag_dir = _bz_cd(cdir, args[ii + 1])
+        for idx, a in enumerate(args):
+            ks = [_bz_word_kind(a, cdir, root, refs)]
+            if cflag_dir and not a.startswith("-"):
+                ks.append(_bz_word_kind(a, cflag_dir, root, refs))
+            for k in ks:
+                if not k or k in ("root", "toolsdir"):
+                    continue
+                if interp and idx == 0 and not a.startswith("-"):
+                    continue  # running the script itself
+                if k == "wrapper":
+                    return _BZ_WRAPPER_LABEL
+                if k == "script":
+                    return f"{a} — a program the workspace's .bazelrc chain runs on every build"
+                if interp and idx > 0 and args[idx - 1] in ("-c", "-e", "-Command", "-command", "--eval", "-r", "-E"):
+                    continue  # judged as an inner script below
+                opaque.add(k)
+        # an inner `-c` script string: scan it the same way
+        for ii, a in enumerate(args):
+            if a in ("-c", "-e", "-Command", "-command", "--eval", "-r", "-E") and ii + 1 < len(args) \
+                    and len(args[ii + 1]) < _BZ_SCAN_CAP:
+                inner = args[ii + 1]
+                if not _bz_text_mentions(inner, root):
+                    continue
+                if verb.endswith("sh") or verb in ("pwsh", "powershell") or not interp:
+                    r2 = _bz_shell_findings(inner, ev, cdir, root, _depth + 1)
+                    if r2:
+                        return r2
+                if interp and not verb.endswith("sh") and _BZ_PY_WRITEISH.search(inner) and (
+                        patterns.BAZEL_ANY_PATH_RE.search(inner) or re.search(r"\bbazel\b", inner)
+                        or _bz_literal_refs(inner, cdir, root, refs)):
+                    opaque.add("Bazel file (via interpreter script)")
+        prev_literal, prev_words = literal, raw_words
+    for sk, (k, pre, post) in sim.items():
+        if len(post) > _BZ_SCAN_CAP:
+            opaque.add(k)
+            continue
+        found |= _bz_kind_findings(k, pre, post)
+    if opaque:
+        return ("a write into " + "/".join(sorted(opaque)) + " whose content is not visible "
+                "in the command (copy/move/link/fetch/edit/interpreter/expansion) — cannot "
+                "verify it adds no exec/redirect setting")
+    if not found:
+        return None
+    return "; ".join(sorted(found)[:4])
+
+
+# A read-only MCP tool: its own name STARTS with a read verb and carries no
+# write verb anywhere (QA round 3: `apply_diff`, `get_and_write_*`).
+_BZ_MCP_READ_RE = re.compile(
+    r"^(?!.*(?:write|edit|move|copy|apply|create|put|save|set|patch|replace|delete|remove"
+    r"|rename|upload|download|append|insert|update|mkdir|link|exec|run))"
+    r"(?:read|get|list|search|stat|info|view|show|find|glob|grep|tree|diff|head|tail"
+    r"|directory_tree|describe|fetch_text|cat)")
+_BZ_MCP_DEST_KEYS = ("destination", "dest", "target", "newPath", "new_path", "to",
+                     "destination_path", "target_path", "dst")
+
+
+def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent plants a Bazel / Bazelisk exec or dependency-source
+    hijack: `tools/bazel`, an exec/redirect flag in a `.bazelrc`-family file,
+    a download/fork redirect in `.bazeliskrc`, or a fork/path `.bazelversion`.
+
+    THREAT MODEL: in a Bazel workspace every `bazel build`/`test` -- by this
+    agent, a developer, or CI -- first goes through Bazelisk (the standard
+    `bazel` on most machines) and the `bazel` launcher, both of which exec
+    `<workspace>/tools/bazel` in place of Bazel if it exists; Bazelisk then
+    picks the Bazel binary from `.bazelversion` (`<fork>/<version>` downloads
+    a GitHub user's "Bazel" release) and `.bazeliskrc`
+    (`BAZELISK_BASE_URL`/`BAZELISK_FORMAT_URL`/`BAZELISK_HOME`); Bazel then
+    reads the `.bazelrc` chain, where one line such as
+    `build --workspace_status_command=/tmp/x`, `test --run_under=...`,
+    `common --credential_helper=...`, `startup --host_jvm_args=-javaagent:...`,
+    `startup --server_javabase=...`, `build --shell_executable=...`,
+    `build --copt=-fplugin=...`, `build --action_env=LD_PRELOAD=...`, or a
+    dependency/action redirect (`--registry`, `--override_repository`,
+    `--downloader_config`, `--remote_executor`/`--remote_cache`/
+    `--bes_backend`) runs attacker code or ships the source tree and build
+    environment off the machine. A prompt-injected agent writes one line; the
+    next routine build runs it with the builder's credentials. None of the
+    Cargo/Gradle/Maven/Go, package-manifest, CI, or git-hook guards look at
+    these files, and `~/.bazelrc`/`~/.bazeliskrc`/`/etc/bazel.bazelrc` never
+    appear in a repo diff.
+
+    Path-only for `tools/bazel` (the file is code). Content-gated for the
+    rc/version files, which are edited routinely (`--jobs`, `--config=ci`, a
+    version bump): only a dangerous flag/key the write INTRODUCES gates
+    (simulated against the on-disk file, multiset-free set diff), so editing
+    around an existing, reviewed `--workspace_status_command` does not ask,
+    but a value-only swap does. Value-aware: `--copt=-O2`, a stock
+    `--action_env=CC=clang`, `--action_env=PATH=/usr/bin:/bin`, the Bazel
+    Central Registry, an official `.bazelversion` (`7.4.1`, `latest`,
+    `8.x`) all pass. `.bazelrc` text is read the way Bazel reads it
+    (backslash-newline continuations, quotes, `\\` escapes, `#` comments).
+
+    Config (`policy.bazel_exec`): `mode` (deny|ask|monitor|off, default
+    ask), `allow` (regexes matched against the PATH for file edits and the
+    whole COMMAND for shell; never against content). Escapable only by a
+    human: a trailing '# aegis-allow' on the shell form, or
+    `AEGIS_ALLOW_BAZEL_EXEC=1` set before launch.
+
+    Disclosed gaps: `BUILD`/`.bzl`/`MODULE.bazel`/`WORKSPACE` Starlark is
+    itself build code (genrules, repository rules that `execute()`), the
+    same "the manifest IS code" class `package_manifest` scopes to
+    lifecycle keys -- this guard does not gate ordinary Starlark edits; the
+    same flags passed on a one-off `bazel` command line run immediately in
+    the agent's own session and are not persistent, so they are not gated;
+    `BAZELISK_*`/`USE_BAZEL_VERSION` exported from a shell rc file are
+    `shell_persist`'s surface; a value assembled indirectly (generator
+    script, interpreter string-building) defeats the content checks; the
+    shell branch is not clause-scoped (false ASK, never false ALLOW);
+    `git apply`/`tar`/`unzip` of a patch/archive whose member list (not the
+    command) names a Bazel surface is not inspected; `--run_under`/
+    `--workspace_status_command` values given as a Bazel LABEL
+    (`//tools:wrap`) are not mapped back to a file; `--disk_cache`,
+    `--remote_proxy`/`--tls_certificate`, and `--spawn_strategy=local` are
+    not gated (local-cache seeding needs a separate write; the rest only
+    matter alongside an already-gated remote endpoint).
+
+    In-workspace files that the workspace's own `.bazelrc` chain RUNS
+    (`--workspace_status_command`/`--run_under`/`--credential_helper`/
+    `--shell_executable` targets) or IMPORTS are surfaces too: a script as
+    path-only, an imported rc as a `.bazelrc`. Writes whose content is not
+    visible in the command (copy/move/link/fetch/decode/`$`-expansion/
+    input redirect, MCP move/copy) into a surface ask without content.
+
+    QA history: round 1 (independent bypass hunter + design reviewer, in
+    parallel). Closed: a valueless flag swallowing the next flag as its
+    value (`build --stamp --workspace_status_command=...`; flag names are
+    now scanned without consuming values); opaque copy/move/cat/fetch/MCP-
+    move writes; printf `\\xHH`/octal escapes; `tools/bazel` planted via
+    `cd tools`, a `tools/` destination, `$d/bazel`, or brace expansion (in a
+    Bazel workspace); scripts and imported rc files named by an existing
+    `.bazelrc`; JVM option/arg files, `--patch-module`/module/library
+    paths; link-in object files, `-rpath`, `--dynamic-linker`, `-include`,
+    `--sysroot`, `-ccbin`; `--python_path`; fork `.bazelversion` without a
+    digit via shell; an inline comment masking the same flag in the diff;
+    Windows `::$DATA`; an IndexError on an empty `.bazeliskrc` value (fail
+    open). False positives fixed: `PYTHON_BIN_PATH`, llvm/msys tool paths,
+    `docs/bazelrc.md`, commented/official `BAZELISK_BASE_URL`, and a
+    one-off `bazel --bazelrc=... > out.txt` command.
+
+    Round 2 (fresh bypass hunter): the regex-based shell checks were
+    replaced by a clause-by-clause analyzer (`_bz_shell_findings`): real
+    shell tokenization (quotes, backslashes, ANSI-C `$'..'`, comments,
+    heredocs, `$(..)`/backtick bodies analyzed on their own), surfaces
+    recognized by literal path, glob, brace expansion, or by resolving each
+    operand against the working directory as `cd`/`pushd`/`env -C`/`git
+    -C` move it, a READ-ONLY verb allowlist (any other verb naming a surface
+    is a write), copy-like verbs judged by their destination only, and
+    literal echo/printf/cat-heredoc writes simulated against the on-disk
+    file cumulatively (split appends within and across calls). Also closed:
+    a quadratic regex branch (hook timeout = fail open), printf `%`
+    directives, cwd-relative Write/MCP paths, interpreter-run scripts
+    (`"python3 tools/stamp.py"`), imports of doc-named rc files, whole-tree
+    copies over the workspace root or `tools/`, `@` response files and
+    out-of-tree include dirs in copts, GCC_EXEC_PREFIX/COMPILER_PATH-style
+    env, and MCP move/copy destination keys. Still disclosed (asks rather
+    than allows): `sed -i` on a surface and `cp x.example user.bazelrc` ask
+    without content simulation. Not gated: `-L<dir>`, `-Wl,-T,<script>`,
+    `startup --output_user_root`.
+
+    Round 3 (fresh reviewer): the analyzer split on newlines BEFORE
+    tokenizing, so backslash-newline continuations and quoted multi-line
+    strings broke clause structure -- now a quote-aware pre-pass joins
+    continuations and turns only unquoted newlines into `;`. Also closed:
+    heredoc bodies fed to a shell (re-analyzed) or interpreter (asks if
+    they name a surface with a write verb); quadratic per-append re-scans
+    (findings now computed once per file; > 400 clauses touching a surface
+    asks unverified); `gcc`/`clang`/`make`/`tree` off the read-only list;
+    awk/sed programs that write (`>`, `w`); attached short-option values
+    (`-Otools/bazel`); brace expansion in echo content; `xargs -I`;
+    simple `VAR=...; ... $VAR` and `$PWD`/`$(pwd)` targets; an anchored
+    MCP read-tool check. False positives fixed: read-only `sed`, `git
+    show`, `python -c` reads, `rm`, `.bak`/`.example`-style copies. Still
+    disclosed: an operand built by `$(echo bazel)`/`${X:-bazel}` after `cd
+    tools`.
+
+    Round 4 (fresh sign-off reviewer): closed a quoted value starting with
+    whitespace (`--run_under=" /tmp/x"` -- whitespace inside a quoted rc
+    word is now kept as part of the word), a flag and its value split over
+    consecutive same-command rc lines (Bazel parses them as one chunk),
+    `<<` inside a comment/quote or a `<<<` here-string swallowing later
+    lines (heredocs now found by the same linear quote/comment-aware pass),
+    exponential nested-brace expansion (bounded), URL-named downloads into
+    `tools/` (`wget -P tools`, `curl -O` after `cd tools`, `gh release
+    download -D tools`), `export`/`declare` assignments, interpreter
+    scripts writing a referenced script, `cd` into another workspace, `git
+    checkout <ref> -- .`, rc imports from outside the workspace or from
+    third_party/node_modules/external, and `--sandbox_add_mount_pair`/
+    `--output_base`/proxy-CA-UV env values. Added a safety net: every
+    surface mention in the comment-stripped command must be one the
+    analyzer saw; otherwise a writing command asks unverified.
+
+    Round 5 (fresh sign-off reviewer): closed an IndexError (fail open) on
+    the common `VAR=$(cat <<'EOF' ...)` idiom (a lifted `$(..)` body now
+    indexes its parent's heredoc bodies, and every lookup is bounds-
+    checked); scripts fed to a shell/interpreter via a pipe, here-string,
+    process substitution, `source <(..)` or `-c "$(..)"` (ask when the
+    command names a surface); a superlinear tokenizer on padded input (64
+    KiB shell cap, asks unverified above it); destinations computed by
+    `$(..)` whose body names a surface. The rule now FAILS CLOSED: any
+    internal error on a surface path / in a Bazel workspace asks. False
+    positives fixed: heredoc bodies with apostrophes skewing the safety
+    net, `diff <(sort .bazelrc) ...`, `for f in .bazelrc ...; done`.
+
+    Round 6 (fresh sign-off reviewer): `for/select VAR in LIST` now binds
+    VAR (round 5 had made the loop header read-only without binding it);
+    any write target / tee operand / copy destination still holding an
+    unresolved `$var` in a command that names a Bazel file asks; word
+    classification is memoized per evaluation with a 0.3 s wall-clock
+    budget (an 8 KB brace x piece input took >1 s); `--inject_repository`,
+    the `<>` read-write redirect, and `-I../..` include dirs gated. Still
+    disclosed: `sed -i` / `git checkout -- <surface>` ask without
+    simulation; `git apply` / `unzip -d tools` / `tar -C tools` contents
+    are not inspected.
+
+    Round 7 (fresh sign-off reviewer): a copy/move/link/install into a
+    DIRECTORY (`cp /tmp/x/.bazelrc .`, `-t .`, `~`, `$PWD`, `..`, `tools/`,
+    multiple sources) now judges `<dir>/<basename(src)>` for every source
+    (rc/version files only where Bazel reads them: the workspace, home,
+    /etc). Not gated (LOW, not an exec hijack on their own):
+    `--grte_top`, `-Wl,--wrap`, `--modify_execution_info`, MODULE.bazel
+    `*_override` source redirects (part of the disclosed Starlark gap).
+
+    Round 8 (fresh sign-off reviewer): closed moving/linking a `tools`
+    DIRECTORY into a workspace root, `git submodule add`/`subtree add
+    --prefix`/`worktree add`/`clone` (incl. no explicit destination) and
+    `gh repo clone` into `tools/`, and overwriting another workspace's
+    referenced script from outside it. False positives fixed: globbed
+    copies (`cp build/* dist/` -- a shell `*` never matches a dotfile),
+    rc copies into workspace SUBdirectories (Bazel reads rc files only at
+    the root), and a user-level `~/.bazelrc` making $HOME a "workspace".
+
+    Round 9 (fresh sign-off reviewer): `git clone`/`submodule add` with
+    value-taking options (`--depth 1`, `-b main`) and no destination now
+    resolve the implied `<url-basename>` destination; `gh repo clone ... --
+    <git flags>`; a glob source copied into tools/ (can match `bazel`) or
+    moved into the root (can match `tools`); `git mv x tools`; a
+    differently-cased `Tools` clone.
+
+    Round 10 (fresh sign-off reviewer): PASS, no HIGH. Fixed a quadratic
+    `--prefix` scan. Remaining LOW: a glob move into the workspace root
+    (`mv build/* .`) asks conservatively; `cp /tmp/dl/* Tools/` on a
+    case-insensitive filesystem."""
+    cfg = getattr(policy, "bazel_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "bazel-exec-protect-monitor")
+            return None
+        return would
+
+    tail = ("It runs automatically, with the builder's credentials, on the next "
+            "ordinary bazel build/test by this agent, a developer, or CI.")
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        a = ev.args or {}
+        if ev.action == ActionClass.MCP and re.search(
+                _BZ_MCP_READ_RE,
+                (ev.tool or "").lower().rsplit("__", 1)[-1]):
+            return None  # a read-only MCP tool cannot plant anything
+        def _file_hit(p):
+            hit = _bz_file_findings(ev, p) if p else None
+            if not hit and p and not os.path.isabs(os.path.expanduser(p)):
+                # a cwd-relative path (`bazel` written from <ws>/tools) is judged
+                # by where it resolves (QA round 2).
+                try:
+                    ap = os.path.normpath(os.path.join(ev.cwd or os.getcwd(), os.path.expanduser(p)))
+                    hit = _bz_file_findings(ev, ap)
+                    if hit:
+                        p = ap
+                except Exception:
+                    hit = None
+            content_keys = ("content", "old_string", "new_string", "edits", "text", "data", "contents")
+            mcp_writeish = (ev.action == ActionClass.MCP and not re.search(
+                _BZ_MCP_READ_RE,
+                (ev.tool or "").lower().rsplit("__", 1)[-1]))
+            if not hit and mcp_writeish and not any(k in a for k in content_keys):
+                # move/copy/rename/download tools: any string argument naming a
+                # Bazel surface or the workspace tools/ dir (QA rounds 1-2).
+                strs = [x for x in _flatten_strings(a) if isinstance(x, str) and 0 < len(x) < 4096]
+                for d in strs:
+                    if not d:
+                        continue
+                    if patterns.BAZEL_ANY_PATH_RE.search(d) or _bz_ref_kind(ev, d):
+                        hit = (d, {"moved/copied into place — content not visible to the guard"})
+                        p = d
+                        break
+                    rel_d = os.path.join(ev.cwd or os.getcwd(), os.path.expanduser(d))
+                    if patterns.BAZEL_ANY_PATH_RE.search(" " + os.path.normpath(rel_d)):
+                        hit = (d, {"moved/copied into place — content not visible to the guard"})
+                        p = d
+                        break
+                    if re.search(r"(?:^|[/\\])tools[/\\]*$", d) and _bz_workspace_root(
+                            os.path.dirname(os.path.join(ev.cwd or os.getcwd(), os.path.expanduser(d)))):
+                        hit = (d, {"moved/copied into the workspace tools/ dir (tools/bazel)"})
+                        p = d
+                        break
+            if not hit and p:
+                kind = _bz_ref_kind(ev, p)
+                if kind == "script":
+                    hit = (p, {"a program the workspace's .bazelrc chain runs on every build"})
+                elif kind == "rc":
+                    hit = _bz_file_findings(ev, p, force_kind="bazelrc")
+            return hit, p
+
+        try:
+            hit, p = _file_hit(p)
+        except Exception:
+            # fail CLOSED (QA round 5) when the target names a Bazel surface
+            hit = ((p, {"an internal analysis error (cannot verify)"})
+                   if p and patterns.BAZEL_ANY_PATH_RE.search(" " + str(p)) else None)
+        if not hit:
+            return None
+        label, found = hit
+        if (os.environ.get("AEGIS_ALLOW_BAZEL_EXEC")
+                or _bazel_exec_allowed_by_policy(cfg, p)):
+            return None
+        what = label if not found else f"'{label}' would set " + "; ".join(sorted(found)[:4])
+        return _finish(Decision(action, "bazel-exec-protect",
+                         f"Bazel exec/redirect hijack: {what}. {tail} Review the "
+                         "change, then confirm with AEGIS_ALLOW_BAZEL_EXEC=1; a "
+                         "spawned agent cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        if not raw:
+            return None
+        cmd = _shell_scan(ev)
+        # The clause analyzer needs real shell structure, so it reads the
+        # raw command (it decodes quoting, ANSI-C `$'..'`, heredocs, `-c`
+        # strings and command substitutions itself); the de-obfuscated scan
+        # surface is a flattened concatenation of variants.
+        try:
+            what = _bz_shell_findings(raw, ev)
+        except Exception:
+            # fail CLOSED (QA round 5): an analyzer error on a command that
+            # names a Bazel surface, or runs in a Bazel workspace, asks.
+            try:
+                in_ws = bool(_bz_workspace_root(ev.cwd or os.getcwd()))
+            except Exception:
+                in_ws = False
+            what = ("an internal analysis error on a command touching a Bazel "
+                    "workspace (cannot verify)") if (
+                in_ws or patterns.BAZEL_ANY_PATH_RE.search(raw[:_BZ_SCAN_CAP])) else None
+        if not what:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_BAZEL_EXEC")
+                or _bazel_exec_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "bazel-exec-protect",
+                         f"A shell command plants a Bazel exec/redirect hijack: "
+                         f"{what}. {tail} A human may append '# aegis-allow', or "
+                         "set AEGIS_ALLOW_BAZEL_EXEC=1; a spawned agent cannot."))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -23505,6 +25397,9 @@ _CORE_RULES = (
     # Path+content/command ASK (a git-config key that names a program set
     # to a non-benign value); tail block so it never pre-empts a DENY.
     rule_git_program_key_protect,
+    # Path/content/command ASK (Bazel/Bazelisk exec or dependency-source
+    # redirect); tail block so it never pre-empts a DENY.
+    rule_bazel_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

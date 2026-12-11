@@ -571,6 +571,14 @@ class Policy:
     # persistent `go env -w` CC/GOFLAGS -toolexec/GOPROXY/GOSUMDB. See
     # rules.rule_build_tool_exec_protect.
     build_tool_exec: dict = field(default_factory=dict)
+    # Bazel / Bazelisk exec-hijack protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on path/command]}. Empty -> defaults (mode=ask) apply.
+    # Covers tools/bazel, exec/redirect flags in .bazelrc-family files
+    # (--workspace_status_command, --run_under, --credential_helper,
+    # --host_jvm_args=-javaagent, --registry, ...), .bazeliskrc download
+    # redirects, and fork/path .bazelversion values. See
+    # rules.rule_bazel_exec_protect.
+    bazel_exec: dict = field(default_factory=dict)
     # Fetch-to-file backstop: {mode: deny|ask|monitor|off, allow: [regex on
     # command]}. Empty -> defaults (mode=ask) apply. Governs ONLY the
     # human-escapable tier -- a curl/wget/PowerShell/certutil fetch writing

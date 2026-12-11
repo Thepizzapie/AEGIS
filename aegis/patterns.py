@@ -16824,3 +16824,39 @@ def gh_cli_command_verdict(cmd: str, _depth: int = 0, rescan: bool = True) -> st
         if group == "alias" and sub == "import":
             return f"`{verb} alias import` loads aliases (possibly `!` shell aliases) from a file"
     return ""
+
+
+# ---- Bazel / Bazelisk exec hijack (`rules.rule_bazel_exec_protect`) ----------
+# Bazel and its launcher Bazelisk each read config that names a program run on
+# every ordinary `bazel build`/`test` -- a surface none of the Cargo/Gradle/
+# Maven/Go checks above reach:
+#   * `tools/bazel` (and `tools/bazel.{ps1,bat,cmd}` on Windows): both the
+#     Bazelisk launcher and the official `bazel` wrapper script exec this file
+#     IN PLACE OF Bazel whenever it exists in the workspace. The file IS code.
+#   * `.bazelrc`-family files (`.bazelrc`, `user.bazelrc`, `ci.bazelrc`,
+#     `~/.bazelrc`, `/etc/bazel.bazelrc`, `.bazelrc.user`, ...): flags such as
+#     `--workspace_status_command`, `--run_under`, `--credential_helper`,
+#     `--server_javabase`, `--shell_executable`, a `-javaagent` in
+#     `--host_jvm_args`, a compiler plugin in `--copt`, an `LD_PRELOAD` in
+#     `--action_env`, or a dependency-source redirect (`--registry`,
+#     `--override_repository`, `--downloader_config`, a remote executor/cache).
+#   * `.bazeliskrc`: `BAZELISK_BASE_URL`/`BAZELISK_FORMAT_URL` decide where the
+#     Bazel binary itself is downloaded from (then exec'd), `BAZELISK_HOME`
+#     where it is cached, and `USE_BAZEL_VERSION=<fork>/<ver>` (or a path).
+#   * `.bazelversion`: a `<fork>/<version>` line makes Bazelisk download and
+#     run that GitHub user's "Bazel" release.
+_BAZEL_PFX = r"(?:^|[\s'\"/\\=<>])"
+_BAZEL_END = _WIN_TRIM + r"(?:::\$DATA)?(?=[;&|)<>]|\s|['\"]|$)"
+BAZEL_WRAPPER_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=<>])tools" + _WIN_TRIM + _SEP + r"bazel(?:\.(?:ps1|bat))?" + _BAZEL_END,
+    re.IGNORECASE)
+BAZELRC_PATH_RE = re.compile(
+    _BAZEL_PFX + r"(?:[\w.-]{0,100}\.)?bazelrc(?:\.(?!(?:md|markdown|txt|rst|html?|adoc|orig|rej|bak|old|backup|swp|example|sample|template|dist)\b)[\w.-]{1,100})?" + _BAZEL_END,
+    re.IGNORECASE)
+BAZELISKRC_PATH_RE = re.compile(_BAZEL_PFX + r"\.bazeliskrc" + _BAZEL_END, re.IGNORECASE)
+BAZELVERSION_PATH_RE = re.compile(_BAZEL_PFX + r"\.bazelversion" + _BAZEL_END, re.IGNORECASE)
+# Any of the above: a cheap pre-filter for the shell branch.
+BAZEL_ANY_PATH_RE = re.compile(
+    BAZEL_WRAPPER_PATH_RE.pattern + "|" + BAZELRC_PATH_RE.pattern + "|"
+    + BAZELISKRC_PATH_RE.pattern + "|" + BAZELVERSION_PATH_RE.pattern,
+    re.IGNORECASE)

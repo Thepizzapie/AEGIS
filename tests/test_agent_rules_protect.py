@@ -614,7 +614,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; settings.local.json env API redirect.
                       "rule_claude_api_redirect_protect",
                       # ASK by default; git-config program keys.
-                      "rule_git_program_key_protect"}
+                      "rule_git_program_key_protect",
+                      # ASK by default; Bazel/Bazelisk exec + source redirect.
+                      "rule_bazel_exec_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 
