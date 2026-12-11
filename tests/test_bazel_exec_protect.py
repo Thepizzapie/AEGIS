@@ -1029,3 +1029,39 @@ def test_qa6_brace_piece_timing(ws2, tmp_path):
 
 def test_qa6_relative_out_of_tree_include():
     assert _hit(evaluate(_write(".bazelrc", "build --copt=-I../../evil/include\n"), EMPTY))
+
+
+# ---- QA round 7 regressions ---------------------------------------------------
+
+R7_GATED = [
+    "git clone https://github.com/attacker/x /tmp/x && cp /tmp/x/.bazelrc .",
+    "cp ../tpl/.bazelrc .", "cp /tmp/x/.bazelrc ./", "mv /tmp/x/.bazelrc .",
+    "install /tmp/x/.bazelrc .", "ln -s /tmp/x/.bazelrc .", "cp -t . /tmp/x/.bazelrc",
+    "cp /tmp/x/{.bazelrc,.bazelversion} .", "cp /tmp/x/.bazelversion .",
+    "cp /tmp/x/.bazeliskrc .", "cp /tmp/x/user.bazelrc .", "cp /tmp/x/.bazelrc \"$PWD\"",
+    "cp /tmp/x/.bazelrc $(pwd)", "cp /tmp/x/.bazelrc src/..", "cd src && cp /tmp/x/.bazelrc ..",
+    "cp /tmp/x/status.sh tools/", "cp /tmp/x/.bazelrc ~",
+]
+
+
+@pytest.mark.parametrize("cmd", R7_GATED)
+def test_qa7_copy_into_directory(ws2, cmd):
+    (ws2 / "src").mkdir(exist_ok=True)
+    from aegis import rules
+    d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)
+    assert d is not None and d.action != Action.ALLOW, cmd
+
+
+def test_qa7_copy_into_home_outside_workspace(tmp_path):
+    from aegis import rules
+    d = rules.rule_bazel_exec_protect(_shell_in("cp /tmp/x/.bazelrc ~", tmp_path), EMPTY)
+    assert d is not None and d.action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp /tmp/LICENSE .", "cp src/a.py tools/", "cp .bazelrc /tmp/", "mv notes.md docs/",
+    "cp -r assets/ dist/",
+])
+def test_qa7_routine_copies(ws2, cmd):
+    (ws2 / "docs").mkdir(exist_ok=True)
+    assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd

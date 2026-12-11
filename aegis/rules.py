@@ -24383,6 +24383,25 @@ def _bz_coarse(cmd: str) -> str:
     return "".join(out)
 
 
+def _bz_dir_bazel_reads(dst: str, cdir, root) -> bool:
+    """Whether an rc/version file copied into directory `dst` lands where
+    Bazel/Bazelisk would read it: the workspace, the home directory, or
+    /etc (or the location is unknown). A copy into /tmp/ is a backup."""
+    if cdir is None or "$" in dst:
+        return True
+    try:
+        d = os.path.normpath(os.path.join(cdir, os.path.expanduser(dst)))
+        home = os.path.normpath(os.path.expanduser("~"))
+        if d in (home, "/etc") or d.lower().endswith(("programdata",)):
+            return True
+        if root:
+            r = os.path.normpath(root)
+            return d == r or d.startswith(r + os.sep)
+        return _bz_workspace_root(d) is not None
+    except Exception:
+        return True
+
+
 def _bz_unresolved_var(w: str) -> bool:
     """A word that still holds a `$VAR` (not HOME/PWD/placeholders) after
     substitution."""
@@ -24701,6 +24720,38 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
             else:
                 dests, srcs = ops[-1:], ops[:-1]
             recursive = any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", x) for x in args)
+            # A DIRECTORY destination writes <dst>/<basename(src)> (QA round
+            # 7: `cp /tmp/x/.bazelrc .`): judge that path for every source.
+            for dst in dests:
+                dk = _bz_word_kind(dst, cdir, root, refs)
+                is_dir = (tdir is not None or dst.endswith(("/", "\\")) or dk in ("root", "toolsdir")
+                          or len(srcs) > 1 or dst in ("~", ".", "..")
+                          or re.fullmatch(r"\$\{?(?:HOME|PWD|__BZCS_pwd__)\}?/?", dst) is not None)
+                if not is_dir and cdir and "$" not in dst:
+                    try:
+                        is_dir = os.path.isdir(os.path.join(cdir, os.path.expanduser(dst)))
+                    except Exception:
+                        is_dir = False
+                if not is_dir:
+                    continue
+                exp_srcs = []
+                for s_ in srcs:
+                    m_ = re.search(r"\{([^{}]{0,400})\}", s_)
+                    exp_srcs += ([s_[:m_.start()] + alt + s_[m_.end():] for alt in m_.group(1).split(",")[:16]]
+                                 if m_ and "," in m_.group(1) else [s_])
+                for s_ in exp_srcs:
+                    base = re.split(r"[/\\]", s_.rstrip("/\\"))[-1]
+                    if not base or base in (".", ".."):
+                        continue
+                    cand = dst.rstrip("/\\") + "/" + base if dst not in ("/",) else "/" + base
+                    ck = _bz_word_kind(cand, cdir, root, refs)
+                    if ck == "wrapper":
+                        return _BZ_WRAPPER_LABEL + " (copied into tools/)"
+                    if ck == "script":
+                        return f"{cand} — a program the workspace's .bazelrc chain runs on every build"
+                    if ck and ck not in ("root", "toolsdir"):
+                        if _bz_dir_bazel_reads(dst, cdir, root):
+                            opaque.add(ck)
             for dst in dests:
                 k = _bz_word_kind(dst, cdir, root, refs)
                 if not k and "$__BZCS__" in dst and cmd_mentions:
@@ -24999,7 +25050,15 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     the `<>` read-write redirect, and `-I../..` include dirs gated. Still
     disclosed: `sed -i` / `git checkout -- <surface>` ask without
     simulation; `git apply` / `unzip -d tools` / `tar -C tools` contents
-    are not inspected."""
+    are not inspected.
+
+    Round 7 (fresh sign-off reviewer): a copy/move/link/install into a
+    DIRECTORY (`cp /tmp/x/.bazelrc .`, `-t .`, `~`, `$PWD`, `..`, `tools/`,
+    multiple sources) now judges `<dir>/<basename(src)>` for every source
+    (rc/version files only where Bazel reads them: the workspace, home,
+    /etc). Not gated (LOW, not an exec hijack on their own):
+    `--grte_top`, `-Wl,--wrap`, `--modify_execution_info`, MODULE.bazel
+    `*_override` source redirects (part of the disclosed Starlark gap)."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
