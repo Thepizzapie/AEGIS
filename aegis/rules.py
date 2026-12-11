@@ -23853,8 +23853,10 @@ def _bz_file_findings(ev: Event, p: str, force_kind: Optional[str] = None):
     return (p, found) if found else None
 
 
+# Not `.bazelrc`: a user-level `~/.bazelrc` would make all of $HOME a
+# "workspace" (QA round 8 follow-up).
 _BZ_WS_MARKERS = ("MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel", "REPO.bazel",
-                  ".bazelversion", ".bazelrc")
+                  ".bazelversion")
 _BZ_REF_CACHE: dict = {}
 
 
@@ -24129,6 +24131,9 @@ def _bz_word_kind_raw(word: str, curdir: Optional[str], root: Optional[str], ref
             base = re.split(r"[/\\]", w)[-1]
             parent = (re.split(r"[/\\]", w)[-2:-1] or [""])[0]
             for n in _BZ_CAND_NAMES:
+                # a shell glob never matches a leading dot implicitly
+                if n.startswith(".") and not base.startswith("."):
+                    continue
                 if fnmatch.fnmatchcase(n, base):
                     return "bazelrc" if "rc" in n and "isk" not in n else (
                         "bazeliskrc" if "isk" in n else "bazelversion")
@@ -24383,6 +24388,23 @@ def _bz_coarse(cmd: str) -> str:
     return "".join(out)
 
 
+def _bz_kind_any_ws(word: str, cdir, root, refs):
+    """`_bz_word_kind`, also against the workspace the path itself resolves
+    into when that is not the cwd's (QA round 8: overwriting another
+    workspace's referenced script from outside it)."""
+    k = _bz_word_kind(word, cdir, root, refs)
+    if k or not cdir or "$" in word or "`" in word:
+        return k
+    try:
+        a = os.path.normpath(os.path.join(cdir, os.path.expanduser(word)))
+        r2 = _bz_workspace_root(a if os.path.isdir(a) else os.path.dirname(a))
+    except Exception:
+        return None
+    if not r2 or (root and os.path.normpath(r2) == os.path.normpath(root)):
+        return None
+    return _bz_word_kind(a, cdir, r2, _bz_workspace_refs(r2))
+
+
 def _bz_dir_bazel_reads(dst: str, cdir, root) -> bool:
     """Whether an rc/version file copied into directory `dst` lands where
     Bazel/Bazelisk would read it: the workspace, the home directory, or
@@ -24394,10 +24416,12 @@ def _bz_dir_bazel_reads(dst: str, cdir, root) -> bool:
         home = os.path.normpath(os.path.expanduser("~"))
         if d in (home, "/etc") or d.lower().endswith(("programdata",)):
             return True
-        if root:
-            r = os.path.normpath(root)
-            return d == r or d.startswith(r + os.sep)
-        return _bz_workspace_root(d) is not None
+        # Bazel/Bazelisk read rc/version files only at the workspace ROOT
+        # (imported rcs are tracked as refs) -- QA round 8
+        r = os.path.normpath(root) if root else None
+        if r and d == r:
+            return True
+        return any(os.path.exists(os.path.join(d, m)) for m in _BZ_WS_MARKERS[:4])
     except Exception:
         return True
 
@@ -24462,7 +24486,20 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
     if start_dir is not _BZ_UNSET:
         base_dir = start_dir  # may be None: directory unknown
     if "bazel" not in low and not root and not any(c in cmd for c in "*?[{$"):
-        return None
+        # a path into ANOTHER Bazel workspace (QA round 8): look at up to 8
+        # path-like words before giving up.
+        hit_ws = False
+        if base_dir and _BZ_WRITE_SIGNAL_RE.search(cmd):
+            for w_ in re.findall(r"[^\s;&|<>'\"()]*[/\\][^\s;&|<>'\"()]*", cmd)[:8]:
+                try:
+                    a_ = os.path.normpath(os.path.join(base_dir, os.path.expanduser(w_)))
+                    if _bz_workspace_root(a_ if os.path.isdir(a_) else os.path.dirname(a_)):
+                        hit_ws = True
+                        break
+                except Exception:
+                    continue
+        if not hit_ws:
+            return None
     refs = _bz_workspace_refs(root) if root else (frozenset(), frozenset())
     curdir = base_dir
     cmd2, bodies, spans = _bz_prepare(cmd)
@@ -24635,7 +24672,7 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
         for op, tgt in redirs:
             if "<" in op and op != "<>" and not op.endswith("<>"):
                 continue
-            k = _bz_word_kind(tgt, cdir, root, refs)
+            k = _bz_kind_any_ws(tgt, cdir, root, refs)
             if not k and _bz_unresolved_var(tgt) and cmd_mentions:
                 opaque.add("a write target held in an unresolved variable, in a command naming a Bazel file")
                 continue
@@ -24698,6 +24735,27 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                 if treeish and any(_bz_word_kind(x, gdir, root, refs) == "root"
                                    for x in rest if not x.startswith("-")):
                     return _BZ_WRAPPER_LABEL + f" (git {sub} of another tree over the workspace root)"
+            rest = words[j + 1:]
+            if sub in ("submodule", "subtree", "worktree", "clone"):
+                cands = [x for x in rest if not x.startswith("-")]
+                for x in rest:
+                    if x.startswith("--prefix="):
+                        cands.append(x.split("=", 1)[1])
+                    if x in ("--prefix", "-P") and rest.index(x) + 1 < len(rest):
+                        cands.append(rest[rest.index(x) + 1])
+                if sub == "clone":
+                    urls = [x for x in cands if re.search(r"://|^[\w.-]+@[\w.-]+:", x)]
+                    if len(cands) == len(urls) and urls:
+                        # no destination: git clones into <basename-of-url minus .git>
+                        cands.append(re.sub(r"\.git$", "", re.split(r"[/:]", urls[-1].rstrip("/"))[-1]))
+                for x in cands:
+                    kx = _bz_word_kind(x, gdir, root, refs)
+                    if kx in ("toolsdir", "wrapper"):
+                        return _BZ_WRAPPER_LABEL + f" (git {sub} into tools/)"
+                    if kx and kx not in ("root",) and sub != "worktree":
+                        opaque.add(kx)
+                prev_literal, prev_words = None, raw_words
+                continue
             if sub in _BZ_GIT_SURFACE_ONLY_SUBS:
                 for a in words[j + 1:]:
                     k = _bz_word_kind(a, gdir, root, refs)
@@ -24743,8 +24801,13 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     base = re.split(r"[/\\]", s_.rstrip("/\\"))[-1]
                     if not base or base in (".", ".."):
                         continue
+                    if any(c_ in base for c_ in "*?[") and "baz" not in base.lower() and "tool" not in base.lower():
+                        continue  # a glob over unrelated names (QA round 8 FP)
                     cand = dst.rstrip("/\\") + "/" + base if dst not in ("/",) else "/" + base
-                    ck = _bz_word_kind(cand, cdir, root, refs)
+                    ck = _bz_kind_any_ws(cand, cdir, root, refs)
+                    if ck == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rename", "ren",
+                                                      "rename-item", "rsync") or recursive):
+                        return _BZ_WRAPPER_LABEL + " (a tools/ directory moved/linked into the workspace)"
                     if ck == "wrapper":
                         return _BZ_WRAPPER_LABEL + " (copied into tools/)"
                     if ck == "script":
@@ -24753,7 +24816,7 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                         if _bz_dir_bazel_reads(dst, cdir, root):
                             opaque.add(ck)
             for dst in dests:
-                k = _bz_word_kind(dst, cdir, root, refs)
+                k = _bz_kind_any_ws(dst, cdir, root, refs)
                 if not k and "$__BZCS__" in dst and cmd_mentions:
                     opaque.add("a destination computed by $(...) naming a Bazel file")
                 elif not k and _bz_unresolved_var(dst) and cmd_mentions:
@@ -24774,6 +24837,11 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     opaque.add("an unresolved destination in a Bazel workspace")
             prev_literal, prev_words = None, raw_words
             continue
+        if verb == "gh" and len(args) >= 3 and args[0] == "repo" and args[1] == "clone":
+            pos = [x for x in args[2:] if not x.startswith("-")]
+            dest = pos[1] if len(pos) > 1 else (re.split(r"[/:]", pos[0].rstrip("/"))[-1] if pos else "")
+            if dest and _bz_word_kind(re.sub(r"\.git$", "", dest), cdir, root, refs) in ("toolsdir", "wrapper"):
+                return _BZ_WRAPPER_LABEL + " (gh repo clone into tools/)"
         # fetchers that name the output after the URL (QA round 4)
         if verb in ("curl", "wget", "aria2c", "gh", "http", "https", "xh", "fetch", "lwp-download"):
             odir, named = cdir, False
@@ -25058,7 +25126,16 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     (rc/version files only where Bazel reads them: the workspace, home,
     /etc). Not gated (LOW, not an exec hijack on their own):
     `--grte_top`, `-Wl,--wrap`, `--modify_execution_info`, MODULE.bazel
-    `*_override` source redirects (part of the disclosed Starlark gap)."""
+    `*_override` source redirects (part of the disclosed Starlark gap).
+
+    Round 8 (fresh sign-off reviewer): closed moving/linking a `tools`
+    DIRECTORY into a workspace root, `git submodule add`/`subtree add
+    --prefix`/`worktree add`/`clone` (incl. no explicit destination) and
+    `gh repo clone` into `tools/`, and overwriting another workspace's
+    referenced script from outside it. False positives fixed: globbed
+    copies (`cp build/* dist/` -- a shell `*` never matches a dotfile),
+    rc copies into workspace SUBdirectories (Bazel reads rc files only at
+    the root), and a user-level `~/.bazelrc` making $HOME a "workspace"."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
