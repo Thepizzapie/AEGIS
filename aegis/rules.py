@@ -23978,7 +23978,9 @@ def _bz_ref_kind(ev: Event, p: str) -> Optional[str]:
     return None
 
 
-_BZ_CAND_NAMES = (".bazelrc", "user.bazelrc", ".bazelrc.user", ".bazeliskrc", ".bazelversion")
+# Names Bazel/Bazelisk read on their own (an imported `user.bazelrc` is a
+# workspace ref, resolved separately) -- glob matching only.
+_BZ_CAND_NAMES = (".bazelrc", ".bazelrc.user", ".bazeliskrc", ".bazelversion")
 _BZ_WRAPPER_NAMES = ("bazel", "bazel.ps1", "bazel.bat")
 _BZ_READONLY = {
     "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack",
@@ -23999,6 +24001,11 @@ _BZ_GIT_WRITE_SUBS = {"checkout", "restore", "clone", "apply", "am", "mv", "cher
                       "merge", "pull", "reset", "stash", "rebase", "switch", "worktree",
                       "read-tree", "checkout-index", "update-index", "submodule",
                       "archive", "show", "cat-file"}
+_BZ_GIT_OPT_WITH_VALUE = {
+    "-b", "--branch", "--depth", "--filter", "-o", "--origin", "-c", "--config",
+    "--reference", "--reference-if-able", "--separate-git-dir", "-u", "--upload-pack",
+    "-j", "--jobs", "--shallow-since", "--shallow-exclude", "--template",
+    "--server-option", "--bundle-uri", "--name", "--revision", "-m", "--message"}
 _BZ_GIT_SURFACE_ONLY_SUBS = {"checkout", "restore", "clone", "apply", "am", "mv",
                              "checkout-index"}
 _BZ_INTERPRETERS = re.compile(r"(?:ba|z|da|k|c|tc|fi)?sh|pwsh|powershell|python[0-9.]*|perl"
@@ -24737,25 +24744,46 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     return _BZ_WRAPPER_LABEL + f" (git {sub} of another tree over the workspace root)"
             rest = words[j + 1:]
             if sub in ("submodule", "subtree", "worktree", "clone"):
-                cands = [x for x in rest if not x.startswith("-")]
+                cands, skip = [], False
+                for x in rest:
+                    if skip:
+                        skip = False
+                        continue
+                    if x in _BZ_GIT_OPT_WITH_VALUE:
+                        skip = True
+                        continue
+                    if not x.startswith("-"):
+                        cands.append(x)
                 for x in rest:
                     if x.startswith("--prefix="):
                         cands.append(x.split("=", 1)[1])
                     if x in ("--prefix", "-P") and rest.index(x) + 1 < len(rest):
                         cands.append(rest[rest.index(x) + 1])
-                if sub == "clone":
-                    urls = [x for x in cands if re.search(r"://|^[\w.-]+@[\w.-]+:", x)]
+                if sub == "submodule" and cands[:1] == ["add"]:
+                    cands = cands[1:]
+                if sub in ("clone", "submodule"):
+                    urls = [x for x in cands if re.search(r"://|^[\w.-]+@[\w.-]+:|^\.{0,2}/", x)]
                     if len(cands) == len(urls) and urls:
                         # no destination: git clones into <basename-of-url minus .git>
                         cands.append(re.sub(r"\.git$", "", re.split(r"[/:]", urls[-1].rstrip("/"))[-1]))
                 for x in cands:
                     kx = _bz_word_kind(x, gdir, root, refs)
+                    if kx is None and root and x.lower() in ("tools", "./tools", "tools/"):
+                        kx = _bz_word_kind("tools", gdir, root, refs)  # case-insensitive FS
                     if kx in ("toolsdir", "wrapper"):
                         return _BZ_WRAPPER_LABEL + f" (git {sub} into tools/)"
                     if kx and kx not in ("root",) and sub != "worktree":
                         opaque.add(kx)
                 prev_literal, prev_words = None, raw_words
                 continue
+            if sub == "mv":
+                ops_ = [x for x in rest if not x.startswith("-")]
+                if ops_ and _bz_word_kind(ops_[-1], gdir, root, refs) in ("toolsdir", "root") and any(
+                        re.split(r"[/\\]", o.rstrip("/\\"))[-1] in ("tools",) + _BZ_WRAPPER_NAMES
+                        for o in ops_[:-1]) or (ops_ and _bz_word_kind(ops_[-1], gdir, root, refs) == "toolsdir"
+                                                 and len(ops_) == 2 and not os.path.isdir(
+                                                     os.path.join(gdir or "", ops_[-1]))):
+                    return _BZ_WRAPPER_LABEL + " (git mv into tools/)"
             if sub in _BZ_GIT_SURFACE_ONLY_SUBS:
                 for a in words[j + 1:]:
                     k = _bz_word_kind(a, gdir, root, refs)
@@ -24801,8 +24829,14 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     base = re.split(r"[/\\]", s_.rstrip("/\\"))[-1]
                     if not base or base in (".", ".."):
                         continue
-                    if any(c_ in base for c_ in "*?[") and "baz" not in base.lower() and "tool" not in base.lower():
-                        continue  # a glob over unrelated names (QA round 8 FP)
+                    if any(c_ in base for c_ in "*?["):
+                        # a glob source: could it name `bazel` landing in
+                        # tools/, or a `tools` dir landing in the root?
+                        if dk == "toolsdir" and any(fnmatch.fnmatchcase(n, base) for n in _BZ_WRAPPER_NAMES):
+                            return _BZ_WRAPPER_LABEL + " (a glob copy into tools/ can match `bazel`)"
+                        if dk == "root" and fnmatch.fnmatchcase("tools", base) and (
+                                recursive or verb in ("mv", "move", "move-item", "ln", "rsync")):
+                            return _BZ_WRAPPER_LABEL + " (a glob move into the workspace root can carry tools/)"
                     cand = dst.rstrip("/\\") + "/" + base if dst not in ("/",) else "/" + base
                     ck = _bz_kind_any_ws(cand, cdir, root, refs)
                     if ck == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rename", "ren",
@@ -24838,7 +24872,8 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
             prev_literal, prev_words = None, raw_words
             continue
         if verb == "gh" and len(args) >= 3 and args[0] == "repo" and args[1] == "clone":
-            pos = [x for x in args[2:] if not x.startswith("-")]
+            ga = args[2:args.index("--")] if "--" in args else args[2:]
+            pos = [x for x in ga if not x.startswith("-")]
             dest = pos[1] if len(pos) > 1 else (re.split(r"[/:]", pos[0].rstrip("/"))[-1] if pos else "")
             if dest and _bz_word_kind(re.sub(r"\.git$", "", dest), cdir, root, refs) in ("toolsdir", "wrapper"):
                 return _BZ_WRAPPER_LABEL + " (gh repo clone into tools/)"
@@ -25135,7 +25170,14 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     referenced script from outside it. False positives fixed: globbed
     copies (`cp build/* dist/` -- a shell `*` never matches a dotfile),
     rc copies into workspace SUBdirectories (Bazel reads rc files only at
-    the root), and a user-level `~/.bazelrc` making $HOME a "workspace"."""
+    the root), and a user-level `~/.bazelrc` making $HOME a "workspace".
+
+    Round 9 (fresh sign-off reviewer): `git clone`/`submodule add` with
+    value-taking options (`--depth 1`, `-b main`) and no destination now
+    resolve the implied `<url-basename>` destination; `gh repo clone ... --
+    <git flags>`; a glob source copied into tools/ (can match `bazel`) or
+    moved into the root (can match `tools`); `git mv x tools`; a
+    differently-cased `Tools` clone."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

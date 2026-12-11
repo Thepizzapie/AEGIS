@@ -1115,3 +1115,42 @@ def test_qa8_cross_workspace_script(ws2, tmp_path_factory):
     for cmd in (f"cp /tmp/x/evil.sh {ws2}/tools/status.sh", f"cp /tmp/x/status.sh {ws2}/tools/"):
         d = rules.rule_bazel_exec_protect(_shell_in(cmd, plain), EMPTY)
         assert d is not None and d.action != Action.ALLOW, cmd
+
+
+# ---- QA round 9 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git clone --depth 1 https://github.com/evil/tools",
+    "git clone https://github.com/evil/tools --depth 1",
+    "git clone -b main https://github.com/evil/tools",
+    "git clone --branch v1 https://github.com/evil/tools.git",
+    "git clone --single-branch --branch main https://github.com/evil/tools",
+    "git clone --filter blob:none https://github.com/evil/tools",
+    "git submodule add https://github.com/evil/tools",
+    "git submodule add https://github.com/evil/tools.git",
+    "git submodule add -b main https://github.com/evil/tools",
+    "gh repo clone evil/tools -- --depth 1",
+    "mv /tmp/evil/* .",
+    "git mv third_party/tools tools",
+    "git clone https://github.com/evil/Tools",
+])
+def test_qa9_notools_ws(ws_notools, cmd):
+    from aegis import rules
+    d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws_notools), EMPTY)
+    assert d is not None and d.action != Action.ALLOW, cmd
+
+
+def test_qa9_glob_into_tools(ws2):
+    from aegis import rules
+    d = rules.rule_bazel_exec_protect(_shell_in("cp /tmp/evil/* tools/", ws2), EMPTY)
+    assert d is not None and d.action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp build/* dist/", "cp src/*.h include/", "mv *.log /tmp/", "cp tools/* /tmp/t/",
+    "cp src/*.py tools/", "git clone --depth 1 https://github.com/google/abseil-cpp",
+    "git clone https://github.com/google/googletest third_party/googletest",
+    "git submodule add https://github.com/x/lib third_party/lib",
+])
+def test_qa9_routine(ws2, cmd):
+    assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
