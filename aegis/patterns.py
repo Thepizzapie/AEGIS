@@ -16851,7 +16851,7 @@ BAZEL_WRAPPER_PATH_RE = re.compile(
     r"(?:^|[\s'\"/\\=<>])tools" + _WIN_TRIM + _SEP + r"bazel(?:\.(?:ps1|bat))?" + _BAZEL_END,
     re.IGNORECASE)
 BAZELRC_PATH_RE = re.compile(
-    _BAZEL_PFX + r"(?:[\w.-]{0,100}\.)?bazelrc(?:\.(?!(?:md|markdown|txt|rst|html?|adoc|orig|rej)\b)[\w.-]{1,100})?" + _BAZEL_END,
+    _BAZEL_PFX + r"(?:[\w.-]{0,100}\.)?bazelrc(?:\.(?!(?:md|markdown|txt|rst|html?|adoc|orig|rej|bak|old|backup|swp|example|sample|template|dist)\b)[\w.-]{1,100})?" + _BAZEL_END,
     re.IGNORECASE)
 BAZELISKRC_PATH_RE = re.compile(_BAZEL_PFX + r"\.bazeliskrc" + _BAZEL_END, re.IGNORECASE)
 BAZELVERSION_PATH_RE = re.compile(_BAZEL_PFX + r"\.bazelversion" + _BAZEL_END, re.IGNORECASE)

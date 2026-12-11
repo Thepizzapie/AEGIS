@@ -23945,11 +23945,11 @@ _BZ_READONLY = {
     "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack",
     "diff", "cmp", "wc", "ls", "stat", "file", "bazel", "bazelisk", "echo", "printf",
     "test", "[", "[[", "realpath", "readlink", "md5sum", "sha1sum", "sha256sum",
-    "sha512sum", "shasum", "b2sum", "cksum", "bat", "hexdump", "od", "strings", "tree",
+    "sha512sum", "shasum", "b2sum", "cksum", "bat", "hexdump", "od", "strings",
     "du", "chmod", "touch", "source", ".", "type", "which", "command", "true", "false",
     "basename", "dirname", "nl", "column", "jq", "buildifier", "ibazel", "cut", "tr",
     "pwd", "export", "set", "unset", "local", "declare", "mkdir", "rmdir", "open",
-    "xdg-open", "code", "idea", "bazel.exe", "bazelisk.exe", "gcc", "clang", "make",
+    "xdg-open", "code", "idea", "bazel.exe", "bazelisk.exe",
 }
 _BZ_COPY_VERBS = {"cp", "mv", "ln", "install", "rsync", "scp", "rclone", "ditto",
                   "robocopy", "xcopy", "copy", "move", "copy-item", "move-item", "cpi",
@@ -23959,7 +23959,7 @@ _BZ_GIT_WRITE_SUBS = {"checkout", "restore", "clone", "apply", "am", "mv", "cher
                       "read-tree", "checkout-index", "update-index", "submodule",
                       "archive", "show", "cat-file"}
 _BZ_GIT_SURFACE_ONLY_SUBS = {"checkout", "restore", "clone", "apply", "am", "mv",
-                             "checkout-index", "show", "cat-file"}
+                             "checkout-index"}
 _BZ_INTERPRETERS = re.compile(r"(?:ba|z|da|k|c|tc|fi)?sh|pwsh|powershell|python[0-9.]*|perl"
                               r"|ruby|node|deno|bun|php|lua|tclsh|osascript")
 _BZ_PREFIX_CMDS = {"sudo", "doas", "nohup", "time", "nice", "ionice", "exec", "builtin",
@@ -23995,24 +23995,6 @@ def _bz_split_heredocs(cmd: str):
     return "\n".join(out), bodies
 
 
-def _bz_strip_shell_comment(line: str) -> str:
-    """Cut an unquoted `#` that starts a word (a shell comment)."""
-    q, esc = "", False
-    for i, c in enumerate(line):
-        if esc:
-            esc = False
-        elif c == "\\" and q != "'":
-            esc = True
-        elif q:
-            if c == q:
-                q = ""
-        elif c in "'\"":
-            q = c
-        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
-            return line[:i]
-    return line
-
-
 def _bz_brace_expand(word: str) -> list:
     """One level of `a{b,c}d` brace expansion (QA round 1)."""
     m = re.search(r"\{([^{}]{0,200},[^{}]{0,200})\}", word)
@@ -24031,12 +24013,13 @@ _BZ_CMDSUB_RE = re.compile(r"\$\((?:[^()]|\([^()]*\)){0,2000}\)|`[^`]{0,2000}`")
 
 
 def _bz_tokens(line: str) -> list:
-    line = _bz_strip_shell_comment(line)
     # bash ANSI-C quoting `$'..\x65..'` decoded to a plain quoted word
     line = re.sub(r"\$'((?:[^'\\]|\\.){0,4000})'", _bz_ansi_c, line)
     # command substitutions become an opaque placeholder word so `$(pwd)/.bazelrc`
     # stays one word (QA round 2); their bodies are analyzed separately.
-    line = _BZ_CMDSUB_RE.sub("$__BZCS__", line)
+    line = _BZ_CMDSUB_RE.sub(
+        lambda m: "$__BZCS_pwd__" if m.group(0)[2:-1].strip() in ("pwd", "pwd -P", "pwd -L") else "$__BZCS__",
+        line)
     try:
         lx = shlex.shlex(line, posix=True, punctuation_chars=";&|<>()")
         lx.whitespace_split = True
@@ -24093,6 +24076,9 @@ def _bz_word_kind(word: str, curdir: Optional[str], root: Optional[str], refs) -
                 if k:
                     return k
     pieces = {word} | set(re.split(r"[:=,]", word))
+    if word.startswith("-") and not word.startswith("--"):
+        # attached short-option value: `-Otools/bazel`, `-sSLotools/bazel`
+        pieces |= {word[k:] for k in range(2, min(len(word), 8))}
     for w in pieces:
         if not w:
             continue
@@ -24125,6 +24111,12 @@ def _bz_word_kind(word: str, curdir: Optional[str], root: Optional[str], refs) -
         return None
     if "$" in word or "`" in word:
         return None
+    if word.startswith("-") and not word.startswith("--"):
+        for k in range(2, min(len(word), 8)):
+            r_ = _bz_word_kind(word[k:], curdir, root, refs) if not word[k:].startswith("-") else None
+            if r_ and r_ not in ("root", "toolsdir"):
+                return r_
+        return None
     try:
         a = os.path.normcase(os.path.normpath(os.path.join(curdir, os.path.expanduser(word))))
     except Exception:
@@ -24152,7 +24144,7 @@ def _bz_literal(words: list, bodies, redirs) -> Optional[str]:
         return None
     verb = os.path.basename(words[0]).lower()
     args = words[1:]
-    if any("$" in a or "`" in a for a in args):
+    if any("$" in a or "`" in a or re.search(r"\{[^{}]*,[^{}]*\}", a) for a in args):
         return None
     if verb == "echo":
         nl = True
@@ -24198,7 +24190,8 @@ def _bz_strip_prefix(words: list, curdir):
                     i += 1
                 elif words[i].startswith("--chdir="):
                     d = _bz_cd(d, words[i].split("=", 1)[1])
-                elif words[i] in ("-u", "-g", "-s", "-k") and i + 1 < len(words):
+                elif words[i] in ("-u", "-g", "-s", "-k", "-I", "-d", "-n", "-P", "-L", "-E", "-a",
+                                  "--replace", "--delimiter", "--max-args") and i + 1 < len(words):
                     i += 1
                 i += 1
             if b == "timeout" and i < len(words) and re.fullmatch(r"[\d.]+[smhd]?", words[i]):
@@ -24243,22 +24236,71 @@ def _bz_kind_findings(kind: str, pre: str, post: str) -> set:
 _BZ_UNSET = object()
 
 
+def _bz_prepare(cmd: str) -> str:
+    """Quote-aware pre-pass (QA round 3): drop backslash-newline
+    continuations outside single quotes, turn an UNQUOTED newline into `;`
+    (a newline inside quotes stays part of the word), and cut `#` comments."""
+    out, q, i, n = [], "", 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and q != "'" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if q:
+            if c == q:
+                q = ""
+            out.append(c)
+        elif c in "'\"":
+            q = c
+            out.append(c)
+        elif c == "\n":
+            out.append(" ; ")
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t;&|()\n"):
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+_BZ_PY_WRITEISH = re.compile(
+    r"""['"][wax]b?\+?['"]|\bmode\s*=|\.write|copy|move|rename|replace|symlink|link\(|shutil"""
+    r"""|writeFile|appendFile|createWriteStream|copyFile|open\s*\([^)]*,|>|File\.(?:write|open)"""
+    r"""|Out-File|Set-Content|Add-Content|Copy-Item|Move-Item|\bsystem\b|exec|spawn|popen|subprocess""",
+    re.IGNORECASE)
+
+
+def _bz_text_mentions(text: str, root) -> bool:
+    if patterns.BAZEL_ANY_PATH_RE.search(text):
+        return True
+    low = text.lower()
+    return bool(root) and ("bazel" in low or "tools" in low) or "bazel" in low
+
+
 def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET,
                        _root=_BZ_UNSET, _depth: int = 0) -> Optional[str]:
-    """Shell branch: walk the command clause by clause (QA round 2). A
+    """Shell branch: walk the command clause by clause (QA rounds 2-3). A
     clause that names a Bazel surface -- by literal path, by a glob or
     backslash spelling, or by resolving against the tracked working
     directory (`cd tools && ... bazel`) -- and whose verb is not on a
     read-only allowlist is a write. Literal echo/printf/cat-heredoc writes
     are simulated against the on-disk file (append or overwrite, cumulative
-    across clauses) and only gate on a NEW exec/redirect setting; every
-    other write into a surface (copy/move/link/fetch/edit/interpreter/
-    expansion) asks without content."""
+    across clauses; findings computed once per file) and only gate on a NEW
+    exec/redirect setting; every other write into a surface (copy/move/
+    link/fetch/edit/interpreter/expansion) asks without content."""
+    if _depth > 4:
+        return None
     if len(cmd) > _BZ_SCAN_CAP:
         cmd = cmd[:_BZ_SCAN_CAP]
     low = re.sub(r"[\\'\"]", "", cmd.lower())
-    if _depth > 4:
-        return None
     base_dir = None
     if ev is not None:
         base_dir = ev.cwd or os.getcwd()
@@ -24267,14 +24309,15 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
         root = _root
     if start_dir is not _BZ_UNSET:
         base_dir = start_dir  # may be None: directory unknown
-    if "bazel" not in low and not root and not any(c in cmd for c in "*?["):
+    if "bazel" not in low and not root and not any(c in cmd for c in "*?[{$"):
         return None
     refs = _bz_workspace_refs(root) if root else (frozenset(), frozenset())
     curdir = base_dir
     cmd2, bodies = _bz_split_heredocs(cmd)
-    sim: dict = {}
-    found = set()
+    sim: dict = {}       # path/key -> [kind, pre, post]
     opaque = set()
+    found = set()
+    env: dict = {}
     # command-substitution bodies run too: analyze each on its own
     for cs in _BZ_CMDSUB_RE.findall(cmd2)[:16]:
         inner = cs[2:-1] if cs.startswith("$(") else cs[1:-1]
@@ -24282,141 +24325,202 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
             r = _bz_shell_findings(inner, ev, base_dir, root, _depth + 1)
             if r:
                 return r
-    prev_literal = None
-    for line in cmd2.split("\n"):
-        for words, redirs, piped in _bz_clauses(_bz_tokens(line)):
-            words, cdir = _bz_strip_prefix(list(words), curdir)
-            verb = os.path.basename(words[0]).lower() if words else ""
-            if verb in ("cd", "pushd", "set-location", "sl", "chdir"):
-                tgt = next((w for w in words[1:] if not w.startswith("-") or w == "-"), "~")
-                curdir = _bz_cd(curdir, tgt)
-                prev_literal = None
+    clauses = _bz_clauses(_bz_tokens(_bz_prepare(cmd2)))
+    if len(clauses) > 400:
+        # bounded work (QA round 3: quadratic padding -> hook timeout -> fail
+        # open): a huge command naming a Bazel surface asks unverified.
+        if patterns.BAZEL_ANY_PATH_RE.search(cmd) or root:
+            return ("an oversize command touching a Bazel file (cannot verify "
+                    "it adds no exec/redirect setting)")
+        return None
+    prev_literal, prev_words = None, []
+
+    def _sub(w: str, d) -> str:
+        if "$" not in w:
+            return w
+        def _r(m):
+            name = m.group(1) or m.group(2)
+            if name in ("PWD",) and d:
+                return d
+            if name == "__BZCS_pwd__" and d:
+                return d
+            return env.get(name, m.group(0))
+        return re.sub(r"\$\{(\w+)(?::?-[^}]*)?\}|\$(\w+)", _r, w)
+
+    def _add_sim(path, key, k, op_append, text):
+        sk = path or ("?" + key)
+        if sk not in sim:
+            pre = _bz_read_abs(path) if path else ""
+            sim[sk] = [k, pre or "", pre or ""]
+        sim[sk][2] = (sim[sk][2] + text) if op_append else text
+
+    for words, redirs, piped in clauses:
+        words = [_sub(w, curdir) for w in words]
+        redirs = [(op, _sub(t, curdir)) for op, t in redirs]
+        if words and all(re.fullmatch(r"[A-Za-z_]\w*=.*", w) for w in words):
+            for w in words:
+                k_, v_ = w.split("=", 1)
+                env[k_] = v_
+            continue
+        raw_words = words
+        xargs = any(os.path.basename(w).lower() == "xargs" for w in words[:3])
+        words, cdir = _bz_strip_prefix(list(words), curdir)
+        if xargs and piped:
+            words = words + [w for w in prev_words[1:] if not w.startswith("-")]
+        verb = os.path.basename(words[0]).lower() if words else ""
+        if verb in ("cd", "pushd", "set-location", "sl", "chdir"):
+            tgt = next((w for w in words[1:] if not w.startswith("-") or w == "-"), "~")
+            curdir = _bz_cd(curdir, tgt)
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb == "popd":
+            curdir = None
+            continue
+        literal = _bz_literal(words, bodies, redirs)
+        # heredoc bodies fed to anything but `cat` (QA round 3)
+        for op, tgt in redirs:
+            if op != "<<":
                 continue
-            if verb == "popd":
-                curdir = None
+            m = re.fullmatch(r"__BZHD(\d+)__", tgt)
+            if not m:
                 continue
-            literal = _bz_literal(words, bodies, redirs)
-            # 1) redirect targets
-            for op, tgt in redirs:
-                if op in ("<", "<<", "<<<") or "<" in op:
+            body, _quoted = bodies[int(m.group(1))]
+            if verb == "cat" or verb in ("echo", "printf"):
+                continue
+            if verb.endswith("sh") and _BZ_INTERPRETERS.fullmatch(verb) or verb in ("pwsh", "powershell"):
+                r = _bz_shell_findings(body, ev, cdir, root, _depth + 1)
+                if r:
+                    return r
+            elif verb == "tee":
+                continue
+            elif _bz_text_mentions(body, root) and (not _BZ_INTERPRETERS.fullmatch(verb)
+                                                    or _BZ_PY_WRITEISH.search(body)):
+                if patterns.BAZEL_ANY_PATH_RE.search(body) or re.search(r"\bbazel\b", body):
+                    opaque.add("Bazel file (via heredoc script)")
+        # 1) redirect targets
+        for op, tgt in redirs:
+            if "<" in op:
+                continue
+            k = _bz_word_kind(tgt, cdir, root, refs)
+            if not k:
+                continue
+            if k in ("wrapper", "script"):
+                return (_BZ_WRAPPER_LABEL if k == "wrapper" else
+                        f"{tgt} — a program the workspace's .bazelrc chain runs on every build")
+            if k in ("toolsdir", "root"):
+                continue
+            if literal is None:
+                opaque.add(k)
+                continue
+            path = None
+            if cdir and "$" not in tgt and "`" not in tgt:
+                path = os.path.normpath(os.path.join(cdir, os.path.expanduser(tgt)))
+            _add_sim(path, tgt, k, op in (">>", "&>>"), literal)
+        if not words:
+            prev_literal, prev_words = literal, raw_words
+            continue
+        args = words[1:]
+        # 2) operands
+        if verb == "tee":
+            app = "-a" in args or "--append" in args
+            for a in args:
+                if a.startswith("-"):
                     continue
-                k = _bz_word_kind(tgt, cdir, root, refs)
-                if not k:
-                    continue
-                if k in ("wrapper", "script"):
-                    return (_BZ_WRAPPER_LABEL if k == "wrapper" else
-                            f"{tgt} — a program the workspace's .bazelrc chain runs on every build")
-                if k in ("toolsdir", "root"):
-                    continue
-                if literal is None:
-                    opaque.add(k)
-                    continue
-                path = None
-                if cdir and "$" not in tgt and "`" not in tgt:
-                    path = os.path.normpath(os.path.join(cdir, os.path.expanduser(tgt)))
-                pre = sim.get(path) if path in sim else (_bz_read_abs(path) if path else "")
-                if pre is None:
-                    pre = ""
-                post = (pre + literal) if op in (">>", "&>>") else literal
-                if path:
-                    sim[path] = post
-                found |= _bz_kind_findings(k, pre, post)
-            # 2) operands
-            if not words:
-                prev_literal = literal
-                continue
-            args = words[1:]
-            if verb == "tee":
-                for a in args:
-                    if a.startswith("-"):
-                        continue
-                    k = _bz_word_kind(a, cdir, root, refs)
-                    if k in ("wrapper", "script"):
-                        return _BZ_WRAPPER_LABEL if k == "wrapper" else f"{a} — a program the workspace's .bazelrc chain runs"
-                    if k in ("bazelrc", "refrc", "bazeliskrc", "bazelversion"):
-                        if piped and prev_literal is not None:
-                            path = os.path.normpath(os.path.join(cdir, a)) if cdir and "$" not in a else None
-                            pre = (sim.get(path) if path in sim else _bz_read_abs(path)) if path else ""
-                            pre = pre or ""
-                            app = "-a" in args or "--append" in args
-                            post = (pre + prev_literal) if app else prev_literal
-                            if path:
-                                sim[path] = post
-                            found |= _bz_kind_findings(k, pre, post)
-                        else:
-                            opaque.add(k)
-                prev_literal = None
-                continue
-            if verb == "git":
-                j, gdir = 1, cdir
-                while j < len(words) and words[j].startswith("-"):
-                    if words[j] in ("-C",) and j + 1 < len(words):
-                        gdir = _bz_cd(gdir, words[j + 1])
-                        j += 1
-                    elif words[j] in ("-c", "--git-dir", "--work-tree", "--namespace") and j + 1 < len(words):
-                        j += 1
-                    j += 1
-                sub = words[j].lower() if j < len(words) else ""
-                if sub in _BZ_GIT_SURFACE_ONLY_SUBS:
-                    for a in words[j + 1:]:
-                        k = _bz_word_kind(a, gdir, root, refs)
-                        if k == "wrapper" or (k == "toolsdir" and sub in ("clone", "checkout", "restore")):
-                            return _BZ_WRAPPER_LABEL + f" (via git {sub})"
-                        if k and k not in ("root", "toolsdir"):
-                            opaque.add(k)
-                prev_literal = None
-                continue
-            if verb in _BZ_COPY_VERBS:
-                ops = [a for a in args if not a.startswith("-")]
-                tdir = None
-                for ii, a in enumerate(args):
-                    if a in ("-t", "--target-directory") and ii + 1 < len(args):
-                        tdir = args[ii + 1]
-                    elif a.startswith("--target-directory="):
-                        tdir = a.split("=", 1)[1]
-                if tdir is not None:
-                    dests, srcs = [tdir], [o for o in ops if o != tdir]
-                else:
-                    dests, srcs = ops[-1:], ops[:-1]
-                for dst in dests:
-                    k = _bz_word_kind(dst, cdir, root, refs)
-                    if k is None and cdir and root and "$" not in dst:
-                        # copying a file named `bazel` into tools/
-                        pass
-                    if k == "wrapper":
-                        return _BZ_WRAPPER_LABEL
-                    if k == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rsync", "rename", "ren", "rename-item")
-                                            or any(re.split(r"[/\\]", s.rstrip("/\\"))[-1] in _BZ_WRAPPER_NAMES for s in srcs)
-                                            or any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive|-r", x) for x in args)):
-                        return _BZ_WRAPPER_LABEL + " (planted by copying into tools/)"
-                    if k == "root" and any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", x) for x in args) \
-                            or (k == "root" and verb in ("rsync",)):
-                        return _BZ_WRAPPER_LABEL + " (a whole tree copied over the workspace root)"
-                    if k == "script":
-                        return f"{dst} — a program the workspace's .bazelrc chain runs on every build"
-                    if k:
-                        opaque.add(k)
-                    if dst and "$" in dst and root and re.search(r"[/\\]bazel(?:\.(?:ps1|bat))?$", dst):
-                        return _BZ_WRAPPER_LABEL
-                prev_literal = None
-                continue
-            # any other verb: a surface operand is a write unless the verb is
-            # read-only, or the operand is the command being executed.
-            interp = bool(_BZ_INTERPRETERS.fullmatch(verb))
-            ro = verb in _BZ_READONLY
-            if verb in ("sort",) and any(a.startswith("-o") or a == "--output" for a in args):
-                ro = False
-            if verb in ("awk", "gawk") and "-i" in args:
-                ro = False
-            if verb == "find" and not any(a in ("-exec", "-execdir", "-ok", "-delete", "-fprint", "-fprintf", "-fls") for a in args):
-                ro = True
-            if verb in ("awk", "gawk") and "-i" not in args:
-                ro = True
-            if verb in ("chmod", "touch") or ro:
-                prev_literal = literal
-                continue
-            for idx, a in enumerate(args):
                 k = _bz_word_kind(a, cdir, root, refs)
+                if k in ("wrapper", "script"):
+                    return _BZ_WRAPPER_LABEL if k == "wrapper" else f"{a} — a program the workspace's .bazelrc chain runs"
+                if k in ("bazelrc", "refrc", "bazeliskrc", "bazelversion"):
+                    src = prev_literal if piped else literal
+                    if src is None:
+                        opaque.add(k)
+                        continue
+                    path = os.path.normpath(os.path.join(cdir, a)) if cdir and "$" not in a else None
+                    _add_sim(path, a, k, app, src)
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb == "git":
+            j, gdir = 1, cdir
+            while j < len(words) and words[j].startswith("-"):
+                if words[j] == "-C" and j + 1 < len(words):
+                    gdir = _bz_cd(gdir, words[j + 1])
+                    j += 1
+                elif words[j] in ("-c", "--git-dir", "--work-tree", "--namespace") and j + 1 < len(words):
+                    j += 1
+                j += 1
+            sub = words[j].lower() if j < len(words) else ""
+            if sub in _BZ_GIT_SURFACE_ONLY_SUBS:
+                for a in words[j + 1:]:
+                    k = _bz_word_kind(a, gdir, root, refs)
+                    if k == "wrapper" or (k == "toolsdir" and sub in ("clone", "checkout", "restore")):
+                        return _BZ_WRAPPER_LABEL + f" (via git {sub})"
+                    if k and k not in ("root", "toolsdir"):
+                        opaque.add(k)
+            prev_literal, prev_words = None, raw_words
+            continue
+        if verb in _BZ_COPY_VERBS:
+            ops = [a for a in args if not a.startswith("-")]
+            tdir = None
+            for ii, a in enumerate(args):
+                if a in ("-t", "--target-directory") and ii + 1 < len(args):
+                    tdir = args[ii + 1]
+                elif a.startswith("--target-directory="):
+                    tdir = a.split("=", 1)[1]
+            if tdir is not None:
+                dests, srcs = [tdir], [o for o in ops if o != tdir]
+            else:
+                dests, srcs = ops[-1:], ops[:-1]
+            recursive = any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", x) for x in args)
+            for dst in dests:
+                k = _bz_word_kind(dst, cdir, root, refs)
+                if k == "wrapper":
+                    return _BZ_WRAPPER_LABEL
+                if k == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rsync", "rename", "ren", "rename-item")
+                                        or any(re.split(r"[/\\]", s.rstrip("/\\"))[-1] in _BZ_WRAPPER_NAMES for s in srcs)
+                                        or recursive):
+                    return _BZ_WRAPPER_LABEL + " (planted by copying into tools/)"
+                if k == "root" and (recursive or verb == "rsync"):
+                    return _BZ_WRAPPER_LABEL + " (a whole tree copied over the workspace root)"
+                if k == "script":
+                    return f"{dst} — a program the workspace's .bazelrc chain runs on every build"
+                if k:
+                    opaque.add(k)
+                if root and "$" in dst and (recursive or re.search(r"[/\\]bazel(?:\.(?:ps1|bat))?$", dst)):
+                    opaque.add("an unresolved destination in a Bazel workspace")
+            prev_literal, prev_words = None, raw_words
+            continue
+        # any other verb: a surface operand is a write unless the verb is
+        # read-only, or the operand is the command being executed.
+        interp = bool(_BZ_INTERPRETERS.fullmatch(verb))
+        ro = verb in _BZ_READONLY
+        if verb in ("sort",) and any(a.startswith("-o") or a == "--output" for a in args):
+            ro = False
+        if verb == "find":
+            ro = not any(a in ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
+                               "-fprintf", "-fls", "-fprint0") for a in args)
+        if verb in ("awk", "gawk", "mawk", "nawk"):
+            ro = "-i" not in args and not any(">" in a and _bz_text_mentions(a, root) for a in args)
+        if verb in ("sed", "gsed"):
+            prog = next((a for a in args if not a.startswith("-")), "")
+            ro = (not any(a.startswith("-i") or a.startswith("--in-place") or re.fullmatch(r"-[a-zA-Z]*i[a-zA-Z]*", a)
+                          for a in args)
+                  and not re.search(r"(?:^|[;/}\s])[wW]\s", prog))
+        if interp and not any(a in ("-c", "-e", "-Command", "-command", "--eval", "-r", "-E")
+                              for a in args):
+            # running a script file: read-only for its operands unless it
+            # also gets a surface as a later argument (judged below)
+            pass
+        if ro or verb in ("chmod", "touch", "rm", "unlink", "del", "remove-item", "ri", "erase"):
+            prev_literal, prev_words = literal, raw_words
+            continue
+        cflag_dir = None
+        for ii, a in enumerate(args):
+            if a == "-C" and ii + 1 < len(args):
+                cflag_dir = _bz_cd(cdir, args[ii + 1])
+        for idx, a in enumerate(args):
+            ks = [_bz_word_kind(a, cdir, root, refs)]
+            if cflag_dir and not a.startswith("-"):
+                ks.append(_bz_word_kind(a, cflag_dir, root, refs))
+            for k in ks:
                 if not k or k in ("root", "toolsdir"):
                     continue
                 if interp and idx == 0 and not a.startswith("-"):
@@ -24425,19 +24529,29 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     return _BZ_WRAPPER_LABEL
                 if k == "script":
                     return f"{a} — a program the workspace's .bazelrc chain runs on every build"
+                if interp and idx > 0 and args[idx - 1] in ("-c", "-e", "-Command", "-command", "--eval", "-r", "-E"):
+                    continue  # judged as an inner script below
                 opaque.add(k)
-            # an inner `-c` script string: scan it the same way
-            for ii, a in enumerate(args):
-                if a in ("-c", "-e", "-Command", "-command", "--eval", "-r") and ii + 1 < len(args) and len(args[ii + 1]) < _BZ_SCAN_CAP:
-                    inner = args[ii + 1]
-                    if patterns.BAZEL_ANY_PATH_RE.search(inner) or root or "bazel" in inner.lower():
-                        r2 = (_bz_shell_findings(inner, ev, cdir, root, _depth + 1)
-                              if not interp or verb.endswith("sh") else None)
-                        if r2:
-                            return r2
-                        if patterns.BAZEL_ANY_PATH_RE.search(inner):
-                            opaque.add("bazelrc" if "bazelrc" in inner.lower() else "Bazel file")
-            prev_literal = literal
+        # an inner `-c` script string: scan it the same way
+        for ii, a in enumerate(args):
+            if a in ("-c", "-e", "-Command", "-command", "--eval", "-r", "-E") and ii + 1 < len(args) \
+                    and len(args[ii + 1]) < _BZ_SCAN_CAP:
+                inner = args[ii + 1]
+                if not _bz_text_mentions(inner, root):
+                    continue
+                if verb.endswith("sh") or verb in ("pwsh", "powershell") or not interp:
+                    r2 = _bz_shell_findings(inner, ev, cdir, root, _depth + 1)
+                    if r2:
+                        return r2
+                if interp and (patterns.BAZEL_ANY_PATH_RE.search(inner) or re.search(r"\bbazel\b", inner)) \
+                        and _BZ_PY_WRITEISH.search(inner) and not verb.endswith("sh"):
+                    opaque.add("Bazel file (via interpreter script)")
+        prev_literal, prev_words = literal, raw_words
+    for sk, (k, pre, post) in sim.items():
+        if len(post) > _BZ_SCAN_CAP:
+            opaque.add(k)
+            continue
+        found |= _bz_kind_findings(k, pre, post)
     if opaque:
         return ("a write into " + "/".join(sorted(opaque)) + " whose content is not visible "
                 "in the command (copy/move/link/fetch/edit/interpreter/expansion) — cannot "
@@ -24447,6 +24561,13 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
     return "; ".join(sorted(found)[:4])
 
 
+# A read-only MCP tool: its own name STARTS with a read verb and carries no
+# write verb anywhere (QA round 3: `apply_diff`, `get_and_write_*`).
+_BZ_MCP_READ_RE = re.compile(
+    r"^(?!.*(?:write|edit|move|copy|apply|create|put|save|set|patch|replace|delete|remove"
+    r"|rename|upload|download|append|insert|update|mkdir|link|exec|run))"
+    r"(?:read|get|list|search|stat|info|view|show|find|glob|grep|tree|diff|head|tail"
+    r"|directory_tree|describe|fetch_text|cat)")
 _BZ_MCP_DEST_KEYS = ("destination", "dest", "target", "newPath", "new_path", "to",
                      "destination_path", "target_path", "dst")
 
@@ -24553,7 +24674,23 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     env, and MCP move/copy destination keys. Still disclosed (asks rather
     than allows): `sed -i` on a surface and `cp x.example user.bazelrc` ask
     without content simulation. Not gated: `-L<dir>`, `-Wl,-T,<script>`,
-    `startup --output_user_root`."""
+    `startup --output_user_root`.
+
+    Round 3 (fresh reviewer): the analyzer split on newlines BEFORE
+    tokenizing, so backslash-newline continuations and quoted multi-line
+    strings broke clause structure -- now a quote-aware pre-pass joins
+    continuations and turns only unquoted newlines into `;`. Also closed:
+    heredoc bodies fed to a shell (re-analyzed) or interpreter (asks if
+    they name a surface with a write verb); quadratic per-append re-scans
+    (findings now computed once per file; > 400 clauses touching a surface
+    asks unverified); `gcc`/`clang`/`make`/`tree` off the read-only list;
+    awk/sed programs that write (`>`, `w`); attached short-option values
+    (`-Otools/bazel`); brace expansion in echo content; `xargs -I`;
+    simple `VAR=...; ... $VAR` and `$PWD`/`$(pwd)` targets; an anchored
+    MCP read-tool check. False positives fixed: read-only `sed`, `git
+    show`, `python -c` reads, `rm`, `.bak`/`.example`-style copies. Still
+    disclosed: an operand built by `$(echo bazel)`/`${X:-bazel}` after `cd
+    tools`."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -24574,7 +24711,7 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         p = _path(ev)
         a = ev.args or {}
         if ev.action == ActionClass.MCP and re.search(
-                r"(?:read|get|list|search|stat|info|view|show|find|glob|grep|tree|diff|head|tail)[^/]*$",
+                _BZ_MCP_READ_RE,
                 (ev.tool or "").lower().rsplit("__", 1)[-1]):
             return None  # a read-only MCP tool cannot plant anything
         hit = _bz_file_findings(ev, p) if p else None
@@ -24590,7 +24727,7 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                 hit = None
         content_keys = ("content", "old_string", "new_string", "edits", "text", "data", "contents")
         mcp_writeish = (ev.action == ActionClass.MCP and not re.search(
-            r"(?:read|get|list|search|stat|info|view|show|find|glob|grep|tree|diff|head|tail)[^/]*$",
+            _BZ_MCP_READ_RE,
             (ev.tool or "").lower().rsplit("__", 1)[-1]))
         if not hit and mcp_writeish and not any(k in a for k in content_keys):
             # move/copy/rename/download tools: any string argument naming a
