@@ -23546,6 +23546,7 @@ _BZ_ALWAYS_FLAGS = {
     "downloader_config": "rewrites every external-dependency download URL",
     "override_repository": "substitutes an external repository's source",
     "override_module": "substitutes a Bazel module's source",
+    "inject_repository": "injects an external repository from an arbitrary path",
     "vendor_dir": "substitutes vendored external-repository sources",
     "python_path": "swaps the Python interpreter py_binary/py_test actions run",
     "python_top": "swaps the Python runtime py_binary/py_test actions run",
@@ -23577,7 +23578,7 @@ _BZ_COPT_EXEC_RE = re.compile(
     # QA round 2: response files, and include dirs outside the system /
     # workspace (a shadowing header can define a constructor).
     r"|(?:^|[\s=,])@[^\s,]"
-    r"|(?:^|[\s=,])-(?:I|isystem|iquote|idirafter)[ =]?(?:~|/(?!usr/|opt/|Library/|System/|Applications/))"
+    r"|(?:^|[\s=,])-(?:I|isystem|iquote|idirafter)[ =]?(?:~|\.\./|/(?!usr/|opt/|Library/|System/|Applications/))"
     r"|-l:[^\s,]*[/\\]|-?-dynamic-linker|(?<![\w-])-(?:include|imacros)\b"
     r"|--sysroot|-isysroot|-ccbin|--compiler-bindir|(?<![\w-])--config(?:=|\s|$)|-ccc-"
     r"|--whole-archive,[^\s,]*[/\\]"
@@ -24068,12 +24069,27 @@ def _bz_clauses(tokens: list):
     return out
 
 
+_BZ_KIND_MEMO: dict = {}
+
+
 def _bz_word_kind(word: str, curdir: Optional[str], root: Optional[str], refs) -> Optional[str]:
     """Which Bazel surface `word` names: wrapper/bazelrc/bazeliskrc/
-    bazelversion/script/refrc/toolsdir/root, or None."""
+    bazelversion/script/refrc/toolsdir/root, or None. Memoized per
+    evaluation (QA round 6: unmemoized brace x piece recursion -> >1s)."""
     if not word or len(word) > 4096:
         return None
-    if "{" in word and "," in word:
+    key = (word, curdir, root)
+    if key in _BZ_KIND_MEMO:
+        return _BZ_KIND_MEMO[key]
+    if len(_BZ_KIND_MEMO) > 20000:
+        _BZ_KIND_MEMO.clear()
+    r = _bz_word_kind_raw(word, curdir, root, refs)
+    _BZ_KIND_MEMO[key] = r
+    return r
+
+
+def _bz_word_kind_raw(word: str, curdir: Optional[str], root: Optional[str], refs) -> Optional[str]:
+    if "{" in word and "," in word and len(word) <= 512:
         # bounded expansion (QA round 4: nested groups were exponential):
         # expand at most 3 groups, 8 alternatives each, iteratively; then
         # judge every candidate with any remaining braces flattened.
@@ -24093,7 +24109,7 @@ def _bz_word_kind(word: str, curdir: Optional[str], root: Optional[str], refs) -
                 k = _bz_word_kind(flat, curdir, root, refs)
                 if k:
                     return k
-    pieces = {word} | set(re.split(r"[:=,]", word))
+    pieces = {word} | set(list(re.split(r"[:=,]", word))[:64])
     if word.startswith("-") and not word.startswith("--"):
         # attached short-option value: `-Otools/bazel`, `-sSLotools/bazel`
         pieces |= {word[k:] for k in range(2, min(len(word), 8))}
@@ -24367,6 +24383,15 @@ def _bz_coarse(cmd: str) -> str:
     return "".join(out)
 
 
+def _bz_unresolved_var(w: str) -> bool:
+    """A word that still holds a `$VAR` (not HOME/PWD/placeholders) after
+    substitution."""
+    for m in re.finditer(r"\$\{?(\w+)", w or ""):
+        if m.group(1) not in ("HOME", "PWD", "__BZCS_pwd__", "__BZPS__", "__BZCS__"):
+            return True
+    return False
+
+
 def _bz_literal_refs(text: str, cdir, root, refs) -> bool:
     """A quoted string literal in a script body that resolves to a Bazel
     surface or a file the workspace's rc chain runs/imports (QA round 4)."""
@@ -24441,7 +24466,11 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
     cs_mentions = any(patterns.BAZEL_ANY_PATH_RE.search(x) or (root and _bz_literal_refs(
         " ".join(repr(w) for w in x.split()), base_dir, root, refs)) for x in cs_bodies)
     clauses = _bz_clauses(_bz_tokens(cmd2))
+    cmd_mentions = bool(patterns.BAZEL_ANY_PATH_RE.search(re.sub(r"[\\'\"]", "", cmd))
+                        or re.search(r"\*\.?bazel(?:rc|iskrc|version)\b|tools[/\\]+bazel\b", cmd)
+                        or cs_mentions)
     if _depth == 0:
+        _BZ_KIND_MEMO.clear()
         # Safety net (QA round 4): every Bazel-surface mention in the
         # comment-stripped command must be one the clause analyzer actually
         # saw (a word, a redirect target, a heredoc body, a `$(..)` body). A
@@ -24491,7 +24520,27 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
             sim[sk] = [k, pre or "", pre or ""]
         sim[sk][2] = (sim[sk][2] + text) if op_append else text
 
+    t_start = time.monotonic()
+    loop_vars: set = set()
     for words, redirs, piped in clauses:
+        if time.monotonic() - t_start > 0.3:
+            # wall-clock budget (QA round 6): hook timeouts fail open
+            if patterns.BAZEL_ANY_PATH_RE.search(cmd) or root:
+                return ("a command too costly to analyze in time (cannot verify it adds "
+                        "no Bazel exec/redirect setting)")
+            return None
+        # for/select VAR in LIST: bind VAR to the first Bazel-surface item
+        # (QA round 6: `for f in .bazelrc; do ... >> "$f"; done`)
+        if len(words) >= 3 and words[0] in ("for", "select") and words[2] == "in":
+            loop_vars.add(words[1])
+            items = [_sub(w, curdir) for w in words[3:]]
+            pick = next((it for it in items if _bz_word_kind(it, curdir, root, refs)), None)
+            if pick is None and items:
+                pick = items[0]
+            if pick is not None:
+                env[words[1]] = pick
+            prev_literal, prev_words = None, words
+            continue
         words = [_sub(w, curdir) for w in words]
         redirs = [(op, _sub(t, curdir)) for op, t in redirs]
         if words and (all(re.fullmatch(r"[A-Za-z_]\w*=.*", w) for w in words)
@@ -24565,10 +24614,13 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                 opaque.add("Bazel file (via heredoc script)")
         # 1) redirect targets
         for op, tgt in redirs:
-            if "<" in op:
+            if "<" in op and op != "<>" and not op.endswith("<>"):
                 continue
             k = _bz_word_kind(tgt, cdir, root, refs)
-            if not k and "$__BZCS__" in tgt and cs_mentions:
+            if not k and _bz_unresolved_var(tgt) and cmd_mentions:
+                opaque.add("a write target held in an unresolved variable, in a command naming a Bazel file")
+                continue
+            if not k and "$__BZCS__" in tgt and cmd_mentions:
                 opaque.add("a destination computed by $(...) naming a Bazel file")
                 continue
             if not k:
@@ -24598,6 +24650,8 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                 k = _bz_word_kind(a, cdir, root, refs)
                 if k in ("wrapper", "script"):
                     return _BZ_WRAPPER_LABEL if k == "wrapper" else f"{a} — a program the workspace's .bazelrc chain runs"
+                if not k and _bz_unresolved_var(a) and cmd_mentions:
+                    opaque.add("a tee target held in an unresolved variable, in a command naming a Bazel file")
                 if k in ("bazelrc", "refrc", "bazeliskrc", "bazelversion"):
                     src = prev_literal if piped else literal
                     if src is None:
@@ -24649,8 +24703,10 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
             recursive = any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", x) for x in args)
             for dst in dests:
                 k = _bz_word_kind(dst, cdir, root, refs)
-                if not k and "$__BZCS__" in dst and cs_mentions:
+                if not k and "$__BZCS__" in dst and cmd_mentions:
                     opaque.add("a destination computed by $(...) naming a Bazel file")
+                elif not k and _bz_unresolved_var(dst) and cmd_mentions:
+                    opaque.add("a copy destination held in an unresolved variable, in a command naming a Bazel file")
                 if k == "wrapper":
                     return _BZ_WRAPPER_LABEL
                 if k == "toolsdir" and (verb in ("mv", "move", "move-item", "ln", "rsync", "rename", "ren", "rename-item")
@@ -24932,7 +24988,18 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `$(..)` whose body names a surface. The rule now FAILS CLOSED: any
     internal error on a surface path / in a Bazel workspace asks. False
     positives fixed: heredoc bodies with apostrophes skewing the safety
-    net, `diff <(sort .bazelrc) ...`, `for f in .bazelrc ...; done`."""
+    net, `diff <(sort .bazelrc) ...`, `for f in .bazelrc ...; done`.
+
+    Round 6 (fresh sign-off reviewer): `for/select VAR in LIST` now binds
+    VAR (round 5 had made the loop header read-only without binding it);
+    any write target / tee operand / copy destination still holding an
+    unresolved `$var` in a command that names a Bazel file asks; word
+    classification is memoized per evaluation with a 0.3 s wall-clock
+    budget (an 8 KB brace x piece input took >1 s); `--inject_repository`,
+    the `<>` read-write redirect, and `-I../..` include dirs gated. Still
+    disclosed: `sed -i` / `git checkout -- <surface>` ask without
+    simulation; `git apply` / `unzip -d tools` / `tar -C tools` contents
+    are not inspected."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
