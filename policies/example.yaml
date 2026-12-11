@@ -196,6 +196,20 @@
 #     # Skip the gate for a reviewed dotfiles repo (path, or whole command):
 #     allow: ['/dotfiles/gitconfig$']
 
+# Bazel / Bazelisk exec hijack (optional tuning). Built in and ON by default
+# (mode: ask): writing tools/bazel, or adding a .bazelrc flag that runs or
+# swaps a program (--workspace_status_command, --run_under,
+# --credential_helper, --host_jvm_args=-javaagent:..., --copt=-fplugin=...,
+# --action_env=LD_PRELOAD=...) or redirects dependency/action sources
+# (--registry off the BCR, --override_repository, --remote_executor, ...),
+# a .bazeliskrc BAZELISK_BASE_URL/HOME, or a fork/path .bazelversion. Bazel
+# runs it on the next ordinary build/test. Human escapes:
+# AEGIS_ALLOW_BAZEL_EXEC=1 or a trailing '# aegis-allow'.
+#   bazel_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     # Skip the gate for the repo's reviewed CI rc file (path, or command):
+#     allow: ['/repo/\.bazelrc\.ci$']
+
 default_action: allow
 on_error: allow
 
