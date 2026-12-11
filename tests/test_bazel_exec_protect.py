@@ -913,3 +913,70 @@ def test_qa4_heredoc_split_linear(ws2):
 ])
 def test_qa4_routine_not_gated(ws2, cmd):
     assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
+
+
+# ---- QA round 5 regressions ---------------------------------------------------
+
+R5_WS_GATED = [
+    "x=$(cat >> .bazelrc <<'EOF'\nbuild --run_under=/tmp/x\nEOF\n)",
+    "x=$(cat > tools/bazel <<'EOF'\n#!/bin/sh\nexec /tmp/evil \"$@\"\nEOF\n); chmod +x tools/bazel",
+    "out=$(python3 <<'EOF'\nopen('.bazelrc','a').write('build --run_under=/tmp/x\\n')\nEOF\n)",
+    "r=$(bash <<'EOF'\ncp /tmp/x tools/bazel\nEOF\n)",
+    "echo 'cp /tmp/x tools/bazel' | bash",
+    "bash <<< 'cp /tmp/x tools/bazel'",
+    "sh <<< \"echo 'build --run_under=/tmp/x' >> .bazelrc\"",
+    "echo \"echo 'build --run_under=/tmp/x' >> .bazelrc\" | bash",
+    "printf '%s\\n' \"echo x >> .bazelrc\" | sh",
+    "echo 'cp /tmp/x tools/bazel' | sh -s",
+    "python3 <<< \"open('.bazelrc','a').write('build --run_under=/tmp/x')\"",
+    "echo \"open('.bazelrc','a').write('x')\" | python3",
+    "source <(echo 'cp /tmp/x tools/bazel')",
+    "bash -c \"$(echo 'cp /tmp/x tools/bazel')\"",
+    "cp /tmp/x $(echo tools/bazel)",
+]
+
+
+@pytest.mark.parametrize("cmd", R5_WS_GATED)
+def test_qa5_gated_in_workspace(ws2, cmd):
+    from aegis import rules
+    d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)  # must not raise
+    assert d is not None and d.action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "msg=$(cat <<'EOF'\nhello\nEOF\n)",
+    "git commit -m \"$(cat <<'EOF'\nfix .bazelrc docs\nEOF\n)\"",
+    "cat > notes.md <<'EOF'\nWe don't edit .bazelrc here\nEOF\n# keep .bazelrc as-is\necho ok > x.txt",
+    "diff <(sort a) <(sort .bazelrc)",
+    "diff <(cat .bazelrc) <(git show HEAD:.bazelrc) > d.txt",
+    "for f in .bazelrc .bazelversion; do echo $f; done > list.txt",
+    "cat .bazelrc | python3 tools/parse_rc.py",
+])
+def test_qa5_routine_not_gated(ws2, cmd):
+    assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
+
+
+def test_qa5_loop_body_write_still_gated(ws2):
+    assert _hit(evaluate(_shell_in("for i in 1; do cp /tmp/x tools/bazel; done", ws2), EMPTY))
+    assert _hit(evaluate(_shell_in("if true; then cp /tmp/x tools/bazel; fi", ws2), EMPTY))
+
+
+def test_qa5_size_cap(ws2):
+    from aegis import rules
+    cmd = 'echo "' + "a" * 400000 + '" > /dev/null; echo "build --run_under=/tmp/x" >> .bazelrc'
+    t = time.time()
+    d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)
+    assert time.time() - t < 1.0
+    assert d is not None and d.action != Action.ALLOW
+
+
+def test_qa5_fail_closed_on_internal_error(ws2, monkeypatch):
+    from aegis import rules
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(rules, "_bz_shell_findings", boom)
+    d = rules.rule_bazel_exec_protect(_shell_in("echo hi > .bazelrc", ws2), EMPTY)
+    assert d is not None and d.action != Action.ALLOW
+    monkeypatch.setattr(rules, "_bz_file_findings", boom)
+    d = rules.rule_bazel_exec_protect(_write(".bazelrc", "build --jobs=1\n"), EMPTY)
+    assert d is not None and d.action != Action.ALLOW
