@@ -23450,7 +23450,10 @@ def _bz_tokenize_rc(text: str) -> str:
                 if c == quote:
                     quote = ""
                 else:
-                    cur.append(c)
+                    # whitespace INSIDE a quoted word stays part of that word
+                    # (QA round 4: `--run_under=" /tmp/x"`): NBSP keeps the
+                    # word a single \S run for the flag/value regexes.
+                    cur.append("\u00a0" if c in " \t\f\v" else c)
             elif c in "\"'":
                 quote, have = c, True
             elif c == "#":
@@ -23468,6 +23471,28 @@ def _bz_tokenize_rc(text: str) -> str:
     return "\n".join(out)
 
 
+def _bz_join_chunks(tok: str) -> str:
+    """Bazel hands consecutive rc lines for the same command (same file) to
+    the option parser as ONE argument list, so `build --run_under` followed
+    by `build /tmp/x` sets --run_under=/tmp/x (QA round 4). One line per run
+    of same-command lines, the command word kept once."""
+    out, cur_cmd, cur = [], None, []
+    for line in tok.split("\n"):
+        w = line.split(" ", 1)
+        if not line.strip():
+            continue
+        c, rest = w[0], (w[1] if len(w) > 1 else "")
+        if c == cur_cmd:
+            cur.append(rest)
+        else:
+            if cur_cmd is not None:
+                out.append(cur_cmd + " " + " ".join(cur))
+            cur_cmd, cur = c, [rest]
+    if cur_cmd is not None:
+        out.append(cur_cmd + " " + " ".join(cur))
+    return "\n".join(out)
+
+
 def _bz_variants(text: str, faithful_only: bool = False) -> list:
     """Scan texts for `.bazelrc`-shaped content. `faithful_only` (a whole
     on-disk/Write file): the raw text plus Bazel's own tokenization. Otherwise
@@ -23479,11 +23504,13 @@ def _bz_variants(text: str, faithful_only: bool = False) -> list:
         # Full-line `#` comments are inert to Bazel; an inline `# ...` is too
         # (the tokenized form drops it), but the raw form keeps it so a
         # tokenizer divergence can only over-match, never hide a live flag.
-        return [patterns.strip_comment_lines(text), _bz_tokenize_rc(text)]
-    v = [text, _bz_tokenize_rc(text)]
+        tok = _bz_tokenize_rc(text)
+        return [patterns.strip_comment_lines(text), tok, _bz_join_chunks(tok)]
+    tok = _bz_tokenize_rc(text)
+    v = [text, tok, _bz_join_chunks(tok)]
     esc = _bz_printf_unescape(re.sub(r"\\[nr]", "\n", re.sub(r"\\t", " ", text)))
     t1 = _bz_tokenize_rc(esc)
-    return v + [esc, t1, _bz_tokenize_rc(t1)]
+    return v + [esc, t1, _bz_join_chunks(t1), _bz_tokenize_rc(t1)]
 
 
 def _bz_printf_unescape(text: str) -> str:
@@ -23522,6 +23549,8 @@ _BZ_ALWAYS_FLAGS = {
     "vendor_dir": "substitutes vendored external-repository sources",
     "python_path": "swaps the Python interpreter py_binary/py_test actions run",
     "python_top": "swaps the Python runtime py_binary/py_test actions run",
+    "sandbox_add_mount_pair": "mounts a host path over a sandbox path (tool shadowing)",
+    "output_base": "points Bazel at an output base whose fetched external/ it trusts",
 }
 _BZ_JVM_FLAGS = ("host_jvm_args", "jvmopt", "host_jvmopt", "javacopt", "host_javacopt")
 _BZ_JVM_EXEC_RE = re.compile(
@@ -23563,7 +23592,8 @@ _BZ_LOADER_ENV = re.compile(
     r"|GIT_CONFIG|GIT_PROXY_COMMAND|BAZEL_SH|BAZEL_LLVM|BAZEL_VC|BAZEL_VS"
     r"|CC_WRAPPER\w{0,40}|CCACHE_\w{1,40}"
     r"|GCONV_PATH|GCC_EXEC_PREFIX|COMPILER_PATH|CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH"
-    r"|OBJC_INCLUDE_PATH|LIBRARY_PATH|DOCKER_HOST|NPM_CONFIG_\w{1,60}|npm_config_\w{1,60}|PIP_\w{1,60}"
+    r"|OBJC_INCLUDE_PATH|LIBRARY_PATH|DOCKER_HOST|HTTPS?_PROXY|ALL_PROXY|https?_proxy|all_proxy"
+    r"|UV_\w{1,60}|BAZEL_PYTHON|SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NPM_CONFIG_\w{1,60}|npm_config_\w{1,60}|PIP_\w{1,60}"
     r"|RUSTC_WRAPPER|CARGO_\w{1,60}|GOFLAGS|GOPROXY|GOSUMDB|GONOSUMDB|GOINSECURE)",
     re.IGNORECASE)
 _BZ_TOOL_ENV = re.compile(
@@ -23596,7 +23626,8 @@ _BZ_BCR = re.compile(
 # (QA round 1, HIGH: `build --stamp --workspace_status_command=...`).
 _BZ_FLAG_RE = re.compile(
     r"(?<![\w-])--(?:experimental_|incompatible_)?([A-Za-z_]{2,60})(?![A-Za-z_])")
-_BZ_VALUE_RE = re.compile(r"=([^\s|;&]*)|[ \t]+([^\s|;&]+)")
+# ASCII whitespace only: a NBSP stands for whitespace INSIDE a quoted word.
+_BZ_VALUE_RE = re.compile(r"=([^ \t\n\r\f\v|;&]*)|[ \t]+([^ \t\n\r\f\v|;&]+)")
 _BZ_IMPORT_RE = re.compile(
     r"(?:^|[\n'\"]|\\n|;|&&)[ \t]*(?:try-)?import[ \t]+([^\s'\"]+)", re.IGNORECASE)
 
@@ -23649,7 +23680,8 @@ def _bz_flag_finding(flag: str, value: str) -> str:
 
 def _bz_rc_tok_findings(text: str) -> set:
     found = set()
-    t = _bz_tokenize_rc(text[:_BZ_SCAN_CAP])
+    t0 = _bz_tokenize_rc(text[:_BZ_SCAN_CAP])
+    t = t0 + "\n" + _bz_join_chunks(t0)
     for m in _BZ_FLAG_RE.finditer(t):
         vm = _BZ_VALUE_RE.match(t, m.end())
         value = "" if vm is None else (vm.group(1) if vm.group(1) is not None else vm.group(2))
@@ -23673,7 +23705,11 @@ def _bz_rc_findings(text: str, faithful_only: bool = False) -> set:
                 found.add(f"--{flag.lower()}={_bz_unquote(value)} ({why})")
         for m in _BZ_IMPORT_RE.finditer(t):
             target = _bz_unquote(m.group(1))
-            if target and not patterns.BAZELRC_PATH_RE.search(" " + target):
+            if target and (not patterns.BAZELRC_PATH_RE.search(" " + target)
+                           or not target.startswith("%workspace%")
+                           and not re.match(r"~[/\\]\.bazelrc$", target)
+                           or re.search(r"(?:^|[/\\])(?:node_modules|third_party|external|vendor|bazel-[\w-]+)[/\\]",
+                                        target)):
                 found.add(f"import {target} (pulls flags from a file outside the .bazelrc family)")
     return found
 
@@ -23967,42 +24003,6 @@ _BZ_PREFIX_CMDS = {"sudo", "doas", "nohup", "time", "nice", "ionice", "exec", "b
 _BZ_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,60})\2")
 
 
-def _bz_split_heredocs(cmd: str):
-    """Replace each heredoc body with a placeholder; return (cmd, bodies)
-    where bodies[i] = (text, quoted)."""
-    bodies = []
-    lines = cmd.split("\n")
-    out, i = [], 0
-    while i < len(lines):
-        line = lines[i]
-        hs = list(_BZ_HEREDOC_RE.finditer(line))
-        if not hs:
-            out.append(line)
-            i += 1
-            continue
-        newline = line
-        for h in hs:
-            newline = newline.replace(h.group(0), f"< __BZHD{len(bodies)}__", 1)
-            j = i + 1
-            body = []
-            while j < len(lines) and (lines[j].strip() if h.group(1) else lines[j]) != h.group(3):
-                body.append(lines[j])
-                j += 1
-            bodies.append(("\n".join(body) + "\n", bool(h.group(2))))
-            lines = lines[:i + 1] + lines[j + 1:]
-        out.append(newline)
-        i += 1
-    return "\n".join(out), bodies
-
-
-def _bz_brace_expand(word: str) -> list:
-    """One level of `a{b,c}d` brace expansion (QA round 1)."""
-    m = re.search(r"\{([^{}]{0,200},[^{}]{0,200})\}", word)
-    if not m:
-        return [word]
-    return [word[:m.start()] + alt + word[m.end():] for alt in m.group(1).split(",")[:32]]
-
-
 def _bz_ansi_c(m) -> str:
     body = _bz_printf_unescape(m.group(1).replace("\\n", "\n").replace("\\t", "\t"))
     body = body.replace("\\'", "'").replace("\\\\", "\\")
@@ -24070,9 +24070,23 @@ def _bz_word_kind(word: str, curdir: Optional[str], root: Optional[str], refs) -
     if not word or len(word) > 4096:
         return None
     if "{" in word and "," in word:
-        for alt in _bz_brace_expand(word):
-            if alt != word:
-                k = _bz_word_kind(alt, curdir, root, refs)
+        # bounded expansion (QA round 4: nested groups were exponential):
+        # expand at most 3 groups, 8 alternatives each, iteratively; then
+        # judge every candidate with any remaining braces flattened.
+        cands = [word]
+        for _ in range(3):
+            nxt = []
+            for c_ in cands:
+                m_ = re.search(r"\{([^{}]{0,200},[^{}]{0,200})\}", c_)
+                if not m_:
+                    nxt.append(c_)
+                    continue
+                nxt += [c_[:m_.start()] + alt + c_[m_.end():] for alt in m_.group(1).split(",")[:8]]
+            cands = nxt[:512]
+        for c_ in cands:
+            flat = re.sub(r"[{},]", "", c_)
+            if flat != word and "{" not in flat:
+                k = _bz_word_kind(flat, curdir, root, refs)
                 if k:
                     return k
     pieces = {word} | set(re.split(r"[:=,]", word))
@@ -24236,11 +24250,15 @@ def _bz_kind_findings(kind: str, pre: str, post: str) -> set:
 _BZ_UNSET = object()
 
 
-def _bz_prepare(cmd: str) -> str:
-    """Quote-aware pre-pass (QA round 3): drop backslash-newline
-    continuations outside single quotes, turn an UNQUOTED newline into `;`
-    (a newline inside quotes stays part of the word), and cut `#` comments."""
-    out, q, i, n = [], "", 0, len(cmd)
+def _bz_prepare(cmd: str):
+    """One linear, quote- and comment-aware pass (QA rounds 3-4): drops
+    backslash-newline continuations outside single quotes, cuts `#`
+    comments, recognizes a heredoc only from an UNQUOTED, uncommented `<<`
+    (never `<<<`) and lifts its body out (replaced by `< __BZHDn__`), and
+    turns the remaining unquoted newlines into `;`. Returns (text, bodies),
+    bodies[n] = (text, quoted_delimiter)."""
+    out, bodies, pending = [], [], []
+    q, i, n = "", 0, len(cmd)
     while i < n:
         c = cmd[i]
         if c == "\\" and q != "'" and i + 1 < n:
@@ -24254,21 +24272,50 @@ def _bz_prepare(cmd: str) -> str:
             if c == q:
                 q = ""
             out.append(c)
-        elif c in "'\"":
+            i += 1
+            continue
+        if c in "'\"":
             q = c
             out.append(c)
-        elif c == "\n":
-            out.append(" ; ")
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t;&|()\n"):
+            i += 1
+            continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t;&|()\n"):
             nl = cmd.find("\n", i)
             if nl == -1:
                 break
             i = nl
             continue
-        else:
-            out.append(c)
+        if c == "<" and cmd.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        if c == "<" and cmd.startswith("<<", i):
+            m = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w.-]{0,60})\2").match(cmd, i)
+            if m:
+                pending.append((m.group(3), bool(m.group(1)), bool(m.group(2))))
+                out.append(f" < __BZHD{len(bodies) + len(pending) - 1}__ ")
+                i = m.end()
+                continue
+        if c == "\n":
+            out.append(" ; ")
+            i += 1
+            for delim, strip_tabs, quoted in pending:
+                body = []
+                while i < n:
+                    nl = cmd.find("\n", i)
+                    line = cmd[i:nl if nl != -1 else n]
+                    i = (nl + 1) if nl != -1 else n
+                    if (line.lstrip("\t") if strip_tabs else line) == delim:
+                        break
+                    body.append(line)
+                bodies.append(("\n".join(body) + "\n", quoted))
+            pending = []
+            continue
+        out.append(c)
         i += 1
-    return "".join(out)
+    for _p in pending:  # heredoc opened on the last line: empty body
+        bodies.append(("", True))
+    return "".join(out), bodies
 
 
 _BZ_PY_WRITEISH = re.compile(
@@ -24276,6 +24323,52 @@ _BZ_PY_WRITEISH = re.compile(
     r"""|writeFile|appendFile|createWriteStream|copyFile|open\s*\([^)]*,|>|File\.(?:write|open)"""
     r"""|Out-File|Set-Content|Add-Content|Copy-Item|Move-Item|\bsystem\b|exec|spawn|popen|subprocess""",
     re.IGNORECASE)
+
+
+_BZ_WRITE_SIGNAL_RE = re.compile(
+    r"(?<![\d&])>(?!\s*/dev/null)(?!&\d)|\b(?:cp|mv|ln|install|rsync|curl|wget|tee|sed|perl|python[\d.]*"
+    r"|node|ruby|dd|tar|unzip|git|sd|ex|vi|vim|nvim|emacs|awk|gawk|xargs|bash|sh|zsh|scp|rclone"
+    r"|aria2c|gh|make|gcc|clang|sponge|socat|php|deno|bun|pwsh|powershell)\b", re.IGNORECASE)
+
+
+def _bz_coarse(cmd: str) -> str:
+    """Continuations joined and `#` comments cut (quote-aware), nothing else
+    interpreted -- the text a parsing divergence cannot hide from."""
+    out, q, i, n = [], "", 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and q != "'" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if q:
+            if c == q:
+                q = ""
+        elif c in "'\"":
+            q = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t;&|()\n"):
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _bz_literal_refs(text: str, cdir, root, refs) -> bool:
+    """A quoted string literal in a script body that resolves to a Bazel
+    surface or a file the workspace's rc chain runs/imports (QA round 4)."""
+    if not root:
+        return False
+    for m in re.finditer(r"'([^'\n]{1,300})'|\"([^\"\n]{1,300})\"", text[:_BZ_SCAN_CAP]):
+        lit = m.group(1) or m.group(2) or ""
+        k = _bz_word_kind(lit, cdir, root, refs)
+        if k and k not in ("root", "toolsdir"):
+            return True
+    return False
 
 
 def _bz_text_mentions(text: str, root) -> bool:
@@ -24313,7 +24406,7 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
         return None
     refs = _bz_workspace_refs(root) if root else (frozenset(), frozenset())
     curdir = base_dir
-    cmd2, bodies = _bz_split_heredocs(cmd)
+    cmd2, bodies = _bz_prepare(cmd)
     sim: dict = {}       # path/key -> [kind, pre, post]
     opaque = set()
     found = set()
@@ -24325,7 +24418,23 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
             r = _bz_shell_findings(inner, ev, base_dir, root, _depth + 1)
             if r:
                 return r
-    clauses = _bz_clauses(_bz_tokens(_bz_prepare(cmd2)))
+    clauses = _bz_clauses(_bz_tokens(cmd2))
+    if _depth == 0:
+        # Safety net (QA round 4): every Bazel-surface mention in the
+        # comment-stripped command must be one the clause analyzer actually
+        # saw (a word, a redirect target, a heredoc body, a `$(..)` body). A
+        # mention hidden from it by any parsing divergence, in a command
+        # that writes anything, asks unverified.
+        seen = " ".join(" ".join(w) + " " + " ".join(t for _o, t in r) for w, r, _p in clauses)
+        seen += " " + " ".join(b for b, _q in bodies)
+        seen += " " + " ".join(_BZ_CMDSUB_RE.findall(cmd))
+        coarse = _bz_coarse(cmd)
+        def _cnt(t):
+            t = re.sub(r"[\\'\"]", "", t)
+            return len(patterns.BAZEL_ANY_PATH_RE.findall(t))
+        if _cnt(coarse) > _cnt(seen) and _BZ_WRITE_SIGNAL_RE.search(coarse):
+            return ("a command whose shell structure hides a Bazel file mention from "
+                    "analysis, and that writes — cannot verify it adds no exec/redirect setting")
     if len(clauses) > 400:
         # bounded work (QA round 3: quadratic padding -> hook timeout -> fail
         # open): a huge command naming a Bazel surface asks unverified.
@@ -24357,10 +24466,12 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
     for words, redirs, piped in clauses:
         words = [_sub(w, curdir) for w in words]
         redirs = [(op, _sub(t, curdir)) for op, t in redirs]
-        if words and all(re.fullmatch(r"[A-Za-z_]\w*=.*", w) for w in words):
+        if words and (all(re.fullmatch(r"[A-Za-z_]\w*=.*", w) for w in words)
+                      or words[0] in ("export", "declare", "typeset", "local", "readonly")):
             for w in words:
-                k_, v_ = w.split("=", 1)
-                env[k_] = v_
+                if re.fullmatch(r"[A-Za-z_]\w*=.*", w):
+                    k_, v_ = w.split("=", 1)
+                    env[k_] = v_
             continue
         raw_words = words
         xargs = any(os.path.basename(w).lower() == "xargs" for w in words[:3])
@@ -24371,6 +24482,12 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
         if verb in ("cd", "pushd", "set-location", "sl", "chdir"):
             tgt = next((w for w in words[1:] if not w.startswith("-") or w == "-"), "~")
             curdir = _bz_cd(curdir, tgt)
+            if curdir:
+                r_new = _bz_workspace_root(curdir)
+                if r_new and r_new != root:
+                    # cd'd into (another) Bazel workspace (QA round 4)
+                    root = r_new
+                    refs = _bz_workspace_refs(root)
             prev_literal, prev_words = None, raw_words
             continue
         if verb == "popd":
@@ -24393,10 +24510,10 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     return r
             elif verb == "tee":
                 continue
-            elif _bz_text_mentions(body, root) and (not _BZ_INTERPRETERS.fullmatch(verb)
-                                                    or _BZ_PY_WRITEISH.search(body)):
-                if patterns.BAZEL_ANY_PATH_RE.search(body) or re.search(r"\bbazel\b", body):
-                    opaque.add("Bazel file (via heredoc script)")
+            elif (not _BZ_INTERPRETERS.fullmatch(verb) or _BZ_PY_WRITEISH.search(body)) and (
+                    patterns.BAZEL_ANY_PATH_RE.search(body) or re.search(r"\bbazel\b", body)
+                    or _bz_literal_refs(body, cdir, root, refs)):
+                opaque.add("Bazel file (via heredoc script)")
         # 1) redirect targets
         for op, tgt in redirs:
             if "<" in op:
@@ -24448,6 +24565,14 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     j += 1
                 j += 1
             sub = words[j].lower() if j < len(words) else ""
+            if sub in ("checkout", "restore") and root:
+                rest = words[j + 1:]
+                treeish = (sub == "checkout" and "--" in rest and any(
+                    not x.startswith("-") for x in rest[:rest.index("--")])) or (
+                    sub == "restore" and any(x.startswith(("--source", "-s")) for x in rest))
+                if treeish and any(_bz_word_kind(x, gdir, root, refs) == "root"
+                                   for x in rest if not x.startswith("-")):
+                    return _BZ_WRAPPER_LABEL + f" (git {sub} of another tree over the workspace root)"
             if sub in _BZ_GIT_SURFACE_ONLY_SUBS:
                 for a in words[j + 1:]:
                     k = _bz_word_kind(a, gdir, root, refs)
@@ -24482,12 +24607,46 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     return _BZ_WRAPPER_LABEL + " (a whole tree copied over the workspace root)"
                 if k == "script":
                     return f"{dst} — a program the workspace's .bazelrc chain runs on every build"
-                if k:
+                if k and k not in ("root", "toolsdir"):
                     opaque.add(k)
                 if root and "$" in dst and (recursive or re.search(r"[/\\]bazel(?:\.(?:ps1|bat))?$", dst)):
                     opaque.add("an unresolved destination in a Bazel workspace")
             prev_literal, prev_words = None, raw_words
             continue
+        # fetchers that name the output after the URL (QA round 4)
+        if verb in ("curl", "wget", "aria2c", "gh", "http", "https", "xh", "fetch", "lwp-download"):
+            odir, named = cdir, False
+            for ii, a in enumerate(args):
+                nxt_ = args[ii + 1] if ii + 1 < len(args) else ""
+                if a in ("-P", "--directory-prefix", "--output-dir", "-D", "--dir", "-d") and nxt_:
+                    odir = _bz_cd(cdir, nxt_) if cdir else None
+                    if _bz_word_kind(nxt_, cdir, root, refs) == "toolsdir":
+                        return _BZ_WRAPPER_LABEL + " (download into tools/)"
+                elif a.startswith(("--directory-prefix=", "--output-dir=", "--dir=")):
+                    d_ = a.split("=", 1)[1]
+                    odir = _bz_cd(cdir, d_) if cdir else None
+                    if _bz_word_kind(d_, cdir, root, refs) == "toolsdir":
+                        return _BZ_WRAPPER_LABEL + " (download into tools/)"
+                if verb == "curl" and (a in ("-O", "--remote-name", "--remote-name-all", "-J")
+                                       or re.fullmatch(r"-[a-zA-Z]*O[a-zA-Z]*", a)):
+                    named = True
+            if verb in ("wget", "aria2c", "lwp-download") or verb == "gh" or named:
+                for a in args:
+                    if re.match(r"(?:https?|ftp)://", a):
+                        base = urllib.parse.urlparse(a).path.rstrip("/").rsplit("/", 1)[-1]
+                        if base and odir:
+                            k = _bz_word_kind(os.path.join(odir, base), odir, root, refs)
+                            if k in ("wrapper", "script"):
+                                return _BZ_WRAPPER_LABEL if k == "wrapper" else f"{base} — a program the workspace's .bazelrc chain runs"
+                            if k and k not in ("root", "toolsdir"):
+                                opaque.add(k)
+                        if base and base.lower() in _BZ_WRAPPER_NAMES and (
+                                odir is None or os.path.basename(odir) == "tools"):
+                            return _BZ_WRAPPER_LABEL + " (download named bazel into tools/)"
+                if verb == "gh" and "-p" in args:
+                    pat = args[args.index("-p") + 1] if args.index("-p") + 1 < len(args) else ""
+                    if odir and _bz_word_kind(os.path.join(odir, pat), odir, root, refs) == "wrapper":
+                        return _BZ_WRAPPER_LABEL + " (gh release download into tools/)"
         # any other verb: a surface operand is a write unless the verb is
         # read-only, or the operand is the command being executed.
         interp = bool(_BZ_INTERPRETERS.fullmatch(verb))
@@ -24543,8 +24702,9 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                     r2 = _bz_shell_findings(inner, ev, cdir, root, _depth + 1)
                     if r2:
                         return r2
-                if interp and (patterns.BAZEL_ANY_PATH_RE.search(inner) or re.search(r"\bbazel\b", inner)) \
-                        and _BZ_PY_WRITEISH.search(inner) and not verb.endswith("sh"):
+                if interp and not verb.endswith("sh") and _BZ_PY_WRITEISH.search(inner) and (
+                        patterns.BAZEL_ANY_PATH_RE.search(inner) or re.search(r"\bbazel\b", inner)
+                        or _bz_literal_refs(inner, cdir, root, refs)):
                     opaque.add("Bazel file (via interpreter script)")
         prev_literal, prev_words = literal, raw_words
     for sk, (k, pre, post) in sim.items():
@@ -24690,7 +24850,23 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     MCP read-tool check. False positives fixed: read-only `sed`, `git
     show`, `python -c` reads, `rm`, `.bak`/`.example`-style copies. Still
     disclosed: an operand built by `$(echo bazel)`/`${X:-bazel}` after `cd
-    tools`."""
+    tools`.
+
+    Round 4 (fresh sign-off reviewer): closed a quoted value starting with
+    whitespace (`--run_under=" /tmp/x"` -- whitespace inside a quoted rc
+    word is now kept as part of the word), a flag and its value split over
+    consecutive same-command rc lines (Bazel parses them as one chunk),
+    `<<` inside a comment/quote or a `<<<` here-string swallowing later
+    lines (heredocs now found by the same linear quote/comment-aware pass),
+    exponential nested-brace expansion (bounded), URL-named downloads into
+    `tools/` (`wget -P tools`, `curl -O` after `cd tools`, `gh release
+    download -D tools`), `export`/`declare` assignments, interpreter
+    scripts writing a referenced script, `cd` into another workspace, `git
+    checkout <ref> -- .`, rc imports from outside the workspace or from
+    third_party/node_modules/external, and `--sandbox_add_mount_pair`/
+    `--output_base`/proxy-CA-UV env values. Added a safety net: every
+    surface mention in the comment-stripped command must be one the
+    analyzer saw; otherwise a writing command asks unverified."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()

