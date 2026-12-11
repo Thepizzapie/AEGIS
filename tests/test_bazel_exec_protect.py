@@ -1154,3 +1154,11 @@ def test_qa9_glob_into_tools(ws2):
 ])
 def test_qa9_routine(ws2, cmd):
     assert _clean(evaluate(_shell_in(cmd, ws2), EMPTY)), cmd
+
+
+def test_qa10_prefix_scan_linear(ws2):
+    from aegis import rules
+    cmd = "git submodule add " + "x " * 10000 + "-P " * 10000
+    t = time.time()
+    rules.rule_bazel_exec_protect(_shell_in(cmd, ws2), EMPTY)
+    assert time.time() - t < 1.0

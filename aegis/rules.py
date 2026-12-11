@@ -24754,11 +24754,11 @@ def _bz_shell_findings(cmd: str, ev: Optional[Event] = None, start_dir=_BZ_UNSET
                         continue
                     if not x.startswith("-"):
                         cands.append(x)
-                for x in rest:
+                for i_, x in enumerate(rest):
                     if x.startswith("--prefix="):
                         cands.append(x.split("=", 1)[1])
-                    if x in ("--prefix", "-P") and rest.index(x) + 1 < len(rest):
-                        cands.append(rest[rest.index(x) + 1])
+                    if x in ("--prefix", "-P") and i_ + 1 < len(rest):
+                        cands.append(rest[i_ + 1])
                 if sub == "submodule" and cands[:1] == ["add"]:
                     cands = cands[1:]
                 if sub in ("clone", "submodule"):
@@ -25177,7 +25177,12 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     resolve the implied `<url-basename>` destination; `gh repo clone ... --
     <git flags>`; a glob source copied into tools/ (can match `bazel`) or
     moved into the root (can match `tools`); `git mv x tools`; a
-    differently-cased `Tools` clone."""
+    differently-cased `Tools` clone.
+
+    Round 10 (fresh sign-off reviewer): PASS, no HIGH. Fixed a quadratic
+    `--prefix` scan. Remaining LOW: a glob move into the workspace root
+    (`mv build/* .`) asks conservatively; `cp /tmp/dl/* Tools/` on a
+    case-insensitive filesystem."""
     cfg = getattr(policy, "bazel_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
