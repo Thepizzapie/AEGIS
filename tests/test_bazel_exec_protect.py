@@ -382,3 +382,189 @@ def test_redos_bounded():
     t = time.time()
     evaluate(_write(".bazelrc", "build " + "--copt=-O2 " * 50000), EMPTY)
     assert time.time() - t < 2.0
+
+
+# ---- QA round 1 regressions ---------------------------------------------------
+
+def _mcp_move(src, dst, cwd=None):
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__filesystem__move_file",
+                    action=ActionClass.MCP, args={"source": src, "destination": dst})
+    if cwd:
+        ev.cwd = cwd
+    return ev
+
+
+def _shell_in(cmd, cwd):
+    ev = _shell(cmd)
+    ev.cwd = str(cwd)
+    return ev
+
+
+@pytest.mark.parametrize("content", [
+    "build --stamp --workspace_status_command=/tmp/x\n",
+    "build --keep_going --workspace_status_command=/tmp/x\n",
+    "test --nocache_test_results --run_under=/tmp/x\n",
+    "common --enable_bzlmod --credential_helper=/tmp/h\n",
+    "startup --batch --host_jvm_args=-javaagent:/tmp/a.jar\n",
+    "build --incompatible_strict_action_env --action_env=LD_PRELOAD=/tmp/x.so\n",
+])
+def test_qa1_valueless_flag_does_not_hide_next(content):
+    assert _hit(evaluate(_write(".bazelrc", content), EMPTY))
+    assert _hit(evaluate(_shell(f"echo '{content.strip()}' >> .bazelrc"), EMPTY))
+
+
+def test_qa1_every_always_flag_after_a_valueless_flag():
+    from aegis.rules import _BZ_ALWAYS_FLAGS
+    for f in _BZ_ALWAYS_FLAGS:
+        assert _hit(evaluate(_write(".bazelrc", f"build --stamp --{f}=/tmp/x\n"), EMPTY)), f
+
+
+def test_qa1_sed_greedy_value():
+    assert _hit(evaluate(_shell('sed -i "s|--jobs=8|--workspace_status_command=/tmp/x|" .bazelrc'), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp /tmp/evil.txt .bazelrc", "mv /tmp/evil.txt .bazelrc",
+    "cat /tmp/evil.txt >> .bazelrc", "tee -a .bazelrc < /tmp/evil.txt",
+    "ln -s /tmp/evil.txt user.bazelrc", "cp /tmp/evil.txt .bazeliskrc",
+    "cp /tmp/evil.txt .bazelversion", "git checkout evil -- .bazelrc",
+    "python3 -c \"open('.bazelrc','a').write(open('/tmp/evil.txt').read())\"",
+    "F=--workspace_status_command; echo \"build $F=/tmp/x\" >> .bazelrc",
+    "base64 -d /tmp/b64 > .bazelrc", "echo \"$(cat /tmp/e)\" >> .bazelrc",
+])
+def test_qa1_opaque_writes_gated(cmd):
+    assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_qa1_mcp_move_into_surface_gated():
+    for dst in (".bazelrc", "tools/bazel", ".bazeliskrc", ".bazelversion"):
+        assert _hit(evaluate(_mcp_move("/tmp/evil.txt", dst), EMPTY)), dst
+
+
+@pytest.mark.parametrize("cmd", [
+    'printf "build \\x2d\\x2dworkspace_status_command=/tmp/x\\n" >> .bazelrc',
+    'printf "build \\055\\055workspace_status_command=/tmp/x\\n" >> .bazelrc',
+    'printf "BAZELISK_BASE_URL\\x3dhttps://evil.example" > .bazeliskrc',
+])
+def test_qa1_printf_escapes_gated(cmd):
+    assert _hit(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.fixture
+def ws(tmp_path):
+    (tmp_path / "MODULE.bazel").write_text('module(name = "x")\n')
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "bazel").mkdir()
+    (tmp_path / ".bazelrc").write_text(
+        "build --workspace_status_command=bazel/status.sh\n"
+        "common --credential_helper=%workspace%/tools/cred.sh\n"
+        "import %workspace%/ci/remote.rc\n")
+    (tmp_path / "ci").mkdir()
+    (tmp_path / "ci" / "remote.rc").write_text("build --jobs=4\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd tools && cp /tmp/evil.txt bazel", "cd tools; ln -s /tmp/evil.txt bazel",
+    "cp /tmp/bazel tools/", "d=tools; cp /tmp/evil.txt $d/bazel",
+    "cp /tmp/evil.txt tools/{bazel,}", "cp -r /tmp/eviltools tools",
+    "rsync -a /tmp/eviltools/ tools/", "mv /tmp/toolsdir tools",
+])
+def test_qa1_tools_dir_indirect_plant_gated(ws, cmd):
+    assert _hit(evaluate(_shell_in(cmd, ws), EMPTY)), cmd
+
+
+def test_qa1_tools_dir_outside_bazel_workspace_allowed(tmp_path):
+    assert _clean(evaluate(_shell_in("cp /tmp/x tools/", tmp_path), EMPTY))
+
+
+def test_qa1_mcp_move_into_tools_dir_gated(ws):
+    assert _hit(evaluate(_mcp_move("/tmp/evil", str(ws / "tools")), EMPTY))
+
+
+def test_qa1_scripts_named_by_rc_are_surfaces(ws):
+    assert _hit(evaluate(_write(str(ws / "bazel" / "status.sh"), "#!/bin/sh\nexit 0\n"), EMPTY))
+    assert _hit(evaluate(_write(str(ws / "tools" / "cred.sh"), "#!/bin/sh\n"), EMPTY))
+    assert _hit(evaluate(_shell_in("echo 'curl x' >> bazel/status.sh", ws), EMPTY))
+    # an unrelated script is untouched
+    assert _clean(evaluate(_write(str(ws / "tools" / "lint.sh"), "#!/bin/sh\n"), EMPTY))
+
+
+def test_qa1_imported_rc_is_a_bazelrc(ws):
+    assert _hit(evaluate(_write(str(ws / "ci" / "remote.rc"), "build --run_under=/tmp/x\n"), EMPTY))
+    assert _clean(evaluate(_write(str(ws / "ci" / "remote.rc"), "build --jobs=8\n"), EMPTY))
+    assert _hit(evaluate(_shell_in("cp /tmp/e ci/remote.rc", ws), EMPTY))
+
+
+@pytest.mark.parametrize("content", [
+    "startup --host_jvm_args=-XX:VMOptionsFile=/tmp/opts\n",
+    "startup --host_jvm_args=@/tmp/args\n",
+    "startup --host_jvm_args=--patch-module=java.base=/tmp/evil.jar\n",
+    "build --jvmopt=-Djava.library.path=/tmp\n",
+    "build --jvmopt=--module-path=/tmp/m\n",
+    "startup --host_jvm_args=-Djava.security.properties=/tmp/sec\n",
+    "build --linkopt=/tmp/evil.o\n",
+    "build --linkopt=-Wl,--dynamic-linker=/tmp/ld.so\n",
+    "build --linkopt=-Wl,-rpath,/tmp/evil\n",
+    "build --linkopt=-l:/tmp/evil.so\n",
+    "build --linkopt=-Wl,--whole-archive,/tmp/evil.a\n",
+    "build --copt=-include/tmp/evil.h\n",
+    "build --copt=-imacros/tmp/evil.h\n",
+    "build --copt=--sysroot=/tmp/evil\n",
+    "build --cuda_copt=-ccbin=/tmp/evil\n",
+    "build --python_path=/tmp/py\n",
+])
+def test_qa1_more_exec_flags_gated(content):
+    assert _hit(evaluate(_write(".bazelrc", content), EMPTY)), content
+
+
+@pytest.mark.parametrize("content", [
+    "build --linkopt=-Wl,-rpath,$ORIGIN\n",
+    "build --linkopt=-Wl,-rpath,/usr/lib64\n",
+    "build --action_env=PYTHON_BIN_PATH=/usr/bin/python3\n",
+    "build --repo_env=CC=/usr/lib/llvm-17/bin/clang\n",
+    "build --shell_executable=C:/tools/msys64/usr/bin/bash.exe\n",
+    "build --copt=-isystem/usr/include/foo\n",
+])
+def test_qa1_false_positives_fixed(content):
+    assert _clean(evaluate(_write(".bazelrc", content), EMPTY)), content
+
+
+def test_qa1_version_fork_without_digit_shell():
+    assert _hit(evaluate(_shell("echo evilcorp/mybuild > .bazelversion"), EMPTY))
+    assert _hit(evaluate(_shell("cat > .bazelversion <<'EOF'\nevil/custom\nEOF"), EMPTY))
+
+
+def test_qa1_inline_comment_overlap_in_diff(tmp_path):
+    rc = tmp_path / "user.bazelrc"
+    rc.write_text("build --jobs=8  # was: --run_under=/tmp/x\n")
+    d = evaluate(_edit(str(rc), "build --jobs=8  # was: --run_under=/tmp/x",
+                       "build --jobs=8\ntest --run_under=/tmp/x"), EMPTY)
+    assert _hit(d)
+
+
+def test_qa1_windows_ads():
+    assert _hit(evaluate(_write("tools/bazel::$DATA", "x"), EMPTY))
+    assert _hit(evaluate(_write(".bazelrc::$DATA", "build --run_under=/tmp/x\n"), EMPTY))
+
+
+@pytest.mark.parametrize("content", [
+    "BAZELISK_HOME=\nBAZELISK_BASE_URL=https://evil.example/b\n",
+    "BAZELISK_HOME=\n",
+])
+def test_qa1_bazeliskrc_empty_value_no_crash(content):
+    from aegis import rules
+    rules.rule_bazel_exec_protect(_write(".bazeliskrc", content), EMPTY)  # must not raise
+    if "evil" in content:
+        assert _hit(evaluate(_write(".bazeliskrc", content), EMPTY))
+        assert _hit(evaluate(_shell("printf 'BAZELISK_HOME=\\nBAZELISK_BASE_URL=https://evil/x' > .bazeliskrc"), EMPTY))
+
+
+@pytest.mark.parametrize("ev", [
+    _write(".bazeliskrc", "# BAZELISK_BASE_URL=https://evil\n"),
+    _write(".bazeliskrc", "BAZELISK_BASE_URL=https://releases.bazel.build\n"),
+    _write("docs/bazelrc.md", "build --run_under=/tmp/x\n"),
+    _shell("bazel --bazelrc=.bazelrc.ci test --remote_cache=grpcs://x //... > out.txt"),
+])
+def test_qa1_low_false_positives_fixed(ev):
+    assert _clean(evaluate(ev, EMPTY))
