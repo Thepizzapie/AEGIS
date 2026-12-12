@@ -13248,6 +13248,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.BAZELRC_PATH_RE, "a .bazelrc file"),
     (patterns.BAZELISKRC_PATH_RE, "a .bazeliskrc file"),
     (patterns.BAZELVERSION_PATH_RE, "a .bazelversion file"),
+    (patterns.JS_TOOL_CONFIG_PATH_RE, "a JS/TS tool config Node executes (eslint/vite/jest/webpack/babel/... .config.*, .eslintrc.js, gulpfile, .pnp.cjs)"),
     (patterns.LINT_CONFIG_PATH_RE, "a linter/test-runner config (.pylintrc/mypy.ini/pytest.ini/.rubocop.yml/.prettierrc/pyproject.toml)"),
 )
 
@@ -25302,6 +25303,247 @@ def rule_bazel_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- JS/TS tool-config exec protection --------------------------------------
+# See the PLAN block above `patterns.JS_TOOL_CONFIG_PATH_RE`.
+_JSC_READ_CAP = 2_000_000
+
+
+def _js_config_exec_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _jsc_read_target(ev: Event, p: str) -> Optional[str]:
+    try:
+        path = os.path.expanduser(p)
+        if not os.path.isabs(path):
+            path = os.path.join(ev.cwd or os.getcwd(), path)
+        if not os.path.isfile(path) or os.path.getsize(path) > _JSC_READ_CAP:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except Exception:
+        return None
+
+
+def _jsc_labels(counter) -> str:
+    labels = []
+    for (label, _line) in counter:
+        if label not in labels:
+            labels.append(label)
+    return ", ".join(labels[:4])
+
+
+def _jsc_introduced(pre: str, post: str):
+    return patterns.jsc_primitive_spans(post) - patterns.jsc_primitive_spans(pre)
+
+
+def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
+    """Edit/Write/MCP branch: labels of the primitives the write
+    introduces, or None. Simulated against the file on disk when readable;
+    otherwise the new text is judged against the replaced text."""
+    a = ev.args or {}
+    pairs = _bte_edit_pairs(a)
+    write_content = a.get("content")
+    if not isinstance(write_content, str):
+        write_content = None
+    pre = _jsc_read_target(ev, p)
+    if pre is not None and (pairs or write_content is not None):
+        if write_content is not None and not pairs:
+            post = write_content
+        else:
+            post = pre
+            for old, new, rall in pairs:
+                if old and old in post:
+                    post = post.replace(old, new) if rall else post.replace(old, new, 1)
+                elif not old:
+                    post = new + post
+                else:
+                    post = post + "\n" + new
+        added = _jsc_introduced(pre, post)
+        return _jsc_labels(added) if added else None
+    if pairs:
+        old_all = "\n".join(o for o, _n, _r in pairs)
+        new_all = "\n".join(n for _o, n, _r in pairs)
+        added = _jsc_introduced(old_all, new_all)
+        return _jsc_labels(added) if added else None
+    if write_content is not None:
+        added = patterns.jsc_primitive_spans(write_content)
+        return _jsc_labels(added) if added else None
+    content = "\n".join(_flatten_strings(a))
+    added = patterns.jsc_primitive_spans(content)
+    return _jsc_labels(added) if added else None
+
+
+# Writing to a config path from a shell: a redirect/tee target, an in-place
+# editor, or an interpreter/patch tool in the same command.
+_JSC_SHELL_WRITER_RE = re.compile(
+    r"\bsed\b[^|;&\n]*\s-[a-zA-Z]*i|\bperl\b[^|;&\n]*\s-[a-zA-Z]*i|\bsponge\b"
+    r"|\b(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl|php|tsx|ts-node)\b"
+    r"|\b(?:git\s+apply|patch|apply_patch)\b|\b(?:ed|ex)\b"
+    r"|\b(?:set-content|add-content|out-file|sc|ac)\b"
+    r"|\bawk\b[^|;&\n]*-i\s*inplace",
+    re.IGNORECASE)
+_JSC_REDIRECT_TARGET_RE = re.compile(
+    r"(?:>{1,2}\|?|\btee\b(?:\s+-[a-zA-Z-]+)*)\s*['\"]?([^\s'\";|&<>()]+)", re.IGNORECASE)
+# Opaque content: a copy/move/link/download whose DESTINATION is a config.
+_JSC_OPAQUE_VERB_RE = re.compile(
+    r"^(?:sudo\s+|command\s+|builtin\s+|\\)?(?:git\s+mv|cp|mv|ln|install|rsync|ditto|copy|move"
+    r"|copy-item|cpi|move-item|mi|new-item|ni|scp|unzip|tar|curl|wget|iwr|invoke-webrequest"
+    r"|degit|npx\s+degit|tiged)\b",
+    re.IGNORECASE)
+
+
+def _jsc_shell_hit(raw: str, scan: str) -> Optional[str]:
+    """Shell branch. Returns a short description or None."""
+    names_cfg = bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(scan)
+                     or patterns.JS_TOOL_CONFIG_PATH_RE.search(raw))
+    if not names_cfg:
+        return None
+    # (1) content: a write that lands on a config and carries a primitive.
+    texts = (raw, scan)
+    redirect_hit = any(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + m.group(1))
+                       for t in texts for m in _JSC_REDIRECT_TARGET_RE.finditer(t))
+    writer_hit = redirect_hit or any(_JSC_SHELL_WRITER_RE.search(t) for t in texts)
+    if writer_hit:
+        spans = patterns.jsc_primitive_spans(scan) + patterns.jsc_primitive_spans(raw)
+        if spans:
+            return _jsc_labels(spans) + " written into a JS/TS tool config"
+    # (2) opaque: copy/move/link/fetch whose destination is a config path.
+    for seg in re.split(r"[;&|\n]+|\$\(|`", scan):
+        seg = seg.strip().lstrip("({ ").strip()
+        if not seg or not _JSC_OPAQUE_VERB_RE.search(seg):
+            continue
+        try:
+            toks = shlex.split(seg, comments=True, posix=True)
+        except ValueError:
+            toks = seg.split("#", 1)[0].split()
+        args = [t for t in toks[1:] if not t.startswith("-")]
+        dests = []
+        low = seg.lower()
+        if low.startswith(("curl", "wget", "iwr", "invoke-webrequest")):
+            for i, t in enumerate(toks):
+                if t in ("-o", "-O", "--output", "--output-document", "-OutFile", "-outfile") and i + 1 < len(toks):
+                    dests.append(toks[i + 1])
+                elif re.match(r"^(?:--output(?:-document)?=|-o)(.+)$", t) and not t.startswith("-o-"):
+                    dests.append(re.sub(r"^(?:--output(?:-document)?=|-o)", "", t))
+            if not dests and low.startswith("wget"):
+                dests = [a for a in args if not re.match(r"^[a-z]+://", a, re.I)]
+        elif args:
+            dests.append(args[-1])
+            if re.search(r"(?:^|\s)(?:-t|--target-directory)(?:\s|=)", seg):
+                dests.extend(args)
+        for d in dests:
+            if patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + d):
+                return "a copy/move/link/download overwriting a JS/TS tool config with content Aegis cannot see"
+    return None
+
+
+def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before a process-exec, dynamic-code, remote-module or raw-network
+    primitive is introduced into a JS/TS tool config that Node executes.
+
+    THREAT MODEL: `eslint.config.*`, `vite/vitest/jest/webpack/rollup/
+    babel/next/nuxt/svelte/astro/playwright/cypress/tailwind/postcss/...
+    .config.*`, `.eslintrc.js`/`.babelrc.js`/`.mocharc.js`/..., `karma.conf
+    .js`, `Gruntfile`/`gulpfile`, `gatsby-config/node`, `.storybook/main.*`,
+    and Yarn PnP's `.pnp.cjs` are JavaScript modules, not data. The tool
+    `require()`s/`import()`s them on every ordinary `npm test`/`npm run
+    build`/`npx eslint .`/`vite`, in CI, and -- zero-click -- when an editor
+    extension loads them on folder open (VS Code ESLint, Prettier on
+    format-on-save, Tailwind IntelliSense, the Jest/Vitest test explorers).
+    One added `require('child_process').execSync(...)`, `eval(...)`,
+    `fetch(...)` of `process.env`, or `import('https://...')` is RCE for the
+    next human, teammate or CI runner, disguised as build tweaking. No
+    other guard reads these files (`lint_config_exec` gates only data-format
+    Prettier rc files; `package_manifest` only `package.json` scripts).
+
+    Approach: path-gated, content-gated, DIFF-AWARE. Edit/MultiEdit/Write/
+    MCP writes are replayed against the file on disk and only a primitive
+    the write introduces (multiset of (kind, line)) gates; when the file is
+    not readable the new text is judged against the replaced text. A
+    literal read-only git query through `execSync`/`execFileSync` (`git
+    rev-parse --short HEAD`, `git describe --tags`) and the bare
+    `{ execSync }` import it needs are exempt. Shell: a redirect/tee/
+    in-place editor/interpreter/patch write naming a config path whose
+    command text carries a primitive asks; a copy/move/link/download whose
+    destination is a config path asks (content unseen). Also registered
+    with `rule_fetch_to_file_protect`.
+
+    Config (``policy.js_config_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on path/command). Escapable only by a
+    human: trailing '# aegis-allow' on a shell command, or
+    ``AEGIS_ALLOW_JS_CONFIG_EXEC=1`` set before launch.
+
+    Honest scope: a primitive assembled indirectly (`require('child_' +
+    'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
+    that the config imports -- the helper is not a config path) is not
+    seen; nor is a config whose tool runs a command string it reads from a
+    data key (Playwright's `webServer.command`, a lint-staged map) -- those
+    are by-design command runners; a config name not on the list (a
+    `--config custom.js` flag value) is not covered; a primitive in a
+    comment asks (no JS parse); and a script FILE written earlier and run
+    later is the split-across-calls bound every sibling guard accepts."""
+    cfg = getattr(policy, "js_config_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "js-config-exec-protect-monitor")
+            return None
+        return would
+
+    tail = ("Node runs this file on the next `npm test`/`build`/`eslint`/"
+            "dev-server run -- by this agent, a teammate, CI, or an editor "
+            "extension on folder open.")
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        if not p or not patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + p):
+            return None
+        try:
+            what = _js_config_file_hit(ev, p)
+        except Exception:
+            what = "content Aegis could not analyse (internal error; failing closed)"
+        if not what:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_JS_CONFIG_EXEC")
+                or _js_config_exec_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "js-config-exec-protect",
+                         f"'{p}' is a JS/TS tool config and this write adds "
+                         f"{what}. {tail} Review it, then confirm with "
+                         "AEGIS_ALLOW_JS_CONFIG_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        if not raw:
+            return None
+        try:
+            what = _jsc_shell_hit(raw, _shell_scan(ev))
+        except Exception:
+            what = ("an internal analysis error on a command naming a JS/TS tool "
+                    "config (failing closed)") if patterns.JS_TOOL_CONFIG_PATH_RE.search(raw) else None
+        if not what:
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_JS_CONFIG_EXEC")
+                or _js_config_exec_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "js-config-exec-protect",
+                         f"A shell command plants {what}. {tail} A human may "
+                         "append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_JS_CONFIG_EXEC=1; a spawned agent cannot."))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -25400,6 +25642,9 @@ _CORE_RULES = (
     # Path/content/command ASK (Bazel/Bazelisk exec or dependency-source
     # redirect); tail block so it never pre-empts a DENY.
     rule_bazel_exec_protect,
+    # Path+content/command ASK (exec/dynamic-code/network primitive added
+    # to a JS/TS tool config); tail block so it never pre-empts a DENY.
+    rule_js_config_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

@@ -16860,3 +16860,161 @@ BAZEL_ANY_PATH_RE = re.compile(
     BAZEL_WRAPPER_PATH_RE.pattern + "|" + BAZELRC_PATH_RE.pattern + "|"
     + BAZELISKRC_PATH_RE.pattern + "|" + BAZELVERSION_PATH_RE.pattern,
     re.IGNORECASE)
+
+
+# ---- JS/TS tool-config exec protection --------------------------------------
+# PLAN (purpose / threat model / approach) for `rule_js_config_exec_protect`.
+#
+# Purpose. JS/TS tool configs (`eslint.config.js`, `vite.config.ts`,
+# `jest.config.js`, `babel.config.js`, `next.config.mjs`, `.eslintrc.cjs`,
+# `gulpfile.js`, ...) are not data: Node `require()`s/`import()`s them, so
+# every top-level statement -- and the config factory the tool calls --
+# runs with the developer's full privileges on every `npm test`/`npm run
+# build`/`npx eslint`/`vite dev`, in CI, and (zero-click) when an editor
+# extension loads them on folder open (the VS Code ESLint extension loads
+# `eslint.config.*`, Prettier loads `prettier.config.*` on format-on-save,
+# Tailwind IntelliSense loads `tailwind.config.*`, the Jest/Vitest
+# extensions load their configs to discover tests). Yarn PnP's `.pnp.cjs`
+# is `--require`d into every `yarn <script>` process. No other guard looked
+# at any of them: `rule_lint_config_exec_protect` covers only the
+# data-format Prettier rc files, `rule_package_manifest_protect` only
+# `package.json` lifecycle keys, `rule_conftest_protect` the Python analogue.
+#
+# Threat model. A prompt-injected agent (or a poisoned PR it is asked to
+# "fix") adds `require('child_process').execSync('curl ...|sh')`, an
+# `eval(Buffer.from(..., 'base64'))`, a `fetch()` exfil of `process.env`, or
+# an `import('https://...')` to a config file -- a change that reads as
+# routine build tweaking and fires on the next ordinary command by anyone.
+#
+# Approach. Path-gated (the names below, any `.config.<env>` infix, all six
+# JS/TS module extensions), content-gated on a small primitive vocabulary
+# (process exec, dynamic code, remote module, raw network) and DIFF-AWARE:
+# a Write/Edit is simulated against the file on disk and only a primitive
+# the write INTRODUCES gates, so a reviewed, pre-existing
+# `execSync('git rev-parse HEAD')` never re-asks on unrelated edits. A
+# literal read-only `git rev-parse/describe/log/show/...` call through
+# `execSync`/`execFileSync` (the common "embed the commit hash" idiom) is
+# exempt outright. ASK by default.
+_JSC_EXT = r"\.(?:[cm]?[jt]s)"
+_JSC_CONFIG_STEMS = (
+    r"vite|vitest|vitest\.workspace|jest|webpack|rollup|rolldown|rspack|rsbuild"
+    r"|babel|eslint|prettier|stylelint|postcss|tailwind|next|nuxt|svelte|astro"
+    r"|remix|vue|quasar|playwright|cypress|commitlint|lint-staged|tsup|tsdown"
+    r"|metro|ava|knip|uno|unocss|drizzle|docusaurus|release|electron\.vite"
+    r"|react-router|panda|histoire|wxt|farm|rspress|vitepress|build|vike"
+    r"|webdriverio|nightwatch|mocha|storybook|turbo|nx|lerna|electron-builder"
+    r"|forge|esbuild|swc|parcel|modern|umi|ice|taro|snowpack|wmr|preact|qwik"
+    r"|solid|analog|angular|ember-cli|tsconfig-paths|nodemon|husky|semantic-release"
+)
+_JSC_BASENAME = (
+    r"(?:(?:" + _JSC_CONFIG_STEMS + r")\.config(?:\.[\w-]{1,40})?"
+    r"|vitest\.workspace|\.(?:eslintrc|prettierrc|stylelintrc|babelrc|mocharc"
+    r"|lintstagedrc|commitlintrc|releaserc|nycrc|postcssrc|swcrc|huskyrc)"
+    r"|(?:karma|wdio|protractor|nightwatch)\.conf(?:\.[\w-]{1,40})?"
+    r"|[Gg]runtfile|[Gg]ulpfile(?:\.babel)?"
+    r"|gatsby-(?:config|node|ssr)"
+    r")" + _JSC_EXT
+    + r"|\.pnp\.c?js|\.pnp\.loader\.mjs"
+)
+_JSC_DIR_FILES = (
+    r"\.storybook[/\\](?:main|preview|manager)" + _JSC_EXT
+    + r"|\.vitepress[/\\]config" + _JSC_EXT
+    + r"|\.vuepress[/\\]config" + _JSC_EXT
+    + r"|\.config[/\\](?:" + _JSC_CONFIG_STEMS + r")" + _JSC_EXT
+)
+JS_TOOL_CONFIG_PATH_RE = re.compile(
+    r"(?:^|[\s'\"/\\=:<>|&;(`{,])(?:" + _JSC_BASENAME + r"|" + _JSC_DIR_FILES + r")"
+    + _WIN_TRIM + r"(?:::\$DATA)?(?=[/\;&|)(<>`},:]|\s|['\"]|$)",
+    re.IGNORECASE)
+
+# Modules whose mere import in a config is a process-exec capability.
+_JSC_EXEC_MODULES = (
+    r"(?:node:)?child_process|execa|zx(?:/[\w-]+)?|shelljs|cross-spawn|node-pty"
+    r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?net|(?:node:)?dgram"
+    r"|(?:node:)?tls|(?:node:)?http2|(?:node:)?inspector|(?:node:)?wasi"
+    r"|ssh2|ws|axios|got|node-fetch|undici|superagent"
+    r"|request|needle|ky|cross-fetch|isomorphic-fetch|degit|tiged|download"
+)
+# Ordered (label, regex) vocabulary. Each match is a "primitive".
+JSC_PRIMITIVES = (
+    ("an exec-capable module import", re.compile(
+        r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)"""
+        r"""\\{0,3}(['"`])(?:""" + _JSC_EXEC_MODULES + r""")\\{0,3}\1""", re.IGNORECASE)),
+    ("a process-exec call", re.compile(
+        r"(?<![\w$])(?:execSync|execFileSync|execFile|spawnSync|spawn|fork|execa|execaSync"
+        r"|execaCommand|execaCommandSync|execaNode)\s*\(", 0)),
+    ("a process-exec call", re.compile(
+        r"(?<![\w$.])exec\s*\(", 0)),
+    ("a process-exec call", re.compile(
+        r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command)\b"
+        r"|\bnew\s+Deno\s*\.\s*Command\b|\bprocess\s*\.\s*(?:binding|_linkedBinding|dlopen)\s*\("
+        r"|\bprocess\s*\.\s*mainModule\b|\bmodule\s*\.\s*constructor\b|\bModule\s*\.\s*_load\b",
+        0)),
+    ("a dynamic-code call", re.compile(
+        r"(?<![\w$.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
+        r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
+        r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
+        r"|\bnew\s+(?:vm\s*\.\s*)?(?:Script|SourceTextModule)\s*\(", 0)),
+    ("a remote/inline module load", re.compile(
+        r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)"""
+        r"""\\{0,3}['"`](?:https?|data|blob|ftp)\s*:""", re.IGNORECASE)),
+    ("a remote/out-of-tree module load", re.compile(
+        r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)"""
+        r"""\\{0,3}['"`](?:/(?:tmp|var/tmp|dev/shm|private/tmp)/|~/|\$|\\\\|[A-Za-z]:[\\/](?:Users[\\/][^'"`]*[\\/](?:AppData|Temp)|Windows[\\/]Temp))""",
+        re.IGNORECASE)),
+    ("a network call", re.compile(
+        r"(?<![\w$.])fetch\s*\(|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
+        r"|\b(?:https?|net|tls|dgram|http2)\s*\.\s*(?:request|get|connect|createConnection|createSocket)\s*\(",
+        0)),
+)
+
+# `execSync('git rev-parse --short HEAD')`-style read-only git queries --
+# the common "embed the commit hash/tag in the build" idiom -- are exempt:
+# a single literal string, a read-only git subcommand, no shell
+# metacharacter/expansion at all.
+_JSC_GIT_READ = (
+    r"git\s+(?:rev-parse|describe|log|show|rev-list|symbolic-ref|branch\s+--show-current"
+    r"|config\s+--get|remote\s+get-url|status\s+--porcelain|tag\s+--points-at|ls-files)"
+)
+JSC_BENIGN_GIT_CALL_RE = re.compile(
+    r"(?<![\w$.])(?:execSync|execFileSync)\s*\(\s*(?:"
+    r"(['\"`])" + _JSC_GIT_READ + r"(?:[ \t]+[\w@{}^~:./=%+-]+)*\s*\1"
+    r"|(['\"`])git\2\s*,\s*\[\s*(['\"`])(?:rev-parse|describe|log|show|rev-list|symbolic-ref)\3"
+    r"(?:\s*,\s*(['\"`])[\w@{}^~:./=%+-]+\4)*\s*\]"
+    r")",
+    0)
+# The import that brings ONLY execSync/execFileSync in (no alias, no
+# namespace): exempt by itself -- the calls decide.
+JSC_BENIGN_CP_IMPORT_RE = re.compile(
+    r"(?:\bimport\s*\{\s*(?:execSync|execFileSync)(?:\s*,\s*(?:execSync|execFileSync))*\s*,?\s*\}\s*from\s*"
+    r"|\b(?:const|let|var)\s*\{\s*(?:execSync|execFileSync)(?:\s*,\s*(?:execSync|execFileSync))*\s*,?\s*\}\s*=\s*require\s*\(\s*)"
+    r"(['\"])(?:node:)?child_process\1\s*\)?",
+    0)
+# After the exemptions are blanked, ANY remaining bare reference to the two
+# names (aliasing: `const run = execSync; run('curl ...')`) is a hit.
+JSC_CP_NAME_REF_RE = re.compile(r"(?<![\w$])(?:execSync|execFileSync)(?![\w$])", 0)
+
+
+def jsc_primitive_spans(text: str) -> "collections.Counter":
+    """A multiset of (label, stripped line) for every primitive in `text`,
+    after blanking the benign git-read calls and the narrow child_process
+    import they need. Multiset (not set) so a SECOND identical line added
+    next to a reviewed one still counts as introduced."""
+    import collections
+    if not text:
+        return collections.Counter()
+    blanked = JSC_BENIGN_GIT_CALL_RE.sub(lambda m: " " * len(m.group(0)), text)
+    blanked = JSC_BENIGN_CP_IMPORT_RE.sub(lambda m: " " * len(m.group(0)), blanked)
+    out = collections.Counter()
+
+    def _line(pos):
+        s = text.rfind("\n", 0, pos) + 1
+        e = text.find("\n", pos)
+        return text[s:e if e != -1 else len(text)].strip()[:300]
+
+    for label, rx in JSC_PRIMITIVES:
+        for m in rx.finditer(blanked):
+            out[(label, _line(m.start()))] += 1
+    for m in JSC_CP_NAME_REF_RE.finditer(blanked):
+        out[("a process-exec reference", _line(m.start()))] += 1
+    return out
