@@ -579,6 +579,16 @@ class Policy:
     # redirects, and fork/path .bazelversion values. See
     # rules.rule_bazel_exec_protect.
     bazel_exec: dict = field(default_factory=dict)
+    # JS/TS tool-config exec protection: {mode: deny|ask|monitor|off, allow:
+    # [regex on path/command]}. Empty -> defaults (mode=ask) apply. Covers
+    # a process-exec / dynamic-code / remote-module / network primitive
+    # introduced into a JS/TS config file Node loads on every lint/test/
+    # build/dev run -- and that editor extensions (ESLint, Prettier,
+    # Tailwind IntelliSense, Jest/Vitest) load on folder open: eslint.config.*,
+    # vite/vitest/jest/webpack/rollup/babel/next/... .config.*, .eslintrc.js,
+    # Gruntfile/gulpfile, .storybook/main.*, Yarn's .pnp.cjs. See
+    # rules.rule_js_config_exec_protect.
+    js_config_exec: dict = field(default_factory=dict)
     # Fetch-to-file backstop: {mode: deny|ask|monitor|off, allow: [regex on
     # command]}. Empty -> defaults (mode=ask) apply. Governs ONLY the
     # human-escapable tier -- a curl/wget/PowerShell/certutil fetch writing

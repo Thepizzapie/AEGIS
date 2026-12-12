@@ -210,6 +210,19 @@
 #     # Skip the gate for the repo's reviewed CI rc file (path, or command):
 #     allow: ['/repo/\.bazelrc\.ci$']
 
+# JS/TS tool-config exec hijack (optional tuning). Built in and ON by default
+# (mode: ask): adding a process-exec (child_process/execSync/spawn), dynamic-
+# code (eval/new Function/vm), remote-module (import('https://...')) or raw
+# network (fetch/http.request) primitive to a JS/TS config Node executes --
+# eslint.config.*, vite/vitest/jest/webpack/babel/next/... .config.*,
+# .eslintrc.js, gulpfile.js, .storybook/main.*, .pnp.cjs. Diff-aware: only a
+# primitive the write introduces asks; a literal `execSync('git rev-parse
+# HEAD')` is exempt. Human escapes: AEGIS_ALLOW_JS_CONFIG_EXEC=1 or a
+# trailing '# aegis-allow'.
+#   js_config_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/repo/next\.config\.mjs$']
+
 default_action: allow
 on_error: allow
 
