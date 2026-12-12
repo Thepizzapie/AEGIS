@@ -26032,6 +26032,8 @@ def _jsc_literal_visible(text: str, quoted_heredoc: bool, heredoc: bool = False)
         return True
     if not heredoc and re.search(r"\$'", text):
         return False
+    if heredoc and "\\\n" in text:
+        return False  # bash joins `\<newline>` in an unquoted body (QA round 10)
     state = None  # None | "'" | '"'
     i, n = 0, len(text)
     while i < n:
@@ -26123,13 +26125,26 @@ def _jsc_strip_redirects_unquoted(text: str) -> str:
     return "".join(out)
 
 
+def _jsc_echo_visible(text: str, words: list) -> bool:
+    """One visibility test for every literal echo/printf write (redirect or
+    `| tee`): quote-aware redirect strip, expansion scan, printf escapes,
+    and shell assembly tricks (QA round 10: the `| tee` path skipped them)."""
+    w0l = (words[0] if words else "").lower()
+    content_text = _jsc_strip_redirects_unquoted(text)
+    return (_jsc_literal_visible(content_text, False) and not _jsc_printf_escapes(words)
+            and not _jsc_shell_text_tricks(content_text, w0l))
+
+
 def _jsc_shell_text_tricks(text: str, w0l: str) -> bool:
     """Shell-level assembly the visibility scan does not model: unquoted
     brace expansion, backslash-newline continuation outside single quotes,
     and `echo` octal escapes some shells decode without `-e` (QA round 9)."""
     unq = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text)
-    if re.search(r"\{[^{}\s]*,[^{}\s]*\}", unq):
+    if re.search(r"\{[^{}\s]*,[^{}\s]*\}|\{[^{}\s]*\.\.[^{}\s]*\}", unq):
         return True
+    if re.search(r"(?<![\w$])[\w.-]*[*?\[][\w.\]-]*", re.sub(r"\$__SUBST__", "", unq).split(None, 1)[-1]
+                 if len(unq.split(None, 1)) > 1 else ""):
+        return True  # an unquoted glob in echo arguments expands to file names
     if re.search(r"\\\n", re.sub(r"'[^']*'", " ", text)):
         return True
     if w0l == "echo" and re.search(r"\\0[0-7]", text):
@@ -26288,6 +26303,31 @@ _OPAQUE = "a write onto a JS/TS tool config whose content is not visible in the 
 _JSC_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "busybox"))
 
 
+def _jsc_resolve_links(toks: list, cwd: str) -> list:
+    """Replace an existing symlink/hard-link name with the config it points
+    to (QA round 10: `echo .. >> notes.txt` where notes.txt -> cfg)."""
+    out = []
+    for k, t in enumerate(toks):
+        if k < 200 and t and len(t) < 512 and not t.startswith("-") and not _jsc_is_cfg(t) \
+                and not re.search(r"[*?\[{$`\s]", t):
+            try:
+                full = os.path.join(cwd, os.path.expanduser(t))
+                if os.path.islink(full):
+                    rp = os.path.realpath(full)
+                    if _jsc_is_cfg(rp):
+                        out.append(rp)
+                        continue
+            except Exception:
+                pass
+        out.append(t)
+    return out
+
+
+def _jsc_names_cfg_link(raw: str, cwd: str) -> bool:
+    toks = re.findall(r"[^\s'\"<>|;&()]+", raw[:20000])[:300]
+    return any(r != t for r, t in zip(_jsc_resolve_links(toks, cwd), toks))
+
+
 def _jsc_analyse_text(code: str, cwd: str, strict: bool, depth: int) -> Optional[str]:
     cmds = _jsc_split(code)
     prev = None
@@ -26314,6 +26354,8 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
     text = _jsc_subst_vars(text)
     words = _jsc_words(text)
     redirs = _jsc_redirect_targets(text)
+    words = _jsc_resolve_links(words, cwd)
+    redirs = _jsc_resolve_links(redirs, cwd)
     in_redirs = _jsc_input_redirects(text)
     redir_set = set(redirs) | set(in_redirs)
     words = [w for w in words if w not in redir_set and not re.match(r"^(?:\d*[<>]|&>|<<|>>|>\||<>)", w)]
@@ -26413,18 +26455,17 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             if w0l in ("cat", "tee", "sponge", "") and all(
                     w.startswith("-") or _jsc_is_cfg(w) for w in words[1:]):
                 vis = all(_jsc_literal_visible(b, q, heredoc=True) for b, q in bodies)
-                return _content_verdict(body_text, vis, body_text + "\n")
+                joined = "\n".join(b if q else b.replace("\\\n", "") for b, q in bodies)
+                return _content_verdict(joined, vis, joined + "\n")
             return _content_verdict(text + "\n" + body_text, False)
         if w0l in ("echo", "printf") and not piped:
             # the redirect TARGET may hold `$(pwd)`; only the content matters
-            content_text = _jsc_strip_redirects_unquoted(text)
-            vis = (_jsc_literal_visible(content_text, False) and not _jsc_printf_escapes(words)
-                   and not _jsc_shell_text_tricks(content_text, w0l))
+            vis = _jsc_echo_visible(text, words)
             return _content_verdict(text, vis, _jsc_echo_output(words))
         if w0l in ("tee", "sponge") and piped and prev is not None:
             pw = _jsc_strip_prefix(_jsc_words(prev[0]))
             if pw and pw[0] in ("echo", "printf") and not prev[2]:
-                vis = _jsc_literal_visible(prev[0], False) and not _jsc_printf_escapes(pw)
+                vis = _jsc_echo_visible(prev[0], pw)
                 return _content_verdict(prev[0], vis, _jsc_echo_output(pw))
             if prev[1] and pw and pw[0] == "cat" and len([w for w in pw[1:] if not w.startswith("-")]) == 0:
                 vis = all(_jsc_literal_visible(b, q, heredoc=True) for b, q in prev[1])
@@ -26537,7 +26578,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         # `gh pr create --body "..vite.config.ts.."` etc. (QA round 9 false
         # positive); downloads/clones/`api --output` stay unrecognised
         sub = [w for w in words[1:] if not w.startswith("-")][:2]
-        if (len(sub) == 2 and sub[0] in ("pr", "issue", "repo", "release", "run", "workflow", "label", "search")
+        if (len(sub) == 2 and sub[0] in ("pr", "issue", "repo", "release", "run", "workflow", "label", "search", "gist")
                 and sub[1] in ("view", "list", "create", "comment", "edit", "merge", "checks", "diff",
                                "status", "close", "reopen", "ready", "review", "develop")
                 and not any(w in ("--output", "-o") or w.startswith("--output=") for w in words)):
@@ -26968,6 +27009,9 @@ def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False,
         # command, decoded, or piped -- may target a config (QA round 3)
         return ("a patch whose content is not visible to the guard (it may target a JS/TS tool config)"
                 if (unread or piped) else None)
+    if re.search(r"^(?:new file mode|new mode) 120000", diff, re.MULTILINE) and any(
+            _jsc_is_cfg(l[1:].strip()) for l in diff.split("\n") if l.startswith("+") and not l.startswith("+++")):
+        return "a patch creating a symlink to a JS/TS tool config (later writes would land in it)"
     if not patterns.JS_TOOL_CONFIG_PATH_RE.search(diff):
         return None
     if body and not body_quoted and not _jsc_literal_visible(body, False, heredoc=True):
@@ -27007,8 +27051,9 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
         if patterns.JS_TOOL_CONFIG_PATH_RE.search(raw) or _jsc_shell_prefilter(raw[-_JSC_SHELL_CAP:], ""):
             return "a command too large to analyse that names a JS/TS tool config (failing closed)"
         return None
-    # cheap pre-filter: a config name, or a glob/brace/escape token at all
-    if not _jsc_shell_prefilter(raw, scan):
+    # cheap pre-filter: a config name, a glob/brace/escape token, or a word
+    # that is a symlink to a config (QA round 10)
+    if not _jsc_shell_prefilter(raw, scan) and not _jsc_names_cfg_link(raw, cwd):
         return None
     passes = [(raw, True)]
     # The de-obfuscated tail is only worth reading when the raw command
@@ -27249,6 +27294,18 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     writes, `@actions/exec`, setup files as persistence targets, and false
     positives (`gh pr/issue ..` mentioning a config, `--loader=<package>`,
     `deno run npm:vite`). All fixed with regression tests.
+    Round 10 found the round-9 fixes correct and FAILED it on the same
+    class in two more places: backslash-newline joining inside unquoted
+    heredoc bodies (`fe\\<newline>tch(..)`), and the `echo .. | tee cfg`
+    path skipping the round-9 shell-trick checks -- now one shared echo
+    visibility test and a heredoc continuation check. Also: shell writes
+    through an existing symlink to a config, patches creating such a
+    symlink, the Function-constructor gadget
+    (`[].constructor.constructor(..)`), `file:///tmp/..` imports, writes
+    INTO `node_modules/` (destination only), `import { $ } from 'bun'`,
+    brace sequences and unquoted globs in echo, more exec/network modules,
+    and false positives (`gh gist`, jest `globals: { fetch: global.fetch }`).
+    All fixed with regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -27277,7 +27334,9 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     included); an out-of-tree helper named in a data key (`globalSetup:
     '/tmp/x.js'`, `require(os.homedir() + ..)`, `import(variable)`) is the
     helper-module limit above; input sent to a running REPL through an MCP
-    process tool is not judged; an opaque stream piped
+    process tool is not judged; config names outside the list (legacy
+    `cypress/plugins/index.js`, `jest.preset.js`, `plopfile.js`,
+    `Jakefile.js`, `truffle-config.js`, `serverless.ts`) are not covered; an opaque stream piped
     into a shell (`curl .. | sh`) is left to the fetch-to-shell guard;
     the shell analyser keeps per-call state in module globals (the hook
     runs one call per process, not concurrently); and a script FILE written earlier and run later is

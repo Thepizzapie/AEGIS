@@ -16938,11 +16938,11 @@ _JSC_EXEC_MODULES = (
     r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?inspector|(?:node:)?wasi"
     r"|ssh2|degit|tiged|tinyexec|nano-spawn|@npmcli/(?:promise-spawn|run-script)|simple-git"
     r"|spawndamnit|@expo/spawn-async|child-process-promise|await-spawn|foreground-child"
-    r"|@actions/exec|execa/[\w-]+"
+    r"|@actions/exec|execa/[\w-]+|exec-sh|promisify-child-process|node-ssh|concurrently|npm-run-all2?"
 )
 _JSC_NET_MODULES = (
     r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns|ws|axios|got"
-    r"|node-fetch|undici|superagent|request|needle|ky|cross-fetch|isomorphic-fetch|download"
+    r"|node-fetch|undici|superagent|request|needle|ky|cross-fetch|isomorphic-fetch|download|ofetch"
 )
 # Ordered (label, regex) vocabulary. Each match is a "primitive".
 JSC_PRIMITIVES = (
@@ -16954,6 +16954,8 @@ JSC_PRIMITIVES = (
         r"|execaCommand|execaCommandSync|execaNode)\s*(?:\?\.\s*)?\(", 0)),
     ("a process-exec call", re.compile(
         r"(?<![\w$.])exec\s*\(", 0)),
+    ("a process-exec import", re.compile(
+        r"""\bimport\s*\{[^}]{0,200}(?<![\w$])(?:\$|spawn|spawnSync)(?![\w$])[^}]{0,200}\}\s*from\s*['"`]bun['"`]""", 0)),
     ("a process-exec call", re.compile(
         r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command)\b"
         r"|\bnew\s+Deno\s*\.\s*Command\b|\bprocess\s*\.\s*(?:binding|_linkedBinding|dlopen)\s*\("
@@ -16963,6 +16965,8 @@ JSC_PRIMITIVES = (
         r"(?<![\w$.])(?:eval|Function|fetch|setTimeout|setInterval)\s*`|(?<![\w$.])eval\s*(?:\?\.\s*)?\("
         r"""|(?<![\w$.'"`-])eval(?![\w$'"`:-])"""
         r"|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
+        r"|\bconstructor\s*\.\s*constructor\b|[)\]}]\s*\.\s*constructor\s*\("
+        r"|\bgetPrototypeOf\s*\([^)]{0,200}\)\s*\.\s*constructor\b"
         r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
         r"|\bnew\s+(?:vm\s*\.\s*)?(?:Script|SourceTextModule)\s*\(", 0)),
@@ -16971,7 +16975,7 @@ JSC_PRIMITIVES = (
         r"""\\{0,3}['"`](?:https?|data|blob|ftp)\s*:""", re.IGNORECASE)),
     ("a remote/out-of-tree module load", re.compile(
         r"""(?:\b(?:require|import)\s*\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
-        r"""\\{0,3}['"`](?:/(?:tmp|var/tmp|dev/shm|private/tmp)/|\$|\\\\|[A-Za-z]:[\\/](?:Users[\\/][^'"`]*[\\/](?:AppData|Temp)|Windows[\\/]Temp))""",
+        r"""\\{0,3}['"`](?:file://)?(?:/(?:tmp|var/tmp|dev/shm|private/tmp)/|\$|\\\\|[A-Za-z]:[\\/](?:Users[\\/][^'"`]*[\\/](?:AppData|Temp)|Windows[\\/]Temp))""",
         re.IGNORECASE)),
     ("a network-module import", re.compile(
         r"""(?:\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
@@ -16984,7 +16988,7 @@ JSC_PRIMITIVES = (
     ("a network call", re.compile(
         r"(?<![\w$.])fetch\s*(?:\?\.\s*)?\("
         r"""|(?<![\w$.'"`-])fetch(?![\w$'"`:(-])(?!\s*(?:=(?!=)|\?\.))"""
-        r"|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
+        r"|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))(?!\s*[,}\]])|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
         r"|\b(?:net|tls|dgram|http2|dns)\s*\.\s*(?:request|get|connect|createConnection|createSocket|lookup|resolve\w*)\s*\(",
         0)),
 )
@@ -17230,7 +17234,17 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
             continue
         st = _line(m.start())
         # the call's own text (from the call word on) plus declarations
-        if _JSC_PERSIST_TARGET_RE.search(st[st.find(m.group(0)[:4]) if m.group(0)[:4] in st else 0:]):
+        call = st[st.find(m.group(0)[:4]) if m.group(0)[:4] in st else 0:]
+        if _JSC_PERSIST_TARGET_RE.search(call):
+            out[(_JSC_PERSIST_LABEL, st)] += 1
+            continue
+        # a write INTO node_modules (planting a dependency's bin) -- for a
+        # copy/rename/link only the destination counts (QA round 10)
+        nm_text = call
+        if re.match(r"(?:copyFile|cp|rename|link|symlink)", m.group(0)):
+            c = call.find(",")
+            nm_text = call[c:] if c != -1 else ""
+        if re.search(r"node_modules[/\\]", nm_text):
             out[(_JSC_PERSIST_LABEL, st)] += 1
     for label, rx in JSC_PRIMITIVES + extra:
         for n, m in enumerate(rx.finditer(blanked)):
