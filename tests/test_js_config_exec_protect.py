@@ -2204,3 +2204,47 @@ def test_qa24_sed_replacement_starting_with_w_is_fine(proj24):
     (proj24 / "a.ts").write_text("foo\n")
     cmd = "sed 's/foo/w x/' a.ts > /tmp/a && cp vite.config.ts.bak vite.config.ts"
     assert _rule(_shell(cmd, cwd=str(proj24))) is None
+
+
+# ---- QA round 25 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo \"require('child_process').exec('id')\" > jest.config.js.bak; mv jest.config.js{.bak,}",
+    "cp jest.config.js jest.config.js.bak; echo \"require('child_process').exec('id')\" >> jest.config.js.bak; mv jest.config.js{.bak,}",
+    "mv jest.config.js{.evil,}",
+    "cp -f jest.config.js{.evil,}",
+    "echo \"require('child_process').exec('id')\" > x.js; mv {x,jest.config}.js",
+    "git mv jest.config.js{.evil,}",
+])
+def test_qa25_brace_copies_ask(tmp_path, cmd):
+    (tmp_path / "jest.config.js").write_text("module.exports = {}\n")
+    (tmp_path / "jest.config.js.evil").write_text("require('child_process').exec('id')\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None, cmd
+
+
+def test_qa25_brace_restore_of_benign_backup_passes(tmp_path):
+    (tmp_path / "jest.config.js").write_text("module.exports = {}\n")
+    (tmp_path / "jest.config.js.bak").write_text("module.exports = { verbose: true }\n")
+    assert _rule(_shell("mv jest.config.js{.bak,}", cwd=str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i 's/3000/4000/' vite.config.ts && node -e \"const p=require('./package.json');p.version='1.0.1';require('fs').writeFileSync('package.json',JSON.stringify(p,null,2))\"",
+    "echo '// c' >> vite.config.ts && python3 -c \"open('a.txt','w').write('1')\"",
+    "mv jest.config.js jest.config.cjs && python3 -c \"import json; d=json.load(open('package.json')); json.dump(d,open('package.json','w'))\"",
+    "python3 scripts/bump.py && git mv jest.config.js jest.config.cjs",
+])
+def test_qa25_taint_does_not_flag_known_config_edits(tmp_path, cmd):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "jest.config.js").write_text("module.exports = {}\n")
+    (tmp_path / "package.json").write_text("{}\n")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "bump.py").write_text("print(1)\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
+
+
+def test_qa25_taint_still_blocks_stale_copy_source(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default {}\n")
+    cmd = ("cp vite.config.ts v.tmp && python3 -c \"import os; open(os.path.join('.', 'v' + '.tmp'),'a').write('x')\""
+           " && mv v.tmp vite.config.ts")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None

@@ -26541,9 +26541,25 @@ def _jsc_outside_tmp(d: str, cwd: str) -> bool:
 
 
 def _jsc_copy_dests(words: list, cwd: str):
-    """(destinations, sources) of a cp/mv/ln-like simple command."""
+    """(destinations, sources) of a cp/mv/ln-like simple command. Brace
+    words are expanded first (QA round 25: `mv cfg{.bak,}` is one word that
+    bash turns into source and destination)."""
     verb = words[0].lower()
-    toks = words[1:]
+    toks = []
+    braced = []
+    for w in words[1:]:
+        if not w.startswith("-") and re.search(r"\{[^{}]*,[^{}]*\}", w):
+            ex = _jsc_brace_expand(w, 64)
+            toks.extend(ex)
+            braced.extend(ex)
+        else:
+            toks.append(w)
+    if braced and len([t for t in toks if not t.startswith("-")]) != 2:
+        # an irregular brace shape: every config it names is a destination
+        # with unknown pairing (fail closed)
+        extra = [t for t in braced if _jsc_is_cfg(t)]
+        if extra:
+            return extra, []
     if verb == "git" and toks and toks[0] == "mv":
         toks = toks[1:]
     args = [t for t in toks if not t.startswith("-")]
@@ -27845,6 +27861,8 @@ def _jsc_vfs_get(cwd: str, t: str):
     without the guard having modelled the write is treated as unknown."""
     k = _jsc_key(cwd, t)
     vfs = _jsc_vfs()
+    if k in (_jsc_whole.get("stale") or ()):
+        return _JSC_UNK
     if k in vfs:
         return _JSC_UNK if vfs[k] == _JSC_GONE else vfs[k]
     return _jsc_read_file(cwd, t)
@@ -27854,6 +27872,9 @@ def _jsc_vfs_set(cwd: str, t: str, content, base=None) -> None:
     k = _jsc_key(cwd, t)
     vfs = _jsc_vfs()
     vfs[k] = content
+    st = _jsc_whole.get("stale")
+    if st:
+        st.discard(k)  # a later write the model follows makes it known again
     if base is not None:
         _jsc_whole.setdefault("vfs_base", {})[k] = base
     _jsc_whole.setdefault("vfs_names", {})[k] = t
@@ -27861,16 +27882,15 @@ def _jsc_vfs_set(cwd: str, t: str, content, base=None) -> None:
 
 def _jsc_vfs_taint_all() -> None:
     """A step that may have written ANY path (a `sed -f` script, interpreter
-    code with a write shape): nothing the model knew so far is trusted."""
-    vfs = _jsc_vfs()
-    for k in list(vfs):
-        if vfs[k] != _JSC_GONE:
-            vfs[k] = _JSC_UNK
+    code with a write shape): what the model knew so far is no longer
+    trusted as a later copy SOURCE -- but a config's own modelled content
+    stays for the final verdict (QA round 25 false positive)."""
+    stale = _jsc_whole.setdefault("stale", set())
+    stale.update(_jsc_vfs().keys())
     _jsc_whole["tainted"] = True
 
 
 def _jsc_vfs_touch_unknown(cwd: str, t: str) -> None:
-    pass
     """Something the guard does not model wrote `t` (a redirect, tee,
     in-place edit or copy onto a non-config path)."""
     if t and not t.startswith("&") and t not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
@@ -28085,7 +28105,8 @@ def _jsc_copy_verdict(dests: list, srcs: list, cwd: str, move: bool = False) -> 
             k_src = _jsc_key(cwd, src)
             c = _jsc_vfs_get(cwd, src)
             if c is not None and c != _JSC_UNK:
-                if k_src in _jsc_vfs() or _jsc_command_is_pure_except(cwd, _jsc_whole.get("cur_text")):
+                if k_src in _jsc_vfs() or (_jsc_trusted_base(cwd, src) and _jsc_is_cfg(d)) \
+                        or _jsc_command_is_pure_except(cwd, _jsc_whole.get("cur_text")):
                     content = c
                     if k_src not in _jsc_vfs() and _jsc_trusted_base(cwd, src):
                         base = c
@@ -28190,6 +28211,7 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     import time as _time
     _jsc_whole["cmd"] = raw
     _jsc_whole["vars"] = {}
+    _jsc_whole["stale"] = set()
     _jsc_whole["loopvals"] = {}
     _jsc_whole["pure"] = None
     _jsc_whole["vfs"] = {}
@@ -28634,6 +28656,14 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     on a round-23 loop-value cap of 16 that truncated (now all values,
     over 64 asks); and on `sed` `w` spellings the regex missed (now the
     parser decides; `-f` scripts forget everything).
+    Round 25 FAILED on brace-expanded copies (`mv cfg{.bak,}`, `mv {x,
+    jest.config}.js` -- one shell word, two paths; now expanded, and an
+    irregular brace shape naming a config fails closed). Also round 24's
+    "forget everything" now only stops later copy SOURCES being trusted
+    (a stale set) instead of erasing a config's own known content -- a
+    visible config edit followed by a `node -e`/`python3 -c` helper no
+    longer asks -- and renaming an in-project config to another config
+    name no longer requires the rest of the call to be read-only.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
