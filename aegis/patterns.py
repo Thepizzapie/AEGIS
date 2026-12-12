@@ -16975,11 +16975,15 @@ JSC_PRIMITIVES = (
         r"|\b(?:globalThis|global|window|self)\s*(?:\.\s*|\[\s*['\"`])(?:eval|Function)\b"
         r"|\bReflect\s*\.\s*(?:construct|apply)\s*\(\s*(?:Function|eval)\b"
         r"|(?<![\w$.])Function\s*\.\s*(?:apply|call|bind)\b"
-        r"|(?:\b(?:const|let|var)\s+[\w$]+\s*=|[(,])\s*Function\b(?![\w$(.])"
+        r"|(?:\b(?:const|let|var)\s+[\w$]+\s*=|[(,])\s*Function\b(?![\w$(.])(?!\s*(?:[>|&\]]|\)\s*\[\]))"
         r"|\{[^{}]{0,300}\b(?:eval|Function)\b[^{}]{0,300}\}\s*=\s*(?:globalThis|global|window|self)\b"
-        r"|(?<!this)(?<!super)\.\s*constructor\s*\("
+        r"|(?<!this)(?<!super)(?<![\w$])(?!)\.\s*constructor\s*\("
+        r"|(?<!this)(?<!super)(?<=[\w$\])}'\"`])\.\s*constructor\s*\("
+        r"|\(\s*async\b[^;]{0,200}?\)\s*\.\s*constructor\b"
+        r"|\bgetPrototypeOf\s*\(\s*(?:async\b|function\s*\*)"
+        r"|\b(?:globalThis|global|window|self)\s*\?\.\s*(?:eval|Function|fetch)\b"
         r"|\bregister\s*\(\s*['\"`]data:"
-        r"|\bgetPrototypeOf\s*\([^)]{0,200}\)\s*\.\s*constructor\b"
+        r"|\bgetPrototypeOf\s*\([^)]{0,200}\)\s*\.\s*constructor\b(?!\s*(?:\.\s*name\b|[!=]==?))"
         r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
         r"|\bnew\s+(?:vm\s*\.\s*)?(?:Script|SourceTextModule)\s*\(", 0)),
@@ -17208,6 +17212,8 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
     blanked = JSC_BENIGN_GIT_CALL_RE.sub(_blank_git, text)
     # test-runner module mocks name the module without loading it
     blanked = _JSC_MOCK_RE.sub(lambda m: " " * len(m.group(0)), blanked)
+    # `new value.constructor(opts)` -- the clone idiom (QA round 12 FP)
+    blanked = re.sub(r"\bnew\s+[\w$.]{1,80}\.constructor\s*\(", lambda m: " " * len(m.group(0)), blanked)
     blanked = JSC_BENIGN_CP_IMPORT_RE.sub(lambda m: " " * len(m.group(0)), blanked)
     # A default/namespace child_process binding whose EVERY use was a benign
     # git-read call (now blanked) is exempt too (QA round 1 false positive:

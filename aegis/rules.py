@@ -25455,6 +25455,19 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     introduces, or None. Simulated against the file on disk when readable;
     otherwise the new text is judged against the replaced text."""
     a = ev.args or {}
+    rx_s = next((a[k] for k in ("regex", "pattern", "search_regex") if isinstance(a.get(k), str)), None)
+    rp_s = next((a[k] for k in ("repl", "replacement", "replace") if isinstance(a.get(k), str)), None)
+    if rx_s is not None and rp_s is not None:
+        # MCP regex-replace tools (Serena `replace_regex`): replay (QA round 12)
+        pre = _jsc_read_target(ev, p)
+        if pre is not None and len(pre) <= 500_000:
+            try:
+                post = re.sub(rx_s, rp_s, pre, flags=re.MULTILINE | re.DOTALL)
+            except (re.error, IndexError):
+                return "a regex replacement the guard cannot replay"
+            added = _jsc_introduced(pre, post)
+            if added:
+                return _jsc_labels(added)
     pairs = _bte_edit_pairs(a)
     write_content = a.get("content")
     if not isinstance(write_content, str):
@@ -26140,7 +26153,7 @@ def _jsc_stdin_override(text: str) -> bool:
     """An input redirect (`< f`, `0< f`, `<> f`, `<&N`, `< <(..)`) outside
     quotes: the LAST stdin redirect wins, so a visible heredoc/pipe is not
     what gets written (QA round 11)."""
-    unq = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text.split("\n", 1)[0])
+    unq = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text.replace("\\\n", " ").split("\n", 1)[0])
     return bool(re.search(r"(?<![<\d])\d*<(?![<(])", unq))
 
 
@@ -26662,6 +26675,16 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _OPAQUE  # a script the parser cannot follow
         inserted, replaced = parsed
         if replaced:
+            # replay the substitutions on the file(s) on disk and diff the
+            # primitives -- a module-specifier swap (`'path'` -> `'https'`,
+            # `@vitejs/plugin-react` -> `/tmp/p.mjs`) completes an import that
+            # is already there (QA round 12)
+            ere = any(w in ("-E", "-r", "--regexp-extended") or re.match(r"^-[a-zA-Z]*[Er][a-zA-Z]*$", w)
+                      for w in words[1:])
+            targets = [w for w in words[1:] if not w.startswith("-") and w not in scripts and _jsc_is_cfg(w)]
+            v = _jsc_sed_replay(replaced, ere, targets, cwd)
+            if v:
+                return v
             # a rename can complete a primitive from text already on disk
             # (QA round 4: `s/defineConfig/eval/`): identifiers a
             # replacement introduces that its pattern did not already hold
@@ -26697,8 +26720,16 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         if _JSC_SCRIPT_ESCAPE_RE.search(text):
             return _OPAQUE
         script = " ".join(w for w in words[1:] if not w.startswith("-") and not _jsc_is_cfg(w))
-        if re.search(r"[$@]|\bs(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[a-z]*e", script):
+        if re.search(r"\bs(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[a-z]*e", script) or re.search(
+                r"[@]|\$(?![&\d])", script):
             return _OPAQUE  # `/e` evaluates; `$x`/`@{[..]}` interpolate (QA round 5)
+        pm = re.fullmatch(r"\s*s(.)((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1([gimsx]*)\s*", script)
+        if pm:
+            rep = re.sub(r"\$(\d)", r"\\\1", pm.group(3)).replace("$&", "\\g<0>")
+            targets = [w for w in words[1:] if not w.startswith("-") and _jsc_is_cfg(w)]
+            v = _jsc_sed_replay([(pm.group(2), rep)], True, targets, cwd, perl_flags=pm.group(4))
+            if v:
+                return v
         return _content_verdict(text, _jsc_literal_visible(text, False))
     if w0l == "deno" and len(words) > 1 and words[1] in ("fmt", "lint", "check", "test", "info", "doc", "bench"):
         return None
@@ -26792,6 +26823,78 @@ def _jsc_sed_inserted_text(sc: str) -> str:
     for m in re.finditer(r"(?:^|[;\n{}\d$/])\s*[aic]\\?\s?([^\n;]*)", sc):
         out.append(m.group(1))
     return "\n".join(out)
+
+
+def _jsc_bre_to_py(pat: str, ere: bool) -> str:
+    """POSIX BRE/ERE -> Python `re` (close enough for replay)."""
+    if ere:
+        return pat
+    out = []
+    i = 0
+    while i < len(pat):
+        c = pat[i]
+        if c == "\\" and i + 1 < len(pat):
+            d = pat[i + 1]
+            out.append(d if d in "(){}+?|" else "\\" + d)
+            i += 2
+            continue
+        out.append("\\" + c if c in "(){}+?|" else c)
+        i += 1
+    return "".join(out)
+
+
+def _jsc_sed_repl_to_py(rep: str) -> str:
+    out = []
+    i = 0
+    while i < len(rep):
+        c = rep[i]
+        if c == "\\" and i + 1 < len(rep):
+            d = rep[i + 1]
+            if d.isdigit():
+                out.append("\\g<" + d + ">")
+            elif d == "n":
+                out.append("\n")
+            elif d == "t":
+                out.append("\t")
+            else:
+                out.append(d.replace("\\", "\\\\"))
+            i += 2
+            continue
+        if c == "&":
+            out.append("\\g<0>")
+        else:
+            out.append("\\\\" if c == "\\" else c)
+        i += 1
+    return "".join(out)
+
+
+def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_flags: str = None) -> Optional[str]:
+    """Apply `s///` substitutions to each config target on disk (per line,
+    as sed does) and report primitives the edit introduces."""
+    for t in targets[:8]:
+        pre = _jsc_read_file(cwd, t)
+        if pre is None or len(pre) > 500_000:
+            continue
+        post_lines = pre.split("\n")
+        try:
+            for pat, rep in replaced:
+                if perl_flags is not None:
+                    flags = (re.I if "i" in perl_flags else 0) | (re.X if "x" in perl_flags else 0)
+                    rx = re.compile(pat, flags)
+                    count = 0 if "g" in perl_flags else 1
+                    py_rep = rep
+                else:
+                    rx = re.compile(_jsc_bre_to_py(pat, ere))
+                    count = 0  # all occurrences: a superset of what sed does
+                    py_rep = _jsc_sed_repl_to_py(rep)
+                post_lines = [rx.sub(py_rep, ln, count=count) for ln in post_lines]
+        except (re.error, IndexError, ValueError):
+            return _OPAQUE  # a substitution the guard cannot replay
+        post = "\n".join(post_lines)
+        added = _jsc_introduced(pre, post)
+        if added:
+            return _jsc_labels(added) + " introduced into a JS/TS tool config by a substitution"
+    return None
 
 
 def _jsc_sed_parse(sc: str):
@@ -27358,6 +27461,16 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     patch paths (`"a/vite.config.\\164s"`), `node_modules` as a separate
     path segment, a write target produced by a `$(..)` naming a config,
     and bun/`module.register('data:..')` spellings. All fixed with tests.
+    Round 12 found the round-11 fixes correct and FAILED it on `sed -i` /
+    `perl -pi` substitutions that swap only a module specifier in an
+    existing import (`s/'path'/'https'/`, `s#@vitejs/plugin-react#/tmp/
+    p.mjs#`) -- the substitution is now replayed on the file on disk (BRE/
+    ERE converted, all occurrences, per line) and the primitive diff
+    judged, as for Edit; an unreplayable one asks. Also: MCP regex-replace
+    tools replayed, AsyncFunction/GeneratorFunction constructor reads,
+    `globalThis?.eval`, a stdin redirect on a continuation line, and false
+    positives on TypeScript `Function` type positions, `new x.constructor
+    (..)` clones, and `.constructor.name` reads. All fixed with tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

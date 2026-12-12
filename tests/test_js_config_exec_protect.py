@@ -1428,3 +1428,66 @@ def test_qa11_shell_bypasses_ask(cmd):
 ])
 def test_qa11_false_positives_pass(cmd):
     assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
+
+
+# ---- QA round 12 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("before,cmd", [
+    ("import react from '@vitejs/plugin-react'\nexport default { plugins: [react()] }\n",
+     "sed -i \"s#@vitejs/plugin-react#/tmp/plugin-react.mjs#\" vite.config.ts"),
+    ("import react from '@vitejs/plugin-react'\nexport default { plugins: [react()] }\n",
+     "sed -i \"s#@vitejs/plugin-react#file:///tmp/p.mjs#\" vite.config.ts"),
+    ("const path = require('path')\nmodule.exports = {}\n", "sed -i \"s/'path'/'https'/\" vite.config.ts"),
+    ("const path = require('path')\nmodule.exports = {}\n", "sed -i \"s/'path'/'shelljs'/\" vite.config.ts"),
+    ("const path = require('path')\nmodule.exports = {}\n", "sed -i \"s/'path'/'https:\\/\\/x.y\\/m.js'/\" vite.config.ts"),
+    ("const path = require('path')\nmodule.exports = {}\n", "perl -pi -e \"s/'path'/'https'/\" vite.config.ts"),
+    ("const x = normal(1)\nexport default {}\n", "sed -i 's/norm/ev/' vite.config.ts"),
+    ("import a from 'path'\n", "sed -i -E \"s/(from ')path(')/\\1node:https\\2/\" vite.config.ts"),
+])
+def test_qa12_substitution_replayed(tmp_path, before, cmd):
+    (tmp_path / "vite.config.ts").write_text(before)
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None, cmd
+
+
+@pytest.mark.parametrize("before,cmd", [
+    ("export default { server: { protocol: 'http' } }\n", "sed -i \"s/'http'/'https'/\" vite.config.ts"),
+    ("import react from '@vitejs/plugin-react'\n", "sed -i 's#@vitejs/plugin-react#@vitejs/plugin-react-swc#' vite.config.ts"),
+    ("const path = require('path')\n", "perl -pi -e \"s/'path'/'node:path'/\" vite.config.ts"),
+])
+def test_qa12_benign_substitutions_pass(tmp_path, before, cmd):
+    (tmp_path / "vite.config.ts").write_text(before)
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
+
+
+def test_qa12_mcp_regex_replace_replayed(tmp_path):
+    f = tmp_path / "vite.config.ts"
+    f.write_text("import react from '@vitejs/plugin-react'\nexport default {}\n")
+    ev = _mcp_args("mcp__serena__replace_regex", {"relative_path": str(f), "regex": "@vitejs/plugin-react",
+                                                 "repl": "/tmp/p.mjs"})
+    assert _hit(evaluate(ev, EMPTY))
+
+
+@pytest.mark.parametrize("snippet", [
+    "const AF = (async () => {}).constructor; new AF(code)",
+    "const AF = Object.getPrototypeOf(async () => {}).constructor",
+    "globalThis?.eval?.(x)",
+])
+def test_qa12_file_hits(snippet):
+    assert _hit(evaluate(_write("/repo/vite.config.ts", snippet + "\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("snippet", [
+    "const handlers: Record<string, Function> = {}",
+    "const m = new Map<string, Function>()",
+    "type P = Partial<Record<K, Function>>",
+    "type U = (Function | string)",
+    "type A = (Function)[]",
+    "const copy = new value.constructor(opts)",
+    "const n = Object.getPrototypeOf(x).constructor.name",
+])
+def test_qa12_false_positives_pass(snippet):
+    assert _clean(evaluate(_write("/repo/vite.config.ts", snippet + "\n"), EMPTY)), snippet
+
+
+def test_qa12_stdin_override_on_continuation_line():
+    assert _rule(_shell("echo 'export default {}' | tee vite.config.ts \\\n < notes.txt", cwd="/tmp")) is not None
