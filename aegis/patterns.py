@@ -16947,7 +16947,7 @@ JSC_PRIMITIVES = (
         r"""\\{0,3}(['"`])(?:""" + _JSC_EXEC_MODULES + r""")\\{0,3}\1""", re.IGNORECASE)),
     ("a process-exec call", re.compile(
         r"(?<![\w$])(?:execSync|execFileSync|execFile|spawnSync|spawn|fork|execa|execaSync"
-        r"|execaCommand|execaCommandSync|execaNode)\s*\(", 0)),
+        r"|execaCommand|execaCommandSync|execaNode)\s*(?:\?\.\s*)?\(", 0)),
     ("a process-exec call", re.compile(
         r"(?<![\w$.])exec\s*\(", 0)),
     ("a process-exec call", re.compile(
@@ -16956,7 +16956,9 @@ JSC_PRIMITIVES = (
         r"|\bprocess\s*\.\s*mainModule\b|\bmodule\s*\.\s*constructor\b|\bModule\s*\.\s*_load\b",
         0)),
     ("a dynamic-code call", re.compile(
-        r"(?<![\w$.])(?:eval|Function|fetch|setTimeout|setInterval)\s*`|(?<![\w$.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
+        r"(?<![\w$.])(?:eval|Function|fetch|setTimeout|setInterval)\s*`|(?<![\w$.])eval\s*(?:\?\.\s*)?\("
+        r"""|(?<![\w$.'"`-])eval(?![\w$'"`:-])"""
+        r"|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
         r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
         r"|\bnew\s+(?:vm\s*\.\s*)?(?:Script|SourceTextModule)\s*\(", 0)),
@@ -16978,11 +16980,13 @@ JSC_PRIMITIVES = (
     ("a file write outside the project (persistence)", re.compile(
         r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\("
         r"""(?=[^;\n]{0,300}?(?:homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
-        r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
+        r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|node_modules[/\\]|\.envrc|CLAUDE\.md|AGENTS\.md|\.config\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
         0)),
     ("a network call", re.compile(
-        r"(?<![\w$.])fetch\s*\(|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
-        r"|\b(?:https?|net|tls|dgram|http2|dns)\s*\.\s*(?:request|get|connect|createConnection|createSocket|lookup|resolve\w*)\s*\(",
+        r"(?<![\w$.])fetch\s*(?:\?\.\s*)?\("
+        r"""|(?<![\w$.'"`-])fetch(?![\w$'"`:(-])(?!\s*(?:=(?!=)|\?\.))"""
+        r"|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
+        r"|\b(?:net|tls|dgram|http2|dns)\s*\.\s*(?:request|get|connect|createConnection|createSocket|lookup|resolve\w*)\s*\(",
         0)),
 )
 

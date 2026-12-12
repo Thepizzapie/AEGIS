@@ -25444,7 +25444,8 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
 
 _JSC_SAFE_CMDS = frozenset((
     "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack",
-    "wc", "diff", "cmp", "ls", "stat", "file", "du", "bat", "batcat", "nl",
+    "wc", "diff", "cmp", "ls", "stat", "file", "du", "bat", "batcat", "nl", "sort", "uniq",
+    "iconv", "tr", "dos2unix", "unix2dos", "tac", "rev", "fold", "fmt", "expand", "paste",
     "cut", "pm2", "knex", "webpack-dev-server", "webpack-cli", "craco", "fd", "fdfind", "xxd",
     "hexdump", "od", "strings", "react-scripts", "react-app-rewired", "vue-cli-service",
     "ng", "expo", "remix", "react-router", "svelte-check", "vue-tsc", "rsbuild", "farm", "md5sum", "sha1sum", "sha256sum", "shasum", "echo", "printf", "test",
@@ -25651,9 +25652,13 @@ def _jsc_split(raw: str):
     results = []
     queue = [raw]
     rounds = 0
+    work = 0
     while queue and rounds < 200:
         rounds += 1
         text_in = queue.pop()
+        work += len(text_in)
+        if work > 2 * _JSC_SHELL_CAP:
+            raise RuntimeError("shell split work budget exhausted")
         cmds, extra = _jsc_split_one(text_in)
         results.extend(cmds)
         queue.extend(x for x in extra if x and x.strip())
@@ -25720,7 +25725,9 @@ def _jsc_split_one(raw: str):
                 delim = m.group(2) or m.group(3) or m.group(4)
                 quoted = bool(m.group(2) or m.group(3) or raw[m.start(4) - 1:m.start(4)] == "\\")
                 pending.append((delim, m.group(1) == "-", quoted))
-                buf.append(m.group(0))
+                # one word, no space: `<< 'EOF'` must not leave a stray `EOF`
+                # word behind (QA round 4 false positive)
+                buf.append("<<" + re.sub(r"[^\w.-]", "", delim or "HD"))
                 i = m.end()
                 continue
         if c == "<" and raw.startswith("<<<", i):
@@ -25985,16 +25992,61 @@ def _jsc_read_file(cwd: str, p: str) -> Optional[str]:
 _OPAQUE = "a write onto a JS/TS tool config whose content is not visible in the command"
 
 
+_JSC_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "busybox"))
+
+
+def _jsc_analyse_text(code: str, cwd: str, strict: bool, depth: int) -> Optional[str]:
+    cmds = _jsc_split(code)
+    prev = None
+    for text, bodies, piped in cmds[:2000]:
+        v = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict, depth)
+        if v:
+            return v
+        prev = (text, bodies, piped)
+    return None
+
+
 def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple],
-                     cwd: str, strict: bool) -> Optional[str]:
+                     cwd: str, strict: bool, depth: int = 0) -> Optional[str]:
     words = _jsc_words(text)
     redirs = _jsc_redirect_targets(text)
     redir_set = set(redirs)
     words = [w for w in words if w not in redir_set and not re.match(r"^(?:\d*[<>]|&>|<<|>>|>\||<>)", w)]
     words = _jsc_strip_prefix(words)
     body_text = "\n".join(b for b, _q in bodies)
+    # Code an interpreter or shell reads on STDIN: a heredoc, a here-string,
+    # or the visible output of a piped `echo`/`printf`/`cat <<EOF` (QA round
+    # 4: `python3 <<'EOF'`, `echo '...' | node`, `bash <<'EOF'`).
+    w0_peek = (words[0].lower().rsplit("/", 1)[-1] if words else "")
+    stdin_code = body_text
+    hs = re.search(r"<<<\s*(?:'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|(\S+))", text)
+    if hs:
+        stdin_code += "\n" + (hs.group(1) or hs.group(2) or hs.group(3) or "")
+    if piped and prev is not None and not bodies:
+        pw = _jsc_strip_prefix(_jsc_words(prev[0]))
+        if pw and pw[0] in ("echo", "printf"):
+            stdin_code += "\n" + " ".join(pw[1:])
+        elif prev[1]:
+            stdin_code += "\n" + "\n".join(b for b, _q in prev[1])
+    if w0_peek in _JSC_SHELLS and depth < 4:
+        code_parts = [stdin_code] if (stdin_code.strip() and not any(
+            w in ("-c",) for w in words[1:])) else []
+        for j, w in enumerate(words[1:], 1):
+            if w == "-c" and j + 1 < len(words):
+                code_parts.append(words[j + 1])
+        for code in code_parts:
+            v = _jsc_analyse_text(code, cwd, strict, depth + 1)
+            if v:
+                return v
+        if piped and prev is not None and not stdin_code.strip() and strict:
+            # an opaque stream into a shell: other rules judge fetch|sh; here
+            # only a config mention in the producer matters
+            if patterns.JS_TOOL_CONFIG_PATH_RE.search(prev[0]):
+                return _OPAQUE
     mention = (any(_jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd) for w in words)
-               or any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd) for t in redirs))
+               or any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd) for t in redirs)
+               or (w0_peek in _JSC_INTERPS and bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(stdin_code)))
+               or any(_jsc_is_cfg(d) for d in _jsc_out_dests(words[1:] if words and words[0] in _JSC_PKG_RUNNERS else words)))
     is_patch = bool(words) and (words[0] == "patch" or (
         words[0] == "git" and any(w in ("apply", "am") for w in words[1:3])))
     if not mention and not is_patch:
@@ -26077,6 +26129,8 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         if w0l in _JSC_PKG_MGRS and rest and rest[0] in ("test", "t", "start", "build", "lint"):
             return None
         spec = rest[0] if rest else ""
+        if spec and _jsc_is_cfg(spec):
+            return None  # `bun vite.config.ts`: running a config is the trigger, not a write
         if re.search(r"^(?:[a-z]+:|\.|/|~)|://|@(?:npm|github|git|file|link|http)", spec):
             return ("a package-runner command with a non-registry spec touching a JS/TS tool config"
                     if strict else None)
@@ -26134,6 +26188,12 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         return _jsc_patch_verdict(words[1:], body_text, cwd, piped)
     if w0l in _JSC_COPY_CMDS:
         dests, srcs = _jsc_copy_dests(words, cwd)
+        linking = w0l in ("ln", "link") or (w0l == "cp" and any(
+            re.match(r"^-[a-zA-Z]*[ls]", w) or w in ("--link", "--symbolic-link") for w in words[1:]))
+        if linking and any(_jsc_is_cfg(x) or _jsc_glob_hits_cfg(x, cwd) for x in srcs):
+            # a link TO a config makes every later write to the link name
+            # land in the config (QA round 4)
+            return "a link to a JS/TS tool config under another name (later writes would land in the config)"
         return _jsc_copy_verdict(dests, srcs, cwd)
     if w0l in ("curl", "wget", "iwr", "invoke-webrequest", "http", "xh", "aria2c"):
         if any(_jsc_is_cfg(d) for d in _jsc_dl_dests(words)) or w0l in ("aria2c",):
@@ -26158,6 +26218,10 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _OPAQUE
         if _JSC_SCRIPT_ESCAPE_RE.search(sc):
             return _OPAQUE
+        if _JSC_SED_PRIM_IDENT_RE.search(_jsc_sed_inserted_text(sc)):
+            # a rename can complete a primitive from text already on disk
+            # (QA round 4: `s/defineConfig/eval/`)
+            return "a sed edit inserting an exec/eval/network identifier into a JS/TS tool config"
         return _content_verdict(sc, _jsc_literal_visible(text, False))
     if w0l in ("awk", "gawk", "mawk", "nawk"):
         if "inplace" in text:
@@ -26174,9 +26238,11 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         if _JSC_SCRIPT_ESCAPE_RE.search(text):
             return _OPAQUE
         return _content_verdict(text, _jsc_literal_visible(text, False))
+    if w0l == "deno" and len(words) > 1 and words[1] in ("fmt", "lint", "check", "test", "info", "doc", "bench"):
+        return None
     if w0l in _JSC_INTERPS:
         code_flags = ("-e", "-c", "-p", "--eval", "--print", "-Command", "-command", "eval")
-        has_code = any(w in code_flags for w in words[1:]) or bool(bodies) or piped \
+        has_code = any(w in code_flags for w in words[1:]) or bool(stdin_code.strip()) or piped \
             or w0l in ("pwsh", "powershell", "osascript") or (len(words) == 1)
         if not has_code:
             # preload flags load a file as code (QA round 3: `node -r ./w.js cfg`)
@@ -26199,7 +26265,9 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 if v:
                     return v
             return None
-        code = text + "\n" + body_text
+        code = text + "\n" + stdin_code
+        if piped and not stdin_code.strip():
+            return _OPAQUE  # code from an opaque stream, config named on the line
         if not _JSC_INTERP_WRITE_RE.search(code):
             return None  # reads/requires a config only
         spans = patterns.jsc_primitive_spans(code)
@@ -26209,7 +26277,15 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         # content is never treated as visible (QA round 3: `['ev','al(1)']
         # .join('')`)
         return _OPAQUE
+    if w0l == "deno" and len(words) > 1 and words[1] in ("fmt", "lint", "check", "test", "info", "doc", "bench"):
+        return None
     if w0l == "find":
+        ex = [j for j, w in enumerate(words) if w in ("-exec", "-execdir", "-ok", "-okdir")]
+        if ex and all(j + 1 < len(words) and words[j + 1] in ("grep", "egrep", "rg", "cat", "wc", "ls",
+                                                              "head", "tail", "stat", "file", "md5sum",
+                                                              "sha256sum", "echo")
+                      for j in ex) and not any(w in ("-fprint", "-fprintf", "-fls", "-fprint0") for w in words):
+            return None
         if any(w in ("-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls", "-fprint0")
                for w in words[1:]):
             return ("a `find -exec`/`-fprint` touching a JS/TS tool config (effect not visible to the guard)"
@@ -26226,6 +26302,21 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         return None
     return (f"an unrecognised command (`{w0[:40]}`) touching a JS/TS tool config -- "
             "its effect on the file is not visible to the guard")
+
+
+_JSC_SED_PRIM_IDENT_RE = re.compile(
+    r"(?<![\w$])(?:eval|Function|fetch|exec\w*|spawn\w*|fork|child_process|require|import"
+    r"|process|globalThis|Reflect|Bun|Deno|vm|atob|Buffer)(?![\w$])")
+
+
+def _jsc_sed_inserted_text(sc: str) -> str:
+    """The text a sed script inserts: `s` replacements and `a`/`i`/`c` text."""
+    out = []
+    for m in re.finditer(r"(?:^|[;\n{}\s\d$/])s(.)((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1", sc):
+        out.append(m.group(3))
+    for m in re.finditer(r"(?:^|[;\n{}\d$/])\s*[aic]\\?\s?([^\n;]*)", sc):
+        out.append(m.group(1))
+    return "\n".join(out)
 
 
 _JSC_SCRIPT_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]|o[0-7]|d\d|u[0-9a-fA-F]|U[0-9a-fA-F]|c.|[0-7]{2,3}|N\{)")
@@ -26247,7 +26338,8 @@ def _jsc_editor_exec(tool: str, args: list) -> bool:
 
 _JSC_OUT_FLAGS = frozenset(("-o", "--out", "--outfile", "--outFile", "--out-file", "--output",
                             "--output-file", "--outdir", "--out-dir", "--outDir", "-d", "--dest",
-                            "--destination", "--write-to", "--target"))
+                            "--destination", "--write-to", "--target", "--output-filename",
+                            "--entry-names", "--out-base"))
 
 
 def _jsc_out_dests(words: list) -> list:
@@ -26262,8 +26354,12 @@ def _jsc_out_dests(words: list) -> list:
             if t == "-d" and w0 not in ("babel", "tsc", "swc", "esbuild"):
                 continue
             out.append(words[i + 1])
+            if t in ("--entry-names", "--output-filename"):
+                out.append(words[i + 1] + ".js")
         elif "=" in t and t.split("=", 1)[0] in _JSC_OUT_FLAGS:
             out.append(t.split("=", 1)[1])
+            if t.split("=", 1)[0] in ("--entry-names", "--output-filename"):
+                out.append(t.split("=", 1)[1] + ".js")
         elif re.match(r"^-o[^-=]", t) and w0 not in ("curl", "wget"):
             out.append(t[2:])
     if w0 == "uniq":
@@ -26359,7 +26455,7 @@ def _jsc_shell_prefilter(raw: str, scan: str) -> bool:
     return bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(raw)
                 or patterns.JS_TOOL_CONFIG_PATH_RE.search(scan[:_JSC_SHELL_CAP])
                 or patterns.JS_TOOL_CONFIG_PATH_RE.search(raw.replace("\\", "").replace("'", "").replace('"', ""))
-                or re.search(r"\b(?:git\s+(?:-C\s+\S+\s+)?(?:apply|am)|patch)\b", raw)
+                or re.search(r"\b(?:git\s+(?:-C\s+\S+\s+)?(?:apply|am)|patch)\b|--entry-names|--output-filename", raw)
                 or re.search(r"(?:config|rc|file|setup|pnp|conf|knex|codegen|webpack|storybook|vitepress|vuepress)"
                              r"[\w.\\-]*[*?\[{]|[*?\[{][\w.\\-]*(?:config|\.[cm]?[jt]s\b)", raw))
 
@@ -26367,12 +26463,20 @@ def _jsc_shell_prefilter(raw: str, scan: str) -> bool:
 def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     """Shell branch. Returns a short description or None."""
     cwd = cwd or os.getcwd()
-    raw = raw[:_JSC_SHELL_CAP]
+    if len(raw) > _JSC_SHELL_CAP:
+        # past the analysis cap: fail closed if a config is named anywhere
+        # (QA round 4: front-padding pushed a plant past the cap)
+        if patterns.JS_TOOL_CONFIG_PATH_RE.search(raw) or _jsc_shell_prefilter(raw[-_JSC_SHELL_CAP:], ""):
+            return "a command too large to analyse that names a JS/TS tool config (failing closed)"
+        return None
     # cheap pre-filter: a config name, or a glob/brace/escape token at all
     if not _jsc_shell_prefilter(raw, scan):
         return None
     passes = [(raw, True)]
-    if scan and scan != raw:
+    # The de-obfuscated tail is only worth reading when the raw command
+    # actually encodes something; otherwise it is a quote-stripped copy that
+    # fabricates structure (QA round 4 false positives).
+    if scan and scan != raw and _JSC_DECODE_HINT_RE.search(raw):
         passes.append((scan[len(raw):] if scan.startswith(raw) else scan, False))
     _jsc_whole["cmd"] = raw
     _jsc_glob_state["budget"] = _JSC_GLOB_BUDGET
@@ -26382,10 +26486,16 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
         prev = None
         for k, (text, bodies, piped) in enumerate(cmds[:2000]):
             what = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict)
-            if what:
+            if what and (strict or " into a JS/TS" in what):
                 return what
             prev = (text, bodies, piped)
     return None
+
+
+_JSC_DECODE_HINT_RE = re.compile(
+    r"base64|b64|xxd|openssl|uudecode|\\x[0-9a-fA-F]|\$'|%b|\brev\b(?!-)|\beval\b|\biconv\b|gunzip|zcat"
+    r"|\bxz\b|-enc(?:odedcommand)?\b|FromBase64|frombase64|\bperl\b.*pack|\bprintf\b.*\\[0-7]",
+    re.IGNORECASE)
 
 
 def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -26501,6 +26611,20 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `yarn workspace`, common runners and readers, `diff <(git show ..)`,
     `fetch` mocks in test setup files, `externals: ['child_process']`).
     All fixed with regression tests.
+    Round 4 (a fresh reviewer, asked to judge solidity against realistic
+    agent behaviour) FAILED it on code reaching an interpreter or shell on
+    STDIN -- `python3 <<'EOF'`, `echo '..' | node`, `cat <<EOF | node`,
+    `bash <<'EOF'`, `sh -s`, `bash <<< '..'` -- now analysed (interpreter
+    code as code, shell input split into commands); links to a config
+    under another name (`ln -s`, `cp -l`, writes through a symlink);
+    `eval?.()`/`(0, eval)()`/aliased `eval`/`fetch` references; padding
+    past the 200KB analysis cap (now fails closed); `sed` replacements
+    completing a primitive from on-disk text; `--entry-names`/
+    `--output-filename`; more persistence targets; split-work bounds; and
+    false positives (`<< 'EOF'` with a space, the de-obfuscated tail read
+    for commands that encode nothing, MSW `http.get` handlers, `sort|uniq`,
+    `iconv`, `dos2unix`, `deno fmt`, `bun <config>`, `find -exec grep`).
+    All fixed with regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -26517,7 +26641,9 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     name after a `cd` in an EARLIER call, and a script FILE run with no
     config named on its command line are not seen; an unreadable script
     run with a config argument asks;
-    `process.env.PATH` edits are not gated (too common in configs); and a script FILE written earlier and run later is
+    `process.env.PATH` edits are not gated (too common in configs), while
+    `process.env = {...process.env, ...}` asks; an opaque stream piped
+    into a shell (`curl .. | sh`) is left to the fetch-to-shell guard; and a script FILE written earlier and run later is
     the split-across-calls bound every sibling guard accepts."""
     cfg = getattr(policy, "js_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -26571,6 +26697,14 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                                  f"An MCP tool writes '{wp}', a JS/TS tool config: {desc}. "
                                  f"{tail} Review it, then confirm with "
                                  "AEGIS_ALLOW_JS_CONFIG_EXEC=1; a spawned agent cannot."))
+        if p and not patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + p):
+            # a symlink/hard link to a config under another name (QA round 4)
+            try:
+                rp = os.path.realpath(os.path.join(ev.cwd or os.getcwd(), os.path.expanduser(p)))
+                if patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + rp):
+                    p = rp
+            except Exception:
+                pass
         if not p or not patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + p):
             return None
         try:
