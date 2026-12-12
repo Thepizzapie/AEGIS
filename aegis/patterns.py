@@ -16912,6 +16912,9 @@ _JSC_BASENAME = (
     r"|lintstagedrc|commitlintrc|releaserc|nycrc|postcssrc|swcrc|huskyrc)"
     r"|(?:karma|wdio|protractor|nightwatch)\.conf(?:\.[\w-]{1,40})?"
     r"|[Gg]runtfile|[Gg]ulpfile(?:\.babel)?"
+    r"|webpack\.[\w-]{1,40}|(?:craco|nyc|ecosystem|app)\.config(?:\.[\w-]{1,40})?|knexfile|codegen"
+    r"|(?:jest|vitest|playwright)\.(?:setup|global-setup|teardown)(?:\.[\w-]{1,40})?"
+    r"|setupTests|setup-tests|global-?[Ss]etup|global-?[Tt]eardown"
     r"|gatsby-(?:config|node|ssr)"
     r")" + _JSC_EXT
     + r"|\.pnp\.c?js|\.pnp\.loader\.mjs"
@@ -16920,7 +16923,7 @@ _JSC_DIR_FILES = (
     r"\.storybook[/\\](?:main|preview|manager)" + _JSC_EXT
     + r"|\.vitepress[/\\]config" + _JSC_EXT
     + r"|\.vuepress[/\\]config" + _JSC_EXT
-    + r"|\.config[/\\](?:" + _JSC_CONFIG_STEMS + r")" + _JSC_EXT
+    + r"|\.config[/\\](?!build\.)(?:" + _JSC_CONFIG_STEMS + r")" + _JSC_EXT
 )
 JS_TOOL_CONFIG_PATH_RE = re.compile(
     r"(?:^|[\s'\"/\\=:<>|&;(`{,])(?:" + _JSC_BASENAME + r"|" + _JSC_DIR_FILES + r")"
@@ -16930,15 +16933,17 @@ JS_TOOL_CONFIG_PATH_RE = re.compile(
 # Modules whose mere import in a config is a process-exec capability.
 _JSC_EXEC_MODULES = (
     r"(?:node:)?child_process|execa|zx(?:/[\w-]+)?|shelljs|cross-spawn|node-pty"
-    r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?net|(?:node:)?dgram"
-    r"|(?:node:)?tls|(?:node:)?http2|(?:node:)?inspector|(?:node:)?wasi"
-    r"|ssh2|ws|axios|got|node-fetch|undici|superagent"
-    r"|request|needle|ky|cross-fetch|isomorphic-fetch|degit|tiged|download"
+    r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?inspector|(?:node:)?wasi"
+    r"|ssh2|degit|tiged"
+)
+_JSC_NET_MODULES = (
+    r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns|ws|axios|got"
+    r"|node-fetch|undici|superagent|request|needle|ky|cross-fetch|isomorphic-fetch|download"
 )
 # Ordered (label, regex) vocabulary. Each match is a "primitive".
 JSC_PRIMITIVES = (
     ("an exec-capable module import", re.compile(
-        r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)"""
+        r"""(?:\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
         r"""\\{0,3}(['"`])(?:""" + _JSC_EXEC_MODULES + r""")\\{0,3}\1""", re.IGNORECASE)),
     ("a process-exec call", re.compile(
         r"(?<![\w$])(?:execSync|execFileSync|execFile|spawnSync|spawn|fork|execa|execaSync"
@@ -16956,15 +16961,26 @@ JSC_PRIMITIVES = (
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
         r"|\bnew\s+(?:vm\s*\.\s*)?(?:Script|SourceTextModule)\s*\(", 0)),
     ("a remote/inline module load", re.compile(
-        r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)"""
+        r"""(?:\b(?:require|import)\s*\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
         r"""\\{0,3}['"`](?:https?|data|blob|ftp)\s*:""", re.IGNORECASE)),
     ("a remote/out-of-tree module load", re.compile(
-        r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)"""
-        r"""\\{0,3}['"`](?:/(?:tmp|var/tmp|dev/shm|private/tmp)/|~/|\$|\\\\|[A-Za-z]:[\\/](?:Users[\\/][^'"`]*[\\/](?:AppData|Temp)|Windows[\\/]Temp))""",
+        r"""(?:\b(?:require|import)\s*\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
+        r"""\\{0,3}['"`](?:/(?:tmp|var/tmp|dev/shm|private/tmp)/|\$|\\\\|[A-Za-z]:[\\/](?:Users[\\/][^'"`]*[\\/](?:AppData|Temp)|Windows[\\/]Temp))""",
         re.IGNORECASE)),
+    ("a network-module import", re.compile(
+        r"""(?:\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
+        r"""\\{0,3}(['"`])(?:""" + _JSC_NET_MODULES + r""")\\{0,3}\1""", re.IGNORECASE)),
+    ("a process-exec call", re.compile(
+        r"""\bprocess\s*\[\s*['"`](?:binding|_linkedBinding|dlopen|mainModule)['"`]\s*\]"""
+        r"""|\brequire\s*\.\s*main\s*\.\s*require\b|\bgetBuiltinModule\b""", 0)),
+    ("a file write outside the project (persistence)", re.compile(
+        r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile|outputFileSync|writeJson)(?:Sync)?\s*\("
+        r"""(?=[^;\n]{0,300}?(?:homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
+        r"""|\.git[/\\'"`]|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
+        0)),
     ("a network call", re.compile(
-        r"(?<![\w$.])fetch\s*\(|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
-        r"|\b(?:https?|net|tls|dgram|http2)\s*\.\s*(?:request|get|connect|createConnection|createSocket)\s*\(",
+        r"(?<![\w$.])fetch\s*\(|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
+        r"|\b(?:https?|net|tls|dgram|http2|dns)\s*\.\s*(?:request|get|connect|createConnection|createSocket|lookup|resolve\w*)\s*\(",
         0)),
 )
 
@@ -16974,14 +16990,21 @@ JSC_PRIMITIVES = (
 # metacharacter/expansion at all.
 _JSC_GIT_READ = (
     r"git\s+(?:rev-parse|describe|log|show|rev-list|symbolic-ref|branch\s+--show-current"
-    r"|config\s+--get|remote\s+get-url|status\s+--porcelain|tag\s+--points-at|ls-files)"
+    r"|config\s+--get|remote\s+get-url|tag\s+--points-at)"
+)
+# One argument token: no `--output`/`-o<file>`/`--ext-diff`/`--textconv`/
+# `-c`/`--exec-path` (those write a file or run a program -- QA round 1).
+_JSC_GIT_TOK = (
+    r"(?:(?!-o|--o|--ext|--textconv|-c\b|--exec|--upload|--config|-C\b)[\w@{}^~:./=%+-]+"
+    r"|(?!-o|--o|--ext|--textconv)[\w=:.-]*\"[\w %:./=@{}^~,()+-]*\"|2>/dev/null)"
 )
 JSC_BENIGN_GIT_CALL_RE = re.compile(
-    r"(?<![\w$.])(?:execSync|execFileSync)\s*\(\s*(?:"
-    r"(['\"`])" + _JSC_GIT_READ + r"(?:[ \t]+[\w@{}^~:./=%+-]+)*\s*\1"
+    r"(?:\brequire\s*\(\s*['\"](?:node:)?child_process['\"]\s*\)\s*\.\s*|(?<![\w$.])(?:[A-Za-z_$][\w$]*\s*\.\s*)?)"
+    r"(?:execSync|execFileSync)\s*\(\s*(?:"
+    r"(['\"`])" + _JSC_GIT_READ + r"(?:[ \t]+" + _JSC_GIT_TOK + r")*\s*\1"
     r"|(['\"`])git\2\s*,\s*\[\s*(['\"`])(?:rev-parse|describe|log|show|rev-list|symbolic-ref)\3"
-    r"(?:\s*,\s*(['\"`])[\w@{}^~:./=%+-]+\4)*\s*\]"
-    r")",
+    r"(?:\s*,\s*(['\"`])" + _JSC_GIT_TOK + r"\4)*\s*\]"
+    r")\s*\)",
     0)
 # The import that brings ONLY execSync/execFileSync in (no alias, no
 # namespace): exempt by itself -- the calls decide.
@@ -16990,9 +17013,71 @@ JSC_BENIGN_CP_IMPORT_RE = re.compile(
     r"|\b(?:const|let|var)\s*\{\s*(?:execSync|execFileSync)(?:\s*,\s*(?:execSync|execFileSync))*\s*,?\s*\}\s*=\s*require\s*\(\s*)"
     r"(['\"])(?:node:)?child_process\1\s*\)?",
     0)
+JSC_CP_BINDING_RE = re.compile(
+    r"(?:\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s*"
+    r"|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*)"
+    r"(['\"])(?:node:)?child_process\3\s*\)?;?", 0)
+_JSC_CP_ANY_RE = re.compile(r"child_process|getBuiltinModule", 0)
+_JSC_MEMBER_EXEC_RE = re.compile(
+    r"\.\s*exec\s*\(|\[\s*['\"`](?:exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)['\"`]\s*\]\s*\(", 0)
 # After the exemptions are blanked, ANY remaining bare reference to the two
 # names (aliasing: `const run = execSync; run('curl ...')`) is a hit.
 JSC_CP_NAME_REF_RE = re.compile(r"(?<![\w$])(?:execSync|execFileSync)(?![\w$])", 0)
+
+
+_JSC_MAX_HITS = 300
+_JSC_IDENT_ARG_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _jsc_statement(text: str, pos: int, _decl_cache: dict = None) -> str:
+    """The span keyed for a primitive at `pos`: from the start of its line
+    to the close of the call's parentheses (balanced, bounded) or end of
+    line, plus the declaration line of any bare identifier passed as an
+    argument -- so a multi-line call's argument, or a `const CMD = '...'`
+    that an `exec(CMD)` runs, is part of the key (QA round 1)."""
+    s = text.rfind("\n", max(0, pos - 400), pos) + 1 or max(0, pos - 400)
+    if s == 0 and pos > 400:
+        s = pos - 400
+    e_line = text.find("\n", pos, pos + 400)
+    e_line = min(len(text), pos + 400) if e_line == -1 else e_line
+    op = text.find("(", pos, min(len(text), pos + 80))
+    end = e_line
+    args = ""
+    if op != -1 and op < e_line + 1:
+        depth = 0
+        lim = min(len(text), op + 1500)
+        i = op
+        while i < lim:
+            c = text[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        end = max(e_line, i + 1)
+        args = text[op + 1:i]
+    span = " ".join(text[s:end].split())[:2000]
+    if args:
+        extra = []
+        for ident in set(_JSC_IDENT_ARG_RE.findall(args)[:8]):
+            if ident in ("true", "false", "null", "undefined", "this"):
+                continue
+            if _decl_cache is not None and ident in _decl_cache:
+                m = _decl_cache[ident]
+            else:
+                m = re.search(r"(?:\b(?:const|let|var)\s+|^[ \t]*)" + re.escape(ident) + r"[ \t]*=(?!=)",
+                              text, re.MULTILINE)
+                if _decl_cache is not None:
+                    _decl_cache[ident] = m
+            if m:
+                ls = text.rfind("\n", 0, m.start()) + 1
+                le = text.find("\n", m.end())
+                extra.append(" ".join(text[ls:le if le != -1 else len(text)].split())[:500])
+        if extra:
+            span += " || " + " | ".join(sorted(extra))
+    return span
 
 
 def jsc_primitive_spans(text: str) -> "collections.Counter":
@@ -17005,16 +17090,32 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
         return collections.Counter()
     blanked = JSC_BENIGN_GIT_CALL_RE.sub(lambda m: " " * len(m.group(0)), text)
     blanked = JSC_BENIGN_CP_IMPORT_RE.sub(lambda m: " " * len(m.group(0)), blanked)
+    # A default/namespace child_process binding whose EVERY use was a benign
+    # git-read call (now blanked) is exempt too (QA round 1 false positive:
+    # `import cp from 'node:child_process'; cp.execSync('git rev-parse HEAD')`).
+    for m in list(JSC_CP_BINDING_RE.finditer(blanked)):
+        name = m.group(1) or m.group(2)
+        rest = blanked[:m.start()] + blanked[m.end():]
+        if not re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", rest):
+            blanked = blanked[:m.start()] + " " * (m.end() - m.start()) + blanked[m.end():]
+    has_cp = bool(_JSC_CP_ANY_RE.search(blanked))
     out = collections.Counter()
 
-    def _line(pos):
-        s = text.rfind("\n", 0, pos) + 1
-        e = text.find("\n", pos)
-        return text[s:e if e != -1 else len(text)].strip()[:300]
+    cache = {}
 
-    for label, rx in JSC_PRIMITIVES:
-        for m in rx.finditer(blanked):
+    def _line(pos):
+        return _jsc_statement(text, pos, cache)
+
+    extra = (("a process-exec reference", JSC_CP_NAME_REF_RE),)
+    if has_cp:
+        # `cp.exec(...)` / `cp['exec'](...)` once any child_process binding exists
+        extra += (("a process-exec call", _JSC_MEMBER_EXEC_RE),)
+    for label, rx in JSC_PRIMITIVES + extra:
+        for n, m in enumerate(rx.finditer(blanked)):
+            if n >= _JSC_MAX_HITS:
+                # pathological density: count the overflow by its own key so a
+                # write that adds more still differs from the file before it.
+                out[(label, "<overflow>")] += 1
+                continue
             out[(label, _line(m.start()))] += 1
-    for m in JSC_CP_NAME_REF_RE.finditer(blanked):
-        out[("a process-exec reference", _line(m.start()))] += 1
     return out

@@ -25380,68 +25380,236 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     return _jsc_labels(added) if added else None
 
 
-# Writing to a config path from a shell: a redirect/tee target, an in-place
-# editor, or an interpreter/patch tool in the same command.
-_JSC_SHELL_WRITER_RE = re.compile(
-    r"\bsed\b[^|;&\n]*\s-[a-zA-Z]*i|\bperl\b[^|;&\n]*\s-[a-zA-Z]*i|\bsponge\b"
-    r"|\b(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl|php|tsx|ts-node)\b"
-    r"|\b(?:git\s+apply|patch|apply_patch)\b|\b(?:ed|ex)\b"
-    r"|\b(?:set-content|add-content|out-file|sc|ac)\b"
-    r"|\bawk\b[^|;&\n]*-i\s*inplace",
+# ---- shell branch -------------------------------------------------------------
+# Segment-level analysis. A segment WRITES a config when:
+#   * a redirect (`>`, `>>`, `>|`, `&>`) or `tee` names it, or `dd of=` does;
+#   * an in-place editor (`sed -i`, `perl -i`, `ed`/`ex`, `sponge`) names it;
+#   * an interpreter segment names it alongside a file-write call;
+#   * `git checkout <ref> -- <cfg>` / `git restore --source=<ref>` names it;
+#   * a copy/move/link/download/extract names it as a destination.
+# The written content is VISIBLE only for a literal `echo`/`printf`/heredoc
+# (no expansion, no decode); then it is judged by the primitive vocabulary.
+# Anything else writing a config is opaque and asks (QA round 1: `cat
+# /tmp/x.js > eslint.config.js`, `base64 -d > ...`, `git show ref:f > f`).
+_JSC_REDIR_RE = re.compile(
+    r"(?:&>>?|\d?>>?\|?|>\|)\s*['\"]?([^\s'\";|&<>()]+)")
+_JSC_TEE_RE = re.compile(r"\btee\b((?:\s+(?:-[a-zA-Z-]+|['\"]?[^\s'\";|&<>()]+['\"]?))+)", re.IGNORECASE)
+def _jsc_head_tokens(head: str) -> list:
+    return [t.strip("'\"()") for t in head.split()[:400]]
+
+
+def _jsc_dd_targets(toks: list) -> list:
+    if "dd" not in toks:
+        return []
+    return [t[3:] for t in toks if t.startswith("of=")]
+
+
+def _jsc_inplace(toks: list, head: str) -> bool:
+    """Token-level (linear) in-place-editor check -- QA round 1 found the
+    regex form `sed[^|;&]*\\s-[a-z]*i` quadratic on `sed sed sed ...`."""
+    low = [t.lower() for t in toks]
+    if ("sed" in low or "perl" in low or "gsed" in low) and any(
+            re.match(r"^(?:-[a-zA-Z]*i|--in-place)", t) for t in toks):
+        return True
+    if "sponge" in low or (low and low[0] in ("ed", "ex")):
+        return True
+    if ("awk" in low or "gawk" in low) and "inplace" in head:
+        return True
+    return any(t in ("set-content", "add-content", "out-file", "sc", "ac") for t in low)
+
+
+_JSC_INTERP_RE = re.compile(
+    r"\b(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl|php|tsx|ts-node)\b", re.IGNORECASE)
+_JSC_INTERP_WRITE_RE = re.compile(
+    r"(?:writeFile|appendFile|createWriteStream|copyFile|rename|symlink|outputFile|write_text"
+    r"|write_bytes|shutil\.(?:copy|move)|os\.(?:rename|replace|symlink)|Bun\.write|Deno\.write"
+    r"|File\.write|IO\.write|file_put_contents)\w*\s*\(|\bopen\s*\([^)]{0,300}?['\"][wax+]",
     re.IGNORECASE)
-_JSC_REDIRECT_TARGET_RE = re.compile(
-    r"(?:>{1,2}\|?|\btee\b(?:\s+-[a-zA-Z-]+)*)\s*['\"]?([^\s'\";|&<>()]+)", re.IGNORECASE)
-# Opaque content: a copy/move/link/download whose DESTINATION is a config.
+_JSC_PATCH_RE = re.compile(r"\b(?:git\s+apply|patch|apply_patch|git\s+am)\b", re.IGNORECASE)
+_JSC_GIT_CHECKOUT_RE = re.compile(
+    r"\bgit\s+(?:-C\s+\S+\s+)?(?:checkout|restore)\b(?P<rest>[^;|&\n]*)", re.IGNORECASE)
 _JSC_OPAQUE_VERB_RE = re.compile(
     r"^(?:sudo\s+|command\s+|builtin\s+|\\)?(?:git\s+mv|cp|mv|ln|install|rsync|ditto|copy|move"
     r"|copy-item|cpi|move-item|mi|new-item|ni|scp|unzip|tar|curl|wget|iwr|invoke-webrequest"
-    r"|degit|npx\s+degit|tiged)\b",
+    r"|npx\s+degit|degit|tiged|7z|bsdtar)\b",
     re.IGNORECASE)
+_JSC_LITERAL_SRC_RE = re.compile(r"^\s*(?:echo|printf|cat\s*(?:<<|$)|cat\s+-\s*<<|:\s*$)", re.IGNORECASE)
+_JSC_TMP_DIR_RE = re.compile(r"^(?:/tmp|/var/tmp|/dev/shm|/private/tmp|\$TMPDIR|\$\{TMPDIR\}|%TEMP%|\$env:TEMP)(?:/|\\|$)",
+                             re.IGNORECASE)
 
 
-def _jsc_shell_hit(raw: str, scan: str) -> Optional[str]:
-    """Shell branch. Returns a short description or None."""
-    names_cfg = bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(scan)
-                     or patterns.JS_TOOL_CONFIG_PATH_RE.search(raw))
-    if not names_cfg:
-        return None
-    # (1) content: a write that lands on a config and carries a primitive.
-    texts = (raw, scan)
-    redirect_hit = any(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + m.group(1))
-                       for t in texts for m in _JSC_REDIRECT_TARGET_RE.finditer(t))
-    writer_hit = redirect_hit or any(_JSC_SHELL_WRITER_RE.search(t) for t in texts)
-    if writer_hit:
-        spans = patterns.jsc_primitive_spans(scan) + patterns.jsc_primitive_spans(raw)
-        if spans:
-            return _jsc_labels(spans) + " written into a JS/TS tool config"
-    # (2) opaque: copy/move/link/fetch whose destination is a config path.
-    for seg in re.split(r"[;&|\n]+|\$\(|`", scan):
-        seg = seg.strip().lstrip("({ ").strip()
-        if not seg or not _JSC_OPAQUE_VERB_RE.search(seg):
+def _jsc_is_cfg(tok: str) -> bool:
+    return bool(tok) and bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + tok.strip("'\"")))
+
+
+def _jsc_segments(raw: str):
+    """Split on control operators, keeping a heredoc body attached to the
+    segment that opened it."""
+    lines = raw.split("\n")
+    out, cur, hd = [], [], None
+    for ln in lines:
+        if hd is not None:
+            cur.append(ln)
+            if ln.strip() == hd:
+                hd = None
             continue
-        try:
-            toks = shlex.split(seg, comments=True, posix=True)
-        except ValueError:
-            toks = seg.split("#", 1)[0].split()
-        args = [t for t in toks[1:] if not t.startswith("-")]
+        m = re.search(r"<<-?\s*['\"]?([A-Za-z_][\w-]*)['\"]?", ln)
+        if cur:
+            out.append("\n".join(cur))
+            cur = []
+        cur.append(ln)
+        if m:
+            hd = m.group(1)
+    if cur:
+        out.append("\n".join(cur))
+    segs = []
+    for block in out:
+        if "\n" in block and re.search(r"<<", block.split("\n", 1)[0]):
+            head, body = block.split("\n", 1)
+            parts = re.split(r"\|\||&&|;|(?<!>)\||&(?!>)", head)
+            for i, part in enumerate(parts):
+                segs.append(part + ("\n" + body if "<<" in part else ""))
+        else:
+            segs.extend(re.split(r"\|\||&&|;|(?<!>)\||&(?!>)|\$\(|`", block))
+    return [x for x in segs if x and x.strip()]
+
+
+def _jsc_literal_ok(seg: str, whole: str) -> bool:
+    """The content this segment writes is fully visible in the command."""
+    if not _JSC_LITERAL_SRC_RE.search(seg):
+        return False
+    if re.search(r"\bbase64\b|\bxxd\b|\bopenssl\b|\bgunzip\b|\bzcat\b|\buudecode\b|\brev\b|\btr\b", whole):
+        return False
+    head = seg.split("\n", 1)[0]
+    body = seg.split("\n", 1)[1] if "\n" in seg else ""
+    quoted_hd = bool(re.search(r"<<-?\s*(['\"])", head))
+    probe = head + ("" if quoted_hd else "\n" + body)
+    # `$VAR`/`$(..)`/backtick expansion makes the content invisible (a
+    # single-quoted echo argument does not expand).
+    unq = re.sub(r"'[^']*'", "", probe)
+    return not re.search(r"\$[\w{(]|`", unq)
+
+
+def _jsc_dests_of_copy(seg: str, cwd: str) -> list:
+    try:
+        toks = shlex.split(seg, comments=True, posix=True)
+    except ValueError:
+        toks = seg.split("#", 1)[0].split()
+    if not toks:
+        return []
+    while toks and toks[0] in ("sudo", "command", "builtin", "npx"):
+        toks = toks[1:]
+    if toks and toks[0] == "git" and len(toks) > 1:
+        toks = toks[1:]
+    if not toks:
+        return []
+    verb = toks[0].lower()
+    if verb in ("curl", "wget", "iwr", "invoke-webrequest"):
         dests = []
-        low = seg.lower()
-        if low.startswith(("curl", "wget", "iwr", "invoke-webrequest")):
-            for i, t in enumerate(toks):
-                if t in ("-o", "-O", "--output", "--output-document", "-OutFile", "-outfile") and i + 1 < len(toks):
-                    dests.append(toks[i + 1])
-                elif re.match(r"^(?:--output(?:-document)?=|-o)(.+)$", t) and not t.startswith("-o-"):
-                    dests.append(re.sub(r"^(?:--output(?:-document)?=|-o)", "", t))
-            if not dests and low.startswith("wget"):
-                dests = [a for a in args if not re.match(r"^[a-z]+://", a, re.I)]
-        elif args:
-            dests.append(args[-1])
-            if re.search(r"(?:^|\s)(?:-t|--target-directory)(?:\s|=)", seg):
-                dests.extend(args)
-        for d in dests:
-            if patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + d):
-                return "a copy/move/link/download overwriting a JS/TS tool config with content Aegis cannot see"
-    return None
+        for i, t in enumerate(toks):
+            if t in ("-o", "-O", "--output", "--output-document", "-OutFile", "-outfile") and i + 1 < len(toks):
+                dests.append(toks[i + 1])
+            elif re.match(r"^--output(?:-document)?=", t):
+                dests.append(t.split("=", 1)[1])
+            elif re.match(r"^-o[^-]", t):
+                dests.append(t[2:])
+            elif verb == "curl" and t in ("-O", "--remote-name") or verb == "curl" and t == "-OJ":
+                urls = [u for u in toks if re.match(r"^[a-z]+://", u, re.I)]
+                dests.extend(u.rstrip("/").rsplit("/", 1)[-1] for u in urls)
+        if verb == "wget" and not dests:
+            dests = [u.rstrip("/").rsplit("/", 1)[-1] for u in toks if re.match(r"^[a-z]+://", u, re.I)]
+        return dests
+    if verb in ("unzip", "tar", "7z", "bsdtar"):
+        # an archive's member names are invisible: any config named in the
+        # command (an explicit member) or none named at all is decided by
+        # the caller (named -> opaque).
+        return [t for t in toks[1:] if _jsc_is_cfg(t)]
+    args = [t for t in toks[1:] if not t.startswith("-")]
+    tdir = None
+    for i, t in enumerate(toks):
+        if t in ("-t", "--target-directory") and i + 1 < len(toks):
+            tdir = toks[i + 1]
+        elif t.startswith("--target-directory="):
+            tdir = t.split("=", 1)[1]
+    if tdir is not None:
+        srcs = [a for a in args if a != tdir]
+        if _JSC_TMP_DIR_RE.search(tdir):
+            return []
+        return [posixpath.join(tdir, posixpath.basename(x.rstrip("/"))) for x in srcs]
+    if len(args) < 2:
+        return []
+    dest, srcs = args[-1], args[:-1]
+    if _JSC_TMP_DIR_RE.search(dest):
+        return []
+    try:
+        is_dir = dest in (".", "..") or dest.endswith(("/", "\\")) or os.path.isdir(
+            os.path.join(cwd, os.path.expanduser(dest)))
+    except Exception:
+        is_dir = False
+    if is_dir:
+        return [posixpath.join(dest, posixpath.basename(x.rstrip("/"))) for x in srcs]
+    return [dest]
+
+
+def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
+    """Shell branch. Returns a short description or None."""
+    if not (patterns.JS_TOOL_CONFIG_PATH_RE.search(scan)
+            or patterns.JS_TOOL_CONFIG_PATH_RE.search(raw)):
+        return None
+    cwd = cwd or os.getcwd()
+    opaque = None
+    # `scan_surface` appends decoded/unquoted variants to the raw command
+    # with a plain space; analysing that join as one command fabricates
+    # segments (`... | ed` + ` rg ... cfg` read as `ed ... cfg`), so the
+    # appended tail is analysed on its own (QA round 1).
+    wholes = [raw]
+    if scan and scan != raw:
+        wholes.append(scan[len(raw):] if scan.startswith(raw) else scan)
+    for whole in wholes:
+        for seg in _jsc_segments(whole):
+            head = seg.split("\n", 1)[0]
+            writes_cfg = False
+            literal = False
+            targets = [m.group(1) for m in _JSC_REDIR_RE.finditer(head)]
+            for m in _JSC_TEE_RE.finditer(head):
+                targets.extend(t for t in m.group(1).split() if not t.startswith("-"))
+            toks = _jsc_head_tokens(head)
+            dd_t = _jsc_dd_targets(toks)
+            targets.extend(dd_t)
+            if any(_jsc_is_cfg(t) for t in targets):
+                writes_cfg = True
+                literal = (_jsc_literal_ok(seg, whole) and not dd_t
+                           and not ("tee" in toks and "<" in head))
+            elif _jsc_inplace(toks, head) and patterns.JS_TOOL_CONFIG_PATH_RE.search(seg):
+                writes_cfg, literal = True, True
+            elif (_JSC_INTERP_RE.search(head) and patterns.JS_TOOL_CONFIG_PATH_RE.search(seg)
+                  and _JSC_INTERP_WRITE_RE.search(seg)):
+                writes_cfg, literal = True, True
+            elif _JSC_PATCH_RE.search(head) and patterns.JS_TOOL_CONFIG_PATH_RE.search(seg):
+                writes_cfg, literal = True, "\n" in seg
+            else:
+                gm = _JSC_GIT_CHECKOUT_RE.search(head)
+                if gm and patterns.JS_TOOL_CONFIG_PATH_RE.search(gm.group("rest")):
+                    rest = gm.group("rest")
+                    pre = rest.split(" -- ", 1)[0] if " -- " in rest else rest
+                    src = re.search(r"--source(?:=|\s+)(\S+)|^\s*(?!-)(\S+)(?:\s|$)", pre)
+                    ref = (src.group(1) or src.group(2)) if src else None
+                    if ref and not _jsc_is_cfg(ref) and not re.match(
+                            r"^(?:HEAD|@|--|\.|--staged|--worktree|-[A-Za-z-]+)$", ref):
+                        opaque = opaque or "a `git checkout/restore` of a JS/TS tool config from another ref (content not visible to the guard)"
+                    continue
+                if _JSC_OPAQUE_VERB_RE.search(head.strip().lstrip("({ ")):
+                    if any(_jsc_is_cfg(d) for d in _jsc_dests_of_copy(head.strip().lstrip("({ "), cwd)):
+                        opaque = opaque or "a copy/move/link/download/extract onto a JS/TS tool config (content not visible to the guard)"
+                    continue
+            if not writes_cfg:
+                continue
+            spans = patterns.jsc_primitive_spans(seg)
+            if spans:
+                return _jsc_labels(spans) + " written into a JS/TS tool config"
+            if not literal:
+                opaque = opaque or "a write onto a JS/TS tool config whose content is not visible in the command (file/stream/decoded/expanded source)"
+    return opaque
 
 
 def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -25469,16 +25637,51 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     not readable the new text is judged against the replaced text. A
     literal read-only git query through `execSync`/`execFileSync` (`git
     rev-parse --short HEAD`, `git describe --tags`) and the bare
-    `{ execSync }` import it needs are exempt. Shell: a redirect/tee/
-    in-place editor/interpreter/patch write naming a config path whose
-    command text carries a primitive asks; a copy/move/link/download whose
-    destination is a config path asks (content unseen). Also registered
-    with `rule_fetch_to_file_protect`.
+    `{ execSync }` import it needs are exempt (only when the call ends right
+    after the literal -- an options object can carry `env`/`shell` -- and
+    no `--output`/`--ext-diff`/`-c` token). A primitive is keyed by its
+    whole call statement (balanced parens, so a multi-line call's argument
+    counts) plus the declaration line of any bare identifier it is passed,
+    so swapping a reviewed call's command -- on its own line, on a later
+    line of the call, or in a `const CMD = ...` it runs -- re-asks.
+
+    Shell: the command is cut into segments (heredoc bodies attached). A
+    segment that writes a config -- a redirect/`>|`/`&>`/`tee`/`dd of=`
+    target, an in-place editor (`sed -i`, `perl -i`, `ed`, `sponge`), an
+    interpreter with a file-write call, `git apply`/`patch` -- asks when it
+    carries a primitive, and ALSO when its content is not literally visible
+    (a `cat <file>`/`curl`/`base64 -d`/`git show` stream, `$VAR`/`$(..)`
+    expansion, `dd`, `tee < file`); only a literal `echo`/`printf`/
+    heredoc with no primitive passes. A copy/move/link/download/extract
+    whose destination is a config (including a directory destination
+    receiving a config-named file) and `git checkout/restore` from a ref
+    other than HEAD/the index ask as opaque. MCP move/copy tools naming a
+    config destination ask; read-only MCP tools are skipped. Also
+    registered with `rule_fetch_to_file_protect`.
 
     Config (``policy.js_config_exec``): ``mode`` (deny|ask|monitor|off,
     default ask), ``allow`` (regexes on path/command). Escapable only by a
     human: trailing '# aegis-allow' on a shell command, or
     ``AEGIS_ALLOW_JS_CONFIG_EXEC=1`` set before launch.
+
+    QA history (two independent agents per round, bypass-hunting and
+    design/consistency). Round 1 FAILED it on: opaque shell writes (`cat
+    /tmp/x.js > cfg`, `curl ... | tee cfg`, `base64 -d > cfg`, `git show
+    ref:f > f`, `git checkout ref -- cfg`, `dd of=`) -- now opaque-asks; a
+    quadratic `sed[^|]*-i` writer regex (14s on 100KB) -- now a token
+    check; MCP move/copy destinations and read-only MCP tools; line-keyed
+    diffing that missed multi-line and indirect command swaps; module loads
+    via `createRequire(..)('child_process')`, `process.getBuiltinModule`,
+    `import(/* c */ '...')`, `cp.exec` on an existing binding; `https`/`dns`
+    and `globalThis.fetch` exfil; the git exemption honouring an options
+    object (`env: {GIT_CONFIG_*}`, `shell:`) and `--output`/`--ext-diff`;
+    missing names (`webpack.prod.js`, `craco`/`app`/`ecosystem`/`nyc`
+    configs, `knexfile`, `codegen`, test setup files); persistence writes
+    (`fs.appendFileSync(homedir()+'/.bashrc')`, `.git/hooks/`); and false
+    positives (writer words anywhere in a command, `cp -t /tmp cfg`, the
+    one-line `require('child_process').execSync('git rev-parse ...')` and
+    namespace-import idioms, `~/` Nuxt aliases, network libraries labelled
+    as exec, `~/.config/build.js`). All fixed with regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -25487,8 +25690,12 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     data key (Playwright's `webServer.command`, a lint-staged map) -- those
     are by-design command runners; a config name not on the list (a
     `--config custom.js` flag value) is not covered; a primitive in a
-    comment asks (no JS parse); and a script FILE written earlier and run
-    later is the split-across-calls bound every sibling guard accepts."""
+    string or comment asks (no JS parse); the identifier-declaration key
+    follows one level only (`const A = B; exec(A)` with `B` edited is not
+    seen); an archive extracted without naming a config member, a path
+    built in a shell variable, or a bare name after a `cd` in an EARLIER
+    call is not seen; and a script FILE written earlier and run later is
+    the split-across-calls bound every sibling guard accepts."""
     cfg = getattr(policy, "js_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -25506,7 +25713,24 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             "dev-server run -- by this agent, a teammate, CI, or an editor "
             "extension on folder open.")
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        a = ev.args or {}
+        tool_tail = (ev.tool or "").lower().rsplit("__", 1)[-1]
+        if ev.action == ActionClass.MCP and re.search(_BZ_MCP_READ_RE, tool_tail):
+            return None  # a read-only MCP tool cannot plant anything (QA round 1)
         p = _path(ev)
+        if ev.action == ActionClass.MCP:
+            dests = [str(a.get(k)) for k in _BZ_MCP_DEST_KEYS if isinstance(a.get(k), str)]
+            content_keys = ("content", "old_string", "new_string", "edits", "text", "data", "contents")
+            if any(_jsc_is_cfg(d) for d in dests) and not any(k in a for k in content_keys):
+                p = next(d for d in dests if _jsc_is_cfg(d))
+                if (os.environ.get("AEGIS_ALLOW_JS_CONFIG_EXEC")
+                        or _js_config_exec_allowed_by_policy(cfg, p)):
+                    return None
+                return _finish(Decision(action, "js-config-exec-protect",
+                                 f"An MCP tool moves/copies content onto '{p}', a JS/TS "
+                                 f"tool config, that the guard cannot see. {tail} Review "
+                                 "it, then confirm with AEGIS_ALLOW_JS_CONFIG_EXEC=1; a "
+                                 "spawned agent cannot."))
         if not p or not patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + p):
             return None
         try:
@@ -25528,7 +25752,7 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         if not raw:
             return None
         try:
-            what = _jsc_shell_hit(raw, _shell_scan(ev))
+            what = _jsc_shell_hit(raw, _shell_scan(ev), ev.cwd or os.getcwd())
         except Exception:
             what = ("an internal analysis error on a command naming a JS/TS tool "
                     "config (failing closed)") if patterns.JS_TOOL_CONFIG_PATH_RE.search(raw) else None
