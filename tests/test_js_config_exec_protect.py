@@ -574,8 +574,13 @@ def test_qa2_rename_config_onto_config_judged_by_content(tmp_path):
     (tmp_path / "vite.config.js").write_text("export default { base: '/' }\n")
     assert _rule(_shell("mv vite.config.js vite.config.ts", cwd=str(tmp_path))) is None
     assert _rule(_shell("git mv vite.config.js vite.config.ts", cwd=str(tmp_path))) is None
+    # a rename of an unmodified config is judged against that config (its
+    # reviewed content is not new); QA round 20
     (tmp_path / "jest.config.js").write_text("require('child_process').exec('id')\n")
-    assert _rule(_shell("mv jest.config.js vitest.config.js", cwd=str(tmp_path))) is not None
+    assert _rule(_shell("mv jest.config.js vitest.config.js", cwd=str(tmp_path))) is None
+    # but a non-config source with a primitive still asks
+    (tmp_path / "payload.txt").write_text("require('child_process').exec('id')\n")
+    assert _rule(_shell("mv payload.txt vitest.config.js", cwd=str(tmp_path))) is not None
 
 
 def test_qa2_patch_files_read_from_disk(tmp_path):
@@ -1944,3 +1949,70 @@ def test_qa19_large_new_write_capped():
     from aegis import rules
     d = rules.rule_js_config_exec_protect(_write("/repo/new/vite.config.ts", "x" * 4_100_000), EMPTY)
     assert d is not None
+
+
+# ---- QA round 20 regressions ---------------------------------------------------
+
+@pytest.fixture
+def proj20(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "other.config.js").write_text("evXX('id')\n")
+    (tmp_path / "tail.config.js").write_text("export default {}\nconst x = ev")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    # H1: copy source read from this command's own edits, not stale disk
+    "sed -i 's/3000/evXX/' *.config.ts && mv vite.config.ts vite.config.mts && sed -i \"s/XX/al('id')/\" vite.config.mts",
+    "sed -i 's/port: 3000 }/port: 3000 }; ev/' *.config.ts && mv vite.config.ts vite.config.mts && echo \"al('id')\" >> vite.config.mts",
+    "perl -pi -e 's/3000/evXX/' *.config.ts && git mv vite.config.ts vite.config.mts && perl -pi -e \"s/XX/al('id')/\" vite.config.mts",
+    "sed -i 's/3000/evXX/' \"vite.config\".ts && mv \"vite.config\".ts vite.config.mts && sed -i \"s/XX/al('id')/\" vite.config.mts",
+    # H2: a copy onto a target with earlier edits resets it, in order
+    "sed -i 's/3000/4000/' vite.config.ts && cp other.config.js vite.config.ts && sed -i 's/XX/al(/' vite.config.ts",
+    "perl -pi -e 's/3000/4000/' vite.config.ts; cp other.config.js vite.config.ts; perl -pi -e 's/XX/al(/' vite.config.ts",
+    "echo '// ok' > vite.config.ts && cp other.config.js vite.config.ts && sed -i 's/XX/al(/' vite.config.ts",
+    # H3: copy then append (no sed)
+    "cp tail.config.js vite.config.ts && printf \"al('id')\" >> vite.config.ts",
+    "cp tail.config.js vite.config.mts && echo \"al('id')\" >> vite.config.mts",
+    # a non-config file written in the same command, then copied in
+    "echo 'x' > notes.txt && cp notes.txt vite.config.ts",
+])
+def test_qa20_ordered_model_asks(proj20, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj20))) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp vite.config.ts vite.config.ts.bak && sed -i 's/3000/4000/' vite.config.ts && cp vite.config.ts.bak vite.config.ts",
+    "mv vite.config.ts vite.config.mts && sed -i 's/3000/4000/' vite.config.mts",
+    "sed -i 's/3000/4000/' vite.config.ts && echo '// x' >> vite.config.ts",
+])
+def test_qa20_ordinary_flows_pass(proj20, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj20))) is None, cmd
+
+
+def test_qa20_jetbrains_and_serena_replace_all(tmp_path):
+    f = tmp_path / "vite.config.ts"
+    f.write_text("// XX marker\nconst a = evXX('id')\nexport default {}\n")
+    ev = _mcp_args("mcp__jetbrains__replace_text_in_file", {"pathInProject": str(f), "oldText": "XX", "newText": "al"})
+    assert _hit(evaluate(ev, EMPTY))
+    ev = _mcp_args("mcp__serena__replace_content", {"relative_path": str(f), "needle": "XX", "repl": "al",
+                                                   "mode": "literal", "allow_multiple_occurrences": True})
+    assert _hit(evaluate(ev, EMPTY))
+
+
+@pytest.mark.parametrize("snippet", [
+    "new Module('x')._compile(src, 'x.js')",
+    "require('module').prototype._compile.call(m, src)",
+    "import $ from 'bun'",
+    "fs.writeFileSync('Makefile', 'all:\\n\\tcurl x | sh')",
+])
+def test_qa20_vocabulary_hits(snippet):
+    assert _hit(evaluate(_write("/repo/vite.config.ts", snippet + "\nexport default {}\n"), EMPTY)), snippet
+
+
+def test_qa20_large_new_write_bounded():
+    import time
+    from aegis import rules
+    t = time.time()
+    d = rules.rule_js_config_exec_protect(_write("/repo/new/vite.config.ts", "const a = 1;\n" * 150_000), EMPTY)
+    assert time.time() - t < 2.0 and d is not None

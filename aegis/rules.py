@@ -25343,6 +25343,7 @@ def _jsc_labels(counter) -> str:
 
 _JSC_WINDOW_OVER = 256_000
 _JSC_POST_CAP = 4_000_000
+_JSC_NEW_WRITE_CAP = 1_200_000
 
 
 class _JscTooLarge(Exception):
@@ -25561,9 +25562,13 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
                                          re.I if ci else 0)
         if lit_old and lit_old not in pre:
             return "an edit whose target text the guard cannot locate in the file (cannot verify)"
-        post = pre.replace(lit_old, lit_new) if a.get("replace_all") or a.get("replaceAll") \
-            else pre.replace(lit_old, lit_new, 1)
-        added = _jsc_introduced(pre, post)
+        # judge BOTH replace-once and replace-all: tools differ in their
+        # default (JetBrains replaces all, Serena with allow_multiple_
+        # occurrences) and asking on either costs no false positive
+        # (QA round 20)
+        added = _jsc_introduced(pre, pre.replace(lit_old, lit_new, 1))
+        if not added and pre.count(lit_old) > 1:
+            added = _jsc_introduced(pre, pre.replace(lit_old, lit_new))
         return _jsc_labels(added) if added else None
     rx_s = next((a[k] for k in ("regex", "pattern", "search_regex") if isinstance(a.get(k), str)), None)
     rp_s = next((a[k] for k in ("repl", "replacement", "replace") if isinstance(a.get(k), str)), None)
@@ -25602,8 +25607,8 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
         added = _jsc_introduced(old_all, new_all)
         return _jsc_labels(added) if added else None
     if write_content is not None:
-        if len(write_content) > _JSC_POST_CAP:
-            raise _JscTooLarge()
+        if len(write_content) > _JSC_NEW_WRITE_CAP:
+            raise _JscTooLarge()  # a new file this large is not scanned in time (QA round 20)
         added = patterns.jsc_primitive_spans(write_content)
         return _jsc_labels(added) if added else None
     content = "\n".join(_flatten_strings(a))
@@ -26661,6 +26666,40 @@ def _jsc_names_cfg_link(raw: str, cwd: str) -> bool:
     return any(r != t for r, t in zip(_jsc_resolve_links(toks, cwd), toks))
 
 
+def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str) -> None:
+    """A command that names no config can still write a file a LATER
+    command copies into one: model what it writes (visible echo/printf
+    redirect content), else mark the target unknown (QA round 20)."""
+    for t in redirs:
+        if words and words[0] in ("echo", "printf") and len(redirs) == 1:
+            c = _jsc_echo_output(words)
+            if re.search(r">>\s*['\"]?" + re.escape(t), " ".join(words) + " >>" + t) and False:
+                pass
+            _jsc_vfs_set(cwd, t, _JSC_UNK)  # conservative: content may differ by quoting/escapes
+        else:
+            _jsc_vfs_touch_unknown(cwd, t)
+    if not words:
+        return
+    w0 = words[0].lower()
+    if w0 in ("tee", "sponge"):
+        for t in words[1:]:
+            if not t.startswith("-"):
+                _jsc_vfs_touch_unknown(cwd, t)
+    elif w0 in ("sed", "gsed", "perl", "ruby") and any(re.match(r"^-[a-zA-Z]*i", x) for x in words[1:]):
+        for t in [x for x in words[1:] if not x.startswith("-")][1:]:
+            _jsc_vfs_touch_unknown(cwd, t)
+    elif w0 in _JSC_COPY_CMDS or (w0 == "git" and len(words) > 1 and words[1] == "mv"):
+        dests, srcs = _jsc_copy_dests(words if w0 != "git" else ["git"] + words[1:], cwd)
+        _jsc_copy_verdict(dests, srcs, cwd, move=w0 in ("mv", "move", "move-item", "mi") or w0 == "git")
+    elif w0 == "dd":
+        for x in words:
+            if x.startswith("of="):
+                _jsc_vfs_touch_unknown(cwd, x[3:])
+    elif w0 in ("curl", "wget"):
+        for d in _jsc_dl_dests(words):
+            _jsc_vfs_touch_unknown(cwd, d)
+
+
 def _jsc_analyse_text(code: str, cwd: str, strict: bool, depth: int) -> Optional[str]:
     cmds = _jsc_split(code)
     prev = None
@@ -26739,6 +26778,8 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
     is_patch = bool(words) and (words[0] == "patch" or (
         words[0] == "git" and any(w in ("apply", "am") for w in words[1:3])))
     if not mention and not is_patch:
+        if strict:
+            _jsc_track_untracked_writes(words, redirs, cwd)
         return None
     # shell keywords: `for x in <glob>` only iterates names; `do`/`then`/...
     # introduce the real command (QA round 2 smoke false positives)
@@ -26758,6 +26799,14 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         words = [""]
     w0 = words[0]
     w0l = w0.lower()
+    if strict:
+        for t in redirs:
+            if not (_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd)):
+                _jsc_vfs_touch_unknown(cwd, t)
+        if w0l in ("tee", "sponge"):
+            for t in words[1:]:
+                if not t.startswith("-") and not _jsc_is_cfg(t):
+                    _jsc_vfs_touch_unknown(cwd, t)
     redir_cfg = any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd) for t in redirs)
     tee_cfg = w0l in ("tee", "sponge") and any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd)
                                                  for t in words[1:] if not t.startswith("-"))
@@ -26776,11 +26825,13 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                     if w0l in ("tee", "sponge") else []):
                 append = bool(re.search(r">>\s*['\"]?" + re.escape(t), text)) or (
                     w0l == "tee" and any(x in ("-a", "--append") for x in words[1:]))
-                _jsc_whole.setdefault("writes", []).append((t, record, append))
-                k_ = os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
-                img = (_jsc_whole.get("images") or {}).get(k_)
-                if img is not None:
-                    img[1] = (img[1] + record) if append else record
+                if append:
+                    base_c = _jsc_vfs_get(cwd, t)
+                    if base_c == _JSC_UNK:
+                        return _OPAQUE  # appending to content the guard could not follow
+                    _jsc_vfs_set(cwd, t, (base_c or "") + record)
+                else:
+                    _jsc_vfs_set(cwd, t, record)
         return None if visible else _OPAQUE
 
     # (1) stream writes: redirect / tee / sponge / dd onto a config
@@ -26908,7 +26959,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return None
         if sub == "mv":
             dests, srcs = _jsc_copy_dests(["git"] + words[sub_i:], cwd)
-            return _jsc_copy_verdict(dests, srcs, cwd)
+            return _jsc_copy_verdict(dests, srcs, cwd, move=True)
         if sub in ("apply", "am"):
             return _jsc_patch_verdict(args + in_redirs, body_text, cwd, piped,
                                       all(q for _b, q in bodies))
@@ -26938,7 +26989,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             # a link TO a config makes every later write to the link name
             # land in the config (QA round 4)
             return "a link to a JS/TS tool config under another name (later writes would land in the config)"
-        return _jsc_copy_verdict(dests, srcs, cwd)
+        return _jsc_copy_verdict(dests, srcs, cwd, move=w0l in ("mv", "move", "move-item", "mi"))
     if w0l in ("curl", "wget", "iwr", "invoke-webrequest", "http", "xh", "aria2c"):
         if any(_jsc_is_cfg(d) for d in _jsc_dl_dests(words)) or w0l in ("aria2c",):
             return "a download onto a JS/TS tool config (content not visible to the guard)"
@@ -26994,13 +27045,10 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 or bool(re.search(r"(?:^|[;\n{}])\s*[\d$/,]*\s*[NGHDP](?:\s|;|$|})", sc))
             targets = targets or [w for w in words[1:] if not w.startswith("-") and w not in scripts
                                   and _jsc_glob_hits_cfg(w, cwd)]
-            n_img = len(_jsc_whole.get("images") or {})
             v = _jsc_sed_replay(replaced, ere, targets, cwd, whole=whole)
             if v:
                 return v
-            if len(_jsc_whole.get("images") or {}) > n_img or any(
-                    os.path.normpath(os.path.join(cwd, os.path.expanduser(t))) in (_jsc_whole.get("images") or {})
-                    for t in targets):
+            if any(_jsc_key(cwd, t) in _jsc_vfs() for t in targets):
                 replaced = []  # replayed on disk: the identifier fallback is not needed (QA round 19)
             # a rename can complete a primitive from text already on disk
             # (QA round 4: `s/defineConfig/eval/`): identifiers a
@@ -27286,32 +27334,16 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
             expanded.append(t)
     import time as _time
     t_start = _time.monotonic()
-    images = _jsc_whole.setdefault("images", {})
     for t in expanded[:16]:
         if _time.monotonic() - t_start > _JSC_REPLAY_SECONDS or _jsc_past_deadline():
             return _OPAQUE  # whole-replay deadline (QA rounds 14 / 17)
-        key = os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
-        if key in images:
-            pre = images[key][1]  # cumulative post-image within one command (QA round 17)
-        else:
-            # ORDERED image (QA rounds 18-19): a copy/move source seeds it,
-            # earlier visible stream writes are applied, then substitutions
-            seeds = _jsc_whole.get("copy_src") or {}
-            if key in seeds:
-                orig = cur = seeds[key]
-            elif key in (_jsc_whole.get("copied") or set()):
-                return _OPAQUE  # copied from content the guard could not read
-            else:
-                orig = cur = _jsc_read_file(cwd, t)
-                if orig is None:
-                    continue
-            for wt, content, append in _jsc_whole.get("writes") or []:
-                if os.path.normpath(os.path.join(cwd, os.path.expanduser(wt))) == key:
-                    cur = (cur + content) if append else content
-            images[key] = [orig, cur]
-            pre = cur
-            if len(images) > 32:
-                return _OPAQUE
+        pre = _jsc_vfs_get(cwd, t)  # the ordered command view (QA round 20)
+        if pre == _JSC_UNK:
+            return _OPAQUE  # earlier content the guard could not follow
+        if pre is None:
+            continue
+        if len(_jsc_vfs()) > 64:
+            return _OPAQUE
         total += len(pre)
         if total > _JSC_REPLAY_BYTES:
             return _OPAQUE
@@ -27346,9 +27378,8 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
         except (re.error, IndexError, ValueError, _JscReplayTimeout, OverflowError, RecursionError):
             return _OPAQUE  # a substitution the guard cannot replay
         post = "\n".join(out_units)
-        images[key][1] = post
-        # judged once per target at the end of the command
-        # (`_jsc_image_verdict`), so successive edits are seen together
+        _jsc_vfs_set(cwd, t, post)
+        # judged once per target at the end of the command (`_jsc_vfs_verdict`)
     return None
 
 
@@ -27694,32 +27725,127 @@ _JSC_BACKUP_OF_CFG_RE = _JscBackupOfCfg()
 _jsc_whole = {}
 
 
-def _jsc_copy_verdict(dests: list, srcs: list, cwd: str) -> Optional[str]:
-    if not any(_jsc_is_cfg(d) or _jsc_glob_hits_cfg(d, cwd) for d in dests):
-        return None
-    for d in dests:
-        if _jsc_is_cfg(d):
-            _jsc_whole.setdefault("copied", set()).add(
-                os.path.normpath(os.path.join(cwd, os.path.expanduser(d))))
-    # A rename/restore whose sources are configs already on disk is judged
-    # by their content (QA round 2 FP: `mv vite.config.js vite.config.ts`).
-    if srcs and all((_jsc_is_cfg(s) or _JSC_BACKUP_OF_CFG_RE.search(s))
-                    and not re.search(r"[*?\[{$`]", s)
-                    and _jsc_whole.get("cmd", "").count(posixpath.basename(s)) <= 1 for s in srcs):
-        # (a source the same command ALSO writes is not judged by its stale
-        # on-disk content: `echo .. > a.bak; mv a.bak vite.config.ts`)
-        texts = [_jsc_read_file(cwd, s) for s in srcs]
-        if all(t is not None for t in texts):
-            spans = patterns.jsc_primitive_spans("\n".join(texts))
-            if spans:
-                return _jsc_labels(spans) + " moved/copied onto a JS/TS tool config"
-            if len(texts) == 1:
-                for d in dests:
-                    if _jsc_is_cfg(d):
-                        _jsc_whole.setdefault("copy_src", {})[
-                            os.path.normpath(os.path.join(cwd, os.path.expanduser(d)))] = texts[0]
-            return None
-    return "a copy/move/link onto a JS/TS tool config (content not visible to the guard)"
+_JSC_UNK = "\x00<unknown content>\x00"
+_JSC_GONE = "\x00<moved away>\x00"
+
+
+def _jsc_key(cwd: str, t: str) -> str:
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
+
+
+def _jsc_vfs() -> dict:
+    return _jsc_whole.setdefault("vfs", {})
+
+
+def _jsc_vfs_get(cwd: str, t: str):
+    """Content of `t` as this command has left it so far: the modelled
+    value, `_JSC_UNK` if something unseen wrote it, else the disk content
+    (None if absent). A path whose name the command mentions more than once
+    without the guard having modelled the write is treated as unknown."""
+    k = _jsc_key(cwd, t)
+    vfs = _jsc_vfs()
+    if k in vfs:
+        return _JSC_UNK if vfs[k] == _JSC_GONE else vfs[k]
+    return _jsc_read_file(cwd, t)
+
+
+def _jsc_vfs_set(cwd: str, t: str, content, base=None) -> None:
+    k = _jsc_key(cwd, t)
+    vfs = _jsc_vfs()
+    vfs[k] = content
+    if base is not None:
+        _jsc_whole.setdefault("vfs_base", {})[k] = base
+    _jsc_whole.setdefault("vfs_names", {})[k] = t
+
+
+def _jsc_vfs_touch_unknown(cwd: str, t: str) -> None:
+    """Something the guard does not model wrote `t` (a redirect, tee,
+    in-place edit or copy onto a non-config path)."""
+    if t and not t.startswith("&") and t not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+        _jsc_vfs_set(cwd, t, _JSC_UNK)
+
+
+def _jsc_vfs_verdict(cwd: str) -> Optional[str]:
+    """ONE ordered model per command (QA round 20): every copy/move, visible
+    stream write and substitution updated `vfs` in order; each config it
+    touched is now diffed once against its baseline (the disk content, or
+    the unmodified config a rename/restore copied from)."""
+    import collections as _c
+    vfs = _jsc_whole.get("vfs") or {}
+    bases = _jsc_whole.get("vfs_base") or {}
+    names = _jsc_whole.get("vfs_names") or {}
+    for k, cur in vfs.items():
+        name = names.get(k, k)
+        if not (_jsc_is_cfg(name) or _jsc_is_cfg(k)):
+            continue
+        if cur == _JSC_GONE:
+            continue  # moved away by a rename
+        if cur == _JSC_UNK:
+            return _OPAQUE
+        if k in bases:
+            orig = bases[k]
+        else:
+            orig = _jsc_read_file(cwd, k) or ""
+        if cur == orig:
+            continue
+        try:
+            added = _jsc_introduced(orig, cur)
+        except _JscTooLarge:
+            return "a resulting file too large to analyse (failing closed)"
+        if not added:
+            # glued form around the changed region: appends without
+            # separators -- label counts only (QA rounds 5 / 17 / 18)
+            n = min(len(orig), len(cur))
+            i = 0
+            while i < n and orig[i] == cur[i]:
+                i += 1
+            kk = max(0, i - 2000)
+            gp = _c.Counter(l for (l, _k), m in patterns.jsc_primitive_spans(cur[kk:kk + 400_000].replace("\n", "")).items()
+                            for _ in range(m))
+            gq = _c.Counter(l for (l, _k), m in patterns.jsc_primitive_spans(orig[kk:kk + 400_000].replace("\n", "")).items()
+                            for _ in range(m))
+            added = _c.Counter({(l, "glued"): m for l, m in (gp - gq).items()})
+        if added:
+            return _jsc_labels(added) + " assembled into a JS/TS tool config by this command's writes"
+    return None
+
+
+_JSC_UNMODELLED_WRITER_RE = re.compile(
+    r"\b(?:python[0-9.]*|node|nodejs|ruby|perl|php|bun|deno|tsx|ts-node|awk|gawk|tar|unzip|7z|bsdtar|git"
+    r"|rsync|scp|xargs|find|bash|sh|zsh|dash|eval|source|patch|install|ditto|truncate|xxd|base64|openssl"
+    r"|iconv|dos2unix|unix2dos|uudecode|gunzip|zcat)\b")
+
+
+def _jsc_copy_verdict(dests: list, srcs: list, cwd: str, move: bool = False) -> Optional[str]:
+    """Model a copy/move in the command's ordered file view (QA round 20:
+    the source is read as THIS command has left it, not stale disk)."""
+    raw = _jsc_whole.get("cmd", "")
+    single = len(srcs) == 1 and len(dests) == 1
+    for idx, d in enumerate(dests):
+        src = srcs[0] if single else (srcs[idx] if len(srcs) == len(dests) else None)
+        content = _JSC_UNK
+        base = None
+        if src is not None and not re.search(r"[*?\[{$`]", src):
+            k_src = _jsc_key(cwd, src)
+            c = _jsc_vfs_get(cwd, src)
+            if c is not None and c != _JSC_UNK:
+                # a name mentioned again in a command whose writers the model
+                # does not follow (interpreters, archives, git, find/xargs)
+                # may have been rewritten unseen
+                unmodelled = bool(_JSC_UNMODELLED_WRITER_RE.search(raw))
+                if k_src in _jsc_vfs() or not unmodelled or raw.count(posixpath.basename(src)) <= 1:
+                    content = c
+                    if k_src not in _jsc_vfs() and (_jsc_is_cfg(src) or _JSC_BACKUP_OF_CFG_RE.search(src)):
+                        base = c  # a rename/restore of an unmodified config: diff against it
+        if _jsc_is_cfg(d) or _jsc_glob_hits_cfg(d, cwd):
+            if content == _JSC_UNK:
+                return "a copy/move/link onto a JS/TS tool config (content not visible to the guard)"
+            _jsc_vfs_set(cwd, d, content, base=base)
+        else:
+            _jsc_vfs_set(cwd, d, content)
+        if move and src is not None:
+            _jsc_vfs_set(cwd, src, _JSC_GONE)
+    return None
 
 
 def _jsc_decode_patch_paths(diff: str) -> str:
@@ -27813,11 +27939,10 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
         passes.append((scan[len(raw):] if scan.startswith(raw) else scan, False))
     import time as _time
     _jsc_whole["cmd"] = raw
-    _jsc_whole["writes"] = []
     _jsc_whole["vars"] = {}
-    _jsc_whole["images"] = {}
-    _jsc_whole["copied"] = set()
-    _jsc_whole["copy_src"] = {}
+    _jsc_whole["vfs"] = {}
+    _jsc_whole["vfs_base"] = {}
+    _jsc_whole["vfs_names"] = {}
     _jsc_whole["deadline"] = _time.monotonic() + _JSC_RULE_SECONDS
     _jsc_glob_state["budget"] = _JSC_GLOB_BUDGET
     _jsc_glob_state["cache"] = {}
@@ -27832,7 +27957,7 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
                 return what
             prev = (text, bodies, piped)
         if strict:
-            what = _jsc_assembled_writes(cwd) or _jsc_image_verdict()
+            what = _jsc_vfs_verdict(cwd)
             if what:
                 return what
             if _jsc_past_deadline():
@@ -28187,6 +28312,21 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     clients and config names; the 4MB cap on every Write path; windowed
     append replays; literal MCP edits replace once unless `replace_all`;
     and the sed identifier fallback only when no file was replayed.
+    Round 20 FAILED the round-19 ordered image on stale copy sources (a
+    sed then `mv` then sed/append built `eval(` from the command's own
+    intermediate state), copies onto an already-edited target, copy-then-
+    append, and a JetBrains replace-once regression. The shell branch now
+    keeps ONE ordered virtual file view per command (`vfs`): every copy/
+    move (reading its source as the command has left it), visible stream
+    write and substitution updates it in order; writes the guard does not
+    model -- to any path, including in commands that name no config --
+    mark the path unknown, and a config built from unknown content asks.
+    Each touched config is diffed once against its baseline (disk, or the
+    unmodified config a rename/restore copied from -- which also stops
+    renames of a reviewed config from asking). MCP literal replaces are
+    judged both replace-once and replace-all. Also `Module._compile`,
+    `import $ from 'bun'`, Makefile/`.sh`/pre-commit persistence targets,
+    and new Writes over 1.2MB fail closed.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

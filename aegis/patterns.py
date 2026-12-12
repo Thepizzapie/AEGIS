@@ -16959,7 +16959,8 @@ JSC_PRIMITIVES = (
         r"(?<![\w$.])exec\s*\(", 0)),
     ("a process-exec import", re.compile(
         r"""\bimport\s*\{[^}]{0,200}(?<![\w$])(?:\$|spawn|spawnSync)(?![\w$])[^}]{0,200}\}\s*from\s*['"`]bun['"`]"""
-        r"""|\b(?:require|import)\s*\(\s*['"`]bun['"`]\s*\)|\}\s*=\s*Bun\b""", 0)),
+        r"""|\b(?:require|import)\s*\(\s*['"`]bun['"`]\s*\)|\}\s*=\s*Bun\b"""
+        r"""|\bimport\s+\$\s*(?:,|from)""", 0)),
     ("a process-exec call", re.compile(
         r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command|dlopen)\b"
         r"|\b(?:Bun|Deno)\s*\.\s*(?:connect|connectTls|listen|udpSocket|listenDatagram)\b"
@@ -16990,7 +16991,7 @@ JSC_PRIMITIVES = (
         r"|\(\s*async\b[^;]{0,200}?\)\s*\.\s*constructor\b"
         r"|\bgetPrototypeOf\s*\(\s*(?:async\b|function\s*\*)"
         r"|\b(?:globalThis|global|window|self)\s*\?\.\s*(?:eval|Function|fetch)\b"
-        r"|\bregister\s*\(\s*['\"`]data:"
+        r"|\bregister\s*\(\s*['\"`]data:|\b_compile\s*(?:\(|\.\s*(?:call|apply)\b)|\bnew\s+Module\s*\("
         r"|\bgetPrototypeOf\s*\([^)]{0,200}\)\s*\.\s*constructor\b(?!\s*(?:\.\s*name\b|[!=]==?))"
         r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
@@ -17111,7 +17112,8 @@ _JSC_PERSIST_CALL_RE = re.compile(
 _JSC_PERSIST_TARGET_RE = re.compile(
     r"""homedir\s*\(|userInfo\s*\(\s*\)\s*\.\s*homedir|\.local[/\\]bin|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
     r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md"""
-    r"""|\.config\.[cm]?[jt]s\b|(?:\.|\b)setup(?:Tests)?\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.claude|\.vscode"""
+    r"""|\.config\.[cm]?[jt]s\b|(?:\.|\b)setup(?:Tests)?\.[cm]?[jt]s\b|\.eslintrc|['"`/]Makefile\b|\.sh['"`]"""
+    r"""|\.pre-commit-config|justfile|Taskfile|\.(?:bash|zsh)rc|\.profile|\.ssh|\.claude|\.vscode"""
     r"""|node_modules[/\\]\.bin|\.husky|\.config[/\\]|['"`]\.(?:bash|zsh)rc""")
 _JSC_PERSIST_LABEL = "a file write outside the project (persistence)"
 _JSC_MAX_HITS = 300
