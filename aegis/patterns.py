@@ -16998,13 +16998,21 @@ _JSC_GIT_TOK = (
     r"(?:(?!-o|--o|--ext|--textconv|-c\b|--exec|--upload|--config|-C\b)[\w@{}^~:./=%+-]+"
     r"|(?!-o|--o|--ext|--textconv)[\w=:.-]*\"[\w %:./=@{}^~,()+-]*\"|2>/dev/null)"
 )
+# Options a benign git-read call may carry: `encoding`/`stdio` literals and a
+# `cwd` of the project itself (an arbitrary `cwd` would read THAT repo's
+# config -- `core.fsmonitor` -- and `env`/`shell` run programs; QA rounds 1-2).
+_JSC_GIT_OPT = (
+    r"(?:encoding\s*:\s*(?:'[\w-]*'|\"[\w-]*\")"
+    r"|stdio\s*:\s*(?:'[\w-]*'|\"[\w-]*\"|\[[\s\w'\",]*\])"
+    r"|cwd\s*:\s*(?:__dirname|process\.cwd\(\)|import\.meta\.dirname))"
+)
 JSC_BENIGN_GIT_CALL_RE = re.compile(
-    r"(?:\brequire\s*\(\s*['\"](?:node:)?child_process['\"]\s*\)\s*\.\s*|(?<![\w$.])(?:[A-Za-z_$][\w$]*\s*\.\s*)?)"
+    r"(?:\brequire\s*\(\s*['\"](?:node:)?child_process['\"]\s*\)\s*\.\s*|(?<![\w$.])(?P<recv>[A-Za-z_$][\w$]*\s*\.\s*)?)"
     r"(?:execSync|execFileSync)\s*\(\s*(?:"
-    r"(['\"`])" + _JSC_GIT_READ + r"(?:[ \t]+" + _JSC_GIT_TOK + r")*\s*\1"
-    r"|(['\"`])git\2\s*,\s*\[\s*(['\"`])(?:rev-parse|describe|log|show|rev-list|symbolic-ref)\3"
-    r"(?:\s*,\s*(['\"`])" + _JSC_GIT_TOK + r"\4)*\s*\]"
-    r")\s*\)",
+    r"(?P<q1>['\"`])" + _JSC_GIT_READ + r"(?:[ \t]+" + _JSC_GIT_TOK + r")*\s*(?P=q1)"
+    r"|(?P<q2>['\"`])git(?P=q2)\s*,\s*\[\s*(?P<q3>['\"`])(?:rev-parse|describe|log|show|rev-list|symbolic-ref)(?P=q3)"
+    r"(?:\s*,\s*(?P<q4>['\"`])" + _JSC_GIT_TOK + r"(?P=q4))*\s*\]"
+    r")(?:\s*,\s*\{\s*(?:" + _JSC_GIT_OPT + r"\s*,?\s*){0,3}\})?\s*\)",
     0)
 # The import that brings ONLY execSync/execFileSync in (no alias, no
 # namespace): exempt by itself -- the calls decide.
@@ -17023,19 +17031,57 @@ _JSC_MEMBER_EXEC_RE = re.compile(
 # After the exemptions are blanked, ANY remaining bare reference to the two
 # names (aliasing: `const run = execSync; run('curl ...')`) is a hit.
 JSC_CP_NAME_REF_RE = re.compile(r"(?<![\w$])(?:execSync|execFileSync)(?![\w$])", 0)
+# Process-environment poisoning (QA round 2): child processes the tool
+# forks (test workers, git) inherit `process.env`, so NODE_OPTIONS
+# (`--import=data:...`), GIT_CONFIG_* (`core.fsmonitor`), LD_PRELOAD, ...
+# set from a config run code without any exec primitive in the file.
+_JSC_ENV_KEYS = (
+    r"NODE_OPTIONS|NODE_REPL_EXTERNAL_MODULE|GIT_CONFIG_\w+|GIT_EXTERNAL_DIFF|GIT_SSH(?:_COMMAND)?"
+    r"|GIT_ASKPASS|GIT_EDITOR|GIT_PAGER|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_DIR|LD_PRELOAD"
+    r"|LD_LIBRARY_PATH|LD_AUDIT|DYLD_\w+|BASH_ENV|ENV|PERL5OPT|RUBYOPT|PYTHONSTARTUP|PYTHONPATH"
+    r"|npm_config_\w+|NPM_CONFIG_\w+|ELECTRON_RUN_AS_NODE|EDITOR|VISUAL|PAGER|SHELL"
+)
+JSC_ENV_POISON_RE = re.compile(
+    r"\bprocess\s*\.\s*env\s*(?:\.\s*(?:" + _JSC_ENV_KEYS + r")\b|\[\s*['\"`](?:" + _JSC_ENV_KEYS + r")['\"`]\s*\])"
+    r"\s*(?:=(?!=)|\+=|\|\|=|\?\?=)"
+    r"|\bObject\s*\.\s*assign\s*\(\s*process\s*\.\s*env\b"
+    r"|\bprocess\s*\.\s*env\s*=(?!=)"
+    r"|\bReflect\s*\.\s*set\s*\(\s*process\s*\.\s*env\b"
+    r"|\bdefineProperty\s*\(\s*process\s*\.\s*env\b"
+    r"|(?<![\w$.])['\"`]?(?:NODE_OPTIONS|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|GIT_EXTERNAL_DIFF"
+    r"|GIT_SSH_COMMAND|LD_PRELOAD|DYLD_INSERT_LIBRARIES|BASH_ENV)['\"`]?\s*:",
+    0)
 
 
 _JSC_MAX_HITS = 300
 _JSC_IDENT_ARG_RE = re.compile(r"[A-Za-z_$][\w$]*")
+_JSC_DECL_RE = re.compile(r"(?:\b(?:const|let|var)\s+|^[ \t]*)([A-Za-z_$][\w$]*)[ \t]*=(?!=)", re.MULTILINE)
+_JSC_IDENT_ANY_RE = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
 
 
-def _jsc_statement(text: str, pos: int, _decl_cache: dict = None) -> str:
+def _jsc_decl_map(text: str) -> dict:
+    """First declaration line of every `ident =` in one linear pass (QA round
+    2: a per-identifier full-text search was quadratic)."""
+    out = {}
+    for m in _JSC_DECL_RE.finditer(text):
+        name = m.group(1)
+        if name in out:
+            continue
+        ls = text.rfind("\n", 0, m.start()) + 1
+        le = text.find("\n", m.end())
+        out[name] = " ".join(text[ls:le if le != -1 else len(text)].split())[:500]
+        if len(out) > 20000:
+            break
+    return out
+
+
+def _jsc_statement(text: str, pos: int, decls: dict = None) -> str:
     """The span keyed for a primitive at `pos`: from the start of its line
     to the close of the call's parentheses (balanced, bounded) or end of
     line, plus the declaration line of any bare identifier passed as an
     argument -- so a multi-line call's argument, or a `const CMD = '...'`
     that an `exec(CMD)` runs, is part of the key (QA round 1)."""
-    s = text.rfind("\n", max(0, pos - 400), pos) + 1 or max(0, pos - 400)
+    s = text.rfind("\n", max(0, pos - 400), pos) + 1
     if s == 0 and pos > 400:
         s = pos - 400
     e_line = text.find("\n", pos, pos + 400)
@@ -17059,54 +17105,67 @@ def _jsc_statement(text: str, pos: int, _decl_cache: dict = None) -> str:
         end = max(e_line, i + 1)
         args = text[op + 1:i]
     span = " ".join(text[s:end].split())[:2000]
-    if args:
+    if args and decls:
         extra = []
         for ident in set(_JSC_IDENT_ARG_RE.findall(args)[:8]):
-            if ident in ("true", "false", "null", "undefined", "this"):
-                continue
-            if _decl_cache is not None and ident in _decl_cache:
-                m = _decl_cache[ident]
-            else:
-                m = re.search(r"(?:\b(?:const|let|var)\s+|^[ \t]*)" + re.escape(ident) + r"[ \t]*=(?!=)",
-                              text, re.MULTILINE)
-                if _decl_cache is not None:
-                    _decl_cache[ident] = m
-            if m:
-                ls = text.rfind("\n", 0, m.start()) + 1
-                le = text.find("\n", m.end())
-                extra.append(" ".join(text[ls:le if le != -1 else len(text)].split())[:500])
+            d = decls.get(ident)
+            if d:
+                extra.append(d)
         if extra:
             span += " || " + " | ".join(sorted(extra))
     return span
 
 
 def jsc_primitive_spans(text: str) -> "collections.Counter":
-    """A multiset of (label, stripped line) for every primitive in `text`,
+    """A multiset of (label, statement key) for every primitive in `text`,
     after blanking the benign git-read calls and the narrow child_process
     import they need. Multiset (not set) so a SECOND identical line added
     next to a reviewed one still counts as introduced."""
     import collections
     if not text:
         return collections.Counter()
-    blanked = JSC_BENIGN_GIT_CALL_RE.sub(lambda m: " " * len(m.group(0)), text)
+    benign_recv = set()
+
+    def _blank_git(m):
+        r = m.group("recv")
+        if r:
+            benign_recv.add(r.split(".")[0].strip())
+        return " " * len(m.group(0))
+
+    blanked = JSC_BENIGN_GIT_CALL_RE.sub(_blank_git, text)
     blanked = JSC_BENIGN_CP_IMPORT_RE.sub(lambda m: " " * len(m.group(0)), blanked)
     # A default/namespace child_process binding whose EVERY use was a benign
     # git-read call (now blanked) is exempt too (QA round 1 false positive:
     # `import cp from 'node:child_process'; cp.execSync('git rev-parse HEAD')`).
-    for m in list(JSC_CP_BINDING_RE.finditer(blanked)):
-        name = m.group(1) or m.group(2)
-        rest = blanked[:m.start()] + blanked[m.end():]
-        if not re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", rest):
-            blanked = blanked[:m.start()] + " " * (m.end() - m.start()) + blanked[m.end():]
+    # Only a binding that a blanked benign call actually used, and never in
+    # a file with `\u` escapes (an escaped identifier spells the same name
+    # invisibly -- QA round 2). Identifier uses are counted in one pass.
+    if benign_recv and "\\u" not in text:
+        bindings = list(JSC_CP_BINDING_RE.finditer(blanked))
+        if bindings:
+            uses = collections.Counter(_JSC_IDENT_ANY_RE.findall(blanked))
+            spans = []
+            for m in bindings:
+                name = m.group(1) or m.group(2)
+                if name in benign_recv and uses.get(name, 0) <= 1:
+                    spans.append((m.start(), m.end()))
+            if spans:
+                parts, last = [], 0
+                for a, b in spans:
+                    parts.append(blanked[last:a])
+                    parts.append(" " * (b - a))
+                    last = b
+                parts.append(blanked[last:])
+                blanked = "".join(parts)
     has_cp = bool(_JSC_CP_ANY_RE.search(blanked))
     out = collections.Counter()
-
-    cache = {}
+    decls = _jsc_decl_map(text)
 
     def _line(pos):
-        return _jsc_statement(text, pos, cache)
+        return _jsc_statement(text, pos, decls)
 
-    extra = (("a process-exec reference", JSC_CP_NAME_REF_RE),)
+    extra = (("a process-exec reference", JSC_CP_NAME_REF_RE),
+             ("a process-environment hijack (NODE_OPTIONS/GIT_CONFIG_*/LD_PRELOAD...)", JSC_ENV_POISON_RE))
     if has_cp:
         # `cp.exec(...)` / `cp['exec'](...)` once any child_process binding exists
         extra += (("a process-exec call", _JSC_MEMBER_EXEC_RE),)

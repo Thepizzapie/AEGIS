@@ -25343,6 +25343,47 @@ def _jsc_introduced(pre: str, post: str):
     return patterns.jsc_primitive_spans(post) - patterns.jsc_primitive_spans(pre)
 
 
+_JSC_PLAIN_CONTENT_KEYS = ("content", "old_string", "new_string", "edits", "text", "contents",
+                           "newText", "new_text", "body", "source", "code")
+_JSC_PATH_KEYS = ("path", "file_path", "filePath", "filename", "file", "target_file", "targetFile", "name")
+
+
+def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
+    """(path, description) for an MCP write the flat `_path`/content view
+    misses, or None."""
+    content_keys = set(_JSC_PLAIN_CONTENT_KEYS)
+    found = []
+
+    def walk(v, depth):
+        if depth > 8 or len(found) > 50:
+            return
+        if isinstance(v, dict):
+            pv = next((v[k] for k in _JSC_PATH_KEYS if isinstance(v.get(k), str)), None)
+            if pv is not None and v is not a and _jsc_is_cfg(pv):
+                found.append((pv, v))
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for x in v[:500]:
+                walk(x, depth + 1)
+
+    walk(a, 0)
+    for pv, d in found:
+        txt = next((d[k] for k in _JSC_PLAIN_CONTENT_KEYS if isinstance(d.get(k), str)), None)
+        if txt is None:
+            return pv, "content the guard cannot read (encoded, a source path, or a URL)"
+        pre = _jsc_read_target(ev, pv)
+        added = _jsc_introduced(pre or "", txt)
+        if added:
+            return pv, "it adds " + _jsc_labels(added)
+    if top_path and _jsc_is_cfg(top_path) and not any(k in a for k in content_keys):
+        other = [k for k in a if k not in _JSC_PATH_KEYS and k not in ("path", "uri")]
+        if other or any(re.search(r"write|create|put|save|upload|push|commit|update|copy|move|download|apply|patch",
+                                  (ev.tool or "").lower()) for _ in (0,)):
+            return top_path, "content the guard cannot read (encoded, a source path, or a URL)"
+    return None
+
+
 def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     """Edit/Write/MCP branch: labels of the primitives the write
     introduces, or None. Simulated against the file on disk when readable;
@@ -25381,150 +25422,347 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
 
 
 # ---- shell branch -------------------------------------------------------------
-# Segment-level analysis. A segment WRITES a config when:
-#   * a redirect (`>`, `>>`, `>|`, `&>`) or `tee` names it, or `dd of=` does;
-#   * an in-place editor (`sed -i`, `perl -i`, `ed`/`ex`, `sponge`) names it;
-#   * an interpreter segment names it alongside a file-write call;
-#   * `git checkout <ref> -- <cfg>` / `git restore --source=<ref>` names it;
-#   * a copy/move/link/download/extract names it as a destination.
-# The written content is VISIBLE only for a literal `echo`/`printf`/heredoc
-# (no expansion, no decode); then it is judged by the primitive vocabulary.
-# Anything else writing a config is opaque and asks (QA round 1: `cat
-# /tmp/x.js > eslint.config.js`, `base64 -d > ...`, `git show ref:f > f`).
-_JSC_REDIR_RE = re.compile(
-    r"(?:&>>?|\d?>>?\|?|>\|)\s*['\"]?([^\s'\";|&<>()]+)")
-_JSC_TEE_RE = re.compile(r"\btee\b((?:\s+(?:-[a-zA-Z-]+|['\"]?[^\s'\";|&<>()]+['\"]?))+)", re.IGNORECASE)
-def _jsc_head_tokens(head: str) -> list:
-    return [t.strip("'\"()") for t in head.split()[:400]]
+# ALLOWLIST posture (QA round 2 showed the write-form denylist would not
+# converge: wrapper spellings, `sed r`, interpreter copies, combined curl
+# flags, ...). The command is cut, quote- and heredoc-aware, into simple
+# commands. Every simple command that MENTIONS a JS/TS tool config (literal,
+# de-escaped, or a glob/brace pattern that matches one) must be one of:
+#   * a recognised read-only / tool-run / delete command whose redirects do
+#     not target a config;
+#   * a write whose ENTIRE content is visible in the command (`echo`/
+#     `printf` literals, a `cat`/`tee` heredoc, a `sed -i` script with no
+#     `r/R/w/W/e` command, an interpreter whose code only writes literals)
+#     and carries no primitive;
+#   * a copy/move/rename whose sources are config files already on disk
+#     with no primitive.
+# Anything else -- an unrecognised command word (`/bin/cp`, `env cp`,
+# `busybox`, `bash -c`, `eval`, `xargs`), an opaque source (a file, pipe,
+# download, decode, `$VAR`/`$(..)`, escape sequence), `git checkout/restore`
+# from another ref -- asks. The de-obfuscated scan surface's appended tail
+# (decoded payloads) is checked too, with the unknown-command backstop off
+# (its space-joined variants are not real command structure).
 
-
-def _jsc_dd_targets(toks: list) -> list:
-    if "dd" not in toks:
-        return []
-    return [t[3:] for t in toks if t.startswith("of=")]
-
-
-def _jsc_inplace(toks: list, head: str) -> bool:
-    """Token-level (linear) in-place-editor check -- QA round 1 found the
-    regex form `sed[^|;&]*\\s-[a-z]*i` quadratic on `sed sed sed ...`."""
-    low = [t.lower() for t in toks]
-    if ("sed" in low or "perl" in low or "gsed" in low) and any(
-            re.match(r"^(?:-[a-zA-Z]*i|--in-place)", t) for t in toks):
-        return True
-    if "sponge" in low or (low and low[0] in ("ed", "ex")):
-        return True
-    if ("awk" in low or "gawk" in low) and "inplace" in head:
-        return True
-    return any(t in ("set-content", "add-content", "out-file", "sc", "ac") for t in low)
-
-
-_JSC_INTERP_RE = re.compile(
-    r"\b(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl|php|tsx|ts-node)\b", re.IGNORECASE)
+_JSC_SAFE_CMDS = frozenset((
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ack",
+    "wc", "diff", "cmp", "ls", "stat", "file", "du", "bat", "batcat", "nl", "sort",
+    "uniq", "cut", "md5sum", "sha1sum", "sha256sum", "shasum", "echo", "printf", "test",
+    "[", "[[", "true", "false", "code", "cursor", "open", "xdg-open", "vim", "vi", "nvim",
+    "nano", "emacs", "touch", "rm", "unlink", "chmod", "realpath", "readlink", "basename",
+    "dirname", "exit", "type", "which", "jq", "colordiff", "delta", "icdiff", "column",
+    "eslint", "prettier", "stylelint", "tsc", "vitest", "jest", "vite", "webpack",
+    "rollup", "rspack", "next", "nuxt", "nuxi", "astro", "svelte-kit", "playwright",
+    "cypress", "mocha", "ava", "karma", "tsup", "biome", "oxlint", "dprint", "knip",
+    "depcheck", "madge", "storybook", "turbo", "nx", "lerna", "gulp", "grunt",
+    "commitlint", "lint-staged", "babel", "esbuild", "swc", "tailwindcss", "postcss",
+    "wdio", "nyc", "c8", "tsx", "ts-node", "node",
+))
+# `node`/`tsx`/`ts-node` are safe only when they RUN a file (loading a
+# config is the trigger, not a write); `-e`/`-p`/`--eval`/stdin code is
+# judged as an interpreter below.
+_JSC_INTERPS = frozenset(("node", "nodejs", "bun", "deno", "python", "python3", "python2",
+                          "ruby", "perl", "php", "tsx", "ts-node", "pwsh", "powershell", "osascript"))
+_JSC_PKG_RUNNERS = frozenset(("npx", "bunx", "pnpx"))
+_JSC_PKG_MGRS = frozenset(("npm", "pnpm", "yarn", "bun"))
+_JSC_GIT_SAFE = frozenset((
+    "diff", "log", "show", "blame", "status", "add", "rm", "ls-files", "grep", "commit",
+    "stash", "difftool", "annotate", "whatchanged", "cat-file", "check-ignore",
+    "check-attr", "shortlog", "rev-parse", "describe", "branch", "tag", "fetch", "push",
+    "pull", "merge", "rebase", "cherry-pick", "revert", "switch", "worktree", "reset",
+))
+_JSC_COPY_CMDS = frozenset(("cp", "mv", "ln", "install", "rsync", "ditto", "scp", "copy",
+                            "move", "copy-item", "cpi", "move-item", "mi"))
 _JSC_INTERP_WRITE_RE = re.compile(
-    r"(?:writeFile|appendFile|createWriteStream|copyFile|rename|symlink|outputFile|write_text"
-    r"|write_bytes|shutil\.(?:copy|move)|os\.(?:rename|replace|symlink)|Bun\.write|Deno\.write"
-    r"|File\.write|IO\.write|file_put_contents)\w*\s*\(|\bopen\s*\([^)]{0,300}?['\"][wax+]",
+    r"(?:writeFile|appendFile|createWriteStream|copyFile|cpSync|\bcp\s*\(|rename|symlink|link\s*\("
+    r"|outputFile|write_text|write_bytes|shutil\.\w+|os\.(?:rename|replace|symlink|link)|Bun\.write"
+    r"|Deno\.(?:write|copy|rename)|File\.(?:write|open)|IO\.(?:write|copy)|FileUtils|file_put_contents"
+    r"|copy\s*\(|Set-Content|Out-File|Add-Content|Copy-Item|Move-Item)\w*\s*\(?"
+    r"|\bopen\s*\([^)]{0,300}?['\"][wax+]|\.open\s*\(\s*['\"][wax+]|\bopen\b[^;\n]{0,80}[>]",
     re.IGNORECASE)
-_JSC_PATCH_RE = re.compile(r"\b(?:git\s+apply|patch|apply_patch|git\s+am)\b", re.IGNORECASE)
-_JSC_GIT_CHECKOUT_RE = re.compile(
-    r"\bgit\s+(?:-C\s+\S+\s+)?(?:checkout|restore)\b(?P<rest>[^;|&\n]*)", re.IGNORECASE)
-_JSC_OPAQUE_VERB_RE = re.compile(
-    r"^(?:sudo\s+|command\s+|builtin\s+|\\)?(?:git\s+mv|cp|mv|ln|install|rsync|ditto|copy|move"
-    r"|copy-item|cpi|move-item|mi|new-item|ni|scp|unzip|tar|curl|wget|iwr|invoke-webrequest"
-    r"|npx\s+degit|degit|tiged|7z|bsdtar)\b",
+_JSC_INTERP_SOURCE_RE = re.compile(
+    r"readFile|readFileSync|\.read\s*\(|read_text|read_bytes|copyFile|shutil|urlopen|requests\."
+    r"|fetch\s*\(|https?\.get|File\.read|IO\.read|file_get_contents|Deno\.readTextFile|Bun\.file"
+    r"|\bopen\s*\(|\$\{|process\.env|os\.environ|getenv|atob|b64decode|base64|Buffer\.from"
+    r"|fromCharCode|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\bchr\s*\(|decode\s*\(|\bstdin\b|<STDIN>|ARGV|argv",
     re.IGNORECASE)
-_JSC_LITERAL_SRC_RE = re.compile(r"^\s*(?:echo|printf|cat\s*(?:<<|$)|cat\s+-\s*<<|:\s*$)", re.IGNORECASE)
+_JSC_HEREDOC_OPEN_RE = re.compile(r"(?<![<])<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))")
 _JSC_TMP_DIR_RE = re.compile(r"^(?:/tmp|/var/tmp|/dev/shm|/private/tmp|\$TMPDIR|\$\{TMPDIR\}|%TEMP%|\$env:TEMP)(?:/|\\|$)",
                              re.IGNORECASE)
+_JSC_SHELL_CAP = 200_000
 
 
 def _jsc_is_cfg(tok: str) -> bool:
-    return bool(tok) and bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + tok.strip("'\"")))
+    if not tok:
+        return False
+    t = tok.replace("\\", "").strip("'\"") if "\\" in tok and not re.match(r"^[A-Za-z]:\\", tok) else tok.strip("'\"")
+    return bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + t)
+                or patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + tok.strip("'\"")))
 
 
-def _jsc_segments(raw: str):
-    """Split on control operators, keeping a heredoc body attached to the
-    segment that opened it."""
-    lines = raw.split("\n")
-    out, cur, hd = [], [], None
-    for ln in lines:
-        if hd is not None:
-            cur.append(ln)
-            if ln.strip() == hd:
-                hd = None
+@functools.lru_cache(maxsize=1)
+def _jsc_candidate_names() -> tuple:
+    stems = [x.replace("\\.", ".") for x in patterns._JSC_CONFIG_STEMS.split("|")]
+    exts = ("js", "cjs", "mjs", "ts", "cts", "mts")
+    names = []
+    for st in stems:
+        for e in exts:
+            names.append(f"{st}.config.{e}")
+    for rc in ("eslintrc", "prettierrc", "stylelintrc", "babelrc", "mocharc", "lintstagedrc",
+               "commitlintrc", "releaserc", "nycrc", "postcssrc", "swcrc", "huskyrc"):
+        for e in exts:
+            names.append(f".{rc}.{e}")
+    for b in ("gulpfile", "Gruntfile", "knexfile", "codegen", "setupTests", "global-setup",
+              "jest.setup", "vitest.setup", "webpack.prod", "webpack.dev", "webpack.common",
+              "karma.conf", "gatsby-config", "gatsby-node"):
+        for e in exts:
+            names.append(f"{b}.{e}")
+    names += [".pnp.cjs", ".pnp.js", ".pnp.loader.mjs"]
+    return tuple(names)
+
+
+def _jsc_brace_expand(tok: str, limit: int = 64) -> list:
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", tok)
+    if not m:
+        return [tok]
+    out = []
+    for alt in m.group(1).split(",")[:limit]:
+        out.extend(_jsc_brace_expand(tok[:m.start()] + alt + tok[m.end():], limit))
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def _jsc_glob_hits_cfg(tok: str, cwd: str) -> bool:
+    """A token whose glob/brace/escape spelling resolves to a config (QA
+    round 2: `vite.config.t?`, `vite.config.{ts,bak}`, `vite.con\\fig.ts`)."""
+    t = tok.strip("'\"").replace("\\", "")
+    if not re.search(r"[*?\[{]", t):
+        return False
+    for alt in _jsc_brace_expand(t):
+        if not re.search(r"[*?\[]", alt):
+            if _jsc_is_cfg(alt):
+                return True
             continue
-        m = re.search(r"<<-?\s*['\"]?([A-Za-z_][\w-]*)['\"]?", ln)
-        if cur:
-            out.append("\n".join(cur))
-            cur = []
-        cur.append(ln)
-        if m:
-            hd = m.group(1)
-    if cur:
-        out.append("\n".join(cur))
-    segs = []
-    for block in out:
-        if "\n" in block and re.search(r"<<", block.split("\n", 1)[0]):
-            head, body = block.split("\n", 1)
-            parts = re.split(r"\|\||&&|;|(?<!>)\||&(?!>)", head)
-            for i, part in enumerate(parts):
-                segs.append(part + ("\n" + body if "<<" in part else ""))
-        else:
-            segs.extend(re.split(r"\|\||&&|;|(?<!>)\||&(?!>)|\$\(|`", block))
-    return [x for x in segs if x and x.strip()]
+        base = alt.replace("\\", "/").rsplit("/", 1)[-1]
+        if any(fnmatch.fnmatchcase(n, base) for n in _jsc_candidate_names()):
+            return True
+        try:
+            pat = alt if os.path.isabs(alt) else os.path.join(cwd, alt)
+            for hit in itertools.islice(glob.iglob(os.path.expanduser(pat)), 200):
+                if _jsc_is_cfg(hit):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
-def _jsc_literal_ok(seg: str, whole: str) -> bool:
-    """The content this segment writes is fully visible in the command."""
-    if not _JSC_LITERAL_SRC_RE.search(seg):
-        return False
-    if re.search(r"\bbase64\b|\bxxd\b|\bopenssl\b|\bgunzip\b|\bzcat\b|\buudecode\b|\brev\b|\btr\b", whole):
-        return False
-    head = seg.split("\n", 1)[0]
-    body = seg.split("\n", 1)[1] if "\n" in seg else ""
-    quoted_hd = bool(re.search(r"<<-?\s*(['\"])", head))
-    probe = head + ("" if quoted_hd else "\n" + body)
-    # `$VAR`/`$(..)`/backtick expansion makes the content invisible (a
-    # single-quoted echo argument does not expand).
-    unq = re.sub(r"'[^']*'", "", probe)
-    return not re.search(r"\$[\w{(]|`", unq)
+def _jsc_split(raw: str):
+    """Quote- and heredoc-aware split into simple commands. Returns a list of
+    (text, heredoc_bodies, piped_in) -- heredoc bodies belong to the command
+    whose line opened them; `piped_in` is True when stdin comes from a pipe.
+    A heredoc whose terminator never appears is ALSO re-analysed as commands
+    (QA round 2: a fake `<<EOF` inside quotes hid the rest of the command)."""
+    out = []
+    buf = []
+    bodies = []
+    piped = False
+    i, n = 0, len(raw)
+    pending = []  # heredoc (delim, strip_tabs, quoted) opened on this line
+    quote = None
+    unterminated = []
+
+    def _flush(next_piped):
+        nonlocal buf, bodies, piped
+        text = "".join(buf)
+        if text.strip():
+            out.append((text, bodies, piped))
+        buf, bodies, piped = [], [], next_piped
+
+    while i < n:
+        c = raw[i]
+        if quote:
+            buf.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                buf.append(raw[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            buf.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            buf.append(raw[i:i + 2])
+            i += 2
+            continue
+        if c == "<" and raw.startswith("<<", i) and not raw.startswith("<<<", i) and (i == 0 or raw[i - 1] != "<"):
+            m = _JSC_HEREDOC_OPEN_RE.match(raw, i)
+            if m:
+                delim = m.group(2) or m.group(3) or m.group(4)
+                pending.append((delim, m.group(1) == "-", bool(m.group(2) or m.group(3) or raw[m.start(4) - 1:m.start(4)] == "\\")))
+                buf.append(m.group(0))
+                i = m.end()
+                continue
+        if c == "<" and raw.startswith("<<<", i):
+            buf.append("<<<")
+            i += 3
+            continue
+        if c == "\n":
+            if pending:
+                # consume heredoc bodies, line-exact terminators
+                j = i + 1
+                for delim, strip_tabs, quoted in pending:
+                    lines = []
+                    found = False
+                    while j <= n:
+                        e = raw.find("\n", j)
+                        e = n if e == -1 else e
+                        line = raw[j:e]
+                        cmp_line = line.lstrip("\t") if strip_tabs else line
+                        j = e + 1
+                        if cmp_line == delim:
+                            found = True
+                            break
+                        lines.append(line)
+                        if e >= n:
+                            break
+                    body = "\n".join(lines)
+                    bodies.append((body, quoted))
+                    if not found:
+                        unterminated.append(body)
+                pending = []
+                _flush(False)
+                i = j
+                continue
+            _flush(False)
+            i += 1
+            continue
+        if c in ";&|(){}`":
+            two = raw[i:i + 2]
+            if c == "|" and two == "||":
+                _flush(False)
+                i += 2
+                continue
+            if c == "&" and two == "&&":
+                _flush(False)
+                i += 2
+                continue
+            if c == "&" and two == "&>" or (c == "|" and buf and buf[-1].endswith(">")):
+                buf.append(c)
+                i += 1
+                continue
+            if c == "|":
+                _flush(True)
+                i += 1
+                continue
+            if c == "(" and buf and "".join(buf).endswith("$"):
+                buf.append(c)
+                _flush(False)
+                i += 1
+                continue
+            if c in "{}":
+                before = raw[i - 1] if i > 0 else " "
+                after = raw[i + 1] if i + 1 < n else " "
+                standalone = (c == "{" and before in " \t\n;&|(" and after in " \t\n") or \
+                    (c == "}" and before in " \t\n;&" and after in " \t\n;&|)")
+                if not standalone:
+                    buf.append(c)  # brace inside a word: `{a,b}` / `${x}` / `{}`
+                    i += 1
+                    continue
+            _flush(False)
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    _flush(False)
+    for body in unterminated:
+        out.extend(_jsc_split(body))
+    return out
 
 
-def _jsc_dests_of_copy(seg: str, cwd: str) -> list:
+def _jsc_words(text: str) -> list:
     try:
-        toks = shlex.split(seg, comments=True, posix=True)
+        return shlex.split(text, comments=True, posix=True)
     except ValueError:
-        toks = seg.split("#", 1)[0].split()
-    if not toks:
-        return []
-    while toks and toks[0] in ("sudo", "command", "builtin", "npx"):
+        return text.split("#", 1)[0].split()
+
+
+def _jsc_redirect_targets(text: str) -> list:
+    """Redirect targets of one simple command, quote-aware."""
+    out = []
+    q = None
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if q:
+            if c == q:
+                q = None
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            i += 1
+            continue
+        if c == ">":
+            j = i + 1
+            while j < n and text[j] in ">|&":
+                j += 1
+            while j < n and text[j] in " \t":
+                j += 1
+            k = j
+            if k < n and text[k] in "'\"":
+                qq = text[k]
+                e = text.find(qq, k + 1)
+                out.append(text[k + 1:e if e != -1 else n])
+                i = (e + 1) if e != -1 else n
+                continue
+            while k < n and text[k] not in " \t\n;|&<>()":
+                k += 1
+            out.append(text[j:k])
+            i = k
+            continue
+        i += 1
+    return [t for t in out if t and not t.startswith("&") and not t.isdigit()]
+
+
+def _jsc_strip_prefix(words: list) -> list:
+    """Drop leading `VAR=value` assignments only (a wrapper such as `env`,
+    `sudo`, `/bin/cp` is deliberately NOT stripped -- it is unrecognised and
+    asks)."""
+    k = 0
+    while k < len(words) and re.match(r"^[A-Za-z_][\w]*=", words[k]):
+        k += 1
+    return words[k:]
+
+
+def _jsc_literal_visible(text: str, quoted_heredoc: bool) -> bool:
+    """No shell expansion / escape decoding can change what is written."""
+    if re.search(r"\$'", text):
+        return False
+    probe = re.sub(r"'[^']*'", "''", text) if not quoted_heredoc else ""
+    if probe and re.search(r"\$[\w{(]|`", probe):
+        return False
+    return True
+
+
+def _jsc_printf_escapes(words: list) -> bool:
+    if not words:
+        return False
+    if words[0] == "printf" or (words[0] == "echo" and any(w.startswith("-") and "e" in w for w in words[1:3])):
+        return any(re.search(r"\\(?:x[0-9a-fA-F]|u[0-9a-fA-F]|U[0-9a-fA-F]|[0-7]{1,3}|c)", w) for w in words[1:])
+    return False
+
+
+def _jsc_copy_dests(words: list, cwd: str):
+    """(destinations, sources) of a cp/mv/ln-like simple command."""
+    verb = words[0].lower()
+    toks = words[1:]
+    if verb == "git" and toks and toks[0] == "mv":
         toks = toks[1:]
-    if toks and toks[0] == "git" and len(toks) > 1:
-        toks = toks[1:]
-    if not toks:
-        return []
-    verb = toks[0].lower()
-    if verb in ("curl", "wget", "iwr", "invoke-webrequest"):
-        dests = []
-        for i, t in enumerate(toks):
-            if t in ("-o", "-O", "--output", "--output-document", "-OutFile", "-outfile") and i + 1 < len(toks):
-                dests.append(toks[i + 1])
-            elif re.match(r"^--output(?:-document)?=", t):
-                dests.append(t.split("=", 1)[1])
-            elif re.match(r"^-o[^-]", t):
-                dests.append(t[2:])
-            elif verb == "curl" and t in ("-O", "--remote-name") or verb == "curl" and t == "-OJ":
-                urls = [u for u in toks if re.match(r"^[a-z]+://", u, re.I)]
-                dests.extend(u.rstrip("/").rsplit("/", 1)[-1] for u in urls)
-        if verb == "wget" and not dests:
-            dests = [u.rstrip("/").rsplit("/", 1)[-1] for u in toks if re.match(r"^[a-z]+://", u, re.I)]
-        return dests
-    if verb in ("unzip", "tar", "7z", "bsdtar"):
-        # an archive's member names are invisible: any config named in the
-        # command (an explicit member) or none named at all is decided by
-        # the caller (named -> opaque).
-        return [t for t in toks[1:] if _jsc_is_cfg(t)]
-    args = [t for t in toks[1:] if not t.startswith("-")]
+    args = [t for t in toks if not t.startswith("-")]
     tdir = None
     for i, t in enumerate(toks):
         if t in ("-t", "--target-directory") and i + 1 < len(toks):
@@ -25534,82 +25772,320 @@ def _jsc_dests_of_copy(seg: str, cwd: str) -> list:
     if tdir is not None:
         srcs = [a for a in args if a != tdir]
         if _JSC_TMP_DIR_RE.search(tdir):
-            return []
-        return [posixpath.join(tdir, posixpath.basename(x.rstrip("/"))) for x in srcs]
+            return [], srcs
+        return [posixpath.join(tdir, posixpath.basename(x.rstrip("/"))) for x in srcs], srcs
     if len(args) < 2:
-        return []
+        return [], args
     dest, srcs = args[-1], args[:-1]
     if _JSC_TMP_DIR_RE.search(dest):
-        return []
+        return [], srcs
     try:
         is_dir = dest in (".", "..") or dest.endswith(("/", "\\")) or os.path.isdir(
             os.path.join(cwd, os.path.expanduser(dest)))
     except Exception:
         is_dir = False
     if is_dir:
-        return [posixpath.join(dest, posixpath.basename(x.rstrip("/"))) for x in srcs]
-    return [dest]
+        return [posixpath.join(dest, posixpath.basename(x.rstrip("/"))) for x in srcs], srcs
+    return [dest], srcs
+
+
+def _jsc_dl_dests(words: list) -> list:
+    verb = words[0].lower()
+    dests = []
+    for i, t in enumerate(words):
+        if t in ("--output", "--output-document", "-OutFile", "-outfile", "-o", "-O") and i + 1 < len(words):
+            if verb == "curl" and t == "-O":
+                continue
+            dests.append(words[i + 1])
+        elif re.match(r"^--output(?:-document)?=", t):
+            dests.append(t.split("=", 1)[1])
+        elif re.match(r"^-[a-zA-Z]+$", t) and len(t) > 2 and t[-1] in "oO" and i + 1 < len(words):
+            if not (verb == "curl" and t[-1] == "O"):
+                dests.append(words[i + 1])  # combined short flags: -fsSLo f, -qO f
+        elif re.match(r"^-o.", t) and not t.startswith("-o-"):
+            dests.append(t[2:])
+    urls = [u for u in words if re.match(r"^[a-z]+://", u, re.I)]
+    if verb == "curl" and any(re.match(r"^-[a-zA-Z]*O[a-zA-Z]*$", t) or t == "--remote-name" for t in words):
+        dests.extend(u.split("?")[0].rstrip("/").rsplit("/", 1)[-1] for u in urls)
+    if verb == "wget" and not dests:
+        dests.extend(u.split("?")[0].rstrip("/").rsplit("/", 1)[-1] for u in urls)
+    return dests
+
+
+def _jsc_read_file(cwd: str, p: str) -> Optional[str]:
+    try:
+        path = os.path.expanduser(p)
+        if not os.path.isabs(path):
+            path = os.path.join(cwd, path)
+        if not os.path.isfile(path) or os.path.getsize(path) > _JSC_READ_CAP:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except Exception:
+        return None
+
+
+_OPAQUE = "a write onto a JS/TS tool config whose content is not visible in the command"
+
+
+def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple],
+                     cwd: str, strict: bool) -> Optional[str]:
+    words = _jsc_words(text)
+    redirs = _jsc_redirect_targets(text)
+    words = [w for w in words if w not in redirs and not re.match(r"^(?:\d*[<>]|&>|<<|>>|>\||<>)", w)]
+    words = _jsc_strip_prefix(words)
+    body_text = "\n".join(b for b, _q in bodies)
+    mention = (any(_jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd) for w in words)
+               or any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd) for t in redirs))
+    is_patch = bool(words) and (words[0] == "patch" or (
+        words[0] == "git" and any(w in ("apply", "am") for w in words[1:3])))
+    if not mention and not is_patch:
+        return None
+    # shell keywords: `for x in <glob>` only iterates names; `do`/`then`/...
+    # introduce the real command (QA round 2 smoke false positives)
+    if words and words[0] in ("for", "select", "case"):
+        return None
+    while words and words[0] in ("do", "then", "else", "elif", "if", "while", "until", "!", "time"):
+        words = words[1:]
+    if not words:
+        words = [""]
+    w0 = words[0]
+    w0l = w0.lower()
+    redir_cfg = any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd) for t in redirs)
+    tee_cfg = w0l in ("tee", "sponge") and any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd)
+                                                 for t in words[1:] if not t.startswith("-"))
+    dd_cfg = w0l == "dd" and any(t.startswith("of=") and _jsc_is_cfg(t[3:]) for t in words)
+
+    def _content_verdict(content: str, visible: bool) -> Optional[str]:
+        spans = patterns.jsc_primitive_spans(content)
+        if spans:
+            return _jsc_labels(spans) + " written into a JS/TS tool config"
+        return None if visible else _OPAQUE
+
+    # (1) stream writes: redirect / tee / sponge / dd onto a config
+    if redir_cfg or tee_cfg or dd_cfg:
+        if dd_cfg:
+            return _OPAQUE
+        if bodies:
+            # `cat > cfg <<EOF` / `tee cfg <<EOF` / `cat <<EOF > cfg`
+            if w0l in ("cat", "tee", "sponge", "") and all(
+                    w.startswith("-") or _jsc_is_cfg(w) for w in words[1:]):
+                vis = all(q or _jsc_literal_visible(b, q) for b, q in bodies)
+                return _content_verdict(body_text, vis)
+            return _content_verdict(text + "\n" + body_text, False)
+        if w0l in ("echo", "printf") and not piped:
+            vis = _jsc_literal_visible(text, False) and not _jsc_printf_escapes(words)
+            return _content_verdict(text, vis)
+        if w0l in ("tee", "sponge") and piped and prev is not None:
+            pw = _jsc_strip_prefix(_jsc_words(prev[0]))
+            if pw and pw[0] in ("echo", "printf") and not prev[2]:
+                vis = _jsc_literal_visible(prev[0], False) and not _jsc_printf_escapes(pw)
+                return _content_verdict(prev[0], vis)
+            if prev[1] and pw and pw[0] == "cat" and len([w for w in pw[1:] if not w.startswith("-")]) == 0:
+                vis = all(q or _jsc_literal_visible(b, q) for b, q in prev[1])
+                return _content_verdict("\n".join(b for b, _ in prev[1]), vis)
+        return _content_verdict(text + "\n" + body_text, False)
+
+    # (2) no stream write onto a config: classify the command word
+    if w0l in _JSC_PKG_RUNNERS or (w0l in _JSC_PKG_MGRS and len(words) > 1):
+        rest = [w for w in words[1:] if not w.startswith("-")]
+        if w0l in _JSC_PKG_MGRS and rest and rest[0] in ("exec", "dlx", "x"):
+            rest = rest[1:]
+        if w0l in _JSC_PKG_MGRS and rest and rest[0] in ("run", "test", "t", "run-script", "start", "build", "lint"):
+            return None
+        tool = (rest[0] if rest else "").rsplit("/", 1)[-1].split("@")[0]
+        if tool in _JSC_SAFE_CMDS and tool not in _JSC_INTERPS:
+            return None
+        if w0l in _JSC_PKG_MGRS and tool in ("install", "i", "add", "ci", "remove", "uninstall", "why", "ls", "list", "outdated", "audit", "info", "view"):
+            return None
+        return ("an unrecognised package-runner command touching a JS/TS tool config "
+                "(content it writes is not visible)") if strict else None
+    if w0l == "git" and len(words) > 1:
+        sub_i = 1
+        while sub_i < len(words) and words[sub_i].startswith("-"):
+            sub_i += 2 if words[sub_i] in ("-C", "-c") else 1
+        sub = words[sub_i] if sub_i < len(words) else ""
+        args = words[sub_i + 1:]
+        if sub in ("checkout", "restore"):
+            src = None
+            j = 0
+            pre = args[:args.index("--")] if "--" in args else args
+            while j < len(pre):
+                a = pre[j]
+                if a in ("-s", "--source") and j + 1 < len(pre):
+                    src = pre[j + 1]
+                    j += 2
+                    continue
+                if a.startswith("--source="):
+                    src = a.split("=", 1)[1]
+                elif a.startswith("-s") and len(a) > 2:
+                    src = a[2:]
+                elif not a.startswith("-") and sub == "checkout" and src is None and not _jsc_is_cfg(a) \
+                        and "--" in args:
+                    src = a
+                j += 1
+            if src and not re.match(r"^(?:HEAD|@)$", src):
+                return "a `git checkout/restore` of a JS/TS tool config from another ref (content not visible to the guard)"
+            return None
+        if sub == "mv":
+            dests, srcs = _jsc_copy_dests(["git"] + words[sub_i:], cwd)
+            return _jsc_copy_verdict(dests, srcs, cwd)
+        if sub in ("apply", "am"):
+            return _jsc_patch_verdict(args, body_text, cwd)
+        if sub in _JSC_GIT_SAFE:
+            return None
+        return ("an unrecognised git command touching a JS/TS tool config" if strict else None)
+    if w0l == "patch":
+        return _jsc_patch_verdict(words[1:], body_text, cwd)
+    if w0l in _JSC_COPY_CMDS:
+        dests, srcs = _jsc_copy_dests(words, cwd)
+        return _jsc_copy_verdict(dests, srcs, cwd)
+    if w0l in ("curl", "wget", "iwr", "invoke-webrequest", "http", "xh", "aria2c"):
+        if any(_jsc_is_cfg(d) for d in _jsc_dl_dests(words)) or w0l in ("aria2c",):
+            return "a download onto a JS/TS tool config (content not visible to the guard)"
+        return None
+    if w0l in ("sed", "gsed"):
+        if not any(re.match(r"^(?:-[a-zA-Z]*i|--in-place)", w) for w in words[1:]):
+            return None
+        scripts = []
+        for j, w in enumerate(words[1:], 1):
+            if w in ("-e", "--expression") and j + 1 < len(words):
+                scripts.append(words[j + 1])
+            elif w in ("-f", "--file"):
+                return _OPAQUE
+        if not scripts:
+            nonopt = [w for w in words[1:] if not w.startswith("-")]
+            scripts = nonopt[:1]
+        sc = "\n".join(scripts)
+        # sed commands that read/write/execute other files or programs
+        if re.search(r"(?:^|[;\n{}]|\d|\$|/)\s*[rRwWe](?:\s|$)|(?:^|[;\n{}]|\d|\$|/)\s*[rRwW]\s*\S|/[gpIi0-9]*[ew](?:\s|$|;)", sc):
+            return _OPAQUE
+        return _content_verdict(sc, _jsc_literal_visible(text, False))
+    if w0l in ("perl", "awk", "gawk"):
+        inplace = any(re.match(r"^(?:-[a-zA-Z]*i|--in-place)", w) for w in words[1:]) or "inplace" in text
+        if not inplace:
+            return None if w0l != "perl" else ("an unrecognised perl command touching a JS/TS tool config" if strict else None)
+        if re.search(r"\bopen\b|getline|<\s*\"|system|readpipe|`|\bdo\b|\brequire\b", text):
+            return _OPAQUE
+        return _content_verdict(text, _jsc_literal_visible(text, False))
+    if w0l in _JSC_INTERPS:
+        code_flags = ("-e", "-c", "-p", "--eval", "--print", "-r", "-Command", "-command", "eval")
+        has_code = any(w in code_flags for w in words[1:]) or bool(bodies) or piped \
+            or w0l in ("pwsh", "powershell", "osascript") or (len(words) == 1)
+        if not has_code:
+            # running a script FILE (`node scripts/build.js`, `tsx vite.config.ts`)
+            script = next((w for w in words[1:] if not w.startswith("-")), "")
+            if script and not _jsc_is_cfg(script) and strict:
+                src = _jsc_read_file(cwd, script)
+                if src is None or (_JSC_INTERP_WRITE_RE.search(src) and any(
+                        _jsc_is_cfg(w) for w in words[2:])):
+                    return ("a script run with a JS/TS tool config as an argument whose "
+                            "writes are not visible") if src is None and any(
+                        _jsc_is_cfg(w) for w in words[2:]) and _JSC_INTERP_WRITE_RE.search(text) else None
+            return None
+        code = text + "\n" + body_text
+        spans = patterns.jsc_primitive_spans(code)
+        if not _JSC_INTERP_WRITE_RE.search(code):
+            return None  # reads/requires a config only
+        if spans:
+            return _jsc_labels(spans) + " written into a JS/TS tool config"
+        if _JSC_INTERP_SOURCE_RE.search(code) or not _jsc_literal_visible(text, False):
+            return _OPAQUE
+        return None
+    if w0l == "find":
+        if any(w in ("-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls", "-fprint0")
+               for w in words[1:]):
+            return ("a `find -exec`/`-fprint` touching a JS/TS tool config (effect not visible to the guard)"
+                    if strict else None)
+        return None
+    if w0l in ("tar", "unzip", "bsdtar", "7z", "unrar", "gunzip", "zcat", "xz", "unxz", "bunzip2"):
+        return "an archive extraction naming a JS/TS tool config (content not visible to the guard)"
+    if w0l in _JSC_SAFE_CMDS:
+        return None
+    if not strict:
+        return None
+    return (f"an unrecognised command (`{w0[:40]}`) touching a JS/TS tool config -- "
+            "its effect on the file is not visible to the guard")
+
+
+class _JscBackupOfCfg:
+    """`<config>.bak`/`.orig`/`.backup`/`.old`/`.save`/`.tmp`/`~`."""
+    _RX = re.compile(r"^(.*?)(?:\.(?:bak|orig|backup|old|save|tmp)|~)$", re.IGNORECASE)
+
+    def search(self, s: str) -> bool:
+        m = self._RX.match(s.strip())
+        return bool(m) and _jsc_is_cfg(m.group(1))
+
+
+_JSC_BACKUP_OF_CFG_RE = _JscBackupOfCfg()
+_jsc_whole = {}
+
+
+def _jsc_copy_verdict(dests: list, srcs: list, cwd: str) -> Optional[str]:
+    if not any(_jsc_is_cfg(d) or _jsc_glob_hits_cfg(d, cwd) for d in dests):
+        return None
+    # A rename/restore whose sources are configs already on disk is judged
+    # by their content (QA round 2 FP: `mv vite.config.js vite.config.ts`).
+    if srcs and all((_jsc_is_cfg(s) or _JSC_BACKUP_OF_CFG_RE.search(s))
+                    and not re.search(r"[*?\[{$`]", s)
+                    and _jsc_whole.get("cmd", "").count(posixpath.basename(s)) <= 1 for s in srcs):
+        # (a source the same command ALSO writes is not judged by its stale
+        # on-disk content: `echo .. > a.bak; mv a.bak vite.config.ts`)
+        texts = [_jsc_read_file(cwd, s) for s in srcs]
+        if all(t is not None for t in texts):
+            spans = patterns.jsc_primitive_spans("\n".join(texts))
+            if spans:
+                return _jsc_labels(spans) + " moved/copied onto a JS/TS tool config"
+            return None
+    return "a copy/move/link onto a JS/TS tool config (content not visible to the guard)"
+
+
+def _jsc_patch_verdict(args: list, body: str, cwd: str) -> Optional[str]:
+    texts = [body] if body else []
+    unread = False
+    for a in args:
+        if a.startswith("-") or a == "<":
+            continue
+        t = _jsc_read_file(cwd, a)
+        if t is None:
+            unread = True
+        else:
+            texts.append(t)
+    diff = "\n".join(texts)
+    touches = bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(diff)) or any(_jsc_is_cfg(a) for a in args)
+    if not touches:
+        return None
+    added = "\n".join(l[1:] for l in diff.split("\n") if l.startswith("+") and not l.startswith("+++"))
+    spans = patterns.jsc_primitive_spans(added)
+    if spans:
+        return _jsc_labels(spans) + " patched into a JS/TS tool config"
+    return _OPAQUE if unread else None
 
 
 def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     """Shell branch. Returns a short description or None."""
-    if not (patterns.JS_TOOL_CONFIG_PATH_RE.search(scan)
-            or patterns.JS_TOOL_CONFIG_PATH_RE.search(raw)):
-        return None
     cwd = cwd or os.getcwd()
-    opaque = None
-    # `scan_surface` appends decoded/unquoted variants to the raw command
-    # with a plain space; analysing that join as one command fabricates
-    # segments (`... | ed` + ` rg ... cfg` read as `ed ... cfg`), so the
-    # appended tail is analysed on its own (QA round 1).
-    wholes = [raw]
+    raw = raw[:_JSC_SHELL_CAP]
+    # cheap pre-filter: a config name, or a glob/brace/escape token at all
+    if not (patterns.JS_TOOL_CONFIG_PATH_RE.search(raw) or patterns.JS_TOOL_CONFIG_PATH_RE.search(scan[:_JSC_SHELL_CAP])
+            or patterns.JS_TOOL_CONFIG_PATH_RE.search(raw.replace("\\", ""))
+            or re.search(r"\b(?:git\s+(?:-C\s+\S+\s+)?(?:apply|am)|patch)\b", raw)
+            or re.search(r"(?:config|rc|file|setup|pnp|conf|knex|codegen|webpack|storybook|vitepress|vuepress)"
+                         r"[\w.\\-]*[*?\[{]|[*?\[{][\w.\\-]*(?:config|\.[cm]?[jt]s\b)", raw)):
+        return None
+    passes = [(raw, True)]
     if scan and scan != raw:
-        wholes.append(scan[len(raw):] if scan.startswith(raw) else scan)
-    for whole in wholes:
-        for seg in _jsc_segments(whole):
-            head = seg.split("\n", 1)[0]
-            writes_cfg = False
-            literal = False
-            targets = [m.group(1) for m in _JSC_REDIR_RE.finditer(head)]
-            for m in _JSC_TEE_RE.finditer(head):
-                targets.extend(t for t in m.group(1).split() if not t.startswith("-"))
-            toks = _jsc_head_tokens(head)
-            dd_t = _jsc_dd_targets(toks)
-            targets.extend(dd_t)
-            if any(_jsc_is_cfg(t) for t in targets):
-                writes_cfg = True
-                literal = (_jsc_literal_ok(seg, whole) and not dd_t
-                           and not ("tee" in toks and "<" in head))
-            elif _jsc_inplace(toks, head) and patterns.JS_TOOL_CONFIG_PATH_RE.search(seg):
-                writes_cfg, literal = True, True
-            elif (_JSC_INTERP_RE.search(head) and patterns.JS_TOOL_CONFIG_PATH_RE.search(seg)
-                  and _JSC_INTERP_WRITE_RE.search(seg)):
-                writes_cfg, literal = True, True
-            elif _JSC_PATCH_RE.search(head) and patterns.JS_TOOL_CONFIG_PATH_RE.search(seg):
-                writes_cfg, literal = True, "\n" in seg
-            else:
-                gm = _JSC_GIT_CHECKOUT_RE.search(head)
-                if gm and patterns.JS_TOOL_CONFIG_PATH_RE.search(gm.group("rest")):
-                    rest = gm.group("rest")
-                    pre = rest.split(" -- ", 1)[0] if " -- " in rest else rest
-                    src = re.search(r"--source(?:=|\s+)(\S+)|^\s*(?!-)(\S+)(?:\s|$)", pre)
-                    ref = (src.group(1) or src.group(2)) if src else None
-                    if ref and not _jsc_is_cfg(ref) and not re.match(
-                            r"^(?:HEAD|@|--|\.|--staged|--worktree|-[A-Za-z-]+)$", ref):
-                        opaque = opaque or "a `git checkout/restore` of a JS/TS tool config from another ref (content not visible to the guard)"
-                    continue
-                if _JSC_OPAQUE_VERB_RE.search(head.strip().lstrip("({ ")):
-                    if any(_jsc_is_cfg(d) for d in _jsc_dests_of_copy(head.strip().lstrip("({ "), cwd)):
-                        opaque = opaque or "a copy/move/link/download/extract onto a JS/TS tool config (content not visible to the guard)"
-                    continue
-            if not writes_cfg:
-                continue
-            spans = patterns.jsc_primitive_spans(seg)
-            if spans:
-                return _jsc_labels(spans) + " written into a JS/TS tool config"
-            if not literal:
-                opaque = opaque or "a write onto a JS/TS tool config whose content is not visible in the command (file/stream/decoded/expanded source)"
-    return opaque
+        passes.append((scan[len(raw):] if scan.startswith(raw) else scan, False))
+    _jsc_whole["cmd"] = raw
+    for whole, strict in passes:
+        cmds = _jsc_split(whole[:_JSC_SHELL_CAP])
+        prev = None
+        for k, (text, bodies, piped) in enumerate(cmds[:2000]):
+            what = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict)
+            if what:
+                return what
+            prev = (text, bodies, piped)
+    return None
 
 
 def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -25645,19 +26121,29 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     so swapping a reviewed call's command -- on its own line, on a later
     line of the call, or in a `const CMD = ...` it runs -- re-asks.
 
-    Shell: the command is cut into segments (heredoc bodies attached). A
-    segment that writes a config -- a redirect/`>|`/`&>`/`tee`/`dd of=`
-    target, an in-place editor (`sed -i`, `perl -i`, `ed`, `sponge`), an
-    interpreter with a file-write call, `git apply`/`patch` -- asks when it
-    carries a primitive, and ALSO when its content is not literally visible
-    (a `cat <file>`/`curl`/`base64 -d`/`git show` stream, `$VAR`/`$(..)`
-    expansion, `dd`, `tee < file`); only a literal `echo`/`printf`/
-    heredoc with no primitive passes. A copy/move/link/download/extract
-    whose destination is a config (including a directory destination
-    receiving a config-named file) and `git checkout/restore` from a ref
-    other than HEAD/the index ask as opaque. MCP move/copy tools naming a
-    config destination ask; read-only MCP tools are skipped. Also
-    registered with `rule_fetch_to_file_protect`.
+    Shell (ALLOWLIST posture since QA round 2): the command is split,
+    quote- and heredoc-aware (line-exact terminators, `<<-` tab rule, `<<<`
+    ignored, an unterminated "heredoc" re-analysed as commands), into
+    simple commands. Every simple command that mentions a config -- by
+    name, de-escaped (`vite.con\\fig.ts`), or as a glob/brace pattern that
+    matches a config name or a file on disk -- must be a recognised read-
+    only/tool-run/delete command (`cat`, `grep`, `git diff/add/commit`,
+    `eslint`, `prettier --write`, `npx vitest`, `node --check`, `find`
+    without `-exec`, ...), or a write whose whole content is visible (an
+    `echo`/`printf` literal with no expansion or escape sequence, a `cat`/
+    `tee` heredoc, `echo ... | tee`, a `sed -i` script with no `r/R/w/W/e`
+    command, an interpreter that writes only literals) and carries no
+    primitive, or a copy/move/rename whose sources are configs or config
+    backups on disk (not rewritten earlier in the same command) with no
+    primitive. A `git apply`/`patch` is judged by the added lines of the
+    patch file or heredoc. Everything else touching a config asks:
+    unrecognised command words (`/bin/cp`, `env`/`busybox`/`bash -c`/
+    `eval`/`xargs` wrappers), file/pipe/download/decoded sources, `dd`,
+    `curl -fsSLo`, `git checkout/restore` from another ref, archive
+    extraction. MCP move/copy tools naming a config destination, nested
+    `files: [{path, content}]` writes, and config writes whose content is
+    not plain text (`content_base64`, a source path) ask; read-only MCP
+    tools are skipped. Also registered with `rule_fetch_to_file_protect`.
 
     Config (``policy.js_config_exec``): ``mode`` (deny|ask|monitor|off,
     default ask), ``allow`` (regexes on path/command). Escapable only by a
@@ -25682,6 +26168,19 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     one-line `require('child_process').execSync('git rev-parse ...')` and
     namespace-import idioms, `~/` Nuxt aliases, network libraries labelled
     as exec, `~/.config/build.js`). All fixed with regression tests.
+    Round 2 (a fresh reviewer) FAILED it on: loose heredoc terminators and
+    fake `<<EOF` openers hiding later commands; interpreter/`sed r`/`perl
+    open`/`awk getline`/`| sponge` copies treated as literal; wrapper and
+    combined-flag spellings (`/bin/cp`, `env cp`, `bash -c`, `curl
+    -fsSLo`, `wget -qO`, `git restore -s`); glob/brace/escape target
+    spellings and `printf '\\x..'` payloads; `process.env` poisoning
+    (`NODE_OPTIONS`, `GIT_CONFIG_*` + an exempt git call); quadratic
+    per-segment/per-identifier/per-binding loops; the binding exemption
+    applying without a benign use; nested MCP `files[]` and base64 content;
+    and false positives on `cat > cfg <<EOF`, renames, and options-carrying
+    git calls. The shell branch was redesigned allowlist-style (above)
+    rather than extending the write-form denylist; all fixed with
+    regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -25692,9 +26191,11 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `--config custom.js` flag value) is not covered; a primitive in a
     string or comment asks (no JS parse); the identifier-declaration key
     follows one level only (`const A = B; exec(A)` with `B` edited is not
-    seen); an archive extracted without naming a config member, a path
-    built in a shell variable, or a bare name after a `cd` in an EARLIER
-    call is not seen; and a script FILE written earlier and run later is
+    seen); an archive extracted without naming a config member, `git
+    checkout <ref> -- .` (a whole-tree checkout), a path built in a shell
+    variable, a bare name after a `cd` in an EARLIER call, and a script
+    FILE run with no config named on its command line are not seen;
+    `process.env.PATH` edits are not gated (too common in configs); and a script FILE written earlier and run later is
     the split-across-calls bound every sibling guard accepts."""
     cfg = getattr(policy, "js_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -25731,6 +26232,23 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                                  f"tool config, that the guard cannot see. {tail} Review "
                                  "it, then confirm with AEGIS_ALLOW_JS_CONFIG_EXEC=1; a "
                                  "spawned agent cannot."))
+        if ev.action == ActionClass.MCP:
+            # nested multi-file shapes (`files: [{path, content}]`) and
+            # content the guard cannot read (`content_base64`, `source_path`,
+            # a URL) -- QA round 2.
+            try:
+                what = _jsc_mcp_nested_hit(ev, a, p)
+            except Exception:
+                what = None
+            if what:
+                wp, desc = what
+                if (os.environ.get("AEGIS_ALLOW_JS_CONFIG_EXEC")
+                        or _js_config_exec_allowed_by_policy(cfg, wp)):
+                    return None
+                return _finish(Decision(action, "js-config-exec-protect",
+                                 f"An MCP tool writes '{wp}', a JS/TS tool config: {desc}. "
+                                 f"{tail} Review it, then confirm with "
+                                 "AEGIS_ALLOW_JS_CONFIG_EXEC=1; a spawned agent cannot."))
         if not p or not patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + p):
             return None
         try:
