@@ -16979,11 +16979,6 @@ JSC_PRIMITIVES = (
     ("a process-exec call", re.compile(
         r"""\bprocess\s*\[\s*['"`](?:binding|_linkedBinding|dlopen|mainModule)['"`]\s*\]"""
         r"""|\brequire\s*\.\s*main\s*\.\s*require\b|\bgetBuiltinModule\b""", 0)),
-    ("a file write outside the project (persistence)", re.compile(
-        r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\("
-        r"""(?=[^;\n]{0,300}?(?:homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
-        r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md|\.config\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
-        0)),
     ("a network call", re.compile(
         r"(?<![\w$.])fetch\s*(?:\?\.\s*)?\("
         r"""|(?<![\w$.'"`-])fetch(?![\w$'"`:(-])(?!\s*(?:=(?!=)|\?\.))"""
@@ -17063,6 +17058,19 @@ JSC_ENV_POISON_RE = re.compile(
     0)
 
 
+# Persistence writes from a config: the call word, then the target judged
+# over the whole balanced call plus its identifier arguments' declarations
+# (QA round 7: Prettier breaks long calls over lines; `const rc = homedir()
+# + '/.zshrc'; appendFileSync(rc, ..)`).
+_JSC_PERSIST_CALL_RE = re.compile(
+    r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile"
+    r"|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\(")
+_JSC_PERSIST_TARGET_RE = re.compile(
+    r"""homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
+    r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md"""
+    r"""|\.config\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.claude|\.vscode"""
+    r"""|node_modules[/\\]\.bin|\.husky|\.config[/\\]|['"`]\.(?:bash|zsh)rc""")
+_JSC_PERSIST_LABEL = "a file write outside the project (persistence)"
 _JSC_MAX_HITS = 300
 _JSC_IDENT_ARG_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _JSC_DECL_RE = re.compile(r"(?:\b(?:const|let|var)\s+|^[ \t]*|[;{(,][ \t]*)([A-Za-z_$][\w$]*)[ \t]*(?:\+|-|\|\||\?\?|&&)?=(?!=)", re.MULTILINE)
@@ -17207,6 +17215,14 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
     if has_cp:
         # `cp.exec(...)` / `cp['exec'](...)` once any child_process binding exists
         extra += (("a process-exec call", _JSC_MEMBER_EXEC_RE),)
+    for n, m in enumerate(_JSC_PERSIST_CALL_RE.finditer(blanked)):
+        if n >= _JSC_MAX_HITS:
+            out[(_JSC_PERSIST_LABEL, "<overflow>")] += 1
+            continue
+        st = _line(m.start())
+        # the call's own text (from the call word on) plus declarations
+        if _JSC_PERSIST_TARGET_RE.search(st[st.find(m.group(0)[:4]) if m.group(0)[:4] in st else 0:]):
+            out[(_JSC_PERSIST_LABEL, st)] += 1
     for label, rx in JSC_PRIMITIVES + extra:
         for n, m in enumerate(rx.finditer(blanked)):
             if n >= _JSC_MAX_HITS:

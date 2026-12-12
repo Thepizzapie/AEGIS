@@ -25346,18 +25346,22 @@ def _jsc_introduced(pre: str, post: str):
 _JSC_PLAIN_CONTENT_KEYS = ("content", "old_string", "new_string", "edits", "text", "contents",
                            "repl", "replacement", "new_content", "newContent", "new_source",
                            "newText", "new_text", "body", "source", "code")
-_JSC_PATH_KEYS = ("path", "file_path", "filePath", "filename", "file", "target_file", "targetFile", "name",
+_JSC_PATH_KEYS = ("path", "file_path", "filePath", "filename", "file", "target_file", "targetFile",
                   "relative_path", "relativePath", "pathInProject", "path_in_project", "file_name", "fileName")
 
 
-_JSC_OLD_KEYS = ("old_string", "oldText", "old_text", "old", "needle", "search", "find", "oldString")
+_JSC_OLD_KEYS = ("old_string", "oldText", "old_text", "old", "needle", "search", "find", "oldString", "old_str")
 _JSC_NEW_KEYS = ("new_string", "newText", "new_text", "new", "repl", "replacement", "replace", "newString",
                  "new_content", "newContent", "new_source", "content", "contents", "text", "body", "code",
-                 "fileText", "source")
+                 "fileText", "source", "new_str", "file_text")
 
 
-def _jsc_pathlike(v) -> bool:
-    return isinstance(v, str) and 0 < len(v) < 1024 and not re.search(r"[\s'\"()`;{}]", v)
+def _jsc_pathlike(v, loose: bool = False) -> bool:
+    """A path-looking string. `loose` (under a path-like key) allows spaces
+    -- `My Projects/app/vite.config.ts` (QA round 7 regression)."""
+    if not isinstance(v, str) or not 0 < len(v) < 1024:
+        return False
+    return not re.search(r"[\n\r'\"`;{}]" if loose else r"[\s'\"()`;{}]", v)
 
 
 def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
@@ -25379,7 +25383,7 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
             for k, x in list(v.items())[:2000]:
                 if _jsc_pathlike(k) and _jsc_is_cfg(k):
                     found.append((k, {"content": x} if isinstance(x, str) else x if isinstance(x, dict) else {}))
-                if _jsc_pathlike(x) and _jsc_is_cfg(x):
+                if _jsc_pathlike(x, loose=k in _JSC_PATH_KEYS or k in _BZ_MCP_DEST_KEYS) and _jsc_is_cfg(x):
                     found.append((x, v))
                 walk(x, depth + 1)
         elif isinstance(v, (list, tuple)):
@@ -25389,8 +25393,15 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
                 walk(x, depth + 1)
 
     walk(a, 0)
-    if capped[0] and any(_jsc_is_cfg(x) for x in _flatten_strings(a) if _jsc_pathlike(x)):
-        return top_path or "?", "a structure too large to analyse (failing closed)"
+    if capped[0]:
+        try:
+            blob = json.dumps(a, default=str)[:4_000_000]
+        except Exception:
+            blob = ""
+        if not blob or patterns.JS_TOOL_CONFIG_PATH_RE.search(blob.replace('\\"', ' ').replace('"', ' ')):
+            return top_path or "?", "a structure too large to analyse (failing closed)"
+    write_ish = bool(re.search(r"write|create|put|save|upload|push|update|copy|move|rename|download|apply|patch"
+                               r"|edit|replace|insert|append|modify|change", (ev.tool or "").lower()))
     top_is_cfg = bool(top_path) and _jsc_is_cfg(top_path)
     for pv, d in found:
         if d is a and top_is_cfg and pv == top_path:
@@ -25421,8 +25432,12 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
                 post = (pre or "") + "\n" + "\n".join(news)
             added = _jsc_introduced(base, post)
         else:
-            # renamed/moved/copied onto a config, or encoded content
-            if d is a and not top_is_cfg or d is not a:
+            # renamed/moved/copied onto a config, or encoded content -- only
+            # for a write-ish tool or beside content-like keys (QA round 7:
+            # `git_add {files: [cfg]}`, a commit message naming a config)
+            content_sib = any(k in d for k in ("content_base64", "base64", "data", "blob", "bytes",
+                                               "source_path", "sourcePath", "src", "from", "url", "source"))
+            if (write_ish or content_sib) and (d is not a or not top_is_cfg):
                 return pv, "content the guard cannot read (a rename/copy source, encoded data, or a URL)"
             continue
         if added:
@@ -25514,7 +25529,8 @@ _JSC_SAFE_CMDS = frozenset((
 # config is the trigger, not a write); `-e`/`-p`/`--eval`/stdin code is
 # judged as an interpreter below.
 _JSC_INTERPS = frozenset(("node", "nodejs", "bun", "deno", "python", "python3", "python2",
-                          "ruby", "perl", "php", "tsx", "ts-node", "pwsh", "powershell", "osascript"))
+                          "ruby", "perl", "php", "tsx", "ts-node", "pwsh", "powershell", "osascript",
+                          "vite-node", "jiti", "esno", "esr", "sucrase-node", "babel-node", "ts-node-esm"))
 _JSC_PKG_RUNNERS = frozenset(("npx", "bunx", "pnpx"))
 _JSC_PKG_MGRS = frozenset(("npm", "pnpm", "yarn", "bun"))
 _JSC_GIT_SAFE = frozenset((
@@ -25531,7 +25547,8 @@ _JSC_INTERP_WRITE_RE = re.compile(
     r"|outputFile|write_text|write_bytes|shutil\.\w+|os\.(?:rename|replace|symlink|link)|Bun\.write"
     r"|Deno\.(?:write|copy|rename)|File\.(?:write|open)|IO\.(?:write|copy)|FileUtils|file_put_contents"
     r"|copy\s*\(|Set-Content|Out-File|Add-Content|Copy-Item|Move-Item)\w*\s*\(?"
-    r"|\bopen\s*\([^)]{0,300}?['\"][wax+]|\.open\s*\(\s*['\"][wax+]|\bopen\b[^;\n]{0,80}[>]",
+    r"|\bopen\s*\([^,)]{0,300},\s*(?:mode\s*=\s*)?['\"][rwax+bt]*[wax+]|\.open\s*\(\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]"
+    r"|\bopen\b[^;\n]{0,80}[>]",
     re.IGNORECASE)
 _JSC_INTERP_SOURCE_RE = re.compile(
     r"readFile|readFileSync|\.read\s*\(|read_text|read_bytes|copyFile|shutil|urlopen|requests\."
@@ -25761,7 +25778,7 @@ def _jsc_split_one(raw: str):
             if quote == '"' and c == "$" and raw.startswith("$(", i):
                 e = _jsc_match_paren(raw, i + 1)
                 extra.append(raw[i + 2:e])
-                buf.append("$(SUBST)")
+                buf.append("$__SUBST__")
                 i = e + 1
                 continue
             buf.append(c)
@@ -25785,7 +25802,7 @@ def _jsc_split_one(raw: str):
         if c in "$<>" and raw.startswith("(", i + 1) and not raw.startswith("((", i + 1):
             e = _jsc_match_paren(raw, i + 1)
             extra.append(raw[i + 2:e])
-            buf.append("$(SUBST)" if c == "$" else "/dev/fd/63")
+            buf.append("$__SUBST__" if c == "$" else "/dev/fd/63")
             i = e + 1
             continue
         if c == "<" and raw.startswith("<<", i) and not raw.startswith("<<<", i) and (i == 0 or raw[i - 1] != "<"):
@@ -25854,7 +25871,7 @@ def _jsc_split_one(raw: str):
                 e = raw.find("`", i + 1)
                 e = n if e == -1 else e
                 extra.append(raw[i + 1:e])
-                buf.append("$(SUBST)")
+                buf.append("$__SUBST__")
                 i = e + 1
                 continue
             if c in "{}":
@@ -26292,7 +26309,9 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 return _content_verdict(body_text, vis, body_text + "\n")
             return _content_verdict(text + "\n" + body_text, False)
         if w0l in ("echo", "printf") and not piped:
-            vis = _jsc_literal_visible(text, False) and not _jsc_printf_escapes(words)
+            # the redirect TARGET may hold `$(pwd)`; only the content matters
+            content_text = re.sub(r"(?:&>>?|\d?>>?\|?)\s*(?:\"[^\"]*\"|'[^']*'|\S+)", " ", text)
+            vis = _jsc_literal_visible(content_text, False) and not _jsc_printf_escapes(words)
             return _content_verdict(text, vis, _jsc_echo_output(words))
         if w0l in ("tee", "sponge") and piped and prev is not None:
             pw = _jsc_strip_prefix(_jsc_words(prev[0]))
@@ -26425,24 +26444,33 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             # no -i: only a `w`/`W` command (or `s///w`) can write a file
             # (QA round 6: `sed -n 'w vite.config.ts' payload`)
             scr = [w for w in words[1:] if not w.startswith("-")]
-            if any(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + x) and re.search(r"\s", x) for x in scr) \
-                    or any(re.search(r"(?:^|[;\n/]\s*)[wW]\s*\S", x) for x in scr):
-                if _jsc_sed_parse("\n".join(scr[:1])) is None:
+            for x in scr[:1]:
+                tgts = re.findall(r"(?:^|[;\n/}\d$])\s*[wW]\s+([^\s;]+)", x)
+                if any(_jsc_is_cfg(t) or _jsc_glob_hits_cfg(t, cwd) for t in tgts):
                     return _OPAQUE
             return None
         scripts = []
+        skip = set()
         for j, w in enumerate(words[1:], 1):
             if w in ("-e", "--expression") and j + 1 < len(words):
                 scripts.append(words[j + 1])
+                skip.add(j + 1)
             elif w in ("-f", "--file") or w.startswith("--file="):
                 return _OPAQUE
+            elif w == "-i" and j + 1 < len(words) and (words[j + 1] == "" or words[j + 1].startswith(".")):
+                skip.add(j + 1)  # BSD/macOS `sed -i '' ..` / `-i .bak` (QA round 7)
         if not scripts:
-            nonopt = [w for w in words[1:] if not w.startswith("-")]
+            nonopt = [w for k, w in enumerate(words[1:], 1)
+                      if k not in skip and not w.startswith("-")]
             scripts = nonopt[:1]
+            if not scripts or not scripts[0].strip():
+                return _OPAQUE  # cannot tell which word is the script: fail closed
         sc = "\n".join(scripts)
-        if _JSC_SCRIPT_ESCAPE_RE.search(sc):
+        # backreferences / `\n` / `\t` glued to an identifier (QA round 7)
+        sc_scan = re.sub(r"\\[0-9nt&]", " ", sc)
+        if _JSC_SED_ESCAPE_RE.search(sc):
             return _OPAQUE  # GNU sed decodes `\x61` etc. (QA round 3)
-        whole_spans = patterns.jsc_primitive_spans(sc)
+        whole_spans = patterns.jsc_primitive_spans(sc_scan)
         if whole_spans:
             # backstop over the whole script, whatever the parser made of it
             return _jsc_labels(whole_spans) + " written into a JS/TS tool config"
@@ -26455,10 +26483,12 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             # (QA round 4: `s/defineConfig/eval/`): identifiers a
             # replacement introduces that its pattern did not already hold
             for pat, rep in replaced:
+                rep = re.sub(r"\\[0-9nt&]", " ", rep)
                 new_ids = set(_JSC_SED_PRIM_IDENT_RE.findall(rep)) - set(_JSC_SED_PRIM_IDENT_RE.findall(pat))
                 if new_ids:
                     return "a sed edit inserting an exec/eval/network identifier into a JS/TS tool config"
-        return _content_verdict("\n".join(inserted + [r for _p, r in replaced]), _jsc_literal_visible(text, False))
+        return _content_verdict(re.sub(r"\\[0-9nt&]", " ", "\n".join(inserted + [r for _p, r in replaced])),
+                                _jsc_literal_visible(text, False))
     if w0l in ("awk", "gawk", "mawk", "nawk"):
         if "inplace" in text:
             return _OPAQUE  # awk builds output from expressions (QA round 3)
@@ -26508,6 +26538,10 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 if re.match(r"^--(?:require|import|loader|experimental-loader)=", words[j]):
                     preloads.append(words[j].split("=", 1)[1])
                 j += 1
+            if j < len(words) and words[j] in ("watch", "run") and w0l in ("tsx", "bun", "deno", "vite-node"):
+                j += 1  # `tsx watch file`, `deno run file`
+                while j < len(words) and words[j].startswith("-"):
+                    j += 1
             script = words[j] if j < len(words) else ""
             v = _jsc_script_verdict(script, words[j + 1:], text, cwd, strict)
             if v:
@@ -26681,6 +26715,9 @@ def _jsc_sed_parse(sc: str):
     return inserted, replaced
 
 
+# GNU sed escapes (`\xHH`, `\oNNN`, `\dNNN`, `\cX`, `\uHHHH`); a bare
+# `\1` followed by digits is a backreference, not octal (QA round 7).
+_JSC_SED_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]|o[0-7]|d\d|u[0-9a-fA-F]|U[0-9a-fA-F]|c.|N\{)")
 _JSC_SCRIPT_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]|o[0-7]|d\d|u[0-9a-fA-F]|U[0-9a-fA-F]|c.|[0-7]{2,3}|N\{)")
 _JSC_EDITORS = frozenset(("vim", "vi", "nvim", "emacs", "nano", "code", "cursor", "ex", "view"))
 
@@ -27045,6 +27082,17 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     variables, and false positives (`sed a\\` text, `printf '%s\\n'`,
     MCP shell tools now judged as shell commands, `vi.mock`/`jest.mock`,
     `git update-index`). All fixed with regression tests.
+    Round 7 FAILED it on BSD/macOS `sed -i ''` (the empty suffix was read as
+    the script) and redirects onto `$(pwd)/cfg` / `` `pwd`/cfg `` (the
+    substitution placeholder broke the target word); plus multi-line
+    (Prettier-formatted) persistence writes and variable targets (now
+    judged over the whole call and its arguments' declarations), a round-6
+    regression on MCP paths containing spaces, MCP free-text false
+    positives (`thought`, commit messages, `git_add`), sed primitives glued
+    to `\\1`/`\\n`/`\\t`, `text_editor` `old_str`/`new_str`/`file_text`
+    keys, deep MCP nesting, and false positives (`open(..).read()`, sed
+    backreferences before digits, `tsx watch`, `vite-node`, `sed w` to a
+    non-config). All fixed with regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -27119,8 +27167,7 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             # a config (QA round 5: `relative_path`, `pathInProject`)
             p = next((str(a[k]) for k in _JSC_PATH_KEYS if isinstance(a.get(k), str)), "")
             if not p or not _jsc_is_cfg(p):
-                p = next((v for v in a.values() if isinstance(v, str) and len(v) < 1024
-                          and _jsc_is_cfg(v)), p)
+                p = next((v for v in a.values() if _jsc_pathlike(v) and _jsc_is_cfg(v)), p)
         if ev.action == ActionClass.MCP:
             dests = [str(a.get(k)) for k in _BZ_MCP_DEST_KEYS if isinstance(a.get(k), str)]
             content_keys = ("content", "old_string", "new_string", "edits", "text", "data", "contents")

