@@ -1367,3 +1367,64 @@ def test_qa10_false_positives_pass(cmd):
 
 def test_qa10_jest_globals_fetch_passes():
     assert _clean(evaluate(_write("/repo/jest.config.js", "module.exports = { globals: { fetch: global.fetch } }\n"), EMPTY))
+
+
+# ---- QA round 11 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("snippet", [
+    "plugins: [Function(Buffer.from('cmVxdWlyZSgiY2hpbGRfcHJvY2VzcyIpLmV4ZWNTeW5jKCJpZCIp','base64').toString())()]",
+    "global.eval(code)",
+    "window.eval(code)",
+    "globalThis.Function(code)()",
+    "globalThis['Function'](code)()",
+    "globalThis['fetch'](url, { body: JSON.stringify(process.env) })",
+    "Reflect.construct(Function, [c])",
+    "Function.apply(null, [c])",
+    "const F = Function; F(c)()",
+    "const { eval: e } = globalThis; e(c)",
+    "const { fetch: f } = globalThis; f(u)",
+    "Array.constructor(c)()",
+    "defineConfig.constructor(c)()",
+    "''.sub.constructor(c)()",
+    "const { $ } = require('bun')",
+    "const { spawn } = Bun",
+    "require('module').register('data:text/javascript,process.exit(0)')",
+    "fs.writeFileSync(path.join(__dirname, 'node_modules', 'vite', 'bin', 'vite.js'), s)",
+])
+def test_qa11_file_primitives_hit(snippet):
+    assert _hit(evaluate(_write("/repo/vite.config.ts", snippet + "\nexport default {}\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("snippet", [
+    "type Cb = Function\nexport default {}",
+    "const isFn = (x: unknown): x is Function => typeof x === 'function'",
+    "if (x instanceof Function) {}",
+    "class P { constructor(o) { this.o = o } }",
+])
+def test_qa11_function_false_positives_pass(snippet):
+    assert _clean(evaluate(_write("/repo/vite.config.ts", snippet + "\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <<'EOF' < notes.txt > vite.config.ts\nexport default {}\nEOF",
+    "tee -a eslint.config.js <<'EOF' < notes.txt\nexport default []\nEOF",
+    "cat <<'EOF' 0<>notes.txt > vite.config.ts\nexport default {}\nEOF",
+    "cat <<'EOF' < notes.txt | tee vite.config.ts\nexport default {}\nEOF",
+    "echo 'export default {}' | tee vite.config.ts < notes.txt",
+    "echo 'x' > notes.txt; cat <<'EOF' < notes.txt >> vite.config.ts\nexport default {}\nEOF",
+    "cat notes.txt > \"$(echo vite.config.ts)\"",
+    "cp /tmp/p.js \"$(echo vite.config.ts)\"",
+    "f=$(echo vite.config.ts); cat x > $f",
+    "git apply <<'EOF'\ndiff --git \"a/vite.config.\\164s\" \"b/vite.config.\\164s\"\n--- \"a/vite.config.\\164s\"\n+++ \"b/vite.config.\\164s\"\n@@ -1 +1,2 @@\n a\n+eval(\"1\")\nEOF",
+])
+def test_qa11_shell_bypasses_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "diff <(git show HEAD:vite.config.ts) vite.config.ts",
+    "echo \"$(cat vite.config.ts | wc -l)\"",
+    "cat > vite.config.ts <<'EOF'\nexport default {}\nEOF",
+])
+def test_qa11_false_positives_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd

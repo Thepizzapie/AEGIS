@@ -25580,6 +25580,8 @@ def _jsc_has_code_flag(words: list) -> bool:
 def _jsc_is_cfg(tok: str) -> bool:
     if not tok:
         return False
+    if "__SUBSTCFG__" in tok:
+        return True
     t = tok.replace("\\", "").strip("'\"") if "\\" in tok and not re.match(r"^[A-Za-z]:\\", tok) else tok.strip("'\"")
     return bool(patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + t)
                 or patterns.JS_TOOL_CONFIG_PATH_RE.search(" " + tok.strip("'\"")))
@@ -25698,6 +25700,15 @@ def _jsc_name_glob_hit(base: str) -> bool:
     return any(rx.match(n) for n in _jsc_candidate_names())
 
 
+def _jsc_subst_placeholder(body: str) -> str:
+    """`$(..)`/backtick placeholder; one whose body names a config is marked
+    so a write target built from it counts as that config (QA round 11:
+    `cat x > "$(echo vite.config.ts)"`)."""
+    if patterns.JS_TOOL_CONFIG_PATH_RE.search(body[:20000]):
+        return "$__SUBSTCFG__"
+    return "$__SUBST__"
+
+
 def _jsc_match_paren(raw: str, i: int) -> int:
     """Index of the `)` closing the `(` at `i` (quote-aware), or len(raw)."""
     depth, q, n = 0, None, len(raw)
@@ -25778,7 +25789,7 @@ def _jsc_split_one(raw: str):
             if quote == '"' and c == "$" and raw.startswith("$(", i):
                 e = _jsc_match_paren(raw, i + 1)
                 extra.append(raw[i + 2:e])
-                buf.append("$__SUBST__")
+                buf.append(_jsc_subst_placeholder(raw[i + 2:e]))
                 i = e + 1
                 continue
             buf.append(c)
@@ -25802,7 +25813,7 @@ def _jsc_split_one(raw: str):
         if c in "$<>" and raw.startswith("(", i + 1) and not raw.startswith("((", i + 1):
             e = _jsc_match_paren(raw, i + 1)
             extra.append(raw[i + 2:e])
-            buf.append("$__SUBST__" if c == "$" else "/dev/fd/63")
+            buf.append(_jsc_subst_placeholder(raw[i + 2:e]) if c == "$" else (c + " /dev/fd/63"))
             i = e + 1
             continue
         if c == "<" and raw.startswith("<<", i) and not raw.startswith("<<<", i) and (i == 0 or raw[i - 1] != "<"):
@@ -25871,7 +25882,7 @@ def _jsc_split_one(raw: str):
                 e = raw.find("`", i + 1)
                 e = n if e == -1 else e
                 extra.append(raw[i + 1:e])
-                buf.append("$__SUBST__")
+                buf.append(_jsc_subst_placeholder(raw[i + 1:e]))
                 i = e + 1
                 continue
             if c in "{}":
@@ -26123,6 +26134,14 @@ def _jsc_strip_redirects_unquoted(text: str) -> str:
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def _jsc_stdin_override(text: str) -> bool:
+    """An input redirect (`< f`, `0< f`, `<> f`, `<&N`, `< <(..)`) outside
+    quotes: the LAST stdin redirect wins, so a visible heredoc/pipe is not
+    what gets written (QA round 11)."""
+    unq = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text.split("\n", 1)[0])
+    return bool(re.search(r"(?<![<\d])\d*<(?![<(])", unq))
 
 
 def _jsc_echo_visible(text: str, words: list) -> bool:
@@ -26450,6 +26469,9 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
     if redir_cfg or tee_cfg or dd_cfg:
         if dd_cfg:
             return _OPAQUE
+        if w0l not in ("echo", "printf") and (_jsc_stdin_override(text) or (
+                piped and prev is not None and _jsc_stdin_override(prev[0]))):
+            return _content_verdict(text + "\n" + body_text, False)
         if bodies:
             # `cat > cfg <<EOF` / `tee cfg <<EOF` / `cat <<EOF > cfg`
             if w0l in ("cat", "tee", "sponge", "") and all(
@@ -26462,7 +26484,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             # the redirect TARGET may hold `$(pwd)`; only the content matters
             vis = _jsc_echo_visible(text, words)
             return _content_verdict(text, vis, _jsc_echo_output(words))
-        if w0l in ("tee", "sponge") and piped and prev is not None:
+        if w0l in ("tee", "sponge") and piped and prev is not None and not _jsc_stdin_override(prev[0]):
             pw = _jsc_strip_prefix(_jsc_words(prev[0]))
             if pw and pw[0] in ("echo", "printf") and not prev[2]:
                 vis = _jsc_echo_visible(prev[0], pw)
@@ -26992,6 +27014,26 @@ def _jsc_copy_verdict(dests: list, srcs: list, cwd: str) -> Optional[str]:
     return "a copy/move/link onto a JS/TS tool config (content not visible to the guard)"
 
 
+def _jsc_decode_patch_paths(diff: str) -> str:
+    """Git C-quotes unusual paths in headers (`"a/vite.config.\\164s"`);
+    decode them so a config name is seen (QA round 11)."""
+    if '"' not in diff:
+        return diff
+
+    def _dec(m):
+        body = m.group(1)
+        body = re.sub(r"\\([0-7]{3})", lambda k: chr(int(k.group(1), 8)), body)
+        body = body.replace("\\t", "\t").replace("\\n", " ").replace('\\"', '"').replace("\\\\", "\\")
+        return body
+
+    out = []
+    for line in diff.split("\n"):
+        if re.match(r"^(?:diff --git|---|\+\+\+|rename (?:from|to)|copy (?:from|to)) ", line):
+            line = re.sub(r'"((?:[^"\\]|\\.)*)"', _dec, line)
+        out.append(line)
+    return "\n".join(out)
+
+
 def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False,
                        body_quoted: bool = True) -> Optional[str]:
     texts = [body] if body else []
@@ -27003,7 +27045,7 @@ def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False,
             unread = True
         else:
             texts.append(t)
-    diff = "\n".join(texts)
+    diff = _jsc_decode_patch_paths("\n".join(texts))
     if unread or (piped and not body) or (not files and not body):
         # a patch the guard cannot read -- written earlier in the same
         # command, decoded, or piped -- may target a config (QA round 3)
@@ -27306,6 +27348,16 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     brace sequences and unquoted globs in echo, more exec/network modules,
     and false positives (`gh gist`, jest `globals: { fetch: global.fetch }`).
     All fixed with regression tests.
+    Round 11 found the round-10 fixes correct and FAILED it on `Function(
+    expr)` without `new` (plus `global.eval`, `globalThis['Function']`,
+    `Reflect.construct(Function, ..)`, `Function.apply`, aliasing,
+    destructuring from `globalThis`, `X.constructor(..)`) and on an input
+    redirect overriding the visible heredoc/pipe (`cat <<'EOF' < f > cfg`,
+    `.. | tee cfg < f`) -- bash's last stdin redirect wins, so any `<` /
+    `0<>` / `<&N` on a stream write is now opaque. Also: git C-quoted
+    patch paths (`"a/vite.config.\\164s"`), `node_modules` as a separate
+    path segment, a write target produced by a `$(..)` naming a config,
+    and bun/`module.register('data:..')` spellings. All fixed with tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

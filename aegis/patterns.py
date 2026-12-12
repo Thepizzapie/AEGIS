@@ -16939,6 +16939,7 @@ _JSC_EXEC_MODULES = (
     r"|ssh2|degit|tiged|tinyexec|nano-spawn|@npmcli/(?:promise-spawn|run-script)|simple-git"
     r"|spawndamnit|@expo/spawn-async|child-process-promise|await-spawn|foreground-child"
     r"|@actions/exec|execa/[\w-]+|exec-sh|promisify-child-process|node-ssh|concurrently|npm-run-all2?"
+    r"|dax-sh|@lydell/node-pty|(?:npm|jsr):[\w@/.-]*(?:exec|spawn|shell|pty)[\w@/.-]*"
 )
 _JSC_NET_MODULES = (
     r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns|ws|axios|got"
@@ -16955,7 +16956,8 @@ JSC_PRIMITIVES = (
     ("a process-exec call", re.compile(
         r"(?<![\w$.])exec\s*\(", 0)),
     ("a process-exec import", re.compile(
-        r"""\bimport\s*\{[^}]{0,200}(?<![\w$])(?:\$|spawn|spawnSync)(?![\w$])[^}]{0,200}\}\s*from\s*['"`]bun['"`]""", 0)),
+        r"""\bimport\s*\{[^}]{0,200}(?<![\w$])(?:\$|spawn|spawnSync)(?![\w$])[^}]{0,200}\}\s*from\s*['"`]bun['"`]"""
+        r"""|\b(?:require|import)\s*\(\s*['"`]bun['"`]\s*\)|\}\s*=\s*Bun\b""", 0)),
     ("a process-exec call", re.compile(
         r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command)\b"
         r"|\bnew\s+Deno\s*\.\s*Command\b|\bprocess\s*\.\s*(?:binding|_linkedBinding|dlopen)\s*\("
@@ -16966,6 +16968,17 @@ JSC_PRIMITIVES = (
         r"""|(?<![\w$.'"`-])eval(?![\w$'"`:-])"""
         r"|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
         r"|\bconstructor\s*\.\s*constructor\b|[)\]}]\s*\.\s*constructor\s*\("
+        # QA round 11: `Function(expr)` without `new`, global/bracket
+        # spellings, Reflect/apply/call, aliasing, destructuring, and
+        # `<anything>.constructor(..)`
+        r"|(?<![\w$.])Function\s*(?:\?\.\s*)?\("
+        r"|\b(?:globalThis|global|window|self)\s*(?:\.\s*|\[\s*['\"`])(?:eval|Function)\b"
+        r"|\bReflect\s*\.\s*(?:construct|apply)\s*\(\s*(?:Function|eval)\b"
+        r"|(?<![\w$.])Function\s*\.\s*(?:apply|call|bind)\b"
+        r"|(?:\b(?:const|let|var)\s+[\w$]+\s*=|[(,])\s*Function\b(?![\w$(.])"
+        r"|\{[^{}]{0,300}\b(?:eval|Function)\b[^{}]{0,300}\}\s*=\s*(?:globalThis|global|window|self)\b"
+        r"|(?<!this)(?<!super)\.\s*constructor\s*\("
+        r"|\bregister\s*\(\s*['\"`]data:"
         r"|\bgetPrototypeOf\s*\([^)]{0,200}\)\s*\.\s*constructor\b"
         r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
@@ -16988,7 +17001,10 @@ JSC_PRIMITIVES = (
     ("a network call", re.compile(
         r"(?<![\w$.])fetch\s*(?:\?\.\s*)?\("
         r"""|(?<![\w$.'"`-])fetch(?![\w$'"`:(-])(?!\s*(?:=(?!=)|\?\.))"""
-        r"|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))(?!\s*[,}\]])|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
+        r"|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))(?!\s*[,}\]])"
+        r"""|\b(?:globalThis|window|self|global)\s*\[\s*['"`]fetch['"`]"""
+        r"|\{[^{}]{0,300}\bfetch\b[^{}]{0,300}\}\s*=\s*(?:globalThis|global|window|self)\b"
+        r"|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
         r"|\b(?:net|tls|dgram|http2|dns)\s*\.\s*(?:request|get|connect|createConnection|createSocket|lookup|resolve\w*)\s*\(",
         0)),
 )
@@ -17244,7 +17260,7 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
         if re.match(r"(?:copyFile|cp|rename|link|symlink)", m.group(0)):
             c = call.find(",")
             nm_text = call[c:] if c != -1 else ""
-        if re.search(r"node_modules[/\\]", nm_text):
+        if re.search(r"node_modules[/\\]|['\"`]node_modules['\"`]\s*,", nm_text):
             out[(_JSC_PERSIST_LABEL, st)] += 1
     for label, rx in JSC_PRIMITIVES + extra:
         for n, m in enumerate(rx.finditer(blanked)):
