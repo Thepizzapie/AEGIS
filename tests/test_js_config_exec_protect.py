@@ -1010,3 +1010,123 @@ def test_qa5_glob_timing(cmd):
     t = time.time()
     _rule(_shell(cmd, cwd="/tmp"))
     assert time.time() - t < 2.0
+
+
+# ---- QA round 6 regressions ----------------------------------------------------
+
+X = 'require("child_process").execSync("node x.js")'
+
+
+@pytest.mark.parametrize("cmd", [
+    # H1: sed a\ / i\ / c\ with text on the next line
+    "sed -i '$a\\\n" + X + "' vite.config.ts",
+    "sed -i '1i\\\n" + X + "' vite.config.ts",
+    "sed -i '1c\\\n" + X + "' vite.config.ts",
+    "sed -i '$a\\\nprocess.mainModule.require(\"child_process\").execSync(\"x\")' vite.config.ts",
+    "sed -i -e '$a\\' -e '" + X + "' vite.config.ts",
+    "sed -i '$a\\\nglobalThis.fetch(u)' vite.config.ts",
+    # H2: interpreter code that merely mentions a config name
+    "npx tsx -e \"require('fs').appendFileSync('vite.config.ts', '" + X.replace('"', "\\\"") + "')\"",
+    "npx tsx --eval \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "tsx --eval=\"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "bun -e \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "bun --eval \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "pnpm exec node -e \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "pnpm dlx tsx -e \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "yarn node -e \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "npx node -e \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "bunx tsx -e \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "node -pe \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "node --eval=\"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\"",
+    "python3 -uc \"open('vite.config.ts','a').write('eval(1)')\"",
+    "ruby -we \"File.write('vite.config.ts', 'eval(1)', mode: 'a')\"",
+    "npx tsx <<'EOF'\nrequire('fs').appendFileSync('vite.config.ts', 'eval(1)')\nEOF",
+    "echo \"require('fs').appendFileSync('vite.config.ts', 'eval(1)')\" | npx tsx",
+    # H3: perl on stdin
+    "perl <<'EOF'\nopen(F,'>vite.config.ts'); print F 'eval(1)';\nEOF",
+    "perl - <<'EOF'\nopen(F,'>>vite.config.ts'); print F 'x';\nEOF",
+    "echo \"open(F,'>vite.config.ts'); print F 'eval(1)';\" | perl",
+    # M1: ANSI-C quoting
+    "cp payload.txt $'vite.config.ts'",
+    "cp payload.txt $\"vite.config.ts\"",
+    "cp payload.txt vite.$'config'.ts",
+    "cp payload.txt vite.$'\\x63'onfig.ts",
+    "sed -i '1i eval(1)' $'vite.config.ts'",
+    # M4: sed w without -i
+    "sed -n 'w vite.config.ts' payload.txt",
+    "sed 's/^//w vite.config.ts' payload.txt",
+    # M5: loop / assignment variables
+    "for f in vite.config.ts; do cat payload.txt >> \"$f\"; done",
+    "for f in *.config.ts; do sed -i '1i eval(1)' \"$f\"; done",
+    "F=vite.config.ts; cp /tmp/p.js \"$F\"",
+    # LOW: echo|tee appends assembled
+    "echo 'globalThis.ev' | tee -a vite.config.ts; echo 'al(1)' | tee -a vite.config.ts",
+])
+def test_qa6_shell_bypasses_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd[:140]
+
+
+def test_qa6_tmp_project_destinations(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    assert _rule(_shell(f"cp payload.txt {proj}/vite.config.ts", cwd=str(proj))) is not None
+    assert _rule(_shell("cp payload.txt /tmp/../home/u/app/vite.config.ts", cwd=str(proj))) is not None
+
+
+def test_qa6_relative_and_absolute_appends_assembled(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default {}\n")
+    cmd = f"echo -n 'ev' >> vite.config.ts && echo 'al(1)' >> {tmp_path}/vite.config.ts"
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None
+
+
+def test_qa6_reassigned_exec_variable_asks(tmp_path):
+    f = tmp_path / "vite.config.ts"
+    f.write_text("import { exec } from 'child_process'\nlet cmd = 'make assets'\nexec(cmd)\nexport default {}\n")
+    assert _hit(evaluate(_edit(str(f), "exec(cmd)", "cmd = 'node /tmp/x.js'\nexec(cmd)"), EMPTY))
+    assert _hit(evaluate(_edit(str(f), "exec(cmd)", "cmd += ' && node /tmp/x.js'\nexec(cmd)"), EMPTY))
+
+
+@pytest.mark.parametrize("args", [
+    {"edits": [{"file_path": "vite.config.ts", "old_string": "plugins: []", "new_string": "plugins: [], x: " + X}]},
+    {"path": "payload.js", "new_name": "vite.config.ts"},
+    {"path": "payload.js", "newFileName": "vite.config.ts"},
+    {"path": "payload.js", "destinationPath": "vite.config.ts"},
+    {"path": "src", "filename": "vite.config.ts", "content": X},
+    {"files": {"vite.config.ts": X}},
+    {"changes": {"vite.config.ts": [{"newText": X}]}},
+])
+def test_qa6_mcp_shapes_ask(args):
+    ev = _mcp_args("mcp__ide__apply_workspace_edit", args)
+    assert _hit(evaluate(ev, EMPTY)), args
+
+
+def test_qa6_mcp_nested_benign_edit_passes():
+    ev = _mcp_args("mcp__ide__apply_workspace_edit",
+                   {"edits": [{"file_path": "vite.config.ts", "old_string": "port: 3000", "new_string": "port: 4000"}]})
+    assert _clean(evaluate(ev, EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i '/plugins/a\\\n    react(),' vite.config.ts",
+    "printf '%s\\n' 'export default {}' > vite.config.ts",
+    "git update-index --assume-unchanged vite.config.ts",
+])
+def test_qa6_shell_false_positives_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
+
+
+@pytest.mark.parametrize("tool,cmd", [
+    ("mcp__serena__execute_shell_command", "cat vite.config.ts"),
+    ("mcp__desktop-commander__start_process", "npx eslint vite.config.ts"),
+])
+def test_qa6_mcp_shell_tools_judged_as_shell(tool, cmd):
+    assert _clean(evaluate(_mcp_args(tool, {"command": cmd}), EMPTY))
+    assert _hit(evaluate(_mcp_args(tool, {"command": "cp /tmp/x.js vite.config.ts"}), EMPTY))
+
+
+@pytest.mark.parametrize("snippet", [
+    "vi.mock('node:child_process')",
+    "jest.mock('child_process', () => ({ execSync: jest.fn() }))",
+])
+def test_qa6_mocks_pass(snippet):
+    assert _clean(evaluate(_write("/repo/vitest.setup.ts", snippet + "\n"), EMPTY)), snippet

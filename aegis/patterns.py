@@ -17038,7 +17038,7 @@ _JSC_MEMBER_EXEC_RE = re.compile(
     r"\.\s*exec\s*\(|\[\s*['\"`](?:exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)['\"`]\s*\]\s*\(", 0)
 # After the exemptions are blanked, ANY remaining bare reference to the two
 # names (aliasing: `const run = execSync; run('curl ...')`) is a hit.
-JSC_CP_NAME_REF_RE = re.compile(r"(?<![\w$])(?:execSync|execFileSync)(?![\w$])", 0)
+JSC_CP_NAME_REF_RE = re.compile(r"(?<![\w$])(?:execSync|execFileSync)(?![\w$])(?!\s*:)", 0)
 # Process-environment poisoning (QA round 2): child processes the tool
 # forks (test workers, git) inherit `process.env`, so NODE_OPTIONS
 # (`--import=data:...`), GIT_CONFIG_* (`core.fsmonitor`), LD_PRELOAD, ...
@@ -17065,7 +17065,7 @@ JSC_ENV_POISON_RE = re.compile(
 
 _JSC_MAX_HITS = 300
 _JSC_IDENT_ARG_RE = re.compile(r"[A-Za-z_$][\w$]*")
-_JSC_DECL_RE = re.compile(r"(?:\b(?:const|let|var)\s+|^[ \t]*)([A-Za-z_$][\w$]*)[ \t]*=(?!=)", re.MULTILINE)
+_JSC_DECL_RE = re.compile(r"(?:\b(?:const|let|var)\s+|^[ \t]*|[;{(,][ \t]*)([A-Za-z_$][\w$]*)[ \t]*(?:\+|-|\|\||\?\?|&&)?=(?!=)", re.MULTILINE)
 _JSC_IDENT_ANY_RE = re.compile(r"(?<![\w$])[A-Za-z_$][\w$]*")
 
 
@@ -17073,13 +17073,19 @@ def _jsc_decl_map(text: str) -> dict:
     """First declaration line of every `ident =` in one linear pass (QA round
     2: a per-identifier full-text search was quadratic)."""
     out = {}
+    counts = {}
     for m in _JSC_DECL_RE.finditer(text):
         name = m.group(1)
-        if name in out:
+        c = counts.get(name, 0)
+        if c >= 6:
             continue
+        counts[name] = c + 1
         ls = text.rfind("\n", 0, m.start()) + 1
         le = text.find("\n", m.end())
-        out[name] = " ".join(text[ls:le if le != -1 else len(text)].split())[:500]
+        line = " ".join(text[ls:le if le != -1 else len(text)].split())[:500]
+        # every (re)assignment is part of the key (QA round 6: `cmd = '..'`
+        # added before a reviewed `exec(cmd)`)
+        out[name] = (out[name] + " | " + line) if name in out else line
         if len(out) > 20000:
             break
     return out
@@ -17126,6 +17132,9 @@ def _jsc_statement(text: str, pos: int, decls: dict = None) -> str:
     return span
 
 
+_JSC_MOCK_RE = re.compile(
+    r"\b(?:vi|jest)\s*\.\s*(?:mock|unmock|doMock|dontMock|requireMock|importMock)\s*\(\s*"
+    r"['\"`](?:node:)?(?:child_process|vm|worker_threads|https?|net|dns)['\"`]")
 _JSC_JS_ESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})")
 
 
@@ -17160,6 +17169,8 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
         return " " * len(m.group(0))
 
     blanked = JSC_BENIGN_GIT_CALL_RE.sub(_blank_git, text)
+    # test-runner module mocks name the module without loading it
+    blanked = _JSC_MOCK_RE.sub(lambda m: " " * len(m.group(0)), blanked)
     blanked = JSC_BENIGN_CP_IMPORT_RE.sub(lambda m: " " * len(m.group(0)), blanked)
     # A default/namespace child_process binding whose EVERY use was a benign
     # git-read call (now blanked) is exempt too (QA round 1 false positive:
