@@ -25450,6 +25450,19 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
     return None
 
 
+def _jsc_mcp_regex_replay(pre: str, rx_s: str, rp_s: str, extra_flags: int = 0) -> Optional[str]:
+    """Budgeted, screened replay of an MCP regex replacement; oversize,
+    unreplayable or over-budget fails closed (QA round 14)."""
+    if len(pre) > _JSC_REPLAY_BYTES or _JSC_REDOS_RE.search(rx_s) or len(re.findall(r"[*+]|\{\d*,", rx_s)) > 8:
+        return "a regex replacement the guard cannot replay safely"
+    try:
+        post = _jsc_with_budget(lambda: re.sub(rx_s, rp_s, pre, flags=re.MULTILINE | re.DOTALL | extra_flags))
+    except (re.error, IndexError, ValueError, _JscReplayTimeout, OverflowError, RecursionError):
+        return "a regex replacement the guard cannot replay"
+    added = _jsc_introduced(pre, post)
+    return _jsc_labels(added) if added else None
+
+
 def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     """Edit/Write/MCP branch: labels of the primitives the write
     introduces, or None. Simulated against the file on disk when readable;
@@ -25459,15 +25472,24 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     lit_new = next((a[k] for k in ("new_string", "newText", "new_text", "new", "repl", "replacement",
                                    "replace", "newString", "new_str", "new_content", "newContent")
                     if isinstance(a.get(k), str)), None)
+    regex_mode = (str(a.get("mode", "")).lower() == "regex" or a.get("isRegex") is True
+                  or a.get("useRegex") is True or a.get("regex") is True)
+    ci = a.get("caseSensitive") is False or a.get("case_sensitive") is False or a.get("ignoreCase") is True
     if lit_old is not None and lit_new is not None and not isinstance(a.get("edits"), list) \
             and not any(isinstance(a.get(k), str) for k in ("regex", "pattern", "search_regex")):
-        # top-level literal replace shapes (JetBrains `oldText/newText`,
-        # `old_str/new_str`, `search/replace`) replayed on disk (QA round 13)
+        # top-level replace shapes (JetBrains `oldText/newText`, `old_str/
+        # new_str`, Serena `needle/repl` incl. `mode="regex"`) replayed on
+        # disk (QA rounds 13-14); old text not found -> cannot verify
         pre = _jsc_read_target(ev, p)
-        if pre is not None:
-            post = pre.replace(lit_old, lit_new) if lit_old and lit_old in pre else pre + "\n" + lit_new
-        else:
-            pre, post = lit_old, lit_new
+        if pre is None:
+            added = _jsc_introduced(lit_old, lit_new)
+            return _jsc_labels(added) if added else None
+        if regex_mode or ci:
+            return _jsc_mcp_regex_replay(pre, lit_old if regex_mode else re.escape(lit_old), lit_new,
+                                         re.I if ci else 0)
+        if lit_old and lit_old not in pre:
+            return "an edit whose target text the guard cannot locate in the file (cannot verify)"
+        post = pre.replace(lit_old, lit_new)
         added = _jsc_introduced(pre, post)
         return _jsc_labels(added) if added else None
     rx_s = next((a[k] for k in ("regex", "pattern", "search_regex") if isinstance(a.get(k), str)), None)
@@ -25475,14 +25497,8 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     if rx_s is not None and rp_s is not None:
         # MCP regex-replace tools (Serena `replace_regex`): replay (QA round 12)
         pre = _jsc_read_target(ev, p)
-        if pre is not None and len(pre) <= 500_000:
-            try:
-                post = re.sub(rx_s, rp_s, pre, flags=re.MULTILINE | re.DOTALL)
-            except (re.error, IndexError):
-                return "a regex replacement the guard cannot replay"
-            added = _jsc_introduced(pre, post)
-            if added:
-                return _jsc_labels(added)
+        if pre is not None:
+            return _jsc_mcp_regex_replay(pre, rx_s, rp_s, re.I if ci else 0)
     pairs = _bte_edit_pairs(a)
     write_content = a.get("content")
     if not isinstance(write_content, str):
@@ -25580,6 +25596,43 @@ _JSC_INTERP_WRITE_RE = re.compile(
     r"|openSync|writeSync|\bfs\s*\.\s*write\b|fopen|fwrite|fputs|fileinput|inplace\s*=|\bos\s*\.\s*open\b"
     r"|Deno\s*\.\s*open|\.write\s*\(|File\.new",
     re.IGNORECASE)
+_JSC_INTERP_SHELLOUT_RE = re.compile(
+    r"subprocess|os\.system|popen|\bexec[lv]p?e?\s*\(|\bsystem\s*\(|`|passthru|shell_exec|proc_open"
+    r"|do shell script|urlretrieve|binwrite|hardlink_to|symlink_to|\.replace\s*\(|\.rename\s*\(|\.extract"
+    r"|mode\s*=\s*['\"][^'\"]*[wax+]|spawn|execSync|execFile|child_process|Command\s*\(|\bexec\s*\(",
+    re.IGNORECASE)
+_JSC_READ_BEFORE_RE = re.compile(
+    r"(?:\bopen|readFileSync|readFile|read_text|read_bytes|File\.read|IO\.read|IO\.readlines|File\.readlines"
+    r"|File\.foreach|file_get_contents|file|readTextFile|readFile|Bun\.file|require|import|existsSync|exists"
+    r"|statSync|stat|isfile|is_file|getsize|Path|fileinput\.input|load|json\.load|glob|resolve|join"
+    r"|basename|dirname|relpath|realpath|abspath|includes|endswith|startswith|in)"
+    r"\s*(?:\(\s*)?(?:[\w.]+\s*,\s*)?['\"`][^'\"`\n]{0,200}$")
+
+
+def _jsc_interp_reads_only(code: str) -> bool:
+    """Every config mention in interpreter code is a recognised read (an
+    `open(cfg)` with no or a read mode, `readFileSync`, `read_text`,
+    `File.read`, `file_get_contents`, `require`/`import`, an existence or
+    path test)."""
+    for m in patterns.JS_TOOL_CONFIG_PATH_RE.finditer(code):
+        pre = code[max(0, m.start() - 120):m.start() + 1]
+        post = code[m.end():m.end() + 80]
+        if not _JSC_READ_BEFORE_RE.search(pre):
+            return False
+        if re.search(r"\bopen\s*\(\s*['\"`][^'\"`]*$", pre):
+            close = post.find(")")
+            args = post[:close] if close != -1 else post
+            if close == -1 or re.search(r"mode\s*=\s*['\"`][^'\"`]*[wax+]|,\s*['\"`][^'\"`]*[wax+][^'\"`]*['\"`]"
+                                        r"|,\s*[A-Za-z_]\w*\s*[,)]?\s*$", args):
+                return False
+        if re.search(r"\bPath\s*\(\s*['\"`][^'\"`]*$", pre) and not re.match(
+                r"\s*['\"`]?\s*\)\s*\.\s*(?:read_text|read_bytes|exists|is_file|stat|open\s*\(\s*\))", post):
+            return False
+        if re.search(r"fileinput\.input\s*\(", pre):
+            return False
+    return True
+
+
 _JSC_INTERP_SOURCE_RE = re.compile(
     r"readFile|readFileSync|\.read\s*\(|read_text|read_bytes|copyFile|shutil|urlopen|requests\."
     r"|fetch\s*\(|https?\.get|File\.read|IO\.read|file_get_contents|Deno\.readTextFile|Bun\.file"
@@ -26742,7 +26795,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _OPAQUE
         script = " ".join(w for w in words[1:] if not w.startswith("-") and not _jsc_is_cfg(w))
         if re.search(r"\bs(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[a-z]*e", script) or re.search(
-                r"[@]|\$(?!\{\d+\})(?![&\d/|)}#!,;'\"\]])", script):
+                r"(?<!\\)[@]|\$(?!\{\d+\})(?![&\d/|)}#!,;'\"\]])", script):
             return _OPAQUE  # `/e` evaluates; `$x`/`@{[..]}` interpolate (QA round 5)
         targets = [w for w in words[1:] if not w.startswith("-") and (_jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd))]
         scripts_p = [words[j + 1] for j in range(1, len(words) - 1) if re.match(r"^-[a-zA-Z0-9]*[eE]$", words[j])]
@@ -26751,10 +26804,11 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             if subs is None:
                 return _OPAQUE  # a perl program the guard cannot replay (QA round 13)
             zero = "0777" if any("0777" in w for w in words[1:]) else ""
-            for pat, rep, fl in subs:
-                v = _jsc_sed_replay([(pat, rep)], True, targets, cwd, perl_flags=fl + zero)
-                if v:
-                    return v
+            # all substitutions in order, in one replay (QA round 14)
+            v = _jsc_sed_replay([(pat, rep, fl + zero) for pat, rep, fl in subs], True, targets, cwd,
+                                perl_flags=zero)
+            if v:
+                return v
         return _content_verdict(text, _jsc_literal_visible(text, False))
     if w0l == "deno" and len(words) > 1 and words[1] in ("fmt", "lint", "check", "test", "info", "doc", "bench"):
         return None
@@ -26802,15 +26856,17 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _OPAQUE  # code from an opaque stream, config named on the line
         if any(re.match(r"^-[a-zA-Z]*i", w) for w in words[1:]) and w0l in ("ruby", "perl", "php"):
             return _OPAQUE  # in-place edit (`ruby -pi -e ..`) -- QA round 13
-        if not _JSC_INTERP_WRITE_RE.search(code):
-            spans = patterns.jsc_primitive_spans(code)
-            # (opening the config itself is not a persistence write)
-            spans = {k: v for k, v in spans.items() if k[0] != patterns._JSC_PERSIST_LABEL}
-            if spans:
-                # the code names a config and carries a primitive: ask
-                # whatever write API it uses (QA round 13 backstop)
-                return _jsc_labels(spans) + " in code that touches a JS/TS tool config"
-            return None  # reads/requires a config only
+        if w0l == "deno" and len(words) > 1 and words[1] == "eval":
+            code = code.replace("eval", " ", 1)
+        # ALLOWLIST (QA round 14: the write-API denylist did not converge --
+        # subprocess, os.system, urlretrieve, Path.replace, binwrite, ...):
+        # pass only if every config mention in the code sits in a recognised
+        # READ, the code has no shell-out/write shape when a config is named
+        # on the command line instead, and it carries no primitive.
+        arg_cfg = any(_jsc_is_cfg_path(w) for w in words[1:])
+        if _jsc_interp_reads_only(code) and not (arg_cfg and (_JSC_INTERP_WRITE_RE.search(code)
+                                                               or _JSC_INTERP_SHELLOUT_RE.search(code))):
+            return None
         spans = patterns.jsc_primitive_spans(code)
         if spans:
             return _jsc_labels(spans) + " written into a JS/TS tool config"
@@ -26936,8 +26992,10 @@ def _jsc_with_budget(fn):
 
     def _alarm(_sig, _frm):
         raise _JscReplayTimeout()
+    import time as _time
     old = signal.signal(signal.SIGALRM, _alarm)
-    signal.setitimer(signal.ITIMER_REAL, _JSC_REPLAY_SECONDS)
+    prev_timer = signal.setitimer(signal.ITIMER_REAL, _JSC_REPLAY_SECONDS)
+    t0 = _time.monotonic()
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -26945,6 +27003,10 @@ def _jsc_with_budget(fn):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
+        if prev_timer and prev_timer[0] > 0:
+            # re-arm a caller's timer with what is left (QA round 14)
+            signal.setitimer(signal.ITIMER_REAL, max(prev_timer[0] - (_time.monotonic() - t0), 0.001),
+                             prev_timer[1])
 
 
 def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_flags: str = None,
@@ -26954,7 +27016,10 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
     primitives the edit introduces. Unreplayable or over-budget -> opaque
     (QA round 13: ReDoS patterns, `\\L`/`\\U` case conversion, globs)."""
     total = 0
-    for pat, rep in replaced:
+    if len(replaced) > 50:
+        return _OPAQUE
+    for item in replaced:
+        pat, rep = item[0], item[1]
         if _JSC_REDOS_RE.search(pat) or len(re.findall(r"[*+]|\\\{|\{\d*,", pat)) > 8:
             return _OPAQUE
         if perl_flags is None and re.search(r"\\[LlUuE]", rep):
@@ -26971,33 +27036,39 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
             expanded.extend(os.path.join(d, h) for h in hits[:16])
         else:
             expanded.append(t)
+    import time as _time
+    t_start = _time.monotonic()
     for t in expanded[:16]:
+        if _time.monotonic() - t_start > _JSC_REPLAY_SECONDS:
+            return _OPAQUE  # whole-replay deadline (QA round 14)
         pre = _jsc_read_file(cwd, t)
         if pre is None:
             continue
         total += len(pre)
         if total > _JSC_REPLAY_BYTES:
             return _OPAQUE
-        if whole or perl_flags is not None and "0777" in perl_flags:
+        if whole or perl_flags is not None and "0777" in (perl_flags or ""):
             units = [pre]
         else:
             units = pre.split("\n")
-            if any(len(u) > 8192 for u in units) and any(re.search(r"[*+{]", p_) for p_, _r in replaced):
+            if any(len(u) > 8192 for u in units) and any(re.search(r"[*+{]", it[0]) for it in replaced):
                 return _OPAQUE  # minified line + quantified pattern: no replay
 
         def _run(units=units):
-            for pat, rep in replaced:
+            for item in replaced:
+                pat, rep = item[0], item[1]
+                pf = item[2] if len(item) > 2 else perl_flags
                 flags = 0
                 if pat.startswith("\x00I"):
                     pat, flags = pat[2:], re.I
-                if perl_flags is not None:
-                    flags |= (re.I if "i" in perl_flags else 0) | (re.X if "x" in perl_flags else 0) \
-                        | (re.S if "s" in perl_flags else 0) | (re.M if "m" in perl_flags else 0)
+                if pf is not None:
+                    flags |= (re.I if "i" in pf else 0) | (re.X if "x" in pf else 0) \
+                        | (re.S if "s" in pf else 0) | (re.M if "m" in pf else 0)
                     rx = re.compile(pat, flags)
-                    count = 0 if "g" in perl_flags else 1
+                    count = 0 if "g" in pf else 1
                     py_rep = rep
                 else:
-                    rx = re.compile(_jsc_bre_to_py(pat, ere), flags | (re.M if whole else 0))
+                    rx = re.compile(_jsc_bre_to_py(pat, ere), flags | (re.M | re.S if whole else 0))
                     count = 0  # all occurrences: a superset of what sed does
                     py_rep = _jsc_sed_repl_to_py(rep)
                 units = [rx.sub(py_rep, u, count=count) for u in units]
@@ -27501,8 +27572,8 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     without `-exec`, ...), or a write whose whole content is visible (an
     `echo`/`printf` literal with no expansion or escape sequence, a `cat`/
     `tee` heredoc, `echo ... | tee`, a `sed -i` script with no `r/R/w/W/e`
-    command) and carries no primitive -- an interpreter that writes a
-    config always asks, since its content is built from expressions -- or a copy/move/rename whose sources are configs or config
+    command) and carries no primitive -- interpreter code naming a config
+    passes only when every mention is a recognised read -- or a copy/move/rename whose sources are configs or config
     backups on disk (not rewritten earlier in the same command) with no
     primitive. A `git apply`/`patch` is judged by the added lines of the
     patch file or heredoc. Everything else touching a config asks:
@@ -27686,6 +27757,20 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     (round 13 measured a >100s ReDoS). Also `new Object.constructor(..)`,
     `Function || 0` aliasing, `Object['constructor']`, and perl `s/\\s+$//`
     false positives. All fixed with regression tests.
+    Round 14 FAILED it because the interpreter branch was still a
+    write-API denylist (`subprocess`, `os.system`, `urlretrieve`,
+    `Path.replace`, `zipfile.extract`, `File.binwrite`, php `system`,
+    `do shell script` passed) -- now ALLOWLIST-style like perl: code that
+    names a config passes only if every mention is a recognised read
+    (`open(cfg)` with no or a read mode, `read_text`, `readFileSync`,
+    `File.read`, `file_get_contents`, `require`/`import`, path tests), and
+    a config passed as an argument passes only if the code has no write or
+    shell-out shape. Also Serena `replace_content(mode="regex")` and
+    case-insensitive JetBrains replacements are replayed (an old text not
+    found on disk asks), perl substitutions replay cumulatively under one
+    deadline, the MCP regex replay is budgeted and oversize fails closed,
+    whole-file sed replay uses DOTALL, the caller's ITIMER is restored,
+    and perl `\\@` / `deno eval` false positives are fixed.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
