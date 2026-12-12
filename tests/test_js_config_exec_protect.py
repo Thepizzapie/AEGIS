@@ -2125,3 +2125,43 @@ def test_qa22_splitter_keeps_fd_dup_redirects():
     from aegis import rules
     segs = [t for t, _b, _p in rules._jsc_split("cp a b && npm test 2>&1 | tail")]
     assert not any(t.strip() == "1" for t in segs), segs
+
+
+# ---- QA round 23 regressions ---------------------------------------------------
+
+@pytest.fixture
+def proj23(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "vite.config.ts.bak").write_text("export default { port: 3000 }\n")
+    (tmp_path / "eslint.config.js.bak").write_text("export default []\n")
+    (tmp_path / "eslint.config.js").write_text("export default []\n")
+    (tmp_path / "old.ts").write_text("export default {}\n")
+    (tmp_path / "payload.txt").write_text("require('child_process').execSync('id')\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    ":;" * 2500 + "cp payload.txt vite.config.ts",
+    "ls; " * 2100 + "cat payload.txt > vite.config.ts",
+    "ls; " * 600 + "npm run gen; cp old.ts vite.config.ts",
+    "sed -n 'w old.ts' payload.txt && cp old.ts vite.config.ts",
+    "sed 's/x/x/w old.ts' payload.txt && mv old.ts vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts; perl -e 'open(F,\">/tmp/v.ts\"); print F q(x)'; cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts; awk '{print > \"/tmp/v.ts\"}' payload.txt; cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts.bak vite.config.ts; tar xf p.tar; cp vite.config.ts.bak vite.config.ts",
+    "find . -name payload.txt -fprintf old.ts '%p' && cp old.ts vite.config.ts",
+])
+def test_qa23_bypasses_ask(proj23, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj23))) is not None, cmd[:120]
+
+
+@pytest.mark.parametrize("cmd", [
+    "for f in vite.config.ts eslint.config.js; do cp $f.bak $f; done",
+    "if [ -f vite.config.ts.bak ]; then mv vite.config.ts.bak vite.config.ts; fi",
+    "npx tsc --noEmit; cp vite.config.ts.bak vite.config.ts",
+    "node --version && cp vite.config.ts vitest.config.ts",
+    "git checkout -b feat && cp vite.config.ts.bak vite.config.ts",
+    "npx eslint .; cp vite.config.ts.bak vite.config.ts",
+])
+def test_qa23_everyday_flows_pass(proj23, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj23))) is None, cmd

@@ -26672,7 +26672,29 @@ def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str) -> None:
         _jsc_vfs_touch_unknown(cwd, t)  # content not modelled for non-config targets
     if not words:
         return
+    while words and words[0].lower() in ("if", "then", "else", "elif", "do", "while", "until", "!", "time"):
+        words = words[1:]  # shell keywords (QA round 23 false positive)
+    if not words:
+        return
     w0 = words[0].lower()
+    if w0 in ("sed", "gsed") and not any(re.match(r"^(?:-[a-zA-Z]*i|--in-place)", x) for x in words[1:]):
+        ops = [x for x in words[1:] if not x.startswith("-")]
+        for sc_ in ops[:1] + [words[j + 1] for j in range(1, len(words) - 1) if words[j] in ("-e", "--expression")]:
+            for tgt in re.findall(r"(?:^|[;\n/}\d$])\s*[wW]\s+([^\s;]+)", sc_):
+                _jsc_vfs_touch_unknown(cwd, tgt)
+            if _jsc_sed_parse(sc_) is None:
+                for o in ops:
+                    _jsc_vfs_touch_unknown(cwd, o)
+    if w0 in ("perl", "ruby", "awk", "gawk", "mawk", "nawk") and not any(
+            re.match(r"^-[a-zA-Z]*i", x) for x in words[1:]):
+        # code may open and write any path it names (QA round 23)
+        for o in words[1:]:
+            for tok in re.findall(r"[\w./~+-]+\.[A-Za-z0-9]+", o):
+                _jsc_vfs_touch_unknown(cwd, tok)
+    if w0 == "find":
+        for j, x in enumerate(words):
+            if x in ("-fprint", "-fprintf", "-fprint0", "-fls") and j + 1 < len(words):
+                _jsc_vfs_touch_unknown(cwd, words[j + 1])
     if w0 in ("tee", "sponge"):
         for t in words[1:]:
             if not t.startswith("-"):
@@ -26712,8 +26734,20 @@ def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str) -> None:
 
 def _jsc_analyse_text(code: str, cwd: str, strict: bool, depth: int) -> Optional[str]:
     cmds = _jsc_split(code)
+    if len(cmds) > 2000:
+        return "a command with too many steps to analyse (failing closed)"
+    saved_idx = _jsc_whole.get("cur_idx")
+    _jsc_whole["cur_idx"] = None  # nested code: purity judged over the whole call
     prev = None
-    for text, bodies, piped in cmds[:2000]:
+    try:
+        return _jsc_analyse_text_loop(cmds, cwd, strict, depth)
+    finally:
+        _jsc_whole["cur_idx"] = saved_idx
+
+
+def _jsc_analyse_text_loop(cmds, cwd: str, strict: bool, depth: int) -> Optional[str]:
+    prev = None
+    for text, bodies, piped in cmds:
         v = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict, depth)
         if v:
             return v
@@ -26797,9 +26831,10 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         # `for f in vite.config.ts; do .. "$f"` -- remember the loop variable
         # so the body is judged with the config name in place (QA round 6)
         if len(words) > 3 and words[2] == "in":
-            cfgs = [w for w in words[3:] if _jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd)]
-            if cfgs:
-                _jsc_whole.setdefault("vars", {})[words[1]] = cfgs[0]
+            vals = [w for w in words[3:] if w not in (";", "do")][:16]
+            if any(_jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd) for w in vals):
+                _jsc_whole.setdefault("vars", {})[words[1]] = vals[0]
+                _jsc_whole.setdefault("loopvals", {})[words[1]] = vals
         return None
     if words and words[0] == "case":
         return None
@@ -27895,13 +27930,17 @@ def _jsc_command_is_pure_except(cwd: str, upto: str = None) -> bool:
     makes later relative paths unreliable. Inside a loop every step counts."""
     raw = _jsc_whole.get("cmd", "")
     loop = bool(re.search(r"(?:^|[;&|\s])(?:for|while|until)\s", raw))
+    upto_idx = _jsc_whole.get("cur_idx")
     try:
-        segs = _jsc_split(raw)[:500]
+        segs = _jsc_split(raw)
     except Exception:
         return False
-    for text, bodies, _piped in segs:
-        if upto is not None and not loop and text.strip() == upto.strip():
-            return True
+    if len(segs) > 2000:
+        return False
+    for idx, (text, bodies, _piped) in enumerate(segs):
+        if upto_idx is not None and not loop and idx >= upto_idx:
+            return True  # only steps BEFORE the copy matter (by position, QA round 23)
+        text = _jsc_subst_vars(text)
         words = _jsc_strip_prefix(_jsc_words(text))
         redirs = [r for r in _jsc_redirect_targets(text) if r not in ("/dev/null", "/dev/stderr", "/dev/stdout")]
         if any(re.search(r"[$`*?\[{]", re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)", "", r)) for r in redirs):
@@ -27931,12 +27970,39 @@ def _jsc_command_is_pure_except(cwd: str, upto: str = None) -> bool:
             if any(re.search(r"[$`*?\[{]", o) for o in ops[1:]):
                 return False
             continue  # concrete in-place targets are marked in the model
-        if w0 in ("sed", "gsed") or w0 in ("tee", "sponge"):
+        if w0 in ("sed", "gsed"):
+            scr = next((w for w in words[1:] if not w.startswith("-")), "")
+            exprs = [words[j + 1] for j in range(1, len(words) - 1) if words[j] in ("-e", "--expression")]
+            for sc_ in (exprs or [scr]):
+                parsed_ = _jsc_sed_parse(sc_)
+                if parsed_ is None or re.search(r"(?:^|[;\n/}\d$])\s*[wW]\s+\S", sc_):
+                    return False  # a `w FILE` write the model does not follow (QA round 23)
             continue  # stdout/redirect writes are followed
+        if w0 in ("tee", "sponge"):
+            continue
+        if w0 in ("perl", "ruby", "awk", "gawk", "mawk", "nawk"):
+            return False  # code that may open and write any path (QA round 23)
+        if w0 in ("npx", "pnpx", "bunx") and len(words) > 1:
+            words = words[1:]
+            w0 = words[0].lower()
+        if any(w in ("--version", "-v", "-V") for w in words[1:2]) and len(words) <= 3:
+            continue  # version probes
+        if w0 == "tsc" and "--noEmit" in words:
+            continue
+        if w0 in ("eslint",) and not any(w.startswith("--fix") or w in ("-o", "--output-file") for w in words):
+            continue
+        if w0 == "prettier" and any(w in ("--check", "-c", "--list-different", "-l") for w in words) \
+                and "--write" not in words:
+            continue
+        if w0 == "git" and len(words) > 2 and words[1] in ("checkout", "switch") and words[2] in ("-b", "-c", "-B", "-C"):
+            continue  # a new branch, no file content changes
         if w0 == "git" and len(words) > 1 and words[1] in _JSC_GIT_READONLY:
             continue
         if w0 in _JSC_READONLY_CMDS:
-            if w0 == "find" and any(w in ("-exec", "-execdir", "-ok", "-delete", "-fprint") for w in words):
+            if w0 == "find" and any(w in ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf",
+                                          "-fprint0", "-fls") for w in words):
+                return False
+            if w0 == "yq" and any(re.match(r"^(?:-[a-zA-Z]*i|--inplace)", w) for w in words[1:]):
                 return False
             if w0 in ("fd", "fdfind") and any(w in ("-x", "-X", "--exec", "--exec-batch") for w in words):
                 return False
@@ -28092,6 +28158,7 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     import time as _time
     _jsc_whole["cmd"] = raw
     _jsc_whole["vars"] = {}
+    _jsc_whole["loopvals"] = {}
     _jsc_whole["pure"] = None
     _jsc_whole["vfs"] = {}
     _jsc_whole["vfs_base"] = {}
@@ -28101,10 +28168,26 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     _jsc_glob_state["cache"] = {}
     for whole, strict in passes:
         cmds = _jsc_split(whole[:_JSC_SHELL_CAP])
+        if len(cmds) > 2000:
+            return "a command with too many steps to analyse (failing closed)"  # QA round 23
         prev = None
-        for k, (text, bodies, piped) in enumerate(cmds[:2000]):
+        for k, (text, bodies, piped) in enumerate(cmds):
+            if strict:
+                _jsc_whole["cur_idx"] = k
             if _jsc_past_deadline():
                 return "a command too costly to analyse in time (failing closed)"
+            # a loop variable with several values: judge the step once per
+            # value (QA round 23 -- only the first value was modelled)
+            lv = _jsc_whole.get("loopvals") or {}
+            multi = [v for v in lv if len(lv[v]) > 1 and re.search(r"\$\{?" + re.escape(v) + r"\b", text)]
+            if multi:
+                var = multi[0]
+                for val in lv[var][1:]:
+                    _jsc_whole["vars"][var] = val
+                    what = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict)
+                    if what and (strict or " into a JS/TS" in what):
+                        return what
+                _jsc_whole["vars"][var] = lv[var][0]
             _jsc_whole["cur_text"] = text
             what = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict)
             if what and (strict or " into a JS/TS" in what):
@@ -28502,6 +28585,16 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     longer cuts `2>&1` at the `&`, and `cd` to the current directory,
     `pwd`, `sleep`, `tree`, `export` and git read/remote verbs no longer
     make a call impure.
+    Round 23 FAILED on segment caps that truncated instead of failing
+    closed (2000 shell steps, 500 purity steps -- now both ask), on `sed`
+    `w FILE` and `perl`/`ruby`/`awk` code writing an intermediate the
+    model did not follow (now impure, and the paths they name forget their
+    modelled content), on a repeated identical copy ending the purity scan
+    early (now by step position), and on loop variables modelled with
+    their first value only (each value is now judged). Also `find
+    -fprintf/-fls`, `yq -i`; and false positives on `if ..; then mv ..;
+    fi`, `for f in ..; do cp $f.bak $f`, `tsc --noEmit`, version probes,
+    `eslint` without `--fix`, `git checkout -b`.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -28525,6 +28618,9 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     (`import '../../../tmp/x.js'`), and a script FILE run with no
     config named on its command line are not seen; an unreadable script
     run with a config argument asks;
+    a config writing an arbitrary absolute path outside the persistence
+    target list (`writeFileSync('/opt/x.js', ..)`) or deleting files is
+    not gated (the guard gates code-execution persistence targets);
     `process.env.PATH` edits are not gated (too common in configs), while
     `process.env = {...process.env, ...}` asks (the Vite `loadEnv` idiom
     included); an out-of-tree helper named in a data key (`globalSetup:
