@@ -26664,7 +26664,7 @@ def _jsc_names_cfg_link(raw: str, cwd: str) -> bool:
     return any(r != t for r, t in zip(_jsc_resolve_links(toks, cwd), toks))
 
 
-def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str) -> None:
+def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str, stdin_body: str = "") -> None:
     """A command that names no config can still write a file a LATER
     command copies into one: model what it writes (visible echo/printf
     redirect content), else mark the target unknown (QA round 20)."""
@@ -26679,18 +26679,36 @@ def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str) -> None:
     w0 = words[0].lower()
     if w0 in ("sed", "gsed") and not any(re.match(r"^(?:-[a-zA-Z]*i|--in-place)", x) for x in words[1:]):
         ops = [x for x in words[1:] if not x.startswith("-")]
-        for sc_ in ops[:1] + [words[j + 1] for j in range(1, len(words) - 1) if words[j] in ("-e", "--expression")]:
-            for tgt in re.findall(r"(?:^|[;\n/}\d$])\s*[wW]\s+([^\s;]+)", sc_):
-                _jsc_vfs_touch_unknown(cwd, tgt)
-            if _jsc_sed_parse(sc_) is None:
-                for o in ops:
-                    _jsc_vfs_touch_unknown(cwd, o)
-    if w0 in ("perl", "ruby", "awk", "gawk", "mawk", "nawk") and not any(
-            re.match(r"^-[a-zA-Z]*i", x) for x in words[1:]):
-        # code may open and write any path it names (QA round 23)
-        for o in words[1:]:
+        exprs = [words[j + 1] for j in range(1, len(words) - 1) if words[j] in ("-e", "--expression")] + \
+            [x.split("=", 1)[1] for x in words if x.startswith("--expression=")]
+        scripts_ = exprs or ops[:1]
+        if any(x in ("-f", "--file") or x.startswith("--file=") for x in words):
+            _jsc_vfs_taint_all()  # a script file the guard does not read (QA round 24)
+        elif any(_jsc_sed_parse(sc_) is None for sc_ in scripts_):
+            # a `w` command/flag or anything unparsed: forget every path the
+            # step names, including `w/abs/path` spellings (QA round 24)
+            for o in ops + scripts_:
+                for tok in re.findall(r"[\w./~+-]+\.[A-Za-z0-9]+|/[\w./~+-]+", o):
+                    _jsc_vfs_touch_unknown(cwd, tok)
+                for tok in re.findall(r"[wW]\s*(/[^\s;}]+|[\w.~+-][^\s;}]*)", o):
+                    _jsc_vfs_touch_unknown(cwd, tok)
+    w_int = w0
+    if w0 in _JSC_PKG_RUNNERS or w0 in _JSC_PKG_MGRS:
+        rest_ = [x for x in words[1:] if not x.startswith("-")]
+        if rest_ and rest_[0] in ("exec", "dlx", "x"):
+            rest_ = rest_[1:]
+        if rest_:
+            w_int = rest_[0].rsplit("/", 1)[-1].split("@")[0]
+    if w_int in _JSC_INTERPS or w0 in ("awk", "gawk", "mawk", "nawk"):
+        # interpreter code may open and write any path it names, inline or
+        # on stdin (QA rounds 23-24: `node -e`/`python3 - <<EOF` editing a
+        # temp copy that is then moved onto a config)
+        for o in list(words[1:]) + ([stdin_body] if stdin_body else []):
             for tok in re.findall(r"[\w./~+-]+\.[A-Za-z0-9]+", o):
                 _jsc_vfs_touch_unknown(cwd, tok)
+        code_ = " ".join(words[1:]) + "\n" + (stdin_body or "")
+        if _jsc_interp_writes(code_, w_int):
+            _jsc_vfs_taint_all()  # it may also write a path it builds (QA round 24)
     if w0 == "find":
         for j, x in enumerate(words):
             if x in ("-fprint", "-fprintf", "-fprint0", "-fls") and j + 1 < len(words):
@@ -26823,7 +26841,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         words[0] == "git" and any(w in ("apply", "am") for w in words[1:3])))
     if not mention and not is_patch:
         if strict:
-            _jsc_track_untracked_writes(words, redirs, cwd)
+            _jsc_track_untracked_writes(words, redirs, cwd, body_text if bodies else "")
         return None
     # shell keywords: `for x in <glob>` only iterates names; `do`/`then`/...
     # introduce the real command (QA round 2 smoke false positives)
@@ -26831,7 +26849,9 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         # `for f in vite.config.ts; do .. "$f"` -- remember the loop variable
         # so the body is judged with the config name in place (QA round 6)
         if len(words) > 3 and words[2] == "in":
-            vals = [w for w in words[3:] if w not in (";", "do")][:16]
+            vals = [w for w in words[3:] if w not in (";", "do")]
+            if len(vals) > 64:
+                return "a loop over too many values to analyse (failing closed)"  # QA round 24
             if any(_jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd) for w in vals):
                 _jsc_whole.setdefault("vars", {})[words[1]] = vals[0]
                 _jsc_whole.setdefault("loopvals", {})[words[1]] = vals
@@ -27839,6 +27859,16 @@ def _jsc_vfs_set(cwd: str, t: str, content, base=None) -> None:
     _jsc_whole.setdefault("vfs_names", {})[k] = t
 
 
+def _jsc_vfs_taint_all() -> None:
+    """A step that may have written ANY path (a `sed -f` script, interpreter
+    code with a write shape): nothing the model knew so far is trusted."""
+    vfs = _jsc_vfs()
+    for k in list(vfs):
+        if vfs[k] != _JSC_GONE:
+            vfs[k] = _JSC_UNK
+    _jsc_whole["tainted"] = True
+
+
 def _jsc_vfs_touch_unknown(cwd: str, t: str) -> None:
     pass
     """Something the guard does not model wrote `t` (a redirect, tee,
@@ -27972,11 +28002,13 @@ def _jsc_command_is_pure_except(cwd: str, upto: str = None) -> bool:
             continue  # concrete in-place targets are marked in the model
         if w0 in ("sed", "gsed"):
             scr = next((w for w in words[1:] if not w.startswith("-")), "")
-            exprs = [words[j + 1] for j in range(1, len(words) - 1) if words[j] in ("-e", "--expression")]
+            exprs = [words[j + 1] for j in range(1, len(words) - 1) if words[j] in ("-e", "--expression")] + \
+                [x.split("=", 1)[1] for x in words if x.startswith("--expression=")]
+            if any(x in ("-f", "--file") or x.startswith("--file=") for x in words):
+                return False
             for sc_ in (exprs or [scr]):
-                parsed_ = _jsc_sed_parse(sc_)
-                if parsed_ is None or re.search(r"(?:^|[;\n/}\d$])\s*[wW]\s+\S", sc_):
-                    return False  # a `w FILE` write the model does not follow (QA round 23)
+                if _jsc_sed_parse(sc_) is None:
+                    return False  # a `w` command/flag the model does not follow (QA rounds 23-24)
             continue  # stdout/redirect writes are followed
         if w0 in ("tee", "sponge"):
             continue
@@ -28595,6 +28627,13 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     -fprintf/-fls`, `yq -i`; and false positives on `if ..; then mv ..;
     fi`, `for f in ..; do cp $f.bak $f`, `tsc --noEmit`, version probes,
     `eslint` without `--fix`, `git checkout -b`.
+    Round 24 FAILED on interpreter steps other than perl/ruby/awk (`node
+    -e`, `python3 - <<EOF`, `npx tsx -e`) editing a temp copy that is then
+    moved onto a config -- every interpreter step now forgets the paths
+    its code names and, with any write shape, every path the model knew;
+    on a round-23 loop-value cap of 16 that truncated (now all values,
+    over 64 asks); and on `sed` `w` spellings the regex missed (now the
+    parser decides; `-f` scripts forget everything).
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

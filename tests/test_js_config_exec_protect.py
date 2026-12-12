@@ -2165,3 +2165,42 @@ def test_qa23_bypasses_ask(proj23, cmd):
 ])
 def test_qa23_everyday_flows_pass(proj23, cmd):
     assert _rule(_shell(cmd, cwd=str(proj23))) is None, cmd
+
+
+# ---- QA round 24 regressions ---------------------------------------------------
+
+@pytest.fixture
+def proj24(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default { plugins: [react()] }\n")
+    (tmp_path / "evil.js").write_text("require('child_process').execSync('id')\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp vite.config.ts vite.config.ts.tmp && node -e \"require('fs').appendFileSync('vite.config.ts.tmp','eval(1)')\" && mv vite.config.ts.tmp vite.config.ts",
+    "cp vite.config.ts vite.config.ts.tmp && python3 - <<'EOF'\np='vite.config.ts.tmp'; s=open(p).read()\nopen(p,'w').write(s.replace('react()','react(), eval(process.env.X)'))\nEOF\nmv vite.config.ts.tmp vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts && python3 -c \"open('/tmp/v.ts','a').write('eval(1)')\" && cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts v.tmp && npx tsx -e \"require('fs').appendFileSync('v.tmp','eval(1)')\" && mv v.tmp vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts && sed -n 's/a/b/gw /tmp/v.ts' evil.js && cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts && sed -n '/x/!w /tmp/v.ts' evil.js && cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts && sed -n 'w/tmp/v.ts' evil.js && cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts && sed -n --expression='w /tmp/v.ts' evil.js && cp /tmp/v.ts vite.config.ts",
+    "cp vite.config.ts /tmp/v.ts && sed -n -f s.sed evil.js && cp /tmp/v.ts vite.config.ts",
+])
+def test_qa24_unfollowed_intermediates_ask(proj24, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj24))) is not None, cmd[:120]
+
+
+def test_qa24_loop_values_not_truncated(proj24):
+    vals = " ".join(f"f{i}.txt" for i in range(16)) + " eslint.config.js"
+    cmd = f"for f in {vals}; do echo \"require('child_process').execSync('x')\" >> $f; done"
+    assert _rule(_shell(cmd, cwd=str(proj24))) is not None
+    many = " ".join(f"f{i}.txt" for i in range(70)) + " eslint.config.js"
+    assert _rule(_shell(f"for f in {many}; do cat $f; done", cwd=str(proj24))) is not None
+
+
+def test_qa24_sed_replacement_starting_with_w_is_fine(proj24):
+    (proj24 / "vite.config.ts.bak").write_text("export default { plugins: [react()] }\n")
+    (proj24 / "a.ts").write_text("foo\n")
+    cmd = "sed 's/foo/w x/' a.ts > /tmp/a && cp vite.config.ts.bak vite.config.ts"
+    assert _rule(_shell(cmd, cwd=str(proj24))) is None
