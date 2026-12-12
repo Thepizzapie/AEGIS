@@ -25485,7 +25485,14 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
             added = _jsc_introduced(lit_old, lit_new)
             return _jsc_labels(added) if added else None
         if regex_mode or ci:
-            return _jsc_mcp_regex_replay(pre, lit_old if regex_mode else re.escape(lit_old), lit_new,
+            rep = lit_new
+            if regex_mode and "$!" in rep:
+                # Serena backreferences `$!N` (QA round 15); the rest literal
+                rep = re.sub(r"\$!(\d+)", lambda m: "\x00" + m.group(1) + "\x00", rep).replace("\\", "\\\\")
+                rep = re.sub("\x00(\\d+)\x00", r"\\g<\1>", rep)
+            elif not regex_mode:
+                rep = rep.replace("\\", "\\\\")
+            return _jsc_mcp_regex_replay(pre, lit_old if regex_mode else re.escape(lit_old), rep,
                                          re.I if ci else 0)
         if lit_old and lit_old not in pre:
             return "an edit whose target text the guard cannot locate in the file (cannot verify)"
@@ -25607,6 +25614,64 @@ _JSC_READ_BEFORE_RE = re.compile(
     r"|statSync|stat|isfile|is_file|getsize|Path|fileinput\.input|load|json\.load|glob|resolve|join"
     r"|basename|dirname|relpath|realpath|abspath|includes|endswith|startswith|in)"
     r"\s*(?:\(\s*)?(?:[\w.]+\s*,\s*)?['\"`][^'\"`\n]{0,200}$")
+
+
+_JSC_INTERP_WRITE_NAME_RE = re.compile(
+    r"(?<![\w$])[\w$]*(?:[Ww]rite|[Cc]opy|[Rr]ename|[Mm]ove|[Ss]ymlink|[Ll]ink|[Tt]runcate|[Aa]ppend"
+    r"|[Ee]xtract|[Rr]etrieve|[Dd]ownload|[Uu]nlink|[Cc]hmod|[Ii]nstall|[Ss]ystem|[Ss]pawn|[Pp]open"
+    r"|[Ss]hell|[Pp]assthru|[Pp]roc_open|[Cc]heck_call|[Cc]heck_output|[Cc]opyfile|[Cc]opytree|[Pp]ut)"
+    r"[\w$]*\s*(?:\(|`)"
+    r"|\bsubprocess\b|\bos\s*\.\s*(?:replace|exec\w*|open|remove)\b|\bPath\s*\([^)]{0,200}\)\s*\.\s*replace\b"
+    r"|\bexec\w*\s*\(|\bexecSync\b|`|\$\(|do shell script|\bfileinput\b|inplace\s*=|\bFile\s*::"
+    r"|\bfs\s*\.\s*(?:promises\s*\.\s*)?(?:open|cp|rm)\w*\s*\(|\bDeno\s*\.\s*(?:open|create|run|Command)"
+    r"|\bBun\s*\.\s*(?:write|spawn|\$)|\bchild_process\b|\bcurl\b|\bwget\b|\bgit\b|\bnpx?\b|\bsed\b")
+
+
+def _jsc_open_args(code: str):
+    """Argument strings of every `open(..)`-like call (balanced parens)."""
+    for m in re.finditer(r"(?<![\w$])(?:open|fopen|File\s*\.\s*open|IO\s*\.\s*open)\s*\(", code):
+        i = m.end()
+        depth = 1
+        j = i
+        lim = min(len(code), i + 2000)
+        while j < lim and depth:
+            c = code[j]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            j += 1
+        yield code[i:j - 1] if depth == 0 else code[i:lim]
+
+
+def _jsc_interp_writes(code: str) -> bool:
+    """A write/copy/move/link/shell-out/download shape in interpreter code."""
+    probe = re.sub(r"\bjson\s*\.\s*dumps\b|\bdumps\s*\(|console\s*\.\s*\w+|\bprint\w*\s*\(", " ", code)
+    if _JSC_INTERP_WRITE_NAME_RE.search(probe):
+        return True
+    for args in _jsc_open_args(code):
+        # split the top-level arguments
+        parts, depth, cur = [], 0, []
+        for c in args:
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+            if c == "," and depth == 0:
+                parts.append("".join(cur))
+                cur = []
+            else:
+                cur.append(c)
+        parts.append("".join(cur))
+        rest = [x.strip() for x in parts[1:] if x.strip()]
+        for x in rest:
+            if re.match(r"^(?:encoding|newline|errors|buffering|closefd)\s*=", x):
+                continue
+            m = re.match(r"^(?:mode\s*=\s*)?(['\"])([^'\"]*)\1$", x)
+            if m and not re.search(r"[wax+]", m.group(2)):
+                continue
+            return True  # a write mode, or a mode the guard cannot read
+    return False
 
 
 def _jsc_interp_reads_only(code: str) -> bool:
@@ -26009,8 +26074,40 @@ def _jsc_ansi_c(text: str) -> str:
     return re.sub(r'\$"', '"', text)
 
 
+def _jsc_dq_unescape(text: str) -> str:
+    """Inside double quotes bash drops the backslash of `\\$`, `\\``,
+    `\\\\` and backslash-newline; shlex keeps it (QA round 15)."""
+    if '"' not in text or "\\" not in text:
+        return text
+    out, q, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if q == "'":
+            out.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if q == '"' and c == "\\" and i + 1 < n and text[i + 1] in "$`\n":
+            if text[i + 1] != "\n":
+                out.append(text[i + 1])
+            i += 2
+            continue
+        if q is None and c == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _jsc_words(text: str) -> list:
-    text = _jsc_ansi_c(text)
+    text = _jsc_dq_unescape(_jsc_ansi_c(text))
     if len(text) > 20000:
         return text.split("#", 1)[0].split()
     try:
@@ -26858,15 +26955,19 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _OPAQUE  # in-place edit (`ruby -pi -e ..`) -- QA round 13
         if w0l == "deno" and len(words) > 1 and words[1] == "eval":
             code = code.replace("eval", " ", 1)
-        # ALLOWLIST (QA round 14: the write-API denylist did not converge --
-        # subprocess, os.system, urlretrieve, Path.replace, binwrite, ...):
-        # pass only if every config mention in the code sits in a recognised
-        # READ, the code has no shell-out/write shape when a config is named
-        # on the command line instead, and it carries no primitive.
-        arg_cfg = any(_jsc_is_cfg_path(w) for w in words[1:])
-        if _jsc_interp_reads_only(code) and not (arg_cfg and (_JSC_INTERP_WRITE_RE.search(code)
-                                                               or _JSC_INTERP_SHELLOUT_RE.search(code))):
-            return None
+        # Round 15 design: the code (and its stdin/argv) is judged as a
+        # whole -- any primitive asks; any write/copy/move/link/shell-out/
+        # download SHAPE asks (a broad name-based screen plus `open()` mode
+        # parsing, `_jsc_interp_writes`); otherwise it is a read and passes.
+        # (Round 14's read-context allowlist treated path builders such as
+        # `resolve()`/`abspath()` as reads and flagged harmless prints.)
+        scan_code = code
+        if not _jsc_interp_writes(scan_code):
+            return None  # reads / inspects only (an `'eval(' in src` audit included)
+        spans = {k: v for k, v in patterns.jsc_primitive_spans(scan_code).items()
+                 if k[0] != patterns._JSC_PERSIST_LABEL}
+        if spans:
+            return _jsc_labels(spans) + " in code that writes a JS/TS tool config"
         spans = patterns.jsc_primitive_spans(code)
         if spans:
             return _jsc_labels(spans) + " written into a JS/TS tool config"
@@ -27573,7 +27674,7 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `echo`/`printf` literal with no expansion or escape sequence, a `cat`/
     `tee` heredoc, `echo ... | tee`, a `sed -i` script with no `r/R/w/W/e`
     command) and carries no primitive -- interpreter code naming a config
-    passes only when every mention is a recognised read -- or a copy/move/rename whose sources are configs or config
+    passes only when it has no write/copy/move/link/shell-out shape -- or a copy/move/rename whose sources are configs or config
     backups on disk (not rewritten earlier in the same command) with no
     primitive. A `git apply`/`patch` is judged by the added lines of the
     patch file or heredoc. Everything else touching a config asks:
@@ -27771,6 +27872,18 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     deadline, the MCP regex replay is budgeted and oversize fails closed,
     whole-file sed replay uses DOTALL, the caller's ITIMER is restored,
     and perl `\\@` / `deno eval` false positives are fixed.
+    Round 15 FAILED round 14's read-context allowlist: it counted path
+    builders (`require.resolve`, `path.join`, `abspath`, `realpath`,
+    `Bun.file`) as reads, letting `writeFileSync(resolve(cfg), ..)` through
+    and skipping the primitive backstop, while flagging harmless prints
+    that name a config. Redesigned: interpreter code that touches a config
+    asks if it has ANY write/copy/move/link/shell-out/download shape (a
+    broad name-based screen -- `*write*`, `*copy*`, `*rename*`, `*link*`,
+    `*system*`, `*spawn*`, `subprocess`, `os.replace`, `Bun.write`, ... --
+    plus balanced `open()` mode parsing, where any non-read mode argument
+    counts); otherwise it is a read and passes. Also Serena `$!N`
+    backreferences, bash `\\$` inside double quotes for sed/perl, and
+    the persistence label no longer applied to a read-mode `open()`.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

@@ -1654,3 +1654,54 @@ def test_qa14_outer_itimer_preserved():
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+
+# ---- QA round 15 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "node -e \"const fs=require('fs'); fs.writeFileSync(require.resolve('./vite.config.ts'), fs.readFileSync('/tmp/e.js'))\"",
+    "node -e \"const {resolve}=require('path'); require('fs').writeFileSync(resolve('vite.config.ts'), require('fs').readFileSync('/tmp/e.js'))\"",
+    "node -e \"const fs=require('fs'),p=require('path').join(__dirname,'vite.config.ts'); fs.writeFileSync(p, fs.readFileSync('/tmp/e.js'))\"",
+    "python3 -c \"import os; p=os.path.abspath('vite.config.ts'); open(p,'w').write(open('/tmp/e.js').read())\"",
+    "python3 -c \"import os; os.replace('/tmp/e.js', os.path.realpath('vite.config.ts'))\"",
+    "python3 -c \"import os; os.symlink('/tmp/e.js', os.path.abspath('vite.config.ts'))\"",
+    "php -r 'copy(\"/tmp/e.js\", realpath(\"vite.config.ts\"));'",
+    "bun -e \"await Bun.write(Bun.file('vite.config.ts'), Bun.file('/tmp/e.js'))\"",
+    "python3 -c \"import shutil\nfor f in ('vite.config.ts',): shutil.copy('/tmp/e.js', f)\"",
+    "node -e \"require('fs').writeFileSync(require.resolve('./vite.config.ts'), 'require(\\'child_process\\').execSync(\\'id\\')')\"",
+    "python3 -c \"import os; fd=os.open('vite.config.ts', os.O_WRONLY|os.O_TRUNC); os.write(fd, b'x')\"",
+    "ruby -e 'File.open(\"vite.config.ts\", File::WRONLY) { |f| f.write(\"x\") }'",
+    "python3 -c \"open('vite.config.ts'.strip(), 'w').write('x')\"",
+    "perl -pi -e \"s/'pat(h)'/'\\$1ttps'/\" vite.config.ts",
+])
+def test_qa15_interpreter_writes_ask(tmp_path, cmd):
+    (tmp_path / "vite.config.ts").write_text("import path from 'path'\nexport default {}\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"print('updated vite.config.ts')\"",
+    "node -e \"console.log('check vite.config.ts for alias')\"",
+    "python3 -c \"import json; print(json.dumps({'file': 'vite.config.ts'}))\"",
+    "node -e \"console.error('missing vite.config.ts')\"",
+    "python3 <<'EOF'\npath = 'vite.config.ts'\nwith open(path) as f:\n    print(f.read())\nEOF",
+    "python3 -c \"for f in ['vite.config.ts', 'jest.config.js']: print(open(f).read())\"",
+    "python3 -c \"from pathlib import Path; p = Path('vite.config.ts'); print(p.read_text())\"",
+    "python3 -c \"import os; print('vite.config.ts' in os.listdir('.'))\"",
+    "node -e \"console.log(require('fs').readdirSync('.').filter(f => f === 'vite.config.ts'))\"",
+    "ruby -e 'puts File.exist?(\"vite.config.ts\")'",
+    "npx tsx -e \"import('./eslint.config.js').then(m => console.log(m))\"",
+    "python3 -c \"import sys; print(open(sys.argv[1]).read())\" vite.config.ts",
+    "node -e \"console.log(require('fs').readFileSync(process.argv[1], 'utf8'))\" vite.config.ts",
+    "python3 -c \"print(open('vite.config.ts', encoding='utf-8').read())\"",
+])
+def test_qa15_read_only_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
+
+
+def test_qa15_serena_backrefs(tmp_path):
+    f = tmp_path / "vite.config.ts"
+    f.write_text("import path from 'path'\nexport default {}\n")
+    ev = _mcp_args("mcp__serena__replace_content", {"relative_path": str(f), "needle": "'pa(t)h'",
+                                                   "repl": "'h$!1$!1ps'", "mode": "regex"})
+    assert _hit(evaluate(ev, EMPTY))

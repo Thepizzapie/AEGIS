@@ -17099,7 +17099,8 @@ JSC_ENV_POISON_RE = re.compile(
 # + '/.zshrc'; appendFileSync(rc, ..)`).
 _JSC_PERSIST_CALL_RE = re.compile(
     r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|link|cp|rename|chmod|outputFile"
-    r"|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\(")
+    r"|outputFileSync|writeJson|openSync|mkdir)(?:Sync)?\s*\("
+    r"|(?<![\w$])open\s*\((?=[^)]{0,300},\s*['\"`][^'\"`]*[wax+])")
 _JSC_PERSIST_TARGET_RE = re.compile(
     r"""homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
     r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md"""
