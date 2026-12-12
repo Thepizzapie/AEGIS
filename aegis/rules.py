@@ -14176,6 +14176,8 @@ def _build_tool_exec_file_hit(ev: Event, p: str) -> Optional[str]:
     _path_re, content_re, key_re, strip, label = surface
     a = ev.args or {}
     pairs = _bte_edit_pairs(a)
+    if len(pairs) > 200:
+        return "more edits than the guard analyses in one call (failing closed)"
     write_content = a.get("content")
     if not isinstance(write_content, str):
         write_content = None
@@ -25339,7 +25341,42 @@ def _jsc_labels(counter) -> str:
     return ", ".join(labels[:4])
 
 
+_JSC_WINDOW_OVER = 256_000
+_JSC_POST_CAP = 4_000_000
+
+
+class _JscTooLarge(Exception):
+    pass
+
+
 def _jsc_introduced(pre: str, post: str):
+    """Primitives `post` adds over `pre`. Above 256KB only the changed
+    region (common prefix/suffix trimmed, +-8KB, line-aligned) is scanned
+    in both (QA round 18: whole-file scans of a 2MB `.pnp.cjs` took 3.5s);
+    a post-image over 4MB is refused."""
+    if len(post) > _JSC_POST_CAP:
+        raise _JscTooLarge()
+    if max(len(pre), len(post)) > _JSC_WINDOW_OVER:
+        n = min(len(pre), len(post))
+        i = 0
+        step = 4096
+        while i + step <= n and pre[i:i + step] == post[i:i + step]:
+            i += step
+        while i < n and pre[i] == post[i]:
+            i += 1
+        j = 0
+        while j + step <= n - i and pre[len(pre) - j - step:len(pre) - j] == post[len(post) - j - step:len(post) - j]:
+            j += step
+        while j < n - i and pre[len(pre) - j - 1] == post[len(post) - j - 1]:
+            j += 1
+        lo = max(0, i - 8192)
+        lo = pre.rfind("\n", 0, lo) + 1 if lo else 0
+        pre_hi = len(pre) - j + 8192
+        post_hi = len(post) - j + 8192
+        e1 = pre.find("\n", pre_hi)
+        e2 = post.find("\n", post_hi)
+        pre = pre[lo:(e1 if e1 != -1 else len(pre))]
+        post = post[lo:(e2 if e2 != -1 else len(post))]
     return patterns.jsc_primitive_spans(post) - patterns.jsc_primitive_spans(pre)
 
 
@@ -25432,6 +25469,9 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
             post = cur
             for old, new, rall in sub_pairs:
                 if old and old in post:
+                    if rall and len(new) > len(old) and \
+                            len(post) + post.count(old) * (len(new) - len(old)) > _JSC_POST_CAP:
+                        return pv, "a resulting file too large to analyse (failing closed)"
                     post = post.replace(old, new) if rall else post.replace(old, new, 1)
                 else:
                     post = post + "\n" + new
@@ -25457,6 +25497,10 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
                 return pv, "content the guard cannot read (a rename/copy source, encoded data, or a URL)"
             continue
     for _key, (pv, base, post) in images.items():
+        if _time.monotonic() - t0 > _JSC_RULE_SECONDS:
+            return pv, "a structure too costly to analyse in time (failing closed)"
+        if len(post) > _JSC_POST_CAP:
+            return pv, "a resulting file too large to analyse (failing closed)"
         if post != base:
             added = _jsc_introduced(base, post)
             if added:
@@ -25537,11 +25581,16 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
             post = pre
             for old, new, rall in pairs:
                 if old and old in post:
+                    if rall and len(new) > len(old) and \
+                            len(post) + post.count(old) * (len(new) - len(old)) > _JSC_POST_CAP:
+                        raise _JscTooLarge()
                     post = post.replace(old, new) if rall else post.replace(old, new, 1)
                 elif not old:
                     post = new + post
                 else:
                     post = post + "\n" + new
+                if len(post) > _JSC_POST_CAP:
+                    raise _JscTooLarge()
         added = _jsc_introduced(pre, post)
         return _jsc_labels(added) if added else None
     if pairs:
@@ -27622,6 +27671,10 @@ _jsc_whole = {}
 def _jsc_copy_verdict(dests: list, srcs: list, cwd: str) -> Optional[str]:
     if not any(_jsc_is_cfg(d) or _jsc_glob_hits_cfg(d, cwd) for d in dests):
         return None
+    for d in dests:
+        if _jsc_is_cfg(d):
+            _jsc_whole.setdefault("copied", set()).add(
+                os.path.normpath(os.path.join(cwd, os.path.expanduser(d))))
     # A rename/restore whose sources are configs already on disk is judged
     # by their content (QA round 2 FP: `mv vite.config.js vite.config.ts`).
     if srcs and all((_jsc_is_cfg(s) or _JSC_BACKUP_OF_CFG_RE.search(s))
@@ -27732,6 +27785,7 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     _jsc_whole["writes"] = []
     _jsc_whole["vars"] = {}
     _jsc_whole["images"] = {}
+    _jsc_whole["copied"] = set()
     _jsc_whole["deadline"] = _time.monotonic() + _JSC_RULE_SECONDS
     _jsc_glob_state["budget"] = _JSC_GLOB_BUDGET
     _jsc_glob_state["cache"] = {}
@@ -27746,6 +27800,15 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
                 return what
             prev = (text, bodies, piped)
         if strict:
+            img_keys = set(_jsc_whole.get("images") or {})
+            other = set(_jsc_whole.get("copied") or set()) | {
+                os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
+                for t, _c, _a in (_jsc_whole.get("writes") or [])}
+            if img_keys & other:
+                # a substitution and another write kind on one target in one
+                # command: their order is not replayed together (QA round 18)
+                return ("a command that both rewrites and substitutes into the same JS/TS tool "
+                        "config (combined content not verified)")
             what = _jsc_assembled_writes(cwd) or _jsc_image_verdict()
             if what:
                 return what
@@ -27777,8 +27840,14 @@ def _jsc_assembled_writes(cwd: str) -> Optional[str]:
             # appended tail plus a margin (QA round 17: gluing a whole large
             # file into one line was quadratic)
             k = max(0, len(pre) - 2000)
-            added = patterns.jsc_primitive_spans(post[k:].replace("\n", "")) - \
-                patterns.jsc_primitive_spans(pre[k:].replace("\n", ""))
+            import collections as _c
+            gp = _c.Counter(l for (l, _k), n in patterns.jsc_primitive_spans(post[k:].replace("\n", "")).items()
+                            for _ in range(n))
+            gq = _c.Counter(l for (l, _k), n in patterns.jsc_primitive_spans(pre[k:].replace("\n", "")).items()
+                            for _ in range(n))
+            # label COUNTS (QA round 18: a reviewed primitive's statement key
+            # absorbed the glued append and re-asked on every benign append)
+            added = _c.Counter({(l, "glued"): n for l, n in (gp - gq).items()})
         if added:
             return _jsc_labels(added) + " assembled into a JS/TS tool config by successive writes"
     return None
@@ -28066,6 +28135,18 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `rollup --file`, `fd -x/-X`, `lerna/nx exec --`, an out-of-tree config
     compiled into the project with `--outDir`) and `removeprefix`/
     `dict.copy()` false positives. `git stash pop` is whole-tree (below).
+    Round 18 FAILED it on Node's `process.execve` (22.15+/23.11+; no
+    import needed) and on one command mixing write kinds on one target
+    (`echo .. >> cfg && sed -i .. cfg`, `cp x cfg && sed ..`), which the
+    separate append/substitution replays judged apart -- now that mix asks.
+    Also: the Write/Edit/MCP branch is bounded (changed-region windowing
+    above 256KB, a 4MB post-image cap, at most 200 edit pairs, the MCP
+    deadline covering the final diff); the glued-append pass compares
+    primitive label counts (a reviewed `fetch(..)` no longer re-asks on
+    every benign append); `process.loadEnvFile`/`parseEnv` and
+    `os.userInfo().homedir`/`.local/bin` persistence. For files over 256KB
+    only the changed region +-8KB is scanned, so an identifier declared
+    outside that window is not followed.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -28189,6 +28270,8 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         try:
             what = _js_config_file_hit(ev, p)
+        except _JscTooLarge:
+            what = "a resulting file too large to analyse (failing closed)"
         except Exception:
             what = "content Aegis could not analyse (internal error; failing closed)"
         if not what:

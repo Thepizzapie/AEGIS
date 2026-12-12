@@ -16961,7 +16961,10 @@ JSC_PRIMITIVES = (
     ("a process-exec call", re.compile(
         r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command)\b"
         r"|\bnew\s+Deno\s*\.\s*Command\b|\bprocess\s*\.\s*(?:binding|_linkedBinding|dlopen)\s*\("
-        r"|\bprocess\s*\.\s*mainModule\b|\bmodule\s*\.\s*constructor\b|\bModule\s*\.\s*_load\b",
+        r"|\bprocess\s*\.\s*mainModule\b|\bmodule\s*\.\s*constructor\b|\bModule\s*\.\s*_load\b"
+        # Node 22.15+/23.11+ `process.execve` (QA round 18)
+        r"|\bprocess\s*(?:\?\.\s*|\.\s*)execve\b|\bprocess\s*\[\s*['\"`]execve['\"`]\s*\]"
+        r"|(?<![\w$.])execve\s*\(|\{[^{}]{0,200}\bexecve\b[^{}]{0,200}\}\s*=\s*process\b",
         0)),
     ("a dynamic-code call", re.compile(
         r"(?<![\w$.])(?:eval|Function|fetch|setTimeout|setInterval)\s*`|(?<![\w$.])eval\s*(?:\?\.\s*)?\("
@@ -17077,7 +17080,7 @@ JSC_ENV_POISON_RE = re.compile(
     r"\bprocess\s*\.\s*env\s*(?:\.\s*(?:" + _JSC_ENV_KEYS + r")\b|\[\s*['\"`](?:" + _JSC_ENV_KEYS + r")['\"`]\s*\])"
     r"\s*(?:=(?!=)|\+=|\|\|=|\?\?=)"
     r"|\bObject\s*\.\s*assign\s*\(\s*process\s*\.\s*env\b"
-    r"|\bprocess\s*\.\s*env\s*=(?!=)"
+    r"|\bprocess\s*\.\s*env\s*=(?!=)|\bprocess\s*\.\s*loadEnvFile\s*\(|\bparseEnv\s*\("
     r"|\bReflect\s*\.\s*set\s*\(\s*process\s*\.\s*env\b"
     r"|\bdefineProperty\s*\(\s*process\s*\.\s*env\b"
     r"|(?<![\w$.])['\"`]?NODE_OPTIONS['\"`]?\s*:\s*['\"`][^'\"`]{0,300}?(?:--(?:require|import|loader|experimental-loader)|-r\s|data:)"
@@ -17102,7 +17105,7 @@ _JSC_PERSIST_CALL_RE = re.compile(
     r"|outputFileSync|writeJson|openSync|mkdir)(?:Sync)?\s*\("
     r"|(?<![\w$])open\s*\((?=[^)]{0,300},\s*['\"`][^'\"`]*[wax+])")
 _JSC_PERSIST_TARGET_RE = re.compile(
-    r"""homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
+    r"""homedir\s*\(|userInfo\s*\(\s*\)\s*\.\s*homedir|\.local[/\\]bin|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
     r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md"""
     r"""|\.config\.[cm]?[jt]s\b|(?:\.|\b)setup(?:Tests)?\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.claude|\.vscode"""
     r"""|node_modules[/\\]\.bin|\.husky|\.config[/\\]|['"`]\.(?:bash|zsh)rc""")
