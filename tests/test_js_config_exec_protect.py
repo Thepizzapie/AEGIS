@@ -2076,3 +2076,52 @@ def test_qa21_verdict_deadline(tmp_path):
 def test_qa21_everyday_flows_pass(tmp_path, cmd):
     (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
     assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
+
+
+# ---- QA round 22 regressions ---------------------------------------------------
+
+@pytest.fixture
+def proj22(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "vite.config.example.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "t.js").write_text("// benign\n")
+    (tmp_path / "t.ts").write_text("// would compile to something else\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "utils.js").write_text("export const x = 1\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp src/utils.js t.js && xxd -r -p p.hex t.js && mv t.js vite.config.js",
+    "xxd -r -p p.hex src/utils.js && cp src/utils.js vite.config.js",
+    "npx tsc t.ts && cp t.js vite.config.js",
+    "tsc t.ts && mv t.js vite.config.js",
+    "npx tsc -p . && cp t.js vite.config.js",
+    "dos2unix -n t.txt t.js && cp t.js vite.config.js",
+    "npx babel t.ts -d . && cp t.js vite.config.js",
+    "npm run build && cp t.js vite.config.js",
+    "tsc t.ts && rsync t.js vite.config.js",
+])
+def test_qa22_unfollowed_writers_before_copy_ask(proj22, cmd):
+    assert _rule(_shell(cmd, cwd=str(proj22))) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "mv vite.config.ts vite.config.mts 2>&1",
+    "cp vite.config.example.ts vite.config.ts && npm test 2>&1 | head",
+    "cd {proj} && mv vite.config.ts vite.config.mts",
+    "cd {proj} && git mv vite.config.ts vite.config.mts",
+    "mkdir -p packages/web && cp vite.config.example.ts packages/web/vite.config.ts && cd packages/web && npm i",
+    "cp vite.config.ts packages/ && pwd",
+    "cp vite.config.example.ts vite.config.ts && npm run build",
+])
+def test_qa22_everyday_flows_pass(proj22, cmd):
+    (proj22 / "packages").mkdir(exist_ok=True)
+    c = cmd.replace("{proj}", str(proj22))
+    assert _rule(_shell(c, cwd=str(proj22))) is None, c
+
+
+def test_qa22_splitter_keeps_fd_dup_redirects():
+    from aegis import rules
+    segs = [t for t, _b, _p in rules._jsc_split("cp a b && npm test 2>&1 | tail")]
+    assert not any(t.strip() == "1" for t in segs), segs

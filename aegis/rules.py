@@ -26155,7 +26155,7 @@ def _jsc_split_one(raw: str):
                 _flush(False)
                 i += 2
                 continue
-            if c == "&" and two == "&>" or (c == "|" and buf and buf[-1].endswith(">")):
+            if c == "&" and two == "&>" or (c in "|&" and buf and buf[-1].endswith(">")):
                 buf.append(c)
                 i += 1
                 continue
@@ -26694,8 +26694,20 @@ def _jsc_track_untracked_writes(words: list, redirs: list, cwd: str) -> None:
             _jsc_vfs_touch_unknown(cwd, d)
     for d in _jsc_out_dests(words):
         _jsc_vfs_touch_unknown(cwd, d)
-    if w0 in ("cd", "pushd", "popd"):
-        _jsc_whole["pure"] = False
+    # a command the model does not follow may rewrite any operand it names
+    # (`xxd -r IN OUT`, `dos2unix -n A B`, `tsc x.ts` -> `x.js`): forget
+    # what the model knew about those paths (QA round 22)
+    followed = (w0 in _JSC_READONLY_CMDS or w0 in _JSC_COPY_CMDS or w0 in ("tee", "sponge", "dd", "curl", "wget")
+                or (w0 == "git" and len(words) > 1 and (words[1] in _JSC_GIT_READONLY or words[1] == "mv"))
+                or (w0 in ("sed", "gsed", "perl", "ruby")))
+    if not followed:
+        for o in words[1:]:
+            o2 = o.split("=", 1)[1] if o.startswith("-") and "=" in o else o
+            if o2.startswith("-") or not o2:
+                continue
+            _jsc_vfs_touch_unknown(cwd, o2)
+            if re.search(r"\.[cm]?tsx?$", o2):
+                _jsc_vfs_touch_unknown(cwd, re.sub(r"\.([cm]?)tsx?$", r".\1js", o2))
 
 
 def _jsc_analyse_text(code: str, cwd: str, strict: bool, depth: int) -> Optional[str]:
@@ -27793,8 +27805,7 @@ def _jsc_vfs_set(cwd: str, t: str, content, base=None) -> None:
 
 
 def _jsc_vfs_touch_unknown(cwd: str, t: str) -> None:
-    if t and re.search(r"[$`*?\[{]", re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)", "", t)):
-        _jsc_whole["pure"] = False
+    pass
     """Something the guard does not model wrote `t` (a redirect, tee,
     in-place edit or copy onto a non-config path)."""
     if t and not t.startswith("&") and t not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
@@ -27860,67 +27871,78 @@ _JSC_UNMODELLED_WRITER_RE = re.compile(
     r"|iconv|dos2unix|unix2dos|uudecode|gunzip|zcat)\b")
 
 
-_JSC_PURE_WRITERS = frozenset(("echo", "printf", "cat", "tee", "sponge", "sed", "gsed", "perl", "touch", "rm",
-                               "unlink", "mkdir", "chmod", "true", "false", ":", "test", "["))
+_JSC_READONLY_CMDS = frozenset((
+    "cat", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls", "ll", "head", "tail", "wc", "diff", "cmp",
+    "stat", "file", "du", "df", "echo", "printf", "test", "[", "[[", "true", "false", ":", "mkdir", "touch",
+    "rm", "rmdir", "unlink", "pwd", "sleep", "tree", "export", "set", "unset", "which", "type", "readlink",
+    "realpath", "basename", "dirname", "date", "whoami", "id", "uname", "hostname", "md5sum", "sha256sum",
+    "shasum", "sort", "uniq", "cut", "nl", "less", "more", "bat", "column", "jq", "yq", "find", "fd",
+    "fdfind", "env", "printenv", "exit", "return", "wait", "local", "declare", "read",
+))
+_JSC_GIT_READONLY = frozenset(("status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "branch",
+                               "remote", "fetch", "push", "add", "commit", "config", "describe", "tag",
+                               "shortlog", "ls-tree", "cat-file", "grep"))
 
 
-def _jsc_command_is_pure_except(cwd: str) -> bool:
-    """True when this call has no write the ordered model cannot follow:
-    no `cd`/`pushd`, interpreter or unrecognised command, tool output
-    option, and no write target spelled with a glob or `$` (QA round 21).
-    Concrete redirect/tee/`-i` targets ARE followed (marked in the model),
-    so a copy source the model has not seen written can then be trusted
-    from disk."""
-    cached = _jsc_whole.get("pure")
-    if cached is not None:
-        return cached
-    pure = True
+def _jsc_command_is_pure_except(cwd: str, upto: str = None) -> bool:
+    """True when no step that runs BEFORE the copy (`upto`, the copy's own
+    text) can have written a file the ordered model does not follow (QA
+    rounds 21-22). A strict read-only allowlist: compilers, bundlers,
+    package managers/runners (`npm run` runs arbitrary scripts), `xxd`,
+    `dos2unix`, interpreters and anything unknown count as unfollowable;
+    copies/moves and visible redirect/tee/`-i` writes ARE followed by the
+    model. A `cd` to the current directory is a no-op; any other `cd`
+    makes later relative paths unreliable. Inside a loop every step counts."""
+    raw = _jsc_whole.get("cmd", "")
+    loop = bool(re.search(r"(?:^|[;&|\s])(?:for|while|until)\s", raw))
     try:
-        for text, bodies, _piped in _jsc_split(_jsc_whole.get("cmd", ""))[:500]:
-            words = _jsc_strip_prefix(_jsc_words(text))
-            redirs = _jsc_redirect_targets(text)
-            if any(re.search(r"[$`*?\[{]", re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)", "", r)) for r in redirs):
-                pure = False
-                break
-            if not words:
-                continue
-            w0 = words[0].lower()
-            while w0 in ("do", "then", "else", "if", "while", "until", "!") and len(words) > 1:
-                words = words[1:]
-                w0 = words[0].lower()
-            if w0 in ("for", "case", "done", "fi", "esac"):
-                continue
-            if w0 in ("cd", "pushd", "popd") or _jsc_out_dests(words):
-                pure = False
-                break
-            ops = [w for w in words[1:] if not w.startswith("-")]
-            if w0 in _JSC_COPY_CMDS or (w0 == "git" and len(words) > 1 and words[1] == "mv"):
-                if any(re.search(r"[$`]", o) for o in ops):
-                    pure = False
-                    break
-                continue
-            if w0 in _JSC_PURE_WRITERS:
-                if any(re.search(r"[$`*?\[{]", o) for o in ops[1:]) and any(
-                        re.match(r"^(?:-[a-zA-Z]*i|--in-place)", w) for w in words[1:]):
-                    pure = False
-                    break
-                if w0 == "perl" and not any(re.match(r"^-[a-zA-Z]*i", w) for w in words[1:]):
-                    pure = False
-                    break
-                continue
-            if w0 in _JSC_SAFE_CMDS and w0 not in _JSC_INTERPS and not _jsc_editor_exec(w0, words[1:]):
-                continue
-            if w0 == "git" and len(words) > 1 and words[1] in ("status", "diff", "log", "show", "add",
-                                                                "commit", "blame", "ls-files", "rm"):
-                continue
-            if w0 in _JSC_PKG_MGRS or w0 in _JSC_PKG_RUNNERS:
-                continue
-            pure = False
-            break
+        segs = _jsc_split(raw)[:500]
     except Exception:
-        pure = False
-    _jsc_whole["pure"] = pure
-    return pure
+        return False
+    for text, bodies, _piped in segs:
+        if upto is not None and not loop and text.strip() == upto.strip():
+            return True
+        words = _jsc_strip_prefix(_jsc_words(text))
+        redirs = [r for r in _jsc_redirect_targets(text) if r not in ("/dev/null", "/dev/stderr", "/dev/stdout")]
+        if any(re.search(r"[$`*?\[{]", re.sub(r"^(?:\$\{PWD\}|\$PWD|~\+)(?=/|$)", "", r)) for r in redirs):
+            return False
+        if not words:
+            continue
+        while words and words[0].lower() in ("do", "then", "else", "if", "while", "until", "!", "time"):
+            words = words[1:]
+        if not words:
+            continue
+        w0 = words[0].lower()
+        if w0 in ("for", "case", "done", "fi", "esac", "select"):
+            continue
+        if w0 in ("cd", "pushd"):
+            tgt = next((w for w in words[1:] if not w.startswith("-")), "~")
+            if re.search(r"[$`*?]", tgt) or _jsc_key(cwd, tgt) != os.path.normpath(cwd):
+                return False
+            continue
+        if w0 == "popd" or _jsc_out_dests(words):
+            return False
+        ops = [w for w in words[1:] if not w.startswith("-")]
+        if w0 in _JSC_COPY_CMDS or (w0 == "git" and len(words) > 1 and words[1] == "mv"):
+            if any(re.search(r"[$`]", o) for o in ops):
+                return False
+            continue  # followed by the model
+        if w0 in ("sed", "gsed", "perl") and any(re.match(r"^(?:-[a-zA-Z]*i|--in-place)", w) for w in words[1:]):
+            if any(re.search(r"[$`*?\[{]", o) for o in ops[1:]):
+                return False
+            continue  # concrete in-place targets are marked in the model
+        if w0 in ("sed", "gsed") or w0 in ("tee", "sponge"):
+            continue  # stdout/redirect writes are followed
+        if w0 == "git" and len(words) > 1 and words[1] in _JSC_GIT_READONLY:
+            continue
+        if w0 in _JSC_READONLY_CMDS:
+            if w0 == "find" and any(w in ("-exec", "-execdir", "-ok", "-delete", "-fprint") for w in words):
+                return False
+            if w0 in ("fd", "fdfind") and any(w in ("-x", "-X", "--exec", "--exec-batch") for w in words):
+                return False
+            continue
+        return False
+    return True
 
 
 def _jsc_trusted_base(cwd: str, src: str) -> bool:
@@ -27965,7 +27987,7 @@ def _jsc_copy_verdict(dests: list, srcs: list, cwd: str, move: bool = False) -> 
             k_src = _jsc_key(cwd, src)
             c = _jsc_vfs_get(cwd, src)
             if c is not None and c != _JSC_UNK:
-                if k_src in _jsc_vfs() or _jsc_command_is_pure_except(cwd):
+                if k_src in _jsc_vfs() or _jsc_command_is_pure_except(cwd, _jsc_whole.get("cur_text")):
                     content = c
                     if k_src not in _jsc_vfs() and _jsc_trusted_base(cwd, src):
                         base = c
@@ -28083,6 +28105,7 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
         for k, (text, bodies, piped) in enumerate(cmds[:2000]):
             if _jsc_past_deadline():
                 return "a command too costly to analyse in time (failing closed)"
+            _jsc_whole["cur_text"] = text
             what = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict)
             if what and (strict or " into a JS/TS" in what):
                 return what
@@ -28470,6 +28493,15 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     Also /tmp scratch copies are modelled (backup-to-/tmp-and-restore no
     longer asks) and `sed SCRIPT cfg > cfg.new && mv cfg.new cfg` is
     replayed.
+    Round 22 FAILED the purity rule as too generous: compilers (`tsc x.ts`
+    -> `x.js`), `xxd -r IN OUT`, `dos2unix -n`, `npx babel -d`, `npm run`
+    counted as read-only. Now a STRICT read-only allowlist judged only on
+    the steps that run before the copy (every step inside a loop), and an
+    unfollowed command forgets what the model knew about every operand it
+    names (and a `.ts` operand's `.js` sibling). Also the splitter no
+    longer cuts `2>&1` at the `&`, and `cd` to the current directory,
+    `pwd`, `sleep`, `tree`, `export` and git read/remote verbs no longer
+    make a call impure.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
