@@ -25616,20 +25616,38 @@ _JSC_READ_BEFORE_RE = re.compile(
     r"\s*(?:\(\s*)?(?:[\w.]+\s*,\s*)?['\"`][^'\"`\n]{0,200}$")
 
 
-_JSC_INTERP_WRITE_NAME_RE = re.compile(
-    r"(?<![\w$])[\w$]*(?:[Ww]rite|[Cc]opy|[Rr]ename|[Mm]ove|[Ss]ymlink|[Ll]ink|[Tt]runcate|[Aa]ppend"
-    r"|[Ee]xtract|[Rr]etrieve|[Dd]ownload|[Uu]nlink|[Cc]hmod|[Ii]nstall|[Ss]ystem|[Ss]pawn|[Pp]open"
-    r"|[Ss]hell|[Pp]assthru|[Pp]roc_open|[Cc]heck_call|[Cc]heck_output|[Cc]opyfile|[Cc]opytree|[Pp]ut)"
-    r"[\w$]*\s*(?:\(|`)"
-    r"|\bsubprocess\b|\bos\s*\.\s*(?:replace|exec\w*|open|remove)\b|\bPath\s*\([^)]{0,200}\)\s*\.\s*replace\b"
-    r"|\bexec\w*\s*\(|\bexecSync\b|`|\$\(|do shell script|\bfileinput\b|inplace\s*=|\bFile\s*::"
-    r"|\bfs\s*\.\s*(?:promises\s*\.\s*)?(?:open|cp|rm)\w*\s*\(|\bDeno\s*\.\s*(?:open|create|run|Command)"
-    r"|\bBun\s*\.\s*(?:write|spawn|\$)|\bchild_process\b|\bcurl\b|\bwget\b|\bgit\b|\bnpx?\b|\bsed\b")
+# Names that write/copy/move/link/run/download (QA rounds 15-16). Matched
+# per identifier in ONE linear pass (round 16: a `[\w$]*`-framed regex was
+# quadratic -- 56s on a padded command).
+_JSC_WRITE_STEMS = ("write", "copy", "rename", "move", "symlink", "truncate", "appendfile",
+                    "append_file", "extract", "retrieve", "download", "unlink", "chmod", "spawn",
+                    "popen", "shell_exec", "passthru", "proc_open", "check_call", "check_output",
+                    "copyfile", "copytree", "spew", "put_contents", "outputfile", "outputjson",
+                    "writejson", "hardlink", "mkfifo", "ensurelink", "ensuresymlink")
+_JSC_WRITE_EXACT = frozenset(("cp", "cpsync", "mv", "ln", "ln_s", "ln_sf", "link", "linksync", "system",
+                              "exec", "execsync", "execfile", "execfilesync", "execv", "execvp", "execve",
+                              "execl", "execlp", "spawnsync", "fork", "install", "put", "binwrite"))
+_JSC_WRITE_NOT = frozenset(("deepcopy", "islink", "readlink", "readlinksync", "lstat", "copysign",
+                            "writable", "iswritable", "readable"))
+_JSC_INTERP_WRITE_STATIC_RE = re.compile(
+    r"\bsubprocess\b|\bos\s*\.\s*(?:replace|open|remove|link|symlink)\b|\bchild_process\b"
+    r"|\bPath\s*\([^)]{0,200}\)\s*\.\s*(?:replace|rename|symlink_to|hardlink_to|touch)\b"
+    r"|do shell script|\bfileinput\b|inplace\s*=|\bFile\s*::|\bFileUtils\b|\bFile::Copy\b"
+    r"|\bDeno\s*\.\s*(?:open|create|run|Command)\b|\bBun\s*\.\s*(?:write|spawn|\$)|\bshelljs\b|\bexeca\b"
+    r"|\bSplFileObject\b|\bfs-extra\b|\bpath\s*\(\s*['\"][^'\"]*['\"]\s*\)\s*->\s*spew"
+    r"|\b(?:File|IO)\s*\.\s*(?:open|new)\s+[^\n;()]{0,300}?,\s*['\"][^'\"]*[wax+]")
+_JSC_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 
 
 def _jsc_open_args(code: str):
-    """Argument strings of every `open(..)`-like call (balanced parens)."""
-    for m in re.finditer(r"(?<![\w$])(?:open|fopen|File\s*\.\s*open|IO\s*\.\s*open)\s*\(", code):
+    """(first-argument-is-mode, args) for every `open(..)`-like call, with a
+    total scan budget (round 16: O(n*2000) on `open(` padding)."""
+    budget = 60_000
+    last_end = 0
+    for m in re.finditer(r"(?<![\w$])(?:open|fopen|File\s*\.\s*(?:open|new)|IO\s*\.\s*open)\s*\(|\.\s*open\s*\(",
+                         code):
+        if m.start() < last_end:
+            continue
         i = m.end()
         depth = 1
         j = i
@@ -25641,16 +25659,49 @@ def _jsc_open_args(code: str):
             elif c == ")":
                 depth -= 1
             j += 1
-        yield code[i:j - 1] if depth == 0 else code[i:lim]
+        budget -= (j - i)
+        if budget < 0:
+            yield (False, None)  # too much to scan: caller fails closed
+            return
+        last_end = j
+        method = m.group(0).lstrip().startswith(".")
+        yield (method, code[i:j - 1] if depth == 0 else code[i:lim])
 
 
-def _jsc_interp_writes(code: str) -> bool:
+def _jsc_interp_writes(code: str, lang: str = "") -> bool:
     """A write/copy/move/link/shell-out/download shape in interpreter code."""
-    probe = re.sub(r"\bjson\s*\.\s*dumps\b|\bdumps\s*\(|console\s*\.\s*\w+|\bprint\w*\s*\(", " ", code)
-    if _JSC_INTERP_WRITE_NAME_RE.search(probe):
+    probe = re.sub(r"\bjson\s*\.\s*dumps\b|\bdumps\s*\(|console\s*\.\s*\w+|\bprint\w*\s*\("
+                   r"|\b(?:process|sys)\s*\.\s*(?:stdout|stderr)\s*\.\s*write\b|\bplatform\s*\.\s*system\b"
+                   r"|\bputs\b|\bputc\b", " ", code)
+    if _JSC_INTERP_WRITE_STATIC_RE.search(probe):
         return True
-    for args in _jsc_open_args(code):
-        # split the top-level arguments
+    if lang in ("ruby", "php", "perl") and "`" in probe:
+        return True
+    n = len(probe)
+    for m in _JSC_IDENT_RE.finditer(probe):
+        name = m.group(0)
+        low = name.lower()
+        if low in _JSC_WRITE_NOT:
+            continue
+        if not (low in _JSC_WRITE_EXACT or any(st in low for st in _JSC_WRITE_STEMS)):
+            continue
+        prev = probe[m.start() - 1] if m.start() else " "
+        if low.startswith("exec") and prev == ".":
+            # `/re/.exec(..)` / `rx.exec(..)` is a regex call
+            continue
+        j = m.end()
+        while j < n and probe[j] in " \t":
+            j += 1
+        nxt = probe[j] if j < n else ""
+        if nxt == "(" or (nxt == "`" and lang not in ("node", "nodejs", "bun", "deno", "tsx")):
+            return True
+        if lang == "ruby" and j > m.end() and nxt and (nxt in "\"'$@:[" or nxt.isalnum() or nxt == "_"):
+            return True  # Ruby call without parentheses: `File.write "cfg", x`
+        if lang == "ruby" and nxt == "<" and probe[j:j + 2] == "<<":
+            return True
+    for method, args in _jsc_open_args(code):
+        if args is None:
+            return True
         parts, depth, cur = [], 0, []
         for c in args:
             if c in "([{":
@@ -25663,12 +25714,12 @@ def _jsc_interp_writes(code: str) -> bool:
             else:
                 cur.append(c)
         parts.append("".join(cur))
-        rest = [x.strip() for x in parts[1:] if x.strip()]
-        for x in rest:
-            if re.match(r"^(?:encoding|newline|errors|buffering|closefd)\s*=", x):
+        mode_args = parts if method else parts[1:]
+        for x in (y.strip() for y in mode_args):
+            if not x or re.match(r"^(?:encoding|newline|errors|buffering|closefd)\s*=", x):
                 continue
-            m = re.match(r"^(?:mode\s*=\s*)?(['\"])([^'\"]*)\1$", x)
-            if m and not re.search(r"[wax+]", m.group(2)):
+            mm = re.match(r"^(?:mode\s*=\s*)?(['\"])([^'\"]*)\1$", x)
+            if mm and not re.search(r"[wax+]", mm.group(2)):
                 continue
             return True  # a write mode, or a mode the guard cannot read
     return False
@@ -26091,6 +26142,10 @@ def _jsc_dq_unescape(text: str) -> str:
         if q == '"' and c == "\\" and i + 1 < n and text[i + 1] in "$`\n":
             if text[i + 1] != "\n":
                 out.append(text[i + 1])
+            i += 2
+            continue
+        if q == '"' and c == "\\" and i + 1 < n and text[i + 1] in '\\"':
+            out.append(text[i:i + 2])  # keep the pair for shlex; don't toggle state
             i += 2
             continue
         if q is None and c == "\\" and i + 1 < n:
@@ -26884,7 +26939,8 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                     and patterns.JS_TOOL_CONFIG_PATH_RE.search(code):
                 return _OPAQUE
             return None
-        if re.search(r"\bopen\b|\bsystem\b|readpipe|`|\bdo\b|\brequire\b|\beval\b|qx", text):
+        if re.search(r"\bopen\b|\bsystem\b|readpipe|`|\bdo\b|\brequire\b|\beval\b|qx|\brename\b|\bsymlink\b"
+                     r"|\blink\b|\bcopy\b|\bmove\b|spew|File::Copy|Path::Tiny|\bexec\b", text):
             return _OPAQUE if (inplace or strict) else None
         if not inplace:
             return None
@@ -26962,7 +27018,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         # (Round 14's read-context allowlist treated path builders such as
         # `resolve()`/`abspath()` as reads and flagged harmless prints.)
         scan_code = code
-        if not _jsc_interp_writes(scan_code):
+        if not _jsc_interp_writes(scan_code, w0l):
             return None  # reads / inspects only (an `'eval(' in src` audit included)
         spans = {k: v for k, v in patterns.jsc_primitive_spans(scan_code).items()
                  if k[0] != patterns._JSC_PERSIST_LABEL}
@@ -27884,6 +27940,15 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     counts); otherwise it is a read and passes. Also Serena `$!N`
     backreferences, bash `\\$` inside double quotes for sed/perl, and
     the persistence label no longer applied to a read-mode `open()`.
+    Round 16 FAILED the round-15 screen on performance (its `[\\w$]*`-framed
+    name regex was quadratic: 56s on a padded command) -- now a single
+    linear identifier pass with an exact-name/stem table, and `open()`
+    scanning under a total budget that fails closed. Also: Ruby calls
+    without parentheses (`File.write "cfg", x`, `File.open "cfg", "w"`),
+    `FileUtils`, `File.new`, Node `cpSync`/`cp`, perl `rename`/`symlink`/
+    `Path::Tiny->spew`, Python `Path(cfg).open('w')`, and false positives
+    (`list.append`, JS template literals, `stdout.write`, regex `.exec`,
+    `numpy as np`, `islink`, `deepcopy`, `platform.system()`).
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

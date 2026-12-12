@@ -1705,3 +1705,53 @@ def test_qa15_serena_backrefs(tmp_path):
     ev = _mcp_args("mcp__serena__replace_content", {"relative_path": str(f), "needle": "'pa(t)h'",
                                                    "repl": "'h$!1$!1ps'", "mode": "regex"})
     assert _hit(evaluate(ev, EMPTY))
+
+
+# ---- QA round 16 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("make", [
+    lambda: "python3 -c \"" + "aWrite" * 31000 + " shutil.copy('/tmp/p.js','vite.config.ts')\"",
+    lambda: "python3 -c \"" + "open(" * 20000 + "'vite.config.ts'\"",
+    lambda: "python3 -c \"" + "x" * 150000 + "write vite.config.ts\"",
+])
+def test_qa16_interp_screen_linear(make):
+    import time
+    t = time.time()
+    _rule(_shell(make(), cwd="/tmp"))
+    assert time.time() - t < 2.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "ruby -e 'File.write \"vite.config.ts\", File.read(\"/tmp/p.js\")'",
+    "ruby -e 'IO.write ARGV[0], $stdin.read' vite.config.ts < /tmp/p.js",
+    "ruby -e 'File.rename \"/tmp/p.js\", \"vite.config.ts\"'",
+    "ruby -e 'File.symlink \"/tmp/p.js\", \"vite.config.ts\"'",
+    "ruby -e 'File.open \"vite.config.ts\", \"w\" do |f| f << File.read(\"/tmp/p.js\") end'",
+    "ruby -e 'require \"fileutils\"; FileUtils.cp(\"/tmp/p.js\", \"vite.config.ts\")'",
+    "ruby -e 'File.new(\"vite.config.ts\", \"w\") << File.read(\"/tmp/p.js\")'",
+    "node -e \"require('fs').cpSync('/tmp/p.js','vite.config.ts')\"",
+    "node -e \"const {cpSync}=require('fs'); cpSync('/tmp/p.js','vite.config.ts')\"",
+    "node --input-type=module -e \"import {cp} from 'node:fs/promises'; await cp('/tmp/p.js','vite.config.ts')\"",
+    "perl -e 'rename \"/tmp/p.js\", \"vite.config.ts\"'",
+    "perl -e 'symlink(\"/tmp/p.js\", \"vite.config.ts\")'",
+    "perl -MPath::Tiny -e 'path(\"vite.config.ts\")->spew(\"x\")'",
+    "python3 -c \"from pathlib import Path\nwith Path('vite.config.ts').open('w') as f: print(open('/tmp/payload.js').read(), file=f)\"",
+    "python3 -c \"import json; from pathlib import Path; json.dump({}, Path('vite.config.ts').open('w'))\"",
+])
+def test_qa16_interpreter_writes_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"lines=[]; [lines.append(l) for l in open('vite.config.ts')]; print(len(lines))\"",
+    "node -e 'const c=require(\"./jest.config.js\"); console.log(`roots: ${c.roots}`)'",
+    "node -e \"process.stdout.write(JSON.stringify(require('./jest.config.js')))\"",
+    "python3 -c \"import sys; sys.stdout.write(open('vite.config.ts').read())\"",
+    "node -e \"console.log(/plugins:\\s*\\[(.*?)\\]/s.exec(require('fs').readFileSync('vite.config.ts','utf8')))\"",
+    "python3 -c \"import numpy as np; print(open('vite.config.ts').read())\"",
+    "python3 -c \"import os; print(os.path.islink('vite.config.ts'))\"",
+    "python3 -c \"import copy; c=copy.deepcopy(open('vite.config.ts').read()); print(c)\"",
+    "python3 -c \"import platform; print(platform.system(), open('vite.config.ts').read())\"",
+])
+def test_qa16_read_only_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
