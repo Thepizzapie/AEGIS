@@ -16956,7 +16956,7 @@ JSC_PRIMITIVES = (
         r"|\bprocess\s*\.\s*mainModule\b|\bmodule\s*\.\s*constructor\b|\bModule\s*\.\s*_load\b",
         0)),
     ("a dynamic-code call", re.compile(
-        r"(?<![\w$.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
+        r"(?<![\w$.])(?:eval|Function|fetch|setTimeout|setInterval)\s*`|(?<![\w$.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w$.])Function\s*\(\s*['\"`]"
         r"|\bglobalThis\s*\.\s*eval\b|\[\s*['\"`]eval['\"`]\s*\]"
         r"|\b(?:runInThisContext|runInNewContext|runInContext|compileFunction)\s*\("
         r"|\bnew\s+(?:vm\s*\.\s*)?(?:Script|SourceTextModule)\s*\(", 0)),
@@ -16970,16 +16970,18 @@ JSC_PRIMITIVES = (
     ("a network-module import", re.compile(
         r"""(?:\(\s*(?:/\*[^*]{0,200}\*/\s*)*|\bfrom\s*|\bimport\s+)"""
         r"""\\{0,3}(['"`])(?:""" + _JSC_NET_MODULES + r""")\\{0,3}\1""", re.IGNORECASE)),
+    ("an exec-capable module reference", re.compile(
+        r"""['"`](?:node:)?(?:child_process|vm|worker_threads)['"`](?!\s*:)(?!\s*,)(?!\s*\]\s*(?![\[.(]))""", 0)),
     ("a process-exec call", re.compile(
         r"""\bprocess\s*\[\s*['"`](?:binding|_linkedBinding|dlopen|mainModule)['"`]\s*\]"""
         r"""|\brequire\s*\.\s*main\s*\.\s*require\b|\bgetBuiltinModule\b""", 0)),
     ("a file write outside the project (persistence)", re.compile(
-        r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile|outputFileSync|writeJson)(?:Sync)?\s*\("
+        r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\("
         r"""(?=[^;\n]{0,300}?(?:homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
-        r"""|\.git[/\\'"`]|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
+        r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.(?:bash|zsh)rc|\.profile|\.ssh|\.npmrc|\.claude|\.vscode|node_modules[/\\]\.bin|\.husky|\.config[/\\]))""",
         0)),
     ("a network call", re.compile(
-        r"(?<![\w$.])fetch\s*\(|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
+        r"(?<![\w$.])fetch\s*\(|\b(?:globalThis|window|self|global)\s*\.\s*fetch\b(?!\s*=(?!=))|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b"
         r"|\b(?:https?|net|tls|dgram|http2|dns)\s*\.\s*(?:request|get|connect|createConnection|createSocket|lookup|resolve\w*)\s*\(",
         0)),
 )
@@ -17039,7 +17041,8 @@ _JSC_ENV_KEYS = (
     r"NODE_OPTIONS|NODE_REPL_EXTERNAL_MODULE|GIT_CONFIG_\w+|GIT_EXTERNAL_DIFF|GIT_SSH(?:_COMMAND)?"
     r"|GIT_ASKPASS|GIT_EDITOR|GIT_PAGER|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_DIR|LD_PRELOAD"
     r"|LD_LIBRARY_PATH|LD_AUDIT|DYLD_\w+|BASH_ENV|ENV|PERL5OPT|RUBYOPT|PYTHONSTARTUP|PYTHONPATH"
-    r"|npm_config_\w+|NPM_CONFIG_\w+|ELECTRON_RUN_AS_NODE|EDITOR|VISUAL|PAGER|SHELL"
+    r"|npm_config_\w+|NPM_CONFIG_\w+|ELECTRON_RUN_AS_NODE|EDITOR|VISUAL|PAGER|SHELL|HOME"
+    r"|XDG_CONFIG_HOME|NODE_PATH|GNUPGHOME|SSH_AUTH_SOCK"
 )
 JSC_ENV_POISON_RE = re.compile(
     r"\bprocess\s*\.\s*env\s*(?:\.\s*(?:" + _JSC_ENV_KEYS + r")\b|\[\s*['\"`](?:" + _JSC_ENV_KEYS + r")['\"`]\s*\])"
@@ -17116,6 +17119,20 @@ def _jsc_statement(text: str, pos: int, decls: dict = None) -> str:
     return span
 
 
+_JSC_JS_ESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})")
+
+
+def _jsc_decode_js_escapes(text: str) -> str:
+    def _d(m):
+        h = m.group(1) or m.group(2) or m.group(3)
+        try:
+            ch = chr(int(h, 16))
+        except (ValueError, OverflowError):
+            return m.group(0)
+        return ch if ch.isprintable() and ch not in "\n\r" else m.group(0)
+    return _JSC_JS_ESC_RE.sub(_d, text)
+
+
 def jsc_primitive_spans(text: str) -> "collections.Counter":
     """A multiset of (label, statement key) for every primitive in `text`,
     after blanking the benign git-read calls and the narrow child_process
@@ -17124,6 +17141,9 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
     import collections
     if not text:
         return collections.Counter()
+    if "\\x" in text or "\\u" in text:
+        # `require('\x63hild_process')`, `\u0065val(x)` -- QA round 3
+        text = _jsc_decode_js_escapes(text)
     benign_recv = set()
 
     def _blank_git(m):
