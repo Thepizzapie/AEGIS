@@ -17124,9 +17124,16 @@ def _jsc_decl_map(text: str) -> dict:
         if c >= 6:
             continue
         counts[name] = c + 1
-        ls = text.rfind("\n", 0, m.start()) + 1
-        le = text.find("\n", m.end())
-        line = " ".join(text[ls:le if le != -1 else len(text)].split())[:500]
+        # bounded window (QA round 17: unbounded line scans were quadratic
+        # on long/minified lines)
+        lo = max(0, m.start() - 400)
+        ls = text.rfind("\n", lo, m.start()) + 1
+        if ls == 0:
+            ls = lo
+        le = text.find("\n", m.end(), m.end() + 400)
+        if le == -1:
+            le = min(len(text), m.end() + 400)
+        line = " ".join(text[ls:le].split())[:500]
         # every (re)assignment is part of the key (QA round 6: `cmd = '..'`
         # added before a reviewed `exec(cmd)`)
         out[name] = (out[name] + " | " + line) if name in out else line
@@ -17194,6 +17201,20 @@ def _jsc_decode_js_escapes(text: str) -> str:
 
 
 def jsc_primitive_spans(text: str) -> "collections.Counter":
+    """Memoised wrapper (QA round 17: the same pre/post text was rescanned
+    per command/entry)."""
+    import collections
+    if not text:
+        return collections.Counter()
+    return collections.Counter(dict(_jsc_primitive_spans_cached(text)))
+
+
+@functools.lru_cache(maxsize=64)
+def _jsc_primitive_spans_cached(text: str) -> tuple:
+    return tuple(_jsc_primitive_spans_raw(text).items())
+
+
+def _jsc_primitive_spans_raw(text: str) -> "collections.Counter":
     """A multiset of (label, statement key) for every primitive in `text`,
     after blanking the benign git-read calls and the narrow child_process
     import they need. Multiset (not set) so a SECOND identical line added

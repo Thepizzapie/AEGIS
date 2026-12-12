@@ -25403,34 +25403,50 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
     write_ish = bool(re.search(r"write|create|put|save|upload|push|update|copy|move|rename|download|apply|patch"
                                r"|edit|replace|insert|append|modify|change", (ev.tool or "").lower()))
     top_is_cfg = bool(top_path) and _jsc_is_cfg(top_path)
+    # one cumulative post-image per target path, diffed once at the end
+    # (QA round 17: per-entry diffs were O(entries x file size), and two
+    # entries for one path could assemble a primitive between them)
+    images = {}
+    import time as _time
+    t0 = _time.monotonic()
     for pv, d in found:
         if d is a and top_is_cfg and pv == top_path:
             continue  # the flat Edit/Write analysis judges this one
+        if _time.monotonic() - t0 > _JSC_RULE_SECONDS:
+            return pv, "a structure too costly to analyse in time (failing closed)"
         if not isinstance(d, dict):
             d = {}
         olds = [d[k] for k in _JSC_OLD_KEYS if isinstance(d.get(k), str)]
         news = [d[k] for k in _JSC_NEW_KEYS if isinstance(d.get(k), str)]
         sub_pairs = _bte_edit_pairs(d)
-        pre = _jsc_read_target(ev, pv)
+        key = os.path.normpath(os.path.join(ev.cwd or os.getcwd(), os.path.expanduser(pv)))
+        if key not in images:
+            if len(images) >= 32:
+                return pv, "too many config targets to analyse (failing closed)"
+            disk = _jsc_read_target(ev, pv)
+            base0 = disk if disk is not None else "\n".join(
+                [o for o, _n, _r in sub_pairs] + olds)
+            images[key] = [pv, base0, base0]
+        cur = images[key][2]
         if sub_pairs:
-            post = pre or "\n".join(o for o, _n, _r in sub_pairs)
-            base = post
+            post = cur
             for old, new, rall in sub_pairs:
                 if old and old in post:
                     post = post.replace(old, new) if rall else post.replace(old, new, 1)
                 else:
                     post = post + "\n" + new
-            added = _jsc_introduced(base, post)
+            images[key][2] = post
+            continue
         elif news:
-            base = pre if pre is not None else "\n".join(olds)
-            post = base
+            post = cur
             for o in olds:
                 if o and o in post:
                     post = post.replace(o, news[0], 1)
                     break
             else:
-                post = (pre or "") + "\n" + "\n".join(news)
-            added = _jsc_introduced(base, post)
+                post = post + "\n" + "\n".join(news)
+            images[key][2] = post
+            continue
         else:
             # renamed/moved/copied onto a config, or encoded content -- only
             # for a write-ish tool or beside content-like keys (QA round 7:
@@ -25440,8 +25456,11 @@ def _jsc_mcp_nested_hit(ev: Event, a: dict, top_path: str):
             if (write_ish or content_sib) and (d is not a or not top_is_cfg):
                 return pv, "content the guard cannot read (a rename/copy source, encoded data, or a URL)"
             continue
-        if added:
-            return pv, "it adds " + _jsc_labels(added)
+    for _key, (pv, base, post) in images.items():
+        if post != base:
+            added = _jsc_introduced(base, post)
+            if added:
+                return pv, "it adds " + _jsc_labels(added)
     if top_is_cfg and not any(k in a for k in _JSC_NEW_KEYS + ("edits", "old_string", "new_string")):
         other = [k for k in a if k not in _JSC_PATH_KEYS and k not in ("path", "uri")]
         if other or re.search(r"write|create|put|save|upload|push|commit|update|copy|move|download|apply|patch",
@@ -25628,7 +25647,7 @@ _JSC_WRITE_EXACT = frozenset(("cp", "cpsync", "mv", "ln", "ln_s", "ln_sf", "link
                               "exec", "execsync", "execfile", "execfilesync", "execv", "execvp", "execve",
                               "execl", "execlp", "spawnsync", "fork", "install", "put", "binwrite"))
 _JSC_WRITE_NOT = frozenset(("deepcopy", "islink", "readlink", "readlinksync", "lstat", "copysign",
-                            "writable", "iswritable", "readable"))
+                            "writable", "iswritable", "readable", "copywithin", "removeprefix", "removesuffix"))
 _JSC_INTERP_WRITE_STATIC_RE = re.compile(
     r"\bsubprocess\b|\bos\s*\.\s*(?:replace|open|remove|link|symlink)\b|\bchild_process\b"
     r"|\bPath\s*\([^)]{0,200}\)\s*\.\s*(?:replace|rename|symlink_to|hardlink_to|touch)\b"
@@ -25681,8 +25700,14 @@ def _jsc_interp_writes(code: str, lang: str = "") -> bool:
     for m in _JSC_IDENT_RE.finditer(probe):
         name = m.group(0)
         low = name.lower()
-        if low in _JSC_WRITE_NOT:
+        if low in _JSC_WRITE_NOT or (low.startswith("remove") and not any(
+                st in low for st in _JSC_WRITE_STEMS if st != "move")):
             continue
+        if low == "copy" and m.start() > 0 and probe[m.start() - 1] == ".":
+            recv = re.search(r"([\w$]+)\s*\.\s*$", probe[max(0, m.start() - 40):m.start()])
+            if not recv or recv.group(1) not in ("shutil", "fs", "fse", "FileUtils", "File", "IO", "Deno",
+                                                 "shelljs", "sh", "os"):
+                continue  # `dict.copy()` / `copy.copy(x)` are in-memory
         if not (low in _JSC_WRITE_EXACT or any(st in low for st in _JSC_WRITE_STEMS)):
             continue
         prev = probe[m.start() - 1] if m.start() else " "
@@ -26735,6 +26760,9 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
     # `tsc --outFile cfg`, `git show --output=cfg`).
     if any(_jsc_is_cfg(d) or _jsc_glob_hits_cfg(d, cwd) for d in _jsc_out_dests(words)):
         return "a tool writing its output onto a JS/TS tool config (content not visible to the guard)"
+    v = _jsc_safe_tool_writes(words, cwd, strict)
+    if v:
+        return v
     if w0l in _JSC_PKG_RUNNERS or (w0l in _JSC_PKG_MGRS and len(words) > 1
                                    and not (w0l == "bun" and (_jsc_has_code_flag(words) or stdin_code.strip()))):
         rest = []
@@ -27195,12 +27223,20 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
             expanded.append(t)
     import time as _time
     t_start = _time.monotonic()
+    images = _jsc_whole.setdefault("images", {})
     for t in expanded[:16]:
-        if _time.monotonic() - t_start > _JSC_REPLAY_SECONDS:
-            return _OPAQUE  # whole-replay deadline (QA round 14)
-        pre = _jsc_read_file(cwd, t)
-        if pre is None:
-            continue
+        if _time.monotonic() - t_start > _JSC_REPLAY_SECONDS or _jsc_past_deadline():
+            return _OPAQUE  # whole-replay deadline (QA rounds 14 / 17)
+        key = os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
+        if key in images:
+            pre = images[key][1]  # cumulative post-image within one command (QA round 17)
+        else:
+            pre = _jsc_read_file(cwd, t)
+            if pre is None:
+                continue
+            images[key] = [pre, pre]
+            if len(images) > 32:
+                return _OPAQUE
         total += len(pre)
         if total > _JSC_REPLAY_BYTES:
             return _OPAQUE
@@ -27235,12 +27271,26 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
         except (re.error, IndexError, ValueError, _JscReplayTimeout, OverflowError, RecursionError):
             return _OPAQUE  # a substitution the guard cannot replay
         post = "\n".join(out_units)
-        if post == pre:
+        images[key][1] = post
+        # judged once per target at the end of the command
+        # (`_jsc_image_verdict`), so successive edits are seen together
+    return None
+
+
+def _jsc_image_verdict() -> Optional[str]:
+    for key, (orig, cur) in (_jsc_whole.get("images") or {}).items():
+        if cur == orig:
             continue
-        added = _jsc_introduced(pre, post)
+        added = _jsc_introduced(orig, cur)
         if added:
             return _jsc_labels(added) + " introduced into a JS/TS tool config by a substitution"
     return None
+
+
+def _jsc_past_deadline() -> bool:
+    import time as _time
+    dl = _jsc_whole.get("deadline")
+    return bool(dl) and _time.monotonic() > dl
 
 
 def _jsc_perl_subs(sc: str):
@@ -27462,6 +27512,42 @@ _JSC_OUT_FLAGS = frozenset(("-o", "--out", "--outfile", "--outFile", "--out-file
                             "--entry-names", "--out-base"))
 
 
+_JSC_OUTDIR_FLAGS = ("--outDir", "--outdir", "--out-dir", "-d", "--dist", "--outbase")
+
+
+def _jsc_safe_tool_writes(words: list, cwd: str, strict: bool) -> Optional[str]:
+    """Write modes of otherwise safe-listed tools (QA round 17)."""
+    if not words:
+        return None
+    w = list(words)
+    if w[0] in ("npx", "bunx", "pnpx") and len(w) > 1:
+        w = w[1:]
+    t = w[0].lower()
+    if t in ("dos2unix", "unix2dos", "mac2unix", "unix2mac") and any(x in ("-n", "--newfile") for x in w[1:]):
+        ops = [x for x in w[1:] if not x.startswith("-")]
+        if any(_jsc_is_cfg(x) for x in ops[1::2]):
+            return "a line-ending conversion writing a new JS/TS tool config from another file (not visible)"
+    if t == "xxd" and any(re.match(r"^-[a-zA-Z]*r", x) or x == "-revert" for x in w[1:]):
+        ops = [x for x in w[1:] if not x.startswith("-")]
+        if len(ops) >= 2 and _jsc_is_cfg(ops[-1]):
+            return "an `xxd -r` writing a JS/TS tool config (content not visible to the guard)"
+    if t in ("fd", "fdfind") and any(x in ("-x", "-X", "--exec", "--exec-batch") or x.startswith("--exec")
+                                     for x in w[1:]):
+        return "an `fd --exec` touching a JS/TS tool config (effect not visible to the guard)" if strict else None
+    if t in ("lerna", "nx") and len(w) > 1 and w[1] in ("exec", "run-many", "run") and "--" in w:
+        return "a monorepo command runner touching a JS/TS tool config (effect not visible)" if strict else None
+    if t in ("tsc", "esbuild", "tsup", "swc", "babel", "rollup", "tsdown"):
+        has_outdir = any(x in _JSC_OUTDIR_FLAGS or x.split("=", 1)[0] in _JSC_OUTDIR_FLAGS for x in w[1:])
+        for x in w[1:]:
+            if x.startswith("-") or not _jsc_is_cfg(x):
+                continue
+            full = os.path.normpath(os.path.join(cwd, os.path.expanduser(x)))
+            root = os.path.normpath(cwd)
+            if has_outdir and not (full == root or full.startswith(root.rstrip(os.sep) + os.sep)):
+                return "an out-of-tree config compiled into the project (content not visible to the guard)"
+    return None
+
+
 def _jsc_out_dests(words: list) -> list:
     """Destinations of a tool's own output options (`-o f`, `-of`,
     `--outfile=f`, `sort -o f`, `uniq in OUT`, `git ... --output=f`)."""
@@ -27482,6 +27568,12 @@ def _jsc_out_dests(words: list) -> list:
                 out.append(t.split("=", 1)[1] + ".js")
         elif re.match(r"^-o[^-=]", t) and w0 not in ("curl", "wget"):
             out.append(t[2:])
+    if "rollup" in [x.lower() for x in words[:3]]:
+        for i, t in enumerate(words):
+            if t == "--file" and i + 1 < len(words):
+                out.append(words[i + 1])
+            elif t.startswith("--file="):
+                out.append(t.split("=", 1)[1])
     if w0 == "uniq":
         pos = [w for w in words[1:] if not w.startswith("-")]
         if len(pos) >= 2:
@@ -27635,24 +27727,34 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     # fabricates structure (QA round 4 false positives).
     if scan and scan != raw and _JSC_DECODE_HINT_RE.search(raw):
         passes.append((scan[len(raw):] if scan.startswith(raw) else scan, False))
+    import time as _time
     _jsc_whole["cmd"] = raw
     _jsc_whole["writes"] = []
     _jsc_whole["vars"] = {}
+    _jsc_whole["images"] = {}
+    _jsc_whole["deadline"] = _time.monotonic() + _JSC_RULE_SECONDS
     _jsc_glob_state["budget"] = _JSC_GLOB_BUDGET
     _jsc_glob_state["cache"] = {}
     for whole, strict in passes:
         cmds = _jsc_split(whole[:_JSC_SHELL_CAP])
         prev = None
         for k, (text, bodies, piped) in enumerate(cmds[:2000]):
+            if _jsc_past_deadline():
+                return "a command too costly to analyse in time (failing closed)"
             what = _jsc_analyse_cmd(text, bodies, piped, prev, cwd, strict)
             if what and (strict or " into a JS/TS" in what):
                 return what
             prev = (text, bodies, piped)
         if strict:
-            what = _jsc_assembled_writes(cwd)
+            what = _jsc_assembled_writes(cwd) or _jsc_image_verdict()
             if what:
                 return what
+            if _jsc_past_deadline():
+                return "a command too costly to analyse in time (failing closed)"
     return None
+
+
+_JSC_RULE_SECONDS = 1.5
 
 
 def _jsc_assembled_writes(cwd: str) -> Optional[str]:
@@ -27671,9 +27773,12 @@ def _jsc_assembled_writes(cwd: str) -> Optional[str]:
     for key, (pre, post) in per.items():
         added = patterns.jsc_primitive_spans(post) - patterns.jsc_primitive_spans(pre)
         if not added:
-            # also the glued form: appends without separators
-            added = patterns.jsc_primitive_spans(post.replace("\n", "")) - \
-                patterns.jsc_primitive_spans(pre.replace("\n", ""))
+            # also the glued form: appends without separators -- only the
+            # appended tail plus a margin (QA round 17: gluing a whole large
+            # file into one line was quadratic)
+            k = max(0, len(pre) - 2000)
+            added = patterns.jsc_primitive_spans(post[k:].replace("\n", "")) - \
+                patterns.jsc_primitive_spans(pre[k:].replace("\n", ""))
         if added:
             return _jsc_labels(added) + " assembled into a JS/TS tool config by successive writes"
     return None
@@ -27949,6 +28054,18 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `Path::Tiny->spew`, Python `Path(cfg).open('w')`, and false positives
     (`list.append`, JS template literals, `stdout.write`, regex `.exec`,
     `numpy as np`, `islink`, `deepcopy`, `platform.system()`).
+    Round 17 found no realistic bypass and FAILED it on performance:
+    `_jsc_decl_map`'s unbounded line scans (quadratic on long/minified
+    lines, and on the glued-append pass), one full-file re-diff per chained
+    sed/perl command, and one per MCP multi-file entry. Now: bounded decl
+    windows, a glued pass over the appended tail only, memoised primitive
+    scans, ONE cumulative post-image per target in both the shell and MCP
+    branches (diffed once, which also closes primitives split across two
+    edits of the same file), and a 1.5s per-call deadline that fails
+    closed. Also safe-listed tools' write modes (`dos2unix -n`, `xxd -r`,
+    `rollup --file`, `fd -x/-X`, `lerna/nx exec --`, an out-of-tree config
+    compiled into the project with `--outDir`) and `removeprefix`/
+    `dict.copy()` false positives. `git stash pop` is whole-tree (below).
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

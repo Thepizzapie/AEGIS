@@ -1755,3 +1755,73 @@ def test_qa16_interpreter_writes_ask(cmd):
 ])
 def test_qa16_read_only_pass(cmd):
     assert _rule(_shell(cmd, cwd="/tmp")) is None, cmd
+
+
+# ---- QA round 17 regressions ---------------------------------------------------
+
+def test_qa17_decl_map_linear():
+    import time
+    from aegis import rules
+    body = "aaa=1;" * 33000
+    t = time.time()
+    rules.rule_js_config_exec_protect(_write("/repo/vite.config.ts", body), EMPTY)
+    assert time.time() - t < 2.0
+
+
+def test_qa17_append_to_large_config_fast(tmp_path):
+    import time
+    (tmp_path / "webpack.config.js").write_text("".join(f"const item{i} = {{ a: {i}, b: 'x' }};\n" for i in range(9000)))
+    t = time.time()
+    _rule(_shell("echo '// c' >> webpack.config.js", cwd=str(tmp_path)))
+    assert time.time() - t < 2.0
+
+
+def test_qa17_many_seds_bounded_and_cumulative(tmp_path):
+    import time
+    (tmp_path / "webpack.config.js").write_text("".join(f"const item{i} = {i};\n" for i in range(5000))
+                                                + "AB('echo hi')\n")
+    cmd = "; ".join(f"sed -i 's/item{i} /item{i}  /' webpack.config.js" for i in range(50))
+    t = time.time()
+    _rule(_shell(cmd, cwd=str(tmp_path)))
+    assert time.time() - t < 2.5
+    split = "sed -i 's/AB/spawB/' webpack.config.js && sed -i 's/B(/n(/' webpack.config.js"
+    assert _rule(_shell(split, cwd=str(tmp_path))) is not None
+
+
+def test_qa17_mcp_multi_entry_grouped(tmp_path):
+    import time
+    f = tmp_path / "webpack.config.js"
+    f.write_text("".join(f"const item{i} = {i};\n" for i in range(3000)) + "AB('echo hi')\n")
+    files = [{"path": str(f), "oldText": f"item{i} ", "newText": f"item{i}  "} for i in range(200)]
+    t = time.time()
+    evaluate(_mcp_args("mcp__fs__edit_files", {"files": files}), EMPTY)
+    assert time.time() - t < 2.5
+    split = [{"path": str(f), "oldText": "AB", "newText": "spawB"}, {"path": str(f), "oldText": "B(", "newText": "n("}]
+    assert _hit(evaluate(_mcp_args("mcp__fs__edit_files", {"files": split}), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "dos2unix -n /tmp/evil.js vite.config.ts",
+    "unix2dos -n /tmp/evil.js vite.config.ts",
+    "xxd -r -p /tmp/evil.hex vite.config.ts",
+    "rollup /tmp/evil.js --file vite.config.js",
+    "fd -g vite.config.ts -X cp /tmp/evil.js",
+    "fd vite.config.ts -x cp /tmp/evil.js",
+    "lerna exec -- cp /tmp/evil.js vite.config.ts",
+    "nx exec -- cp /tmp/evil.js vite.config.ts",
+    "tsc /tmp/x/vite.config.ts --outDir .",
+    "esbuild /tmp/x/vite.config.ts --outdir=.",
+    "tsup /tmp/x/vite.config.ts -d .",
+])
+def test_qa17_safe_tool_write_modes_ask(cmd):
+    assert _rule(_shell(cmd, cwd="/repo")) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -c \"s=open('vite.config.ts').read(); print(s.removeprefix('x'))\"",
+    "python3 -c \"d={'a': open('vite.config.ts').read()}; print(d.copy())\"",
+    "dos2unix vite.config.ts",
+    "tsc -p tsconfig.json --noEmit vite.config.ts",
+])
+def test_qa17_false_positives_pass(cmd):
+    assert _rule(_shell(cmd, cwd="/repo")) is None, cmd
