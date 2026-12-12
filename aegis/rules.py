@@ -26547,21 +26547,38 @@ def _jsc_copy_dests(words: list, cwd: str):
     verb = words[0].lower()
     toks = []
     braced = []
-    for w in words[1:]:
+    rest_words = words[1:]
+    if verb == "git" and rest_words and rest_words[0] == "mv":
+        rest_words = rest_words[1:]  # QA round 26: `git mv a{,b}`
+    skip_next = False
+    for w in rest_words:
         if not w.startswith("-") and re.search(r"\{[^{}]*,[^{}]*\}", w):
             ex = _jsc_brace_expand(w, 64)
             toks.extend(ex)
             braced.extend(ex)
         else:
             toks.append(w)
-    if braced and len([t for t in toks if not t.startswith("-")]) != 2:
+    has_t = any(t in ("-t", "--target-directory", "-S", "--suffix") or t.startswith("--target-directory=")
+                for t in toks)
+    plain = []
+    sk = False
+    for t in toks:
+        if sk:
+            sk = False
+            continue
+        if t in ("-t", "--target-directory", "-S", "--suffix"):
+            sk = True
+            continue
+        if not t.startswith("-"):
+            plain.append(t)
+    if braced and not has_t and len(plain) != 2:
         # an irregular brace shape: every config it names is a destination
         # with unknown pairing (fail closed)
         extra = [t for t in braced if _jsc_is_cfg(t)]
         if extra:
             return extra, []
     if verb == "git" and toks and toks[0] == "mv":
-        toks = toks[1:]
+        toks = toks[1:]  # (already stripped above for the brace count)
     args = [t for t in toks if not t.startswith("-")]
     tdir = None
     for i, t in enumerate(toks):
@@ -28105,10 +28122,15 @@ def _jsc_copy_verdict(dests: list, srcs: list, cwd: str, move: bool = False) -> 
             k_src = _jsc_key(cwd, src)
             c = _jsc_vfs_get(cwd, src)
             if c is not None and c != _JSC_UNK:
-                if k_src in _jsc_vfs() or (_jsc_trusted_base(cwd, src) and _jsc_is_cfg(d)) \
+                d_prev = _jsc_vfs_get(cwd, d)
+                fresh_rename = move and d_prev is None and _jsc_trusted_base(cwd, src) and _jsc_is_cfg(d)
+                if k_src in _jsc_vfs() or fresh_rename \
                         or _jsc_command_is_pure_except(cwd, _jsc_whole.get("cur_text")):
                     content = c
-                    if k_src not in _jsc_vfs() and _jsc_trusted_base(cwd, src):
+                    # only a rename onto a NEW name is judged against its
+                    # source; a copy over an existing config is judged
+                    # against what that config held (QA round 26)
+                    if k_src not in _jsc_vfs() and fresh_rename:
                         base = c
         is_cfg_dest = (_jsc_is_cfg(d) or _jsc_glob_hits_cfg(d, cwd)) and not _jsc_outside_tmp(d, cwd)
         if is_cfg_dest and (content == _JSC_UNK or re.search(r"[*?\[{]", d)):
@@ -28664,6 +28686,11 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     visible config edit followed by a `node -e`/`python3 -c` helper no
     longer asks -- and renaming an in-project config to another config
     name no longer requires the rest of the call to be read-only.
+    Round 26 PASSED (no high-severity issue). Its two medium findings were
+    closed before merge: brace `git mv a.config.{ts,mts}` / `mv -t dir
+    x.config.{js,mjs}` no longer ask, and the rename shortcut applies only
+    to a genuine rename onto a NEW name (a template copied over a live
+    config is judged against the live config's content, so it asks).
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -28694,7 +28721,10 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `process.env = {...process.env, ...}` asks (the Vite `loadEnv` idiom
     included); an out-of-tree helper named in a data key (`globalSetup:
     '/tmp/x.js'`, `require(os.homedir() + ..)`, `import(variable)`) is the
-    helper-module limit above; input sent to a running REPL through an MCP
+    helper-module limit above; a rename of an in-project config onto a new
+    name is trusted even after a build step (`npm run gen && mv vite.config
+    .ts vite.config.mts`), since the source is the live config already;
+    input sent to a running REPL through an MCP
     process tool is not judged; config names outside the list (legacy
     `cypress/plugins/index.js`, `jest.preset.js`, `plopfile.js`,
     `Jakefile.js`, `truffle-config.js`, `serverless.ts`) are not covered; an opaque stream piped

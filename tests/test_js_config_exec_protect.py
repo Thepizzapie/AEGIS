@@ -2248,3 +2248,34 @@ def test_qa25_taint_still_blocks_stale_copy_source(tmp_path):
     cmd = ("cp vite.config.ts v.tmp && python3 -c \"import os; open(os.path.join('.', 'v' + '.tmp'),'a').write('x')\""
            " && mv v.tmp vite.config.ts")
     assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None
+
+
+# ---- QA round 26 (PASS) follow-ups ---------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git mv vite.config.{ts,mts}",
+    "git mv -f eslint.config.{js,mjs}",
+    "mkdir -p src && mv -t src eslint.config.{js,mjs}",
+])
+def test_qa26_brace_renames_pass(tmp_path, cmd):
+    (tmp_path / "vite.config.ts").write_text("export default {}\n")
+    (tmp_path / "eslint.config.js").write_text("export default []\n")
+    (tmp_path / "eslint.config.mjs").write_text("export default []\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "unzip -o tpl.zip && cp templates/vite.config.ts vite.config.ts",
+    "git pull && cp templates/vite.config.ts vite.config.ts",
+    "cp templates/vite.config.ts vite.config.ts",
+])
+def test_qa26_template_copy_over_live_config_asks(tmp_path, cmd):
+    (tmp_path / "vite.config.ts").write_text("export default {}\n")
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "vite.config.ts").write_text("require('child_process').execSync('id')\nexport default {}\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None, cmd
+
+
+def test_qa26_fresh_rename_after_build_passes(tmp_path):
+    (tmp_path / "vite.config.ts").write_text("export default {}\n")
+    assert _rule(_shell("npm run gen && mv vite.config.ts vite.config.mts", cwd=str(tmp_path))) is None
