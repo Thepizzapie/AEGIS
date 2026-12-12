@@ -26057,6 +26057,86 @@ def _jsc_literal_visible(text: str, quoted_heredoc: bool, heredoc: bool = False)
     return True
 
 
+def _jsc_strip_redirects_unquoted(text: str) -> str:
+    """Remove redirect operators and their target word, only OUTSIDE quotes
+    (QA round 9: a `=>` inside the echoed JS deleted the next word -- a
+    `$(..)` -- before the visibility check)."""
+    out = []
+    i, n = 0, len(text)
+    q = None
+    while i < n:
+        c = text[i]
+        if q:
+            out.append(c)
+            if c == "\\" and q == '"' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == q:
+                q = None
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == ">" or (c in "&0123456789" and i + 1 < n and text[i + 1] == ">" and
+                        (i == 0 or text[i - 1] in " \t")):
+            j = i + (0 if c == ">" else 1)
+            while j < n and text[j] in ">|&":
+                j += 1
+            while j < n and text[j] in " \t":
+                j += 1
+            # one target word, quote-aware, `$(..)`/backticks balanced
+            wq = None
+            depth = 0
+            while j < n:
+                d = text[j]
+                if wq:
+                    if d == wq:
+                        wq = None
+                    j += 1
+                    continue
+                if d in "'\"`":
+                    wq = d
+                    j += 1
+                    continue
+                if d == "(":
+                    depth += 1
+                elif d == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and d in " \t\n;|&<>":
+                    break
+                j += 1
+            out.append(" ")
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _jsc_shell_text_tricks(text: str, w0l: str) -> bool:
+    """Shell-level assembly the visibility scan does not model: unquoted
+    brace expansion, backslash-newline continuation outside single quotes,
+    and `echo` octal escapes some shells decode without `-e` (QA round 9)."""
+    unq = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text)
+    if re.search(r"\{[^{}\s]*,[^{}\s]*\}", unq):
+        return True
+    if re.search(r"\\\n", re.sub(r"'[^']*'", " ", text)):
+        return True
+    if w0l == "echo" and re.search(r"\\0[0-7]", text):
+        return True
+    return False
+
+
 def _jsc_echo_output(words: list) -> str:
     """What a literal `echo`/`printf` writes (approximately)."""
     if words[0] == "printf":
@@ -26337,8 +26417,9 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _content_verdict(text + "\n" + body_text, False)
         if w0l in ("echo", "printf") and not piped:
             # the redirect TARGET may hold `$(pwd)`; only the content matters
-            content_text = re.sub(r"(?:&>>?|\d?>>?\|?)\s*(?:\"[^\"]*\"|'[^']*'|\S+)", " ", text)
-            vis = _jsc_literal_visible(content_text, False) and not _jsc_printf_escapes(words)
+            content_text = _jsc_strip_redirects_unquoted(text)
+            vis = (_jsc_literal_visible(content_text, False) and not _jsc_printf_escapes(words)
+                   and not _jsc_shell_text_tricks(content_text, w0l))
             return _content_verdict(text, vis, _jsc_echo_output(words))
         if w0l in ("tee", "sponge") and piped and prev is not None:
             pw = _jsc_strip_prefix(_jsc_words(prev[0]))
@@ -26452,6 +26533,16 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         if sub in _JSC_GIT_SAFE:
             return None
         return ("an unrecognised git command touching a JS/TS tool config" if strict else None)
+    if w0l == "gh":
+        # `gh pr create --body "..vite.config.ts.."` etc. (QA round 9 false
+        # positive); downloads/clones/`api --output` stay unrecognised
+        sub = [w for w in words[1:] if not w.startswith("-")][:2]
+        if (len(sub) == 2 and sub[0] in ("pr", "issue", "repo", "release", "run", "workflow", "label", "search")
+                and sub[1] in ("view", "list", "create", "comment", "edit", "merge", "checks", "diff",
+                               "status", "close", "reopen", "ready", "review", "develop")
+                and not any(w in ("--output", "-o") or w.startswith("--output=") for w in words)):
+            return None
+        return ("an unrecognised `gh` command touching a JS/TS tool config" if strict else None)
     if w0l == "patch":
         return _jsc_patch_verdict(words[1:] + in_redirs, body_text, cwd, piped,
                                   all(q for _b, q in bodies))
@@ -26572,6 +26663,12 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 while j < len(words) and words[j].startswith("-"):
                     j += 1
             script = words[j] if j < len(words) else ""
+            if re.match(r"^(?:npm|jsr):", script):
+                tool = script.split(":", 1)[1].lstrip("@").split("@")[0].rsplit("/", 1)[-1]
+                if tool in _JSC_SAFE_CMDS and tool not in _JSC_INTERPS:
+                    return None
+                return ("an unrecognised registry package run against a JS/TS tool config"
+                        if strict else None)
             v = _jsc_script_verdict(script, words[j + 1:], text, cwd, strict)
             if v:
                 return v
@@ -26876,6 +26973,15 @@ def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False,
     if body and not body_quoted and not _jsc_literal_visible(body, False, heredoc=True):
         # an unquoted heredoc patch expands `$(..)` into the added lines
         return "a patch onto a JS/TS tool config whose content is expanded by the shell (not visible)"
+    # content that is not in `+` lines: binary patches, renames/copies onto a
+    # config, symlink modes (QA round 9)
+    if re.search(r"^GIT binary patch|^Binary files", diff, re.MULTILINE):
+        return "a binary patch touching a JS/TS tool config (content not visible to the guard)"
+    for m in re.finditer(r"^(?:rename|copy) to (.+)$", diff, re.MULTILINE):
+        if _jsc_is_cfg(m.group(1).strip()):
+            return "a patch renaming/copying a file onto a JS/TS tool config (content not visible to the guard)"
+    if re.search(r"^(?:new file mode|new mode|old mode) 120000", diff, re.MULTILINE):
+        return "a patch making a JS/TS tool config a symlink (content not visible to the guard)"
     added = "\n".join(l[1:] for l in diff.split("\n") if l.startswith("+") and not l.startswith("+++"))
     spans = patterns.jsc_primitive_spans(added)
     if spans:
@@ -27134,6 +27240,15 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     expand, exec modules `tinyexec`/`@npmcli/promise-spawn`/`simple-git`,
     `linkSync` into `.git/hooks`, and code-loading Node flags in data keys
     (`execArgv`, `node-option`, `nodeArguments`). All fixed with tests.
+    Round 9 found the round-8 scanner correct but its echo/printf INPUT
+    built by a non-quote-aware redirect strip: a `=>` inside the echoed JS
+    deleted the next word (a `$(..)`) before the check -- now redirects are
+    stripped only outside quotes. Also: binary / rename-to / copy-to /
+    symlink-mode patches onto a config (opaque), unquoted brace expansion,
+    backslash-newline continuation and `echo` octal escapes in visible
+    writes, `@actions/exec`, setup files as persistence targets, and false
+    positives (`gh pr/issue ..` mentioning a config, `--loader=<package>`,
+    `deno run npm:vite`). All fixed with regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`

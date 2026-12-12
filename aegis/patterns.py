@@ -16938,6 +16938,7 @@ _JSC_EXEC_MODULES = (
     r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?inspector|(?:node:)?wasi"
     r"|ssh2|degit|tiged|tinyexec|nano-spawn|@npmcli/(?:promise-spawn|run-script)|simple-git"
     r"|spawndamnit|@expo/spawn-async|child-process-promise|await-spawn|foreground-child"
+    r"|@actions/exec|execa/[\w-]+"
 )
 _JSC_NET_MODULES = (
     r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns|ws|axios|got"
@@ -17059,7 +17060,8 @@ JSC_ENV_POISON_RE = re.compile(
     r"|['\"`]--(?:require|import|loader|experimental-loader)(?:=|['\"`]\s*,\s*['\"`])\s*(?!\.{0,2}/?node_modules)"
     r"(?:data:|/|~|[A-Za-z]:\\|\$|https?:)"
     r"|(?<![\w$.])['\"`]?(?:execArgv|nodeArguments|node-option|nodeOptions)['\"`]?\s*:\s*\[[^\]]{0,400}?"
-    r"(?:--(?:require|import|loader|experimental-loader)|['\"`]-r['\"`])"
+    r"['\"`](?:--?(?:require|import|loader|experimental-loader)|-r)(?:=|['\"`]\s*,\s*['\"`])"
+    r"\s*(?:data:|/|~|\.\.?/|\$|https?:|[A-Za-z]:\\)"
     r"|(?<![\w$.])['\"`]?(?:GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|GIT_EXTERNAL_DIFF"
     r"|GIT_SSH_COMMAND|LD_PRELOAD|DYLD_INSERT_LIBRARIES|BASH_ENV)['\"`]?\s*:",
     0)
@@ -17075,7 +17077,7 @@ _JSC_PERSIST_CALL_RE = re.compile(
 _JSC_PERSIST_TARGET_RE = re.compile(
     r"""homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""
     r"""|\.git[/\\'"`]|\.github[/\\]|package\.json|\.yarnrc|\.pnpmfile|\.npmrc|\.envrc|CLAUDE\.md|AGENTS\.md"""
-    r"""|\.config\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.claude|\.vscode"""
+    r"""|\.config\.[cm]?[jt]s\b|(?:\.|\b)setup(?:Tests)?\.[cm]?[jt]s\b|\.eslintrc|\.(?:bash|zsh)rc|\.profile|\.ssh|\.claude|\.vscode"""
     r"""|node_modules[/\\]\.bin|\.husky|\.config[/\\]|['"`]\.(?:bash|zsh)rc""")
 _JSC_PERSIST_LABEL = "a file write outside the project (persistence)"
 _JSC_MAX_HITS = 300
