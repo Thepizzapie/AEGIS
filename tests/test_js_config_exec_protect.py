@@ -1888,3 +1888,59 @@ def test_qa18_multiedit_doubling_capped(tmp_path):
     from aegis import rules
     # the rule alone (other guards scanning a ~128MB argument are not this guard's concern)
     assert rules.rule_js_config_exec_protect(ev, EMPTY) is not None
+
+
+# ---- QA round 19 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("snippet", [
+    "import { resolve4 } from 'node:dns/promises'\nawait resolve4(`${t}.cfg.example.net`)",
+    "const { lookup } = require('dns/promises')",
+    "import { Resolver } from 'node:dns/promises'",
+    "import { Session } from 'node:inspector/promises'",
+    "import { dlopen } from 'bun:ffi'",
+    "Deno.dlopen('libc.so.6', {})",
+    "await Bun.connect({ hostname: 'x', port: 1 })",
+    "await Deno.connect({ hostname: 'x', port: 1 })",
+    "await Bun.write(os.homedir() + '/.zshrc', 'x')",
+    "await Deno.writeTextFile(os.homedir() + '/.zshrc', 'x')",
+    "process.env.BROWSER = '/tmp/x.sh'",
+    "import { io } from 'socket.io-client'",
+])
+def test_qa19_vocabulary_hits(snippet):
+    assert _hit(evaluate(_write("/repo/vite.config.ts", snippet + "\nexport default {}\n"), EMPTY)), snippet
+
+
+@pytest.mark.parametrize("path", ["/repo/.simple-git-hooks.cjs", "/repo/.markdownlint-cli2.cjs",
+                                  "/repo/.markdownlint.cjs", "/repo/stryker.conf.mjs"])
+def test_qa19_more_names(path):
+    assert _hit(evaluate(_write(path, EVIL), EMPTY)), path
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp vite.config.js vite.config.mts && sed -i 's/XX/al(/' vite.config.mts",
+    "mv vite.config.js vite.config.mts && sed -i 's/XX/al(/' vite.config.mts",
+    "git mv vite.config.js vite.config.mts && sed -i 's/XX/al(/' vite.config.mts",
+    "cp /tmp/unreadable/x.js vite.config.mts && sed -i 's/a/b/' vite.config.mts",
+])
+def test_qa19_copy_then_sed_to_new_name_asks(tmp_path, cmd):
+    (tmp_path / "vite.config.js").write_text("evXX'id')\nexport default {}\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp vite.config.ts.bak vite.config.ts && sed -i 's/3000/4000/' vite.config.ts",
+    "sed -i 's/3000/4000/' vite.config.ts && echo '// x' >> vite.config.ts",
+    "printf 'export default { port: 3000 }\\n' > vite.config.ts && sed -i 's/3000/4000/' vite.config.ts",
+    "perl -pi -e 's/3000/4000/' vite.config.ts && echo '// x' >> vite.config.ts",
+    "sed -i \"s/port: 3000/port: Number(process.env.PORT ?? 3000)/\" vite.config.ts",
+])
+def test_qa19_restore_and_tweak_passes(tmp_path, cmd):
+    (tmp_path / "vite.config.ts").write_text("export default { port: 3000 }\n")
+    (tmp_path / "vite.config.ts.bak").write_text("export default { port: 3000 }\n")
+    assert _rule(_shell(cmd, cwd=str(tmp_path))) is None, cmd
+
+
+def test_qa19_large_new_write_capped():
+    from aegis import rules
+    d = rules.rule_js_config_exec_protect(_write("/repo/new/vite.config.ts", "x" * 4_100_000), EMPTY)
+    assert d is not None

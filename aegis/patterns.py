@@ -16917,6 +16917,7 @@ _JSC_BASENAME = (
     r"|setupTests|setup-tests|global-?[Ss]etup|global-?[Tt]eardown"
     r"|[\w-]{1,60}(?:\.[\w-]{1,40})?\.config(?:\.[\w-]{1,40})?|\.[\w-]{1,40}rc"
     r"|\.eleventy|dangerfile|\.dependency-cruiser|lighthouserc|(?:tests?|spec)[/\\]setup"
+    r"|\.simple-git-hooks|\.markdownlint(?:-cli2)?|stryker\.conf"
     r"|gatsby-(?:config|node|ssr)"
     r")" + _JSC_EXT
     + r"|\.pnp\.c?js|\.pnp\.loader\.mjs"
@@ -16935,14 +16936,15 @@ JS_TOOL_CONFIG_PATH_RE = re.compile(
 # Modules whose mere import in a config is a process-exec capability.
 _JSC_EXEC_MODULES = (
     r"(?:node:)?child_process|execa|zx(?:/[\w-]+)?|shelljs|cross-spawn|node-pty"
-    r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?inspector|(?:node:)?wasi"
+    r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?inspector(?:/promises)?|(?:node:)?wasi|bun:ffi"
     r"|ssh2|degit|tiged|tinyexec|nano-spawn|@npmcli/(?:promise-spawn|run-script)|simple-git"
     r"|spawndamnit|@expo/spawn-async|child-process-promise|await-spawn|foreground-child"
     r"|@actions/exec|execa/[\w-]+|exec-sh|promisify-child-process|node-ssh|concurrently|npm-run-all2?"
     r"|dax-sh|@lydell/node-pty|(?:npm|jsr):[\w@/.-]*(?:exec|spawn|shell|pty)[\w@/.-]*"
 )
 _JSC_NET_MODULES = (
-    r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns|ws|axios|got"
+    r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns(?:/promises)?|ws|axios|got"
+    r"|socket\.io-client|mqtt|nodemailer|basic-ftp|wretch|phin|got-scraping|bun:sqlite"
     r"|node-fetch|undici|superagent|request|needle|ky|cross-fetch|isomorphic-fetch|download|ofetch"
 )
 # Ordered (label, regex) vocabulary. Each match is a "primitive".
@@ -16959,7 +16961,8 @@ JSC_PRIMITIVES = (
         r"""\bimport\s*\{[^}]{0,200}(?<![\w$])(?:\$|spawn|spawnSync)(?![\w$])[^}]{0,200}\}\s*from\s*['"`]bun['"`]"""
         r"""|\b(?:require|import)\s*\(\s*['"`]bun['"`]\s*\)|\}\s*=\s*Bun\b""", 0)),
     ("a process-exec call", re.compile(
-        r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command)\b"
+        r"\bBun\s*\.\s*(?:spawn|spawnSync|\$)|\bDeno\s*\.\s*(?:run|Command|dlopen)\b"
+        r"|\b(?:Bun|Deno)\s*\.\s*(?:connect|connectTls|listen|udpSocket|listenDatagram)\b"
         r"|\bnew\s+Deno\s*\.\s*Command\b|\bprocess\s*\.\s*(?:binding|_linkedBinding|dlopen)\s*\("
         r"|\bprocess\s*\.\s*mainModule\b|\bmodule\s*\.\s*constructor\b|\bModule\s*\.\s*_load\b"
         # Node 22.15+/23.11+ `process.execve` (QA round 18)
@@ -17074,7 +17077,7 @@ _JSC_ENV_KEYS = (
     r"|GIT_ASKPASS|GIT_EDITOR|GIT_PAGER|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_DIR|LD_PRELOAD"
     r"|LD_LIBRARY_PATH|LD_AUDIT|DYLD_\w+|BASH_ENV|ENV|PERL5OPT|RUBYOPT|PYTHONSTARTUP|PYTHONPATH"
     r"|npm_config_\w+|NPM_CONFIG_\w+|ELECTRON_RUN_AS_NODE|EDITOR|VISUAL|PAGER|SHELL|HOME"
-    r"|XDG_CONFIG_HOME|NODE_PATH|GNUPGHOME|SSH_AUTH_SOCK"
+    r"|XDG_CONFIG_HOME|NODE_PATH|GNUPGHOME|SSH_AUTH_SOCK|BROWSER"
 )
 JSC_ENV_POISON_RE = re.compile(
     r"\bprocess\s*\.\s*env\s*(?:\.\s*(?:" + _JSC_ENV_KEYS + r")\b|\[\s*['\"`](?:" + _JSC_ENV_KEYS + r")['\"`]\s*\])"
@@ -17102,7 +17105,8 @@ JSC_ENV_POISON_RE = re.compile(
 # + '/.zshrc'; appendFileSync(rc, ..)`).
 _JSC_PERSIST_CALL_RE = re.compile(
     r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|link|cp|rename|chmod|outputFile"
-    r"|outputFileSync|writeJson|openSync|mkdir)(?:Sync)?\s*\("
+    r"|outputFileSync|writeJson|openSync|mkdir|copy|move|writeTextFile)(?:Sync)?\s*\("
+    r"|\bBun\s*\.\s*write\s*\("
     r"|(?<![\w$])open\s*\((?=[^)]{0,300},\s*['\"`][^'\"`]*[wax+])")
 _JSC_PERSIST_TARGET_RE = re.compile(
     r"""homedir\s*\(|userInfo\s*\(\s*\)\s*\.\s*homedir|\.local[/\\]bin|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""

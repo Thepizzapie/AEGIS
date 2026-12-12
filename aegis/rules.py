@@ -25377,6 +25377,8 @@ def _jsc_introduced(pre: str, post: str):
         e2 = post.find("\n", post_hi)
         pre = pre[lo:(e1 if e1 != -1 else len(pre))]
         post = post[lo:(e2 if e2 != -1 else len(post))]
+        if len(pre) + len(post) > 2_000_000:
+            raise _JscTooLarge()  # a whole-file rewrite of a huge file (QA round 19)
     return patterns.jsc_primitive_spans(post) - patterns.jsc_primitive_spans(pre)
 
 
@@ -25559,7 +25561,8 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
                                          re.I if ci else 0)
         if lit_old and lit_old not in pre:
             return "an edit whose target text the guard cannot locate in the file (cannot verify)"
-        post = pre.replace(lit_old, lit_new)
+        post = pre.replace(lit_old, lit_new) if a.get("replace_all") or a.get("replaceAll") \
+            else pre.replace(lit_old, lit_new, 1)
         added = _jsc_introduced(pre, post)
         return _jsc_labels(added) if added else None
     rx_s = next((a[k] for k in ("regex", "pattern", "search_regex") if isinstance(a.get(k), str)), None)
@@ -25599,6 +25602,8 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
         added = _jsc_introduced(old_all, new_all)
         return _jsc_labels(added) if added else None
     if write_content is not None:
+        if len(write_content) > _JSC_POST_CAP:
+            raise _JscTooLarge()
         added = patterns.jsc_primitive_spans(write_content)
         return _jsc_labels(added) if added else None
     content = "\n".join(_flatten_strings(a))
@@ -26772,6 +26777,10 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 append = bool(re.search(r">>\s*['\"]?" + re.escape(t), text)) or (
                     w0l == "tee" and any(x in ("-a", "--append") for x in words[1:]))
                 _jsc_whole.setdefault("writes", []).append((t, record, append))
+                k_ = os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
+                img = (_jsc_whole.get("images") or {}).get(k_)
+                if img is not None:
+                    img[1] = (img[1] + record) if append else record
         return None if visible else _OPAQUE
 
     # (1) stream writes: redirect / tee / sponge / dd onto a config
@@ -26985,9 +26994,14 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 or bool(re.search(r"(?:^|[;\n{}])\s*[\d$/,]*\s*[NGHDP](?:\s|;|$|})", sc))
             targets = targets or [w for w in words[1:] if not w.startswith("-") and w not in scripts
                                   and _jsc_glob_hits_cfg(w, cwd)]
+            n_img = len(_jsc_whole.get("images") or {})
             v = _jsc_sed_replay(replaced, ere, targets, cwd, whole=whole)
             if v:
                 return v
+            if len(_jsc_whole.get("images") or {}) > n_img or any(
+                    os.path.normpath(os.path.join(cwd, os.path.expanduser(t))) in (_jsc_whole.get("images") or {})
+                    for t in targets):
+                replaced = []  # replayed on disk: the identifier fallback is not needed (QA round 19)
             # a rename can complete a primitive from text already on disk
             # (QA round 4: `s/defineConfig/eval/`): identifiers a
             # replacement introduces that its pattern did not already hold
@@ -27280,10 +27294,22 @@ def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_fla
         if key in images:
             pre = images[key][1]  # cumulative post-image within one command (QA round 17)
         else:
-            pre = _jsc_read_file(cwd, t)
-            if pre is None:
-                continue
-            images[key] = [pre, pre]
+            # ORDERED image (QA rounds 18-19): a copy/move source seeds it,
+            # earlier visible stream writes are applied, then substitutions
+            seeds = _jsc_whole.get("copy_src") or {}
+            if key in seeds:
+                orig = cur = seeds[key]
+            elif key in (_jsc_whole.get("copied") or set()):
+                return _OPAQUE  # copied from content the guard could not read
+            else:
+                orig = cur = _jsc_read_file(cwd, t)
+                if orig is None:
+                    continue
+            for wt, content, append in _jsc_whole.get("writes") or []:
+                if os.path.normpath(os.path.join(cwd, os.path.expanduser(wt))) == key:
+                    cur = (cur + content) if append else content
+            images[key] = [orig, cur]
+            pre = cur
             if len(images) > 32:
                 return _OPAQUE
         total += len(pre)
@@ -27687,6 +27713,11 @@ def _jsc_copy_verdict(dests: list, srcs: list, cwd: str) -> Optional[str]:
             spans = patterns.jsc_primitive_spans("\n".join(texts))
             if spans:
                 return _jsc_labels(spans) + " moved/copied onto a JS/TS tool config"
+            if len(texts) == 1:
+                for d in dests:
+                    if _jsc_is_cfg(d):
+                        _jsc_whole.setdefault("copy_src", {})[
+                            os.path.normpath(os.path.join(cwd, os.path.expanduser(d)))] = texts[0]
             return None
     return "a copy/move/link onto a JS/TS tool config (content not visible to the guard)"
 
@@ -27786,6 +27817,7 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
     _jsc_whole["vars"] = {}
     _jsc_whole["images"] = {}
     _jsc_whole["copied"] = set()
+    _jsc_whole["copy_src"] = {}
     _jsc_whole["deadline"] = _time.monotonic() + _JSC_RULE_SECONDS
     _jsc_glob_state["budget"] = _JSC_GLOB_BUDGET
     _jsc_glob_state["cache"] = {}
@@ -27800,15 +27832,6 @@ def _jsc_shell_hit(raw: str, scan: str, cwd: str = "") -> Optional[str]:
                 return what
             prev = (text, bodies, piped)
         if strict:
-            img_keys = set(_jsc_whole.get("images") or {})
-            other = set(_jsc_whole.get("copied") or set()) | {
-                os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
-                for t, _c, _a in (_jsc_whole.get("writes") or [])}
-            if img_keys & other:
-                # a substitution and another write kind on one target in one
-                # command: their order is not replayed together (QA round 18)
-                return ("a command that both rewrites and substitutes into the same JS/TS tool "
-                        "config (combined content not verified)")
             what = _jsc_assembled_writes(cwd) or _jsc_image_verdict()
             if what:
                 return what
@@ -27824,8 +27847,11 @@ def _jsc_assembled_writes(cwd: str) -> Optional[str]:
     """Replay this command's visible stream writes per config target on top
     of the file on disk; a primitive the combination introduces asks."""
     per = {}
+    imgs = _jsc_whole.get("images") or {}
     for t, content, append in _jsc_whole.get("writes") or []:
         key = os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
+        if key in imgs:
+            continue  # judged with its substitutions by `_jsc_image_verdict`
         if key not in per:
             disk = _jsc_read_file(cwd, t) if append else ""
             per[key] = [disk or "", disk or ""]
@@ -27834,7 +27860,10 @@ def _jsc_assembled_writes(cwd: str) -> Optional[str]:
             per[key][0] = per[key][0]
         per[key][1] += content
     for key, (pre, post) in per.items():
-        added = patterns.jsc_primitive_spans(post) - patterns.jsc_primitive_spans(pre)
+        try:
+            added = _jsc_introduced(pre, post)
+        except _JscTooLarge:
+            return "a resulting file too large to analyse (failing closed)"
         if not added:
             # also the glued form: appends without separators -- only the
             # appended tail plus a margin (QA round 17: gluing a whole large
@@ -28147,6 +28176,17 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `os.userInfo().homedir`/`.local/bin` persistence. For files over 256KB
     only the changed region +-8KB is scanned, so an identifier declared
     outside that window is not followed.
+    Round 19 FAILED it on a module-subpath spelling: `node:dns/promises`
+    (DNS token exfiltration) and `node:inspector/promises` imports. Also:
+    the round-18 "mixed write kinds ask" rule was replaced by an ORDERED
+    per-target image (copy/move source -> visible stream writes ->
+    substitutions, judged once), which also covers copies to a NEW config
+    name and no longer asks on restore-and-tweak flows; Bun/Deno FFI and
+    sockets (`bun:ffi`, `Deno.dlopen`, `Bun.connect`, `Deno.connect`),
+    `Bun.write`/`Deno.writeTextFile` persistence, `BROWSER`, more network
+    clients and config names; the 4MB cap on every Write path; windowed
+    append replays; literal MCP edits replace once unless `replace_all`;
+    and the sed identifier fallback only when no file was replayed.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
