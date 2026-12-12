@@ -16936,7 +16936,8 @@ JS_TOOL_CONFIG_PATH_RE = re.compile(
 _JSC_EXEC_MODULES = (
     r"(?:node:)?child_process|execa|zx(?:/[\w-]+)?|shelljs|cross-spawn|node-pty"
     r"|(?:node:)?vm|(?:node:)?worker_threads|(?:node:)?inspector|(?:node:)?wasi"
-    r"|ssh2|degit|tiged"
+    r"|ssh2|degit|tiged|tinyexec|nano-spawn|@npmcli/(?:promise-spawn|run-script)|simple-git"
+    r"|spawndamnit|@expo/spawn-async|child-process-promise|await-spawn|foreground-child"
 )
 _JSC_NET_MODULES = (
     r"(?:node:)?net|(?:node:)?dgram|(?:node:)?tls|(?:node:)?http2|(?:node:)?https?|(?:node:)?dns|ws|axios|got"
@@ -17053,6 +17054,12 @@ JSC_ENV_POISON_RE = re.compile(
     r"|\bReflect\s*\.\s*set\s*\(\s*process\s*\.\s*env\b"
     r"|\bdefineProperty\s*\(\s*process\s*\.\s*env\b"
     r"|(?<![\w$.])['\"`]?NODE_OPTIONS['\"`]?\s*:\s*['\"`][^'\"`]{0,300}?(?:--(?:require|import|loader|experimental-loader)|-r\s|data:)"
+    # Node flags that load code, in any string literal (worker `execArgv`,
+    # mocha `node-option`, ava `nodeArguments` -- QA round 8)
+    r"|['\"`]--(?:require|import|loader|experimental-loader)(?:=|['\"`]\s*,\s*['\"`])\s*(?!\.{0,2}/?node_modules)"
+    r"(?:data:|/|~|[A-Za-z]:\\|\$|https?:)"
+    r"|(?<![\w$.])['\"`]?(?:execArgv|nodeArguments|node-option|nodeOptions)['\"`]?\s*:\s*\[[^\]]{0,400}?"
+    r"(?:--(?:require|import|loader|experimental-loader)|['\"`]-r['\"`])"
     r"|(?<![\w$.])['\"`]?(?:GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|GIT_EXTERNAL_DIFF"
     r"|GIT_SSH_COMMAND|LD_PRELOAD|DYLD_INSERT_LIBRARIES|BASH_ENV)['\"`]?\s*:",
     0)
@@ -17063,7 +17070,7 @@ JSC_ENV_POISON_RE = re.compile(
 # (QA round 7: Prettier breaks long calls over lines; `const rc = homedir()
 # + '/.zshrc'; appendFileSync(rc, ..)`).
 _JSC_PERSIST_CALL_RE = re.compile(
-    r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|cp|rename|chmod|outputFile"
+    r"(?<![\w$])(?:writeFile|appendFile|createWriteStream|copyFile|symlink|link|cp|rename|chmod|outputFile"
     r"|outputFileSync|writeJson|open|openSync|mkdir)(?:Sync)?\s*\(")
 _JSC_PERSIST_TARGET_RE = re.compile(
     r"""homedir\s*\(|\bHOME\b|USERPROFILE|['"`]~[/\\]|['"`]/(?:etc|usr|Library|root|home|Users)/"""

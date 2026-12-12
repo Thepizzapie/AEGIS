@@ -26020,13 +26020,40 @@ def _jsc_strip_prefix(words: list) -> list:
     return w
 
 
-def _jsc_literal_visible(text: str, quoted_heredoc: bool) -> bool:
-    """No shell expansion / escape decoding can change what is written."""
-    if re.search(r"\$'", text):
+def _jsc_literal_visible(text: str, quoted_heredoc: bool, heredoc: bool = False) -> bool:
+    """No shell expansion / escape decoding can change what is written.
+
+    Quote-aware (QA round 8): a `'` inside a double-quoted string, or
+    anywhere in an UNQUOTED heredoc body, is an ordinary character, so
+    `"const v = '$(curl ..)'"` still expands. States: outside, single,
+    double; `\\` escapes honoured outside and inside double quotes. A
+    quoted heredoc body (`<<'EOF'`) expands nothing."""
+    if quoted_heredoc:
+        return True
+    if not heredoc and re.search(r"\$'", text):
         return False
-    probe = re.sub(r"'[^']*'", "''", text) if not quoted_heredoc else ""
-    if probe and re.search(r"\$[\w{(]|`", probe):
-        return False
+    state = None  # None | "'" | '"'
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if state == "'":
+            if c == "'":
+                state = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c == "`":
+            return False
+        if c == "$" and i + 1 < n and (text[i + 1].isalnum() or text[i + 1] in "_{(@*#?!$-"):
+            return False
+        if not heredoc:
+            if c == "'" and state is None:
+                state = "'"
+            elif c == '"':
+                state = None if state == '"' else '"'
+        i += 1
     return True
 
 
@@ -26305,7 +26332,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             # `cat > cfg <<EOF` / `tee cfg <<EOF` / `cat <<EOF > cfg`
             if w0l in ("cat", "tee", "sponge", "") and all(
                     w.startswith("-") or _jsc_is_cfg(w) for w in words[1:]):
-                vis = all(q or _jsc_literal_visible(b, q) for b, q in bodies)
+                vis = all(_jsc_literal_visible(b, q, heredoc=True) for b, q in bodies)
                 return _content_verdict(body_text, vis, body_text + "\n")
             return _content_verdict(text + "\n" + body_text, False)
         if w0l in ("echo", "printf") and not piped:
@@ -26319,7 +26346,7 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
                 vis = _jsc_literal_visible(prev[0], False) and not _jsc_printf_escapes(pw)
                 return _content_verdict(prev[0], vis, _jsc_echo_output(pw))
             if prev[1] and pw and pw[0] == "cat" and len([w for w in pw[1:] if not w.startswith("-")]) == 0:
-                vis = all(q or _jsc_literal_visible(b, q) for b, q in prev[1])
+                vis = all(_jsc_literal_visible(b, q, heredoc=True) for b, q in prev[1])
                 return _content_verdict("\n".join(b for b, _ in prev[1]), vis)
         return _content_verdict(text + "\n" + body_text, False)
 
@@ -26418,14 +26445,16 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             dests, srcs = _jsc_copy_dests(["git"] + words[sub_i:], cwd)
             return _jsc_copy_verdict(dests, srcs, cwd)
         if sub in ("apply", "am"):
-            return _jsc_patch_verdict(args + in_redirs, body_text, cwd, piped)
+            return _jsc_patch_verdict(args + in_redirs, body_text, cwd, piped,
+                                      all(q for _b, q in bodies))
         if sub == "grep" and any(a in ("-O", "--open-files-in-pager") or a.startswith("-O") for a in args):
             return "a `git grep -O` (runs a pager program) touching a JS/TS tool config" if strict else None
         if sub in _JSC_GIT_SAFE:
             return None
         return ("an unrecognised git command touching a JS/TS tool config" if strict else None)
     if w0l == "patch":
-        return _jsc_patch_verdict(words[1:] + in_redirs, body_text, cwd, piped)
+        return _jsc_patch_verdict(words[1:] + in_redirs, body_text, cwd, piped,
+                                  all(q for _b, q in bodies))
     if w0l in _JSC_COPY_CMDS:
         dests, srcs = _jsc_copy_dests(words, cwd)
         linking = w0l in ("ln", "link") or (w0l == "cp" and any(
@@ -26825,7 +26854,8 @@ def _jsc_copy_verdict(dests: list, srcs: list, cwd: str) -> Optional[str]:
     return "a copy/move/link onto a JS/TS tool config (content not visible to the guard)"
 
 
-def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False) -> Optional[str]:
+def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False,
+                       body_quoted: bool = True) -> Optional[str]:
     texts = [body] if body else []
     unread = False
     files = [a for a in args if not a.startswith("-") and a not in ("<",)]
@@ -26843,6 +26873,9 @@ def _jsc_patch_verdict(args: list, body: str, cwd: str, piped: bool = False) -> 
                 if (unread or piped) else None)
     if not patterns.JS_TOOL_CONFIG_PATH_RE.search(diff):
         return None
+    if body and not body_quoted and not _jsc_literal_visible(body, False, heredoc=True):
+        # an unquoted heredoc patch expands `$(..)` into the added lines
+        return "a patch onto a JS/TS tool config whose content is expanded by the shell (not visible)"
     added = "\n".join(l[1:] for l in diff.split("\n") if l.startswith("+") and not l.startswith("+++"))
     spans = patterns.jsc_primitive_spans(added)
     if spans:
@@ -26971,8 +27004,8 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     without `-exec`, ...), or a write whose whole content is visible (an
     `echo`/`printf` literal with no expansion or escape sequence, a `cat`/
     `tee` heredoc, `echo ... | tee`, a `sed -i` script with no `r/R/w/W/e`
-    command, an interpreter that writes only literals) and carries no
-    primitive, or a copy/move/rename whose sources are configs or config
+    command) and carries no primitive -- an interpreter that writes a
+    config always asks, since its content is built from expressions -- or a copy/move/rename whose sources are configs or config
     backups on disk (not rewritten earlier in the same command) with no
     primitive. A `git apply`/`patch` is judged by the added lines of the
     patch file or heredoc. Everything else touching a config asks:
@@ -27093,6 +27126,14 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     keys, deep MCP nesting, and false positives (`open(..).read()`, sed
     backreferences before digits, `tsx watch`, `vite-node`, `sed w` to a
     non-config). All fixed with regression tests.
+    Round 8 found all round-7 fixes correct and FAILED it on one gap: the
+    visibility check stripped `'..'` spans regardless of context, so
+    `echo "const v = '$(curl ..)'" >> cfg` and unquoted heredocs with
+    `'$(..)'` passed as literal -- now a quote-aware scan (single/double/
+    heredoc states, backslash escapes). Also: unquoted-heredoc patches that
+    expand, exec modules `tinyexec`/`@npmcli/promise-spawn`/`simple-git`,
+    `linkSync` into `.git/hooks`, and code-loading Node flags in data keys
+    (`execArgv`, `node-option`, `nodeArguments`). All fixed with tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
@@ -27117,7 +27158,11 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     config named on its command line are not seen; an unreadable script
     run with a config argument asks;
     `process.env.PATH` edits are not gated (too common in configs), while
-    `process.env = {...process.env, ...}` asks; an opaque stream piped
+    `process.env = {...process.env, ...}` asks (the Vite `loadEnv` idiom
+    included); an out-of-tree helper named in a data key (`globalSetup:
+    '/tmp/x.js'`, `require(os.homedir() + ..)`, `import(variable)`) is the
+    helper-module limit above; input sent to a running REPL through an MCP
+    process tool is not judged; an opaque stream piped
     into a shell (`curl .. | sh`) is left to the fetch-to-shell guard;
     the shell analyser keeps per-call state in module globals (the hook
     runs one call per process, not concurrently); and a script FILE written earlier and run later is
