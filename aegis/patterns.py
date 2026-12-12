@@ -16975,7 +16975,9 @@ JSC_PRIMITIVES = (
         r"|\b(?:globalThis|global|window|self)\s*(?:\.\s*|\[\s*['\"`])(?:eval|Function)\b"
         r"|\bReflect\s*\.\s*(?:construct|apply)\s*\(\s*(?:Function|eval)\b"
         r"|(?<![\w$.])Function\s*\.\s*(?:apply|call|bind)\b"
-        r"|(?:\b(?:const|let|var)\s+[\w$]+\s*=|[(,])\s*Function\b(?![\w$(.])(?!\s*(?:[>|&\]]|\)\s*\[\]))"
+        r"|(?:\b(?:const|let|var)\s+[\w$]+\s*=|[(,])\s*Function\b(?![\w$(.])(?!\s*(?:[>&\]]|\|(?!\|)|\)\s*\[\]))"
+        r"""|\[\s*['"`]constructor['"`]\s*\]\s*\(|\?\.\s*constructor\s*\("""
+        r"|\{[^{}]{0,200}\bconstructor\b[^{}]{0,200}\}\s*=\s*[A-Z][\w$]*\b"
         r"|\{[^{}]{0,300}\b(?:eval|Function)\b[^{}]{0,300}\}\s*=\s*(?:globalThis|global|window|self)\b"
         r"|(?<!this)(?<!super)(?<![\w$])(?!)\.\s*constructor\s*\("
         r"|(?<!this)(?<!super)(?<=[\w$\])}'\"`])\.\s*constructor\s*\("
@@ -17213,7 +17215,8 @@ def jsc_primitive_spans(text: str) -> "collections.Counter":
     # test-runner module mocks name the module without loading it
     blanked = _JSC_MOCK_RE.sub(lambda m: " " * len(m.group(0)), blanked)
     # `new value.constructor(opts)` -- the clone idiom (QA round 12 FP)
-    blanked = re.sub(r"\bnew\s+[\w$.]{1,80}\.constructor\s*\(", lambda m: " " * len(m.group(0)), blanked)
+    blanked = re.sub(r"\bnew\s+(?![A-Z])(?![\w$.]*constructor\s*\.)[a-z_$][\w$]*(?:\.(?!constructor\b)[\w$]+){0,6}"
+                     r"\.constructor\s*\(", lambda m: " " * len(m.group(0)), blanked)
     blanked = JSC_BENIGN_CP_IMPORT_RE.sub(lambda m: " " * len(m.group(0)), blanked)
     # A default/namespace child_process binding whose EVERY use was a benign
     # git-read call (now blanked) is exempt too (QA round 1 false positive:

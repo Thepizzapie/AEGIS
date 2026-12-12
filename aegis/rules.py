@@ -25455,6 +25455,21 @@ def _js_config_file_hit(ev: Event, p: str) -> Optional[str]:
     introduces, or None. Simulated against the file on disk when readable;
     otherwise the new text is judged against the replaced text."""
     a = ev.args or {}
+    lit_old = next((a[k] for k in _JSC_OLD_KEYS if isinstance(a.get(k), str)), None)
+    lit_new = next((a[k] for k in ("new_string", "newText", "new_text", "new", "repl", "replacement",
+                                   "replace", "newString", "new_str", "new_content", "newContent")
+                    if isinstance(a.get(k), str)), None)
+    if lit_old is not None and lit_new is not None and not isinstance(a.get("edits"), list) \
+            and not any(isinstance(a.get(k), str) for k in ("regex", "pattern", "search_regex")):
+        # top-level literal replace shapes (JetBrains `oldText/newText`,
+        # `old_str/new_str`, `search/replace`) replayed on disk (QA round 13)
+        pre = _jsc_read_target(ev, p)
+        if pre is not None:
+            post = pre.replace(lit_old, lit_new) if lit_old and lit_old in pre else pre + "\n" + lit_new
+        else:
+            pre, post = lit_old, lit_new
+        added = _jsc_introduced(pre, post)
+        return _jsc_labels(added) if added else None
     rx_s = next((a[k] for k in ("regex", "pattern", "search_regex") if isinstance(a.get(k), str)), None)
     rp_s = next((a[k] for k in ("repl", "replacement", "replace") if isinstance(a.get(k), str)), None)
     if rx_s is not None and rp_s is not None:
@@ -25561,7 +25576,9 @@ _JSC_INTERP_WRITE_RE = re.compile(
     r"|Deno\.(?:write|copy|rename)|File\.(?:write|open)|IO\.(?:write|copy)|FileUtils|file_put_contents"
     r"|copy\s*\(|Set-Content|Out-File|Add-Content|Copy-Item|Move-Item)\w*\s*\(?"
     r"|\bopen\s*\([^,)]{0,300},\s*(?:mode\s*=\s*)?['\"][rwax+bt]*[wax+]|\.open\s*\(\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]"
-    r"|\bopen\b[^;\n]{0,80}[>]",
+    r"|\bopen\b[^;\n]{0,80}[>]"
+    r"|openSync|writeSync|\bfs\s*\.\s*write\b|fopen|fwrite|fputs|fileinput|inplace\s*=|\bos\s*\.\s*open\b"
+    r"|Deno\s*\.\s*open|\.write\s*\(|File\.new",
     re.IGNORECASE)
 _JSC_INTERP_SOURCE_RE = re.compile(
     r"readFile|readFileSync|\.read\s*\(|read_text|read_bytes|copyFile|shutil|urlopen|requests\."
@@ -26682,7 +26699,11 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             ere = any(w in ("-E", "-r", "--regexp-extended") or re.match(r"^-[a-zA-Z]*[Er][a-zA-Z]*$", w)
                       for w in words[1:])
             targets = [w for w in words[1:] if not w.startswith("-") and w not in scripts and _jsc_is_cfg(w)]
-            v = _jsc_sed_replay(replaced, ere, targets, cwd)
+            whole = any(w in ("-z", "--null-data") or re.match(r"^-[a-zA-Z]*z", w) for w in words[1:]) \
+                or bool(re.search(r"(?:^|[;\n{}])\s*[\d$/,]*\s*[NGHDP](?:\s|;|$|})", sc))
+            targets = targets or [w for w in words[1:] if not w.startswith("-") and w not in scripts
+                                  and _jsc_glob_hits_cfg(w, cwd)]
+            v = _jsc_sed_replay(replaced, ere, targets, cwd, whole=whole)
             if v:
                 return v
             # a rename can complete a primitive from text already on disk
@@ -26721,20 +26742,25 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
             return _OPAQUE
         script = " ".join(w for w in words[1:] if not w.startswith("-") and not _jsc_is_cfg(w))
         if re.search(r"\bs(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[a-z]*e", script) or re.search(
-                r"[@]|\$(?![&\d])", script):
+                r"[@]|\$(?!\{\d+\})(?![&\d/|)}#!,;'\"\]])", script):
             return _OPAQUE  # `/e` evaluates; `$x`/`@{[..]}` interpolate (QA round 5)
-        pm = re.fullmatch(r"\s*s(.)((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1([gimsx]*)\s*", script)
-        if pm:
-            rep = re.sub(r"\$(\d)", r"\\\1", pm.group(3)).replace("$&", "\\g<0>")
-            targets = [w for w in words[1:] if not w.startswith("-") and _jsc_is_cfg(w)]
-            v = _jsc_sed_replay([(pm.group(2), rep)], True, targets, cwd, perl_flags=pm.group(4))
-            if v:
-                return v
+        targets = [w for w in words[1:] if not w.startswith("-") and (_jsc_is_cfg(w) or _jsc_glob_hits_cfg(w, cwd))]
+        scripts_p = [words[j + 1] for j in range(1, len(words) - 1) if re.match(r"^-[a-zA-Z0-9]*[eE]$", words[j])]
+        subs = _jsc_perl_subs("\n".join(scripts_p)) if scripts_p else None
+        if targets:
+            if subs is None:
+                return _OPAQUE  # a perl program the guard cannot replay (QA round 13)
+            zero = "0777" if any("0777" in w for w in words[1:]) else ""
+            for pat, rep, fl in subs:
+                v = _jsc_sed_replay([(pat, rep)], True, targets, cwd, perl_flags=fl + zero)
+                if v:
+                    return v
         return _content_verdict(text, _jsc_literal_visible(text, False))
     if w0l == "deno" and len(words) > 1 and words[1] in ("fmt", "lint", "check", "test", "info", "doc", "bench"):
         return None
     if w0l in _JSC_INTERPS:
         has_code = _jsc_has_code_flag(words) or bool(stdin_code.strip()) or piped \
+            or (w0l == "php" and any(w in ("-r", "-B", "-E", "-R") for w in words[1:])) \
             or w0l in ("pwsh", "powershell", "osascript") or (len(words) == 1)
         if not has_code:
             # preload flags load a file as code (QA round 3: `node -r ./w.js cfg`)
@@ -26774,7 +26800,16 @@ def _jsc_analyse_cmd(text: str, bodies: list, piped: bool, prev: Optional[tuple]
         code = text + "\n" + stdin_code
         if piped and not stdin_code.strip():
             return _OPAQUE  # code from an opaque stream, config named on the line
+        if any(re.match(r"^-[a-zA-Z]*i", w) for w in words[1:]) and w0l in ("ruby", "perl", "php"):
+            return _OPAQUE  # in-place edit (`ruby -pi -e ..`) -- QA round 13
         if not _JSC_INTERP_WRITE_RE.search(code):
+            spans = patterns.jsc_primitive_spans(code)
+            # (opening the config itself is not a persistence write)
+            spans = {k: v for k, v in spans.items() if k[0] != patterns._JSC_PERSIST_LABEL}
+            if spans:
+                # the code names a config and carries a primitive: ask
+                # whatever write API it uses (QA round 13 backstop)
+                return _jsc_labels(spans) + " in code that touches a JS/TS tool config"
             return None  # reads/requires a config only
         spans = patterns.jsc_primitive_spans(code)
         if spans:
@@ -26825,8 +26860,18 @@ def _jsc_sed_inserted_text(sc: str) -> str:
     return "\n".join(out)
 
 
+_JSC_POSIX = {"alpha": "a-zA-Z", "digit": "0-9", "alnum": "a-zA-Z0-9", "upper": "A-Z", "lower": "a-z",
+              "space": "\\s", "blank": " \\t", "punct": "!-/:-@\\[-`{-~", "xdigit": "0-9a-fA-F",
+              "word": "\\w", "print": " -~", "graph": "!-~", "cntrl": "\\x00-\\x1f"}
+
+
+def _jsc_posix_classes(pat: str) -> str:
+    return re.sub(r"\[:(\w+):\]", lambda m: _JSC_POSIX.get(m.group(1), m.group(0)), pat)
+
+
 def _jsc_bre_to_py(pat: str, ere: bool) -> str:
     """POSIX BRE/ERE -> Python `re` (close enough for replay)."""
+    pat = _jsc_posix_classes(pat).replace("\\<", "\\b").replace("\\>", "\\b")
     if ere:
         return pat
     out = []
@@ -26868,33 +26913,189 @@ def _jsc_sed_repl_to_py(rep: str) -> str:
     return "".join(out)
 
 
-def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_flags: str = None) -> Optional[str]:
+_JSC_REDOS_RE = re.compile(r"\((?:[^()\\]|\\.)*[*+](?:[^()\\]|\\.)*\)\s*(?:[*+]|\{\d*,)"
+                           r"|\\\((?:[^\\]|\\[^)])*[*+](?:[^\\]|\\[^)])*\\\)\s*(?:[*+]|\\\{\d*,)")
+_JSC_REPLAY_BYTES = 1_200_000
+_JSC_REPLAY_SECONDS = 1.0
+
+
+class _JscReplayTimeout(Exception):
+    pass
+
+
+def _jsc_with_budget(fn):
+    """Run `fn` under a wall-clock budget (SIGALRM itimer in the main
+    thread; elsewhere the static ReDoS screen is the only guard)."""
+    import signal
+    import threading
+    import warnings
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "setitimer"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return fn()
+
+    def _alarm(_sig, _frm):
+        raise _JscReplayTimeout()
+    old = signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, _JSC_REPLAY_SECONDS)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _jsc_sed_replay(replaced: list, ere: bool, targets: list, cwd: str, perl_flags: str = None,
+                    whole: bool = False) -> Optional[str]:
     """Apply `s///` substitutions to each config target on disk (per line,
-    as sed does) and report primitives the edit introduces."""
-    for t in targets[:8]:
+    as sed does, or the whole file for `-z`/`N`/`perl -0777`) and report
+    primitives the edit introduces. Unreplayable or over-budget -> opaque
+    (QA round 13: ReDoS patterns, `\\L`/`\\U` case conversion, globs)."""
+    total = 0
+    for pat, rep in replaced:
+        if _JSC_REDOS_RE.search(pat) or len(re.findall(r"[*+]|\\\{|\{\d*,", pat)) > 8:
+            return _OPAQUE
+        if perl_flags is None and re.search(r"\\[LlUuE]", rep):
+            return _OPAQUE
+        if perl_flags is not None and re.search(r"\\[LlUuEQ]", rep):
+            return _OPAQUE
+    expanded = []
+    for t in targets[:16]:
+        if re.search(r"[*?\[{]", t):
+            hits = [x for x in _jsc_src_basenames([t], cwd) if _jsc_is_cfg(x)]
+            if not hits:
+                return _OPAQUE  # cannot resolve which configs the glob names
+            d = os.path.dirname(t)
+            expanded.extend(os.path.join(d, h) for h in hits[:16])
+        else:
+            expanded.append(t)
+    for t in expanded[:16]:
         pre = _jsc_read_file(cwd, t)
-        if pre is None or len(pre) > 500_000:
+        if pre is None:
             continue
-        post_lines = pre.split("\n")
-        try:
+        total += len(pre)
+        if total > _JSC_REPLAY_BYTES:
+            return _OPAQUE
+        if whole or perl_flags is not None and "0777" in perl_flags:
+            units = [pre]
+        else:
+            units = pre.split("\n")
+            if any(len(u) > 8192 for u in units) and any(re.search(r"[*+{]", p_) for p_, _r in replaced):
+                return _OPAQUE  # minified line + quantified pattern: no replay
+
+        def _run(units=units):
             for pat, rep in replaced:
+                flags = 0
+                if pat.startswith("\x00I"):
+                    pat, flags = pat[2:], re.I
                 if perl_flags is not None:
-                    flags = (re.I if "i" in perl_flags else 0) | (re.X if "x" in perl_flags else 0)
+                    flags |= (re.I if "i" in perl_flags else 0) | (re.X if "x" in perl_flags else 0) \
+                        | (re.S if "s" in perl_flags else 0) | (re.M if "m" in perl_flags else 0)
                     rx = re.compile(pat, flags)
                     count = 0 if "g" in perl_flags else 1
                     py_rep = rep
                 else:
-                    rx = re.compile(_jsc_bre_to_py(pat, ere))
+                    rx = re.compile(_jsc_bre_to_py(pat, ere), flags | (re.M if whole else 0))
                     count = 0  # all occurrences: a superset of what sed does
                     py_rep = _jsc_sed_repl_to_py(rep)
-                post_lines = [rx.sub(py_rep, ln, count=count) for ln in post_lines]
-        except (re.error, IndexError, ValueError):
+                units = [rx.sub(py_rep, u, count=count) for u in units]
+            return units
+        try:
+            out_units = _jsc_with_budget(_run)
+        except (re.error, IndexError, ValueError, _JscReplayTimeout, OverflowError, RecursionError):
             return _OPAQUE  # a substitution the guard cannot replay
-        post = "\n".join(post_lines)
+        post = "\n".join(out_units)
+        if post == pre:
+            continue
         added = _jsc_introduced(pre, post)
         if added:
             return _jsc_labels(added) + " introduced into a JS/TS tool config by a substitution"
     return None
+
+
+def _jsc_perl_subs(sc: str):
+    """`s///`-only perl programs -> [(pattern, python replacement, flags)];
+    None for anything else. Handles `;`/newline lists, any delimiter, and
+    bracketing pairs (`s{a}{b}`, `s(a)(b)`)."""
+    out = []
+    i, n = 0, len(sc)
+    pairs = {"{": "}", "(": ")", "[": "]", "<": ">"}
+    while i < n:
+        while i < n and sc[i] in " \t\n;":
+            i += 1
+        if i >= n:
+            break
+        if sc[i] != "s" or i + 1 >= n:
+            return None
+        d = sc[i + 1]
+        if d.isalnum() or d.isspace():
+            return None
+        close = pairs.get(d, d)
+        j = i + 2
+        pat = []
+        depth = 0
+        while j < n:
+            c = sc[j]
+            if c == "\\" and j + 1 < n:
+                pat.append(sc[j:j + 2])
+                j += 2
+                continue
+            if d in pairs and c == d:
+                depth += 1
+            elif c == close:
+                if depth == 0:
+                    break
+                depth -= 1
+            pat.append(c)
+            j += 1
+        if j >= n:
+            return None
+        j += 1
+        if d in pairs:
+            while j < n and sc[j] in " \t":
+                j += 1
+            if j >= n or sc[j] not in pairs:
+                return None
+            d2 = sc[j]
+            close2 = pairs[d2]
+            j += 1
+        else:
+            d2, close2 = d, d
+        rep = []
+        depth = 0
+        while j < n:
+            c = sc[j]
+            if c == "\\" and j + 1 < n:
+                rep.append(sc[j:j + 2])
+                j += 2
+                continue
+            if d2 in pairs and c == d2:
+                depth += 1
+            elif c == close2:
+                if depth == 0:
+                    break
+                depth -= 1
+            rep.append(c)
+            j += 1
+        if j >= n:
+            return None
+        j += 1
+        k = j
+        while k < n and sc[k].isalpha():
+            k += 1
+        fl = sc[j:k]
+        if re.search(r"[^gimsxo]", fl):
+            return None
+        r = "".join(rep)
+        r = re.sub(r"\$\{(\d+)\}", r"\\g<\1>", r)
+        r = re.sub(r"\$(\d)", r"\\g<\1>", r).replace("$&", "\\g<0>")
+        out.append(("".join(pat), r, fl))
+        i = k
+        if len(out) > 50:
+            return None
+    return out
 
 
 def _jsc_sed_parse(sc: str):
@@ -26964,7 +27165,7 @@ def _jsc_sed_parse(sc: str):
             flags = sc[j:k]
             if re.search(r"[ewEW]", flags):
                 return None
-            replaced.append((parts[0], parts[1]))
+            replaced.append((("\x00I" if re.search(r"[Ii]", flags) else "") + parts[0], parts[1]))
             i = k
             continue
         if c in "aic":
@@ -27471,6 +27672,20 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     `globalThis?.eval`, a stdin redirect on a continuation line, and false
     positives on TypeScript `Function` type positions, `new x.constructor
     (..)` clones, and `.constructor.name` reads. All fixed with tests.
+    Round 13 FAILED it on interpreter in-place writes the write regex did
+    not know (`ruby -pi -e`, `fs.openSync`/`writeSync`, python `fileinput
+    inplace=True`, php `fopen`/`fwrite`; plus a backstop: interpreter code
+    naming a config that carries a primitive asks whatever API it uses),
+    and on the round-12 replay's coverage (perl programs other than one
+    `s///` -- `;`, `s{..}{..}`, several `-e`, `-0777` -- now parsed or
+    opaque; glob targets expanded on disk or opaque; GNU `\\<`/`\\>`,
+    POSIX classes, the `I` flag; `\\L`/`\\U` replacements opaque; `-z`/`N`
+    whole-file replay; MCP literal `oldText`/`old_str`/`search` replace
+    shapes replayed). The replay now runs under a 1s SIGALRM budget with a
+    static nested-quantifier screen and a byte budget, all failing closed
+    (round 13 measured a >100s ReDoS). Also `new Object.constructor(..)`,
+    `Function || 0` aliasing, `Object['constructor']`, and perl `s/\\s+$//`
+    false positives. All fixed with regression tests.
 
     Honest scope: a primitive assembled indirectly (`require('child_' +
     'process')`, `globalThis[atob('ZXZhbA==')]`, a helper module in `src/`
