@@ -17357,7 +17357,7 @@ TERM_MUX_PATH_RE = re.compile(
     # directory too, for `rsync -a evil/ ~/.tmux/`-style placement.
     + r"|(?:^|[\s'\"/\\=])\.(?:tmux|byobu|tmuxinator|tmuxp)" + _WIN_TRIM
     + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
-    + r"|(?:^|[\s'\"/\\=])(?:\.config|XDG_CONFIG_HOME\}?)" + _WIN_TRIM + _SEP
+    + r"|(?:(?:^|[\s'\"/\\=])\.config|\$\{?XDG_CONFIG_HOME\}?|(?:^|[\s'\"/\\=])XDG_CONFIG_HOME)" + _WIN_TRIM + _SEP
     + _MUX_CONFIG_DIRS + _WIN_TRIM + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
     # macOS Zellij config dir.
     + r"|org\.Zellij-Contributors\.Zellij",
@@ -17377,53 +17377,372 @@ def term_mux_find_hit(cmd: str) -> bool:
 # surface: `install(1)`, `git clone/pull/checkout/...` into ~/.tmux/plugins
 # (exactly how TPM plugins land), `patch`, archive extractors given a dest.
 TERM_MUX_EXTRA_WRITE_RE = re.compile(
-    r"(?:^|[\s;&|(`])(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit)\b"
+    r"(?:^|[\s;&|(`])(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit|ln|link|cp|dd)\b"
     r"|\bgit\b[^|;&\n]{0,200}?\b(?:clone|pull|checkout|switch|restore|reset|merge|worktree|submodule)\b",
     re.IGNORECASE,
 )
+
 
 # Live-server persistence: a tmux/screen invocation that installs a command
 # into an ALREADY-RUNNING server (the human's own session, typically) where
 # it fires later, unattended, outside the agent's hooks -- the runtime
 # equivalent of editing the config file. Immediate, one-shot forms
-# (`tmux run-shell 'x'`, `tmux new-window 'x'`, `tmux send-keys`) are NOT
-# gated here: their command text is in the agent's own hooked command line
-# where every other guard already scans it.
+# (`tmux run-shell 'x'`, `tmux new-window 'x'`, `tmux send-keys`, `screen -X
+# stuff`) are NOT gated here: their command text is in the agent's own
+# hooked command line where every other guard already scans it.
 #
-# `(?:[^|&;\n]|\;)` -- a tmux command sequence uses an escaped `\;` as its
-# separator, so it must not end the scan the way a bare shell `;` does.
-# `tmux` must be the command word (string start, or after whitespace/a
-# shell operator/paren/quote/path separator) -- a bare word-boundary also
-# matched the `tmux` inside `~/.tmux.conf`, so `grep bind ~/.tmux.conf`
-# read as `tmux bind`. `(?:[^|&;\n]|\\;)`: tmux's own escaped `\;`
-# separator continues the scan; a bare shell `;` ends it.
-_TMUX_INVOKE = (r"(?:^|(?<=[\s;&|(`'\"/\\]))tmux(?:\.exe)?(?=\s)"
-                r"(?:[^|&;\n]|\\;){0,600}?")
-_TMUX_HOOK_NAMES = (
-    r"after-[a-z][a-z-]{1,40}|alert-(?:activity|bell|silence)|command-error"
-    r"|client-(?:active|attached|detached|focus-in|focus-out|resized"
-    r"|session-changed|light-theme|dark-theme)"
-    r"|pane-(?:died|exited|focus-in|focus-out|mode-changed|set-clipboard|title-changed)"
-    r"|session-(?:closed|created|renamed|window-changed)"
-    r"|window-(?:layout-changed|linked|renamed|resized|unlinked)"
+# QA round 1 found a regex over command NAMES unwinnable: tmux resolves any
+# unambiguous command prefix (`set-ho` = set-hook, `sourc` = source-file,
+# `bin` = bind-key) and any unambiguous OPTION-name prefix, and a nested
+# lazy scan was quadratic (ReDoS). So this is a small linear shell lexer +
+# tmux argv parser that resolves names the way tmux's own cmd_find/
+# options_match do.
+_TMUX_ALIASES = {
+    "attach": "attach-session", "bind": "bind-key", "breakp": "break-pane",
+    "capturep": "capture-pane", "clearhist": "clear-history",
+    "clearphist": "clear-prompt-history", "confirm": "confirm-before",
+    "deleteb": "delete-buffer", "detach": "detach-client",
+    "menu": "display-menu", "display": "display-message",
+    "displayp": "display-panes", "popup": "display-popup",
+    "findw": "find-window", "has": "has-session", "if": "if-shell",
+    "joinp": "join-pane", "killp": "kill-pane", "killw": "kill-window",
+    "lastp": "last-pane", "last": "last-window", "linkw": "link-window",
+    "lsb": "list-buffers", "lsc": "list-clients", "lscm": "list-commands",
+    "lsk": "list-keys", "lsp": "list-panes", "ls": "list-sessions",
+    "lsw": "list-windows", "loadb": "load-buffer", "lockc": "lock-client",
+    "lock": "lock-server", "locks": "lock-session", "movep": "move-pane",
+    "movew": "move-window", "new": "new-session", "neww": "new-window",
+    "nextl": "next-layout", "next": "next-window", "pasteb": "paste-buffer",
+    "pipep": "pipe-pane", "prevl": "previous-layout",
+    "prev": "previous-window", "refresh": "refresh-client",
+    "rename": "rename-session", "renamew": "rename-window",
+    "resizep": "resize-pane", "resizew": "resize-window",
+    "respawnp": "respawn-pane", "respawnw": "respawn-window",
+    "rotatew": "rotate-window", "run": "run-shell", "saveb": "save-buffer",
+    "selectl": "select-layout", "selectp": "select-pane",
+    "selectw": "select-window", "send": "send-keys", "setb": "set-buffer",
+    "setenv": "set-environment", "set": "set-option",
+    "setw": "set-window-option", "showb": "show-buffer",
+    "showenv": "show-environment", "showmsgs": "show-messages",
+    "show": "show-options", "showphist": "show-prompt-history",
+    "showw": "show-window-options", "source": "source-file",
+    "splitw": "split-window", "start": "start-server",
+    "suspendc": "suspend-client", "swapp": "swap-pane",
+    "swapw": "swap-window", "switchc": "switch-client",
+    "unbind": "unbind-key", "unlinkw": "unlink-window", "wait": "wait-for",
+}
+_TMUX_COMMANDS = tuple(sorted(set(_TMUX_ALIASES.values()) | {
+    "choose-buffer", "choose-client", "choose-tree", "clock-mode",
+    "command-prompt", "copy-mode", "customize-mode", "kill-server",
+    "kill-session", "send-prefix", "server-access", "set-hook", "show-hooks",
+}))
+# Always gated: each installs something that runs later.
+_TMUX_GATED_CMDS = frozenset((
+    "set-hook", "source-file", "bind-key", "set-environment"))
+# Arguments of these are themselves tmux command lines (templates).
+_TMUX_NESTING_CMDS = frozenset((
+    "if-shell", "confirm-before", "command-prompt", "display-menu",
+    "choose-tree", "choose-client", "choose-buffer", "run-shell",
+    "display-popup"))
+# Option slots whose value tmux runs as a program, or that load code.
+_TMUX_EXEC_OPTIONS = (
+    "default-command", "default-shell", "default-client-command",
+    "copy-command", "lock-command", "editor", "command-alias",
+    "@plugin", "@tpm_plugins",
 )
-TMUX_LIVE_PERSIST_RE = re.compile(
-    # Always-exec-bearing subcommands (a hook, a key binding, an alias, or
-    # loading a whole config file).
-    _TMUX_INVOKE + r"(?<![\w-])(?:set-hook|source-file|source|bind-key|bind"
-    r"|command-alias)(?![\w-])"
-    # set-option/set/setw/set-window-option whose value is a `#(...)` shell
-    # format, or whose option is itself a program/hook/plugin slot.
-    + r"|" + _TMUX_INVOKE + r"(?<![\w-])(?:set-option|set|setw|set-window-option)(?![\w-])"
-    r"(?:[^|&;\n]|\\;){0,600}?"
-    r"(?:#\(|(?<![\w-])(?:default-command|default-shell|copy-command|@plugin"
-    r"|" + _TMUX_HOOK_NAMES + r")(?![\w-]))",
-    re.IGNORECASE,
+_TMUX_HOOK_OPTIONS = (
+    "alert-activity", "alert-bell", "alert-silence", "command-error",
+    "client-active", "client-attached", "client-detached", "client-focus-in",
+    "client-focus-out", "client-resized", "client-session-changed",
+    "client-light-theme", "client-dark-theme",
+    "pane-died", "pane-exited", "pane-focus-in", "pane-focus-out",
+    "pane-mode-changed", "pane-set-clipboard", "pane-title-changed",
+    "session-closed", "session-created", "session-renamed",
+    "session-window-changed",
+    "window-layout-changed", "window-linked", "window-pane-changed",
+    "window-renamed", "window-resized", "window-unlinked",
 )
-# `screen -X <cmd>` / `screen -S x -X <cmd>`: sends a command to a running
-# screen session. Gate the ones that persist an exec into it.
-SCREEN_LIVE_PERSIST_RE = re.compile(
-    r"\bscreen\b[^|&;\n]{0,300}?(?<!\S)-X\s+['\"]?"
-    r"(?:exec|backtick|source|bind|bindkey|shell|defshell|eval|register)\b",
-    re.IGNORECASE,
-)
+_SHELLS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish",
+                     "ash", "busybox"))
+_WRAPPERS = frozenset(("sudo", "doas", "env", "nohup", "exec", "command",
+                       "time", "nice", "ionice", "timeout", "stdbuf",
+                       "setsid", "xargs", "builtin", "caffeinate", "chronic"))
+_WRAPPER_ARG_FLAGS = frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-r",
+                                "-t", "-U", "-n", "-c", "-s", "-k", "-o",
+                                "-e", "-i", "-I", "-L", "-P", "-d"))
+_OP = object()    # a shell control operator (`;`, `&`, `&&`, `||`, newline, parens)
+_PIPE = object()  # a `|` pipe: the next command reads the previous one's stdout
+_SUBST_RE = re.compile(r"\$\(([^()]{0,20000})\)|`([^`]{0,20000})`")
+
+
+def _sh_lex(s: str):
+    """Linear, approximate POSIX-shell lexer: returns word strings (quotes
+    removed, backslash escapes applied) and `_OP` markers for unquoted
+    `;`/`&`/`|`/newline/parens. An escaped or quoted `;` stays a word -- that
+    is tmux's own command separator, distinct from the shell's."""
+    out, cur, has = [], [], False
+    i, n = 0, len(s)
+
+    def flush():
+        nonlocal cur, has
+        if has or cur:
+            out.append("".join(cur))
+        cur, has = [], False
+
+    while i < n:
+        c = s[i]
+        if c in " \t\r":
+            flush()
+            i += 1
+        elif c == "\\":
+            if i + 1 < n and s[i + 1] != "\n":
+                cur.append(s[i + 1])
+                has = True
+            i += 2
+        elif c == "'":
+            j = s.find("'", i + 1)
+            j = n if j < 0 else j
+            cur.append(s[i + 1:j])
+            has = True
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n and s[i + 1] in '"\\$`':
+                    cur.append(s[i + 1])
+                    i += 2
+                    continue
+                cur.append(s[i])
+                i += 1
+            has = True
+            i += 1
+        elif c in ";&|\n()":
+            flush()
+            if c == "|" and i + 1 < n and s[i + 1] == "|":
+                i += 1                    # `||` is a list operator, not a pipe
+            elif c == "|" and not (i > 0 and s[i - 1] == ">"):
+                out.append(_PIPE)
+                i += 1
+                continue
+            if not out or out[-1] is not _OP:
+                out.append(_OP)
+            i += 1
+        elif c == "#" and not cur and not has:
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+        else:
+            cur.append(c)
+            i += 1
+    flush()
+    return out
+
+
+def _sh_commands(s: str):
+    cmd = []
+    for t in _sh_lex(s):
+        if t is _OP or t is _PIPE:
+            if cmd:
+                yield cmd
+            cmd = []
+        else:
+            cmd.append(t)
+    if cmd:
+        yield cmd
+
+
+def _basename(w: str) -> str:
+    return re.split(r"[/\\]", w)[-1].lower()
+
+
+def _tmux_resolve(word: str):
+    w = word.lower()
+    if w in _TMUX_ALIASES:
+        return _TMUX_ALIASES[w]
+    if w in _TMUX_COMMANDS:
+        return w
+    cands = [c for c in _TMUX_COMMANDS if c.startswith(w)] if w else []
+    return cands[0] if len(cands) == 1 else None
+
+
+def _tmux_option_is_exec(name: str) -> bool:
+    name = re.sub(r"\[.*$", "", name).lower()
+    if not name:
+        return False
+    if name.startswith("@"):
+        return name in _TMUX_EXEC_OPTIONS
+    if name.startswith("after-") or name in _TMUX_HOOK_OPTIONS:
+        return True
+    # tmux resolves an unambiguous option-name PREFIX (options_match), so
+    # `default-c` is default-command. A prefix of an exec slot is gated even
+    # when tmux would call it ambiguous -- that only errors out harmlessly.
+    return len(name) >= 2 and any(
+        o.startswith(name) for o in _TMUX_EXEC_OPTIONS + _TMUX_HOOK_OPTIONS
+        if not o.startswith("@"))
+
+
+def _tmux_split(args):
+    cmds, cur = [], []
+    for a in args:
+        if a == ";":
+            cmds.append(cur)
+            cur = []
+        elif a.endswith(";") and len(a) > 1:
+            cur.append(a[:-1])
+            cmds.append(cur)
+            cur = []
+        else:
+            cur.append(a)
+    cmds.append(cur)
+    return [c for c in cmds if c]
+
+
+def _tmux_cmds_hit(args, depth: int = 0) -> bool:
+    if depth > 4:
+        return False
+    for cmd in _tmux_split(args):
+        name = _tmux_resolve(cmd[0])
+        rest = cmd[1:]
+        if name in _TMUX_GATED_CMDS:
+            return True
+        if name in ("set-option", "set-window-option"):
+            if any("#(" in a for a in rest):
+                return True
+            k = 0
+            while k < len(rest) and rest[k].startswith("-") and len(rest[k]) > 1:
+                k += 2 if rest[k] in ("-t",) else 1
+            if k < len(rest) and _tmux_option_is_exec(rest[k]):
+                return True
+        if name in _TMUX_NESTING_CMDS:
+            for a in rest:
+                if not a.startswith("-") and _tmux_cmdline_hit(a, depth + 1):
+                    return True
+    return False
+
+
+def _tmux_cmdline_hit(text: str, depth: int = 0) -> bool:
+    """A string that is itself a tmux command line (an if-shell/bind
+    template, an MCP tmux tool's command)."""
+    if depth > 4 or not text.strip():
+        return False
+    words = [w for w in _sh_lex(text) if w is not _OP and w is not _PIPE]
+    return bool(words) and _tmux_cmds_hit(words, depth)
+
+
+def _tmux_argv_hit(args, piped: bool) -> bool:
+    k = 0
+    control = False
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            k += 1
+            break
+        if not a.startswith("-") or len(a) < 2:
+            break
+        if "C" in a[1:]:
+            control = True
+        if a[1] == "c":
+            return False                 # `tmux -c cmd`: one-shot shell
+        if a[1] in "fLST" and len(a) == 2:
+            k += 2
+            continue
+        k += 1
+    # Control mode reads tmux commands from stdin: `printf 'set-hook ...' |
+    # tmux -C attach` -- the commands never appear as tmux argv.
+    if control and (piped or any(x.startswith("<") for x in args)):
+        return True
+    return _tmux_cmds_hit(args[k:])
+
+
+_SCREEN_EXEC_CMDS = frozenset((
+    "exec", "backtick", "source", "bind", "bindkey", "shell", "defshell",
+    "eval", "setenv", "logfile", "blankerprg", "idle", "at", "register",
+))
+
+
+def _screen_argv_hit(args) -> bool:
+    for k, a in enumerate(args):
+        if a.startswith("-") and not a.startswith("--") and "X" in a[1:]:
+            return any(x.lower() in _SCREEN_EXEC_CMDS for x in args[k + 1:])
+    return False
+
+
+def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
+    """True when a shell command line installs an exec-bearing hook, binding,
+    option, environment entry or config file into a running tmux/screen
+    server. Linear in the input length."""
+    if _depth > 4 or not text:
+        return False
+    if not re.search(r"tmux|screen", text, re.IGNORECASE):
+        return False
+    cmds, cmd, piped = [], [], False
+    for t in _sh_lex(text) + [_OP]:
+        if t is _OP or t is _PIPE:
+            if cmd:
+                cmds.append((cmd, piped))
+            cmd, piped = [], t is _PIPE
+        else:
+            cmd.append(t)
+    for words, piped in cmds:
+        i = 0
+        while i < len(words):
+            w = words[i]
+            b = _basename(w)
+            if re.match(r"^[A-Za-z_]\w*=", w):
+                i += 1
+                continue
+            if b in _WRAPPERS:
+                i += 1
+                while i < len(words) and (words[i].startswith("-")
+                                          or re.match(r"^\d+(?:\.\d+)?[smhd]?$", words[i])
+                                          or re.match(r"^[A-Za-z_]\w*=", words[i])):
+                    if words[i] in _WRAPPER_ARG_FLAGS and i + 1 < len(words):
+                        i += 1
+                    i += 1
+                continue
+            break
+        if i >= len(words):
+            continue
+        b = _basename(words[i])
+        rest = words[i + 1:]
+        if b in ("tmux", "tmux.exe"):
+            if _tmux_argv_hit(rest, piped):
+                return True
+        elif b == "screen":
+            if _screen_argv_hit(rest):
+                return True
+        elif b in _SHELLS:
+            for k, a in enumerate(rest):
+                if a.startswith("-") and "c" in a[1:] and k + 1 < len(rest):
+                    if term_mux_live_hit(rest[k + 1], _depth + 1):
+                        return True
+                    break
+        elif b == "eval":
+            if term_mux_live_hit(" ".join(rest), _depth + 1):
+                return True
+    for m in _SUBST_RE.finditer(text):
+        inner = m.group(1) or m.group(2) or ""
+        if inner and term_mux_live_hit(inner, _depth + 1):
+            return True
+    return False
+
+
+def term_mux_tmux_tool_hit(text: str) -> bool:
+    """For an MCP tmux tool whose argument is a bare tmux command line
+    (`set-hook -g ...`, no leading `tmux`)."""
+    return _tmux_cmdline_hit(text) or term_mux_live_hit(text)
+
+
+# Shell write targets: redirect / tee destinations, so a READ with an
+# unrelated redirect (`diff ~/.tmux.conf x 2>/dev/null`) is not a write.
+_REDIRECT_TARGET_RE = re.compile(
+    r"(?<![<>])(?:\d|&)?>>?\|?[ \t]*(?!&)(['\"]?)([^\s;&|<>'\"]{1,4096})\1?")
+_TEE_ARGS_RE = re.compile(r"(?:^|[\s;&|(`])tee\b((?:[ \t]+[^\s;&|<>]{1,4096}){1,40})")
+TERM_MUX_CD_RE = re.compile(r"(?:^|[\s;&|(`])(?:cd|pushd)[ \t]+(['\"]?)([^\s;&|<>'\"]{1,4096})")
+
+
+def term_mux_redirect_targets(cmd: str) -> list:
+    out = [m.group(2) for m in _REDIRECT_TARGET_RE.finditer(cmd)]
+    for m in _TEE_ARGS_RE.finditer(cmd):
+        out.extend(a.strip("'\"") for a in m.group(1).split()
+                   if not a.startswith("-"))
+    return out

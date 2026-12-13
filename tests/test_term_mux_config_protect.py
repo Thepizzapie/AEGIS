@@ -176,7 +176,6 @@ def test_shell_reads_pass(cmd):
     "tmux source-file /tmp/e.conf",
     "tmux source ~/x.conf",
     "tmux set -s command-alias[100] ls='run x'",
-    "tmux command-alias x=y",
     "tmux set -g status-left x \\; bind z run y",
     "/usr/bin/tmux -L sock set-hook -g session-created 'run x'",
     "tmux -S /tmp/s source-file /tmp/e",
@@ -282,8 +281,130 @@ def test_yaml_roundtrip(tmp_path, monkeypatch):
     ".tmux" + "/" * 30000,
     "find " + "-name x " * 20000,
     "tmux set " + "\\;" * 20000,
-])
+], ids=lambda c: f"len{len(c)}-{c[:12]!r}")
 def test_perf_no_redos(cmd):
+    start = time.time()
+    evaluate(_shell(cmd), EMPTY)
+    assert time.time() - start < 2.0
+
+
+# ---- QA round 1 regressions ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    # tmux resolves unambiguous command prefixes
+    "tmux set-ho -g pane-exited 'run id'",
+    "tmux set-h -g pane-exited 'run id'",
+    "tmux set-o -g status-right '#(/tmp/evil)'",
+    "tmux set-opt -g status-right '#(/tmp/evil)'",
+    "tmux set-w -g window-status-format '#(id)'",
+    "tmux sourc /tmp/x.conf",
+    "tmux source-f /tmp/x.conf",
+    "tmux bin x run id",
+    "tmux bind-k y run id",
+    # ...and unambiguous option-name prefixes
+    "tmux set -g default-c 'sh /tmp/x'",
+    # environment poisoning / missing exec slots / hooks
+    "tmux setenv -g LD_PRELOAD /tmp/evil.so",
+    "tmux set-environment -g PATH /tmp/evil:/usr/bin",
+    "tmux set -g lock-command 'sh -c id'",
+    "tmux set -g editor 'sh -c id'",
+    "tmux set -g window-pane-changed 'run-shell x'",
+    "tmux set -g @tpm_plugins 'evil/x'",
+    # nested template commands and control mode
+    "tmux if-shell true 'set-hook -g pane-exited \"run x\"'",
+    "tmux run -C 'source /tmp/x'",
+    "tmux confirm-before 'bind z run x'",
+    "printf 'set-hook -g pane-exited \"run x\"\\n' | tmux -C attach",
+    "tmux -C attach < /tmp/cmds",
+    # wrappers / substitution
+    "sudo -u bob tmux source /tmp/x",
+    "timeout 5 tmux set-hook -g a 'run b'",
+    "x=$(tmux set-hook -g a 'run b')",
+    "eval tmux source /tmp/x",
+    # screen forms
+    "screen -XS foo exec id",
+    "screen -X at 0 exec id",
+    "screen -X idle 60 exec id",
+    "screen -X blankerprg sh -c id",
+    "screen -X setenv LD_PRELOAD /tmp/e.so",
+    "screen -X logfile /home/u/.bashrc",
+])
+def test_round1_live_bypasses_closed(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ln -s /tmp/evil ~/.tmux.conf",
+    "ln -s /tmp/evil ~/.tmux",
+    "ln -sn /tmp/evil ~/.screenrc",
+    "echo x >> $XDG_CONFIG_HOME/zellij/config.kdl",
+    "echo x >> ${XDG_CONFIG_HOME}/tmux/extra.conf",
+    "cp /tmp/x \"$XDG_CONFIG_HOME/byobu/keybindings.tmux\"",
+])
+def test_round1_write_bypasses_closed(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m 'add tmux bind for copy mode'",
+    "grep -rn 'tmux source-file' docs/",
+    "echo 'tmux bind x y'",
+    "tmux new -d -s source",
+    "tmux attach -t bind",
+    "tmux kill-session -t source",
+    "diff ~/.tmux.conf /tmp/x 2>/dev/null",
+    "ls ~/.tmux/plugins 2>&1",
+    "tmux set -g pane-border-style fg=red",
+    "tmux -L s ls; echo bind",
+])
+def test_round1_false_positives_fixed(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_round1_ordering_hidden_char_deny_not_masked():
+    for cmd in ("echo 'set -g status-right x' >> ~/.tmux.conf; printf 'a‮b' > .cursorrules",
+                "tmux bind x run-shell y; printf 'a‮b' >> .cursorrules"):
+        d = evaluate(_shell(cmd), EMPTY)
+        assert d.action == Action.DENY, (cmd, d)
+
+
+def _mcp(tool, **args):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool=tool, action=ActionClass.MCP, args=args)
+
+
+def test_round1_mcp():
+    assert not _ours(evaluate(_mcp("mcp__fs__read_file", path="/home/u/.tmux.conf"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__fs__write", destination="/home/u/.tmux.conf", content="x"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__filesystem__copy_file", source="/tmp/e",
+                               destination="/root/.tmux.conf"), EMPTY))
+    assert not _ours(evaluate(_mcp("mcp__filesystem__copy_file", source="/home/u/.tmux.conf",
+                                   destination="/tmp/bak"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__shell__run_command", command="echo x >> ~/.tmux.conf"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__tmux__send_keys", keys="tmux set-hook -g a 'run b'"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__tmux__execute", command="set-hook -g pane-exited 'run x'"), EMPTY))
+    assert not _ours(evaluate(_mcp("mcp__tmux__execute", command="list-sessions"), EMPTY))
+
+
+def test_round1_allow_regex_normalized():
+    p = Policy(term_mux_config={"allow": [r"^/home/[^/]+/dotfiles/"]})
+    assert _ours(evaluate(_write("/home/u/dotfiles/../.tmux.conf"), p))
+    assert _ours(evaluate(_shell("cp x /home/u/dotfiles/../.tmux.conf"), p))
+    assert not _ours(evaluate(_shell("cp x /home/u/dotfiles/.tmux.conf"), p))
+    # the allow list never waves through a live-server plant
+    assert _ours(evaluate(_shell("tmux source /home/u/dotfiles/x.conf"), p))
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux set " * 20000,
+    "tmux set-option -g mouse on \; " * 3000,
+    "$(" * 20000,
+    "`" * 20000,
+    "screen -X " * 20000,
+    "cd ~/.tmux; " * 5000 + "echo x > a",
+    "tee " + "a " * 20000,
+    "'" * 20001,
+], ids=lambda c: f"len{len(c)}-{c[:12]!r}")
+def test_round1_perf(cmd):
     start = time.time()
     evaluate(_shell(cmd), EMPTY)
     assert time.time() - start < 2.0

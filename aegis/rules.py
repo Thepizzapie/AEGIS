@@ -28856,6 +28856,22 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+def _term_mux_norm(p: str) -> str:
+    """Collapse `.`/`..`/doubled separators so an allow regex anchored on a
+    trusted directory can't be satisfied by `/home/u/dotfiles/../.tmux.conf`."""
+    s = str(p).replace("\\", "/")
+    lead = "/" if s.startswith("/") else ""
+    parts = []
+    for seg in s.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == ".." and parts and parts[-1] != "..":
+            parts.pop()
+            continue
+        parts.append(seg)
+    return lead + "/".join(parts)
+
+
 def _term_mux_config_allowed_by_policy(cfg: dict, text: str) -> bool:
     for pat in (cfg.get("allow") or []):
         try:
@@ -28873,42 +28889,145 @@ def _term_mux_path_hit(p: str, cwd=None) -> bool:
         return True
     # A relative path resolved against a session cwd already inside a gated
     # dir (`plugins/evil.tmux` with cwd `~/.tmux`).
-    if cwd and not re.match(r"^(?:[/\\~]|[A-Za-z]:[/\\])", p):
+    if cwd and not re.match(r"^(?:[/\\~$]|[A-Za-z]:[/\\])", p):
         return bool(patterns.TERM_MUX_PATH_RE.search(str(cwd).rstrip("/\\") + "/" + p))
     return False
+
+
+_TERM_MUX_MCP_READONLY_RE = re.compile(
+    r"(?:^|[_\-.])(?:read|get|list|ls|stat|search|view|show|cat|head|tail|info"
+    r"|find|glob|grep|tree|exists|open|describe|query)(?:[_\-.]|$)", re.IGNORECASE)
+_TERM_MUX_MCP_WRITEY_RE = re.compile(
+    r"write|edit|create|put|save|copy|move|rename|append|patch|upload|set|mkdir"
+    r"|insert|replace|link|symlink|install|clone|extract|unzip|apply|restore", re.IGNORECASE)
+_TERM_MUX_MCP_RUNNER_RE = re.compile(
+    r"run|exec|shell|terminal|command|bash|tmux|send[_\-]?keys|process|spawn"
+    r"|console|pty|repl|script", re.IGNORECASE)
+_TERM_MUX_MCP_PATH_KEY_RE = re.compile(
+    r"path|file|dest|target|^to$|uri|url|name|output|location|dir|folder|new", re.IGNORECASE)
+_TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)", re.IGNORECASE)
+_TERM_MUX_MCP_CMD_KEYS = ("command", "cmd", "script", "keys", "input", "text",
+                          "code", "line", "commands", "args", "argv")
+
+
+def _term_mux_mcp_paths(v, key: str = "", _depth: int = 0) -> list:
+    if _depth > 12:
+        return []
+    out = []
+    if isinstance(v, dict):
+        for k, x in v.items():
+            out.extend(_term_mux_mcp_paths(x, str(k), _depth + 1))
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            out.extend(_term_mux_mcp_paths(x, key, _depth + 1))
+    elif isinstance(v, str) and "\n" not in v and len(v) < 4096:
+        if _TERM_MUX_MCP_PATH_KEY_RE.search(key) and not _TERM_MUX_MCP_SRC_KEY_RE.match(key):
+            out.append(v)
+    return out
+
+
+def _term_mux_mcp_command(a: dict) -> str:
+    parts = []
+    for k in _TERM_MUX_MCP_CMD_KEYS:
+        v = a.get(k)
+        if isinstance(v, str):
+            parts.append(v)
+        elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
+            parts.append(" ".join(v))
+    return "\n".join(parts)
+
+
+def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
+    """(live, write, paths) for a shell command: live-server persistence,
+    a write to a gated file, and every gated path token named."""
+    live = any(patterns.term_mux_live_hit(s) for s in scans)
+    write = False
+    paths = []
+    for s in scans:
+        cd_dirs = [m.group(2) for m in patterns.TERM_MUX_CD_RE.finditer(s)]
+        in_gated_dir = bool((cwd and patterns.TERM_MUX_PATH_RE.search(
+            str(cwd).rstrip("/\\") + "/")) or any(_term_mux_path_hit(d, cwd) for d in cd_dirs))
+        named = bool(patterns.TERM_MUX_PATH_RE.search(s))
+        if named:
+            # Whole shell words, so an allow regex sees the full path.
+            for w in patterns._sh_lex(s):
+                if isinstance(w, str) and patterns.TERM_MUX_PATH_RE.search(w):
+                    paths.append(w.split("=", 1)[-1] if re.match(r"^[\w-]+=", w) else w)
+        names = named or patterns.term_mux_find_hit(s) or in_gated_dir
+        if not names or write:
+            continue
+        for t in patterns.term_mux_redirect_targets(s):
+            if t.startswith("/dev/"):
+                continue
+            if _term_mux_path_hit(t, cwd) or (in_gated_dir and not re.match(r"^[/~$]", t)):
+                write = True
+                break
+        if write:
+            continue
+        if (patterns.DELETE_OR_MOVE_VERB_RE.search(s)
+                or patterns.DESTRUCTIVE_DELETE_RE.search(s)
+                or patterns.INPLACE_WRITE_RE.search(s)
+                or patterns.FORCED_LINK_WRITE_RE.search(s)
+                or patterns.ARCHIVE_SYNC_VERB_RE.search(s)
+                or patterns.TERM_MUX_EXTRA_WRITE_RE.search(s)):
+            write = True
+    return live, write, paths
 
 
 def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     """Gate writes to a terminal multiplexer's config/plugin files (tmux,
     GNU screen, byobu, Zellij, tmuxinator, tmuxp), and tmux/screen commands
-    that install an exec-bearing hook, binding, option or config file into
-    an already-running server.
+    that install an exec-bearing hook, binding, option, environment entry or
+    config file into an already-running server.
 
     THREAT MODEL: a multiplexer config is a command script the multiplexer
     runs as the human: tmux executes every line of ``~/.tmux.conf`` at server
     start (and on ``tmux source``), and ``run-shell``/``if-shell``, a
     ``#(...)`` in any format option (``status-right`` re-runs it every
     ``status-interval`` -- 15 s by default -- for the server's whole life),
-    ``default-command``/``default-shell`` (every new pane), hooks
-    (``set-hook``, ``after-*``/``pane-*``/... hook options), key bindings,
-    ``copy-command`` and TPM's ``@plugin`` (clones and runs a repo's
-    ``*.tmux`` scripts) all spawn ``/bin/sh``. ``.screenrc`` (``exec``,
-    ``backtick``, ``shell``), byobu's config dir, Zellij's ``config.kdl``/
-    layouts/plugins and tmuxinator/tmuxp project files are the same shape.
-    The planted command runs in the human's terminal, as the human, usually
-    after the agent's session has ended -- entirely outside the hooked tool
-    loop, so no other guard ever sees its text. Agents very commonly run
-    inside tmux, so the trigger (the next pane, the next status refresh) is
-    often seconds away rather than a reboot or login.
+    ``default-command``/``default-shell`` (every new pane), ``lock-command``,
+    ``editor``, ``copy-command``, hooks (``set-hook``; ``after-*``/
+    ``pane-*``/... hook options), key bindings, ``set-environment``
+    (``LD_PRELOAD``/``PATH`` inherited by every new pane) and TPM's
+    ``@plugin`` lines (TPM loads each listed plugin's ``*.tmux`` scripts on
+    the next config load, and fetches them on ``prefix+I``) all end in
+    ``/bin/sh``. ``.screenrc`` (``exec``, ``backtick``, ``shell``), byobu's
+    config dir, Zellij's ``config.kdl``/layouts/plugins and tmuxinator/tmuxp
+    project files are the same shape. The planted command runs in the
+    human's terminal, as the human, usually after the agent's session has
+    ended -- outside the hooked tool loop, so no other guard ever sees its
+    text. Agents very commonly run inside tmux, so the trigger (the next
+    pane, the next status refresh) is often seconds away.
 
-    The live-server branch covers the same plant without touching a file:
-    ``tmux set -g status-right '#(curl ...|sh)'``, ``tmux set-hook -g
-    pane-focus-in 'run-shell ...'``, ``tmux bind ...``, ``tmux source-file
-    /tmp/x.conf``, ``tmux set -g default-command ...``, and ``screen -X
-    exec|backtick|source|bind|shell ...``. One-shot forms (``run-shell``,
-    ``new-window 'cmd'``, ``send-keys``, ``display -p '#(..)'``) are not
-    gated: their command text sits in the agent's own hooked command line,
-    where every other guard already scans it.
+    The live-server branch covers the same plant without touching a file,
+    via a linear shell lexer + tmux argv parser (``patterns.term_mux_live_
+    hit``) that resolves tmux's unambiguous command and option-name PREFIXES
+    the way tmux does (``set-ho`` = set-hook, ``sourc`` = source-file,
+    ``default-c`` = default-command), walks ``\;`` chains, descends into
+    template-taking commands (``if-shell``, ``confirm-before``,
+    ``command-prompt``, ``display-menu``, ``run-shell -C``), sees through
+    ``sudo``/``env``/``timeout``/``xargs`` wrappers, ``sh -c``/``eval`` and
+    ``$(...)``, and gates control mode fed from a pipe (``... | tmux -C``).
+    Gated: ``set-hook``, ``source-file``, ``bind-key``, ``set-environment``,
+    and ``set-option``/``set-window-option`` with a ``#(`` value or an
+    exec/hook option name; ``screen -X`` (incl. ``-XS`` clusters) carrying
+    ``exec``/``backtick``/``source``/``bind``/``bindkey``/``shell``/
+    ``defshell``/``eval``/``setenv``/``logfile``/``blankerprg``/``idle``/
+    ``at``/``register``. One-shot forms (``run-shell 'x'``, ``new-window
+    'x'``, ``send-keys``, ``screen -X stuff``) are NOT gated: their text sits
+    in the agent's own hooked command line where every other guard scans it.
+
+    Shell file writes are judged by where they write: a redirect/``tee``
+    destination naming a gated path (or a relative one after ``cd`` into a
+    gated dir / with the session cwd inside one), or a copy/move/link/
+    in-place/archive/``git clone``/``install`` verb in a command naming one --
+    so ``diff ~/.tmux.conf x 2>/dev/null`` is a read, not a write.
+
+    MCP: read-only tools (``read_file``/``list_*``/...) pass; a write tool's
+    path is taken from any path-ish key (``path``/``destination``/
+    ``target``/...; ``source``/``from`` excluded); a shell-runner or tmux
+    MCP tool's ``command``/``keys``/... string is judged as a shell command,
+    and for a tmux tool also as a bare tmux command line.
 
     Nothing else in this file reached this surface: shell_persist covers
     shell rc files, editor_startup covers Vim/Neovim/Emacs/Kakoune/micro/
@@ -28916,22 +29035,27 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     multiplexer config, and the fetch-to-file backstop had no entry for it.
 
     Config (``policy.term_mux_config``): ``mode`` (deny|ask|monitor|off,
-    default ask), ``allow`` (regexes on the path/command that skip the gate,
-    e.g. a dotfiles bootstrap script). Escapable only by a human: a trailing
-    ``# aegis-allow`` on the shell form, or ``AEGIS_ALLOW_TERM_MUX_CONFIG=1``
-    set before launch; a spawned agent can do neither.
+    default ask), ``allow`` (regexes on the ``..``-normalized path; on the
+    shell form EVERY gated path named must match, and a live-server plant is
+    never policy-allowed). Escapable only by a human: a trailing ``#
+    aegis-allow`` on the shell form, or ``AEGIS_ALLOW_TERM_MUX_CONFIG=1`` set
+    before launch; a spawned agent can do neither.
+
+    Ordering: tail block AFTER ``rule_agent_rules_protect`` (QA round 1: a
+    chained ``... >> ~/.tmux.conf; printf '<bidi>' > .cursorrules`` must
+    still hit that rule's hidden-character DENY, not this ASK).
 
     Honest scope (same denylist trade-offs as every sibling): a path built
     indirectly (variables across statements, loops, ``basename``) is missed;
-    a config loaded from an arbitrary non-dot path (``tmux -f /tmp/x``) is
-    only gated at the ``source-file``/``screen -X source`` step, not at the
-    write of ``/tmp/x``; ``SCREENRC``/``ZELLIJ_CONFIG_DIR``/``ZELLIJ_CONFIG_
-    FILE`` relocation is a shell-env plant (shell_persist's surface); a
-    read with an unrelated redirect in the same command
-    (``cat ~/.tmux.conf > /tmp/bak``) asks -- the inherited
-    ``touches_target`` false positive every path-gated sibling carries;
-    project-local ``.tmuxinator.yml``/``.tmuxp.yaml`` are not gated (run
-    only by an explicit ``tmuxinator``/``tmuxp load`` the human types)."""
+    a config written to an arbitrary non-dot path and later loaded with
+    ``tmux -f``/``screen -c`` is only caught at a ``source-file``/``screen -X
+    source`` step; ``SCREENRC``/``ZELLIJ_CONFIG_DIR``/``ZELLIJ_CONFIG_FILE``
+    relocation is a shell-env plant (shell_persist's surface); a copy/move
+    verb in a command that merely READS a gated path (``cp ~/.tmux.conf
+    /tmp/bak``) asks; project-local ``.tmuxinator.yml``/``.tmuxp.yaml`` are
+    not gated (run only by an explicit ``tmuxinator``/``tmuxp load``); the
+    shell lexer is an approximation of POSIX quoting (no here-doc bodies,
+    no arithmetic/brace expansion)."""
     cfg = getattr(policy, "term_mux_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -28945,13 +29069,52 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         return would
 
+    def _shell_decision(raw: str, scans: list, human_escape: bool) -> Optional[Decision]:
+        live, write, paths = _term_mux_shell_findings(ev, scans, ev.cwd)
+        if not (live or write):
+            return None
+        if human_escape or os.environ.get("AEGIS_ALLOW_TERM_MUX_CONFIG"):
+            return None
+        if (not live and paths and all(
+                _term_mux_config_allowed_by_policy(cfg, _term_mux_norm(p)) for p in paths)):
+            return None
+        what = ("A command is being installed into a running tmux/screen "
+                "server (hook, key binding, #(...) status command, "
+                "exec option, environment entry, or a sourced config file)"
+                if live else
+                "A terminal-multiplexer config (tmux/screen/byobu/Zellij) "
+                "is being modified from a shell")
+        return _finish(Decision(action, "term-mux-config-protect",
+                         f"{what} — it runs later as the human, in their "
+                         "terminal, outside any hook. A human may append "
+                         "'# aegis-allow', or set AEGIS_ALLOW_TERM_MUX_CONFIG=1; "
+                         "a spawned agent cannot."))
+
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
-        p = _path(ev)
-        if not _term_mux_path_hit(p, ev.cwd):
+        a = ev.args or {}
+        tool = str(ev.tool or "")
+        is_mcp = ev.action == ActionClass.MCP
+        if is_mcp and _TERM_MUX_MCP_RUNNER_RE.search(tool):
+            cmd = _term_mux_mcp_command(a)
+            if cmd:
+                scans = [cmd, normalize.scan_surface(cmd)]
+                d = _shell_decision(cmd, scans, False)
+                if d is None and re.search(r"tmux", tool, re.IGNORECASE) \
+                        and patterns.term_mux_tmux_tool_hit(cmd):
+                    d = _shell_decision("tmux " + cmd, ["tmux " + cmd], False)
+                if d is not None:
+                    return d
+        if is_mcp and _TERM_MUX_MCP_READONLY_RE.search(tool) \
+                and not _TERM_MUX_MCP_WRITEY_RE.search(tool):
             return None
-        if os.environ.get("AEGIS_ALLOW_TERM_MUX_CONFIG") or \
-                _term_mux_config_allowed_by_policy(cfg, p):
+        cands = [_path(ev)] + (_term_mux_mcp_paths(a) if is_mcp else [])
+        hits = [p for p in cands if p and _term_mux_path_hit(p, ev.cwd)]
+        if not hits:
             return None
+        if os.environ.get("AEGIS_ALLOW_TERM_MUX_CONFIG") or all(
+                _term_mux_config_allowed_by_policy(cfg, _term_mux_norm(p)) for p in hits):
+            return None
+        p = hits[0]
         return _finish(Decision(action, "term-mux-config-protect",
                          f"Terminal-multiplexer config '{p}' (tmux/screen/"
                          "byobu/Zellij) is being written — every line is a "
@@ -28964,40 +29127,8 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     if _is_shell(ev):
         raw = _cmd(ev)
-        scans = [s for s in {raw, _shell_scan(ev)} if s]
-        live = any(patterns.TMUX_LIVE_PERSIST_RE.search(s)
-                   or patterns.SCREEN_LIVE_PERSIST_RE.search(s) for s in scans)
-        touches = False
-        if not live:
-            for s in scans:
-                names = bool(patterns.TERM_MUX_PATH_RE.search(s)
-                             or patterns.term_mux_find_hit(s)
-                             or (ev.cwd and patterns.TERM_MUX_PATH_RE.search(
-                                 str(ev.cwd).rstrip("/\\") + "/")))
-                if names and (patterns.WRITE_REDIRECT_RE.search(s)
-                              or patterns.DELETE_OR_MOVE_VERB_RE.search(s)
-                              or patterns.DESTRUCTIVE_DELETE_RE.search(s)
-                              or patterns.INPLACE_WRITE_RE.search(s)
-                              or patterns.FORCED_LINK_WRITE_RE.search(s)
-                              or patterns.ARCHIVE_SYNC_VERB_RE.search(s)
-                              or patterns.TERM_MUX_EXTRA_WRITE_RE.search(s)):
-                    touches = True
-                    break
-        if not (live or touches):
-            return None
-        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERM_MUX_CONFIG")
-                or _term_mux_config_allowed_by_policy(cfg, raw)):
-            return None
-        what = ("A command is being installed into a running tmux/screen "
-                "server (hook, key binding, #(...) status command, "
-                "default-command, or a sourced config file)" if live else
-                "A terminal-multiplexer config (tmux/screen/byobu/Zellij) "
-                "is being modified from a shell")
-        return _finish(Decision(action, "term-mux-config-protect",
-                         f"{what} — it runs later as the human, in their "
-                         "terminal, outside any hook. A human may append "
-                         "'# aegis-allow', or set AEGIS_ALLOW_TERM_MUX_CONFIG=1; "
-                         "a spawned agent cannot."))
+        scans = [s for s in dict.fromkeys((raw, _shell_scan(ev))) if s]
+        return _shell_decision(raw, scans, _override_allowed(ev))
     return None
 
 
@@ -29070,14 +29201,15 @@ _CORE_RULES = (
     rule_http_client_config_protect,
     # Any-write ASK; same tail-block reason as above.
     rule_editor_startup_protect,
-    # Path/any-write + live-server ASK; tail block, same reason.
-    rule_term_mux_config_protect,
     rule_mise_exec_protect,
     rule_bunfig_exec_protect,
     rule_lint_config_exec_protect,
     # Path/any-write ASK; tail-block so it never pre-empts a later DENY.
     rule_login_autostart_protect,
     rule_agent_rules_protect,
+    # Path/any-write + live-server ASK. After agent_rules_protect so it never
+    # masks that rule's hidden-character DENY on a chained write (QA round 1).
+    rule_term_mux_config_protect,
     # Path/content/command ASK. After agent_rules_protect: its content checks
     # are path-independent, so an ASK here must not mask that rule's
     # hidden-character DENY on a rules file (QA round 2).
