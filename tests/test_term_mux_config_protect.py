@@ -1232,3 +1232,54 @@ def test_round8_perf(cmd):
     start = time.time()
     rule_term_mux_config_protect(_shell(cmd), EMPTY)
     assert time.time() - start < 1.0
+
+
+# ---- QA round 8 (robustness) regressions ---------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    ("tmux send-keys " + "\"$(tmux -C)\" " * 38000)[:500000],
+    ("tmux send-keys " + "'tmux if-shell x y' " * 26000)[:500000],
+    ("tmux send-keys " + "'tmux -C' " * 50000)[:500000],
+], ids=["subst", "if-shell", "control"])
+def test_round8b_nested_perf_shell(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < 1.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux -C " * 62500,
+    "tmux " * 100000,
+    ("send-keys " + "\"$(tmux -C)\" " * 38000)[:500000],
+    "send-keys " + "'tmux -C' " * 49000 + " \\; set-hook -g a b",
+], ids=["control", "bare", "subst", "chain-hook"])
+def test_round8b_mcp_tmux_tool_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_mcp("mcp__tmux__execute_command", command=cmd), EMPTY)
+    assert time.time() - start < 1.0
+
+
+def test_round8b_mcp_tmux_tool_bare_plant_still_asks():
+    assert _ours(evaluate(_mcp("mcp__tmux__execute_command",
+                               command="set-hook -g pane-exited 'run x'"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__tmux__execute_command",
+                               command="send-keys 'x' \\; set-hook -g a b"), EMPTY))
+
+
+@pytest.mark.parametrize("path", ["/repo/.tmux.conf.example", "/repo/.screenrc.sample",
+                                  "/tmp/x/.tmux.conf.bak"])
+def test_round8b_example_files_not_configs(path):
+    assert not _ours(evaluate(_write(path), EMPTY)), path
+
+
+@pytest.mark.parametrize("cmd", ["cp .tmux.conf.example /tmp/check.conf",
+                                 "ssh host \"cat ~/.tmux.conf\""])
+def test_round8b_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_round8b_local_suffix_still_gated():
+    assert _ours(evaluate(_shell("cp x ~/.tmux.conf.local"), EMPTY))
+    assert _ours(evaluate(_shell("scp host:evil ~/.tmux.conf"), EMPTY))

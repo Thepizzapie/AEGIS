@@ -29216,7 +29216,7 @@ _TERM_MUX_READONLY = frozenset((
     "lsd", "glow", "view", "shellcheck", "locate", "rm", "rmdir", "unlink",
     "trash", "trash-put", "open", "xdg-open", "code", "pbcopy", "xclip",
     "wl-copy", "chmod", "chown", "touch", "getfacl", "lsattr", "fold", "expand",
-    "unexpand", "paste", "join", "look", "pr",
+    "unexpand", "paste", "join", "look", "pr", "ssh", "mosh",
 ))
 # Read-only UNLESS a write mode is used (QA round 6: list membership alone
 # let `gh repo clone x ~/.tmux/plugins/x`, `yq -i`, `iconv -o`, `uniq IN
@@ -29360,13 +29360,15 @@ def _term_mux_arg_hits(argv: list, i: int, cur: str) -> list:
     for a in argv[i + 1:]:
         if len(a) > 200000:
             a = a[:200000]
+        if re.match(r"^[\w.@-]{2,}:(?!//)", a):
+            continue                         # a remote `host:path`
         m = patterns.TERM_MUX_PATH_RE.search(a)
         if m:
             out.append(_term_mux_join(cur, a) if " " not in a
                        else m.group(0).strip(" '\"=;&|)"))
             continue
         if " " in a:
-            continue
+            continue                         # prose
         if any(ch in a for ch in "*?["):
             globs += 1
             if globs > 256:
@@ -29742,7 +29744,18 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
                 d = _shell_decision(cmd, [cmd], False)
                 if d is None and re.search(r"tmux", tool, re.IGNORECASE) \
                         and patterns.term_mux_tmux_tool_hit(cmd):
-                    d = _shell_decision("tmux " + cmd, ["tmux " + cmd], False)
+                    # A bare tmux command line (`set-hook -g ...`) given to a
+                    # tmux MCP tool: decide directly, no second full pass.
+                    if os.environ.get("AEGIS_ALLOW_TERM_MUX_CONFIG"):
+                        return None
+                    d = _finish(Decision(action, "term-mux-config-protect",
+                                         "A command is being installed into a running "
+                                         "tmux server through a tmux MCP tool (hook, key "
+                                         "binding, #(...) status command, exec option, "
+                                         "environment entry, or a sourced config file) — "
+                                         "it runs later as the human, outside any hook. "
+                                         "Set AEGIS_ALLOW_TERM_MUX_CONFIG=1 to confirm; a "
+                                         "spawned agent cannot."))
                 if d is not None:
                     return d
         if is_mcp and _TERM_MUX_MCP_READONLY_RE.search(tool) \

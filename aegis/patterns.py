@@ -17338,7 +17338,10 @@ def _jsc_primitive_spans_raw(text: str) -> "collections.Counter":
 # Every one of those runs OUTSIDE the agent's hooked tool loop: as the human,
 # in the human's terminal, typically long after the agent's session ended,
 # so no Aegis guard ever sees the command text.
-_TMUX_SUFFIX = r"(?:[.\-_][^\s'\"/\;&|)]{1,64})?"
+# `.tmux.conf.local` (oh-my-tmux) and similar; NOT `.example`/`.sample`/
+# backups, which nothing loads (QA round 8).
+_TMUX_SUFFIX = (r"(?:[.\-_](?!(?:example|sample|template|tmpl|dist|bak|orig|old|md|txt)"
+                r"(?:[.\s'\"/\\;&|)]|$))[^\s'\"/\\;&|)]{1,64})?")
 _MUX_CONFIG_DIRS = r"(?:tmux|zellij|byobu|tmuxinator|tmuxp)"
 TERM_MUX_PATH_RE = re.compile(
     # ~/.tmux.conf (+ oh-my-tmux's .tmux.conf.local and similar suffixes),
@@ -17841,6 +17844,7 @@ _EXEC_ENV_VAR_RE = re.compile(
 
 
 _SPLIT_STATE: dict = {}
+_BUDGET: dict = {}
 
 
 def _tmux_cmds_hit(args, depth: int = 0) -> bool:
@@ -18100,6 +18104,22 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         return False
     if _depth == 0:
         _SPLIT_STATE.clear()
+        _BUDGET["left"] = max(2_000_000, 4 * len(text))
+        _BUDGET["seen"] = set()
+    else:
+        # Each distinct nested text is judged once per call (QA round 8:
+        # 38k identical `"$(tmux -C)"` substitutions re-lexed one by one).
+        seen = _BUDGET.setdefault("seen", set())
+        if text in seen:
+            return False
+        if len(seen) < 100_000:
+            seen.add(text)
+        _BUDGET["left"] = _BUDGET.get("left", 2_000_000) - len(text)
+        if _BUDGET["left"] < 0:
+            # Nested re-analysis (substitutions, send-keys text, template
+            # args) beyond ~4x the input: fail CLOSED on a multiplexer
+            # mention instead of spending seconds (QA round 8).
+            return bool(re.search(r"tmux|screen|byobu|tmate", text, re.IGNORECASE))
     if _depth > 6:
         # Deeper nesting than any real command: fail closed on a tmux/screen
         # mention rather than silently stop looking (QA round 5).
@@ -18233,7 +18253,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
 def term_mux_tmux_tool_hit(text: str) -> bool:
     """For an MCP tmux tool whose argument is a bare tmux command line
     (`set-hook -g ...`, no leading `tmux`)."""
-    return _tmux_cmdline_hit(text) or term_mux_live_hit(text)
+    return _tmux_cmdline_hit(text)
 
 
 # Shell write targets: redirect / tee destinations, so a READ with an
