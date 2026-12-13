@@ -17349,7 +17349,9 @@ TERM_MUX_PATH_RE = re.compile(
     # System-wide: /etc/tmux.conf, /etc/screenrc, and a `tmux/tmux.conf`
     # under any parent (covers `$XDG_CONFIG_HOME/tmux/tmux.conf` with any
     # spelling of the variable, and /usr/local/etc/tmux.conf via `etc`).
-    + r"|(?:^|[\s'\"/\\=])etc" + _WIN_TRIM + _SEP + r"(?:tmux\.conf|screenrc)" + _CI_END
+    + r"|(?:^|[\s'\"/\\=])etc" + _WIN_TRIM + _SEP + r"(?:tmux\.conf|screenrc|tmate\.conf)" + _CI_END
+    + r"|(?:^|[\s'\"/\\=])etc" + _WIN_TRIM + _SEP + r"zellij" + _WIN_TRIM + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
+    + r"|(?:^|[\s'\"/\\=])\.tmate\.conf" + _TMUX_SUFFIX + _CI_END
     + r"|(?:^|[\s'\"/\\=])tmux" + _WIN_TRIM + _SEP + r"tmux\.conf" + _CI_END
     # Whole per-user dirs: ~/.tmux/** (TPM plugins `~/.tmux/plugins/*/*.tmux`,
     # sourced conf fragments), ~/.byobu/**, ~/.tmuxinator/**, ~/.tmuxp/**,
@@ -17443,8 +17445,32 @@ _TMUX_GATED_CMDS = frozenset((
     "set-hook", "source-file", "bind-key", "set-environment"))
 # Arguments of these are themselves tmux command lines (templates).
 _TMUX_NESTING_CMDS = frozenset((
-    "confirm-before", "command-prompt", "display-menu",
+    "confirm-before", "command-prompt", "display-menu", "display-panes",
     "choose-tree", "choose-client", "choose-buffer"))
+_TMUX_KEY_NAMES = {"space": " ", "enter": "\n", "c-m": "\n", "c-j": "\n",
+                   "tab": "\t", "bspace": ""}
+
+
+def _tmux_keys_text(args) -> str:
+    """What `send-keys` would type: single-char keys and key names joined
+    (`t m u x Space s o u r c e`), and `-H` hex bytes decoded (QA round 4)."""
+    k, seen = _getopt_end(args, "Nct")
+    out = []
+    for a in args[k:]:
+        if "H" in seen:
+            try:
+                out.append(chr(int(a, 16)))
+                continue
+            except ValueError:
+                pass
+        low = a.lower()
+        if low in _TMUX_KEY_NAMES:
+            out.append(_TMUX_KEY_NAMES[low])
+        elif len(a) == 1:
+            out.append(a)
+        else:
+            out.append(" " + a + " ")
+    return "".join(out)
 # Option slots whose value tmux runs as a program, or that load code.
 _TMUX_EXEC_OPTIONS = (
     "default-command", "default-shell", "default-client-command",
@@ -17633,12 +17659,17 @@ def _tmux_resolve(word: str):
     return cands[0] if len(cands) == 1 else None
 
 
+_TMUX_USER_EXEC_OPT_RE = re.compile(r"hook|command|cmd|program|exec|shell|script")
+
+
 def _tmux_option_is_exec(name: str) -> bool:
     name = re.sub(r"\[.*$", "", name).lower()
     if not name:
         return False
     if name.startswith("@"):
-        return name in _TMUX_EXEC_OPTIONS
+        # TPM plugin options that name a program/hook (tmux-resurrect
+        # `@resurrect-hook-*`, tmux-yank `@override_copy_command`, ...).
+        return name in _TMUX_EXEC_OPTIONS or bool(_TMUX_USER_EXEC_OPT_RE.search(name))
     if name.startswith("after-") or name in _TMUX_HOOK_OPTIONS:
         return True
     # tmux resolves an unambiguous option-name PREFIX (options_match), so
@@ -17739,14 +17770,15 @@ _TMUX_ARG_FLAGS = {
 # exec-bearing variable names are gated: `-e NODE_ENV=production` is routine.
 _TMUX_ENV_FLAG_CMDS = frozenset(("new-window", "split-window", "new-session",
                                  "respawn-pane", "respawn-window", "display-popup"))
+_SOFT_EXEC_ENV_VAR_RE = re.compile(r"^(?:EDITOR|VISUAL|PAGER|MANPAGER|BROWSER|SHELL)$")
 _EXEC_ENV_VAR_RE = re.compile(
     r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS"
     r"|PROMPT_COMMAND|PS[0-4]|ZDOTDIR|PATH|PERL5OPT|PERL5LIB|PERLLIB"
     r"|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONINSPECT|NODE_OPTIONS|NODE_PATH"
     r"|RUBYOPT|RUBYLIB|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS"
     r"|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|GIT_ASKPASS"
-    r"|GIT_CONFIG_[A-Z_0-9]+|SSH_ASKPASS|EDITOR|VISUAL|PAGER|LESSOPEN|LESSCLOSE"
-    r"|MANPAGER|BROWSER|SHELL|TMUX_TMPDIR|INPUTRC|HISTFILE|XDG_CONFIG_HOME"
+    r"|GIT_CONFIG_[A-Z_0-9]+|SSH_ASKPASS|LESSOPEN|LESSCLOSE"
+    r"|TMUX_TMPDIR|INPUTRC|HISTFILE|XDG_CONFIG_HOME"
     r"|XDG_CONFIG_DIRS|HOME|IFS)$")
 
 
@@ -17761,14 +17793,39 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
         if name in ("set-option", "set-window-option"):
             if any("#(" in a for a in rest):
                 return True
-            k, _ = _getopt_end(rest, _TMUX_ARG_FLAGS[name])
+            k, sflags = _getopt_end(rest, _TMUX_ARG_FLAGS[name])
             if k < len(rest) and _tmux_option_is_exec(rest[k]):
+                return True
+            vals = rest[k + 1:]
+            # `#(` assembled without a literal `#(` (QA round 4): an append
+            # (`-a`) starting with `(` onto a value ending in `#`, a value
+            # that ends in `#` (first half of that split), or a `-F` value
+            # whose formats can yield `#` next to a `(`.
+            if any(v.rstrip().endswith("#") and not v.rstrip().endswith("##") for v in vals):
+                return True
+            if "a" in sflags and any(v.lstrip().startswith("(") for v in vals):
+                return True
+            if "F" in sflags and any("#{" in v and "(" in v for v in vals):
+                return True
+        if name == "save-buffer":
+            k, _ = _getopt_end(rest, "bt")
+            if any(TERM_MUX_PATH_RE.search(a) or term_mux_glob_hit(a)
+                   or a.startswith("~/.config") for a in rest[k:]):
+                return True
+        if name == "send-keys":
+            if term_mux_live_hit(_tmux_keys_text(rest), depth + 1):
                 return True
         k, seen = _getopt_end(rest, _TMUX_ARG_FLAGS.get(name, "t"))
         pos = rest[k:]
         if name in _TMUX_ENV_FLAG_CMDS:
             for v in seen.get("e*", []):
-                if _EXEC_ENV_VAR_RE.match(v.split("=", 1)[0].strip()):
+                var, _, val = v.partition("=")
+                if _EXEC_ENV_VAR_RE.match(var.strip()):
+                    return True
+                # Program-naming vars: a bare program name (`EDITOR=vim`)
+                # is routine; a path or command line is not.
+                if (_SOFT_EXEC_ENV_VAR_RE.match(var.strip())
+                        and not re.match(r"^[\w.+-]+$", val.strip())):
                     return True
         if name == "run-shell" and "C" in seen:
             if any(_tmux_cmdline_hit(a, depth + 1) for a in pos):
@@ -17811,6 +17868,13 @@ def _tmux_argv_hit(args, piped: bool, depth: int = 0) -> bool:
     return _tmux_cmds_hit(args[k:], depth)
 
 
+_TMUX_BINARIES = frozenset(("tmux", "tmux.exe", "byobu", "byobu-tmux", "tmate"))
+_INTERPRETERS = frozenset(("python", "python2", "python3", "perl", "ruby", "node",
+                           "nodejs", "deno", "bun", "php", "lua", "tclsh", "osascript"))
+_INTERP_TMUX_RE = re.compile(
+    r"tmux['\"]?[\s,]{1,6}(?:\[?\s*)?['\"]?(?:-\w+['\"]?[\s,]{1,6}['\"]?\S*['\"]?[\s,]{1,6}['\"]?)*"
+    r"(?:set-hook|set-h|source-file|source|sourc|bind-key|bind|set-environment|setenv"
+    r"|set-option|set|setw)\b", re.IGNORECASE)
 _SCREEN_EXEC_CMDS = frozenset((
     "exec", "backtick", "source", "bind", "bindkey", "shell", "defshell",
     "eval", "setenv", "logfile", "blankerprg", "idle", "at", "register",
@@ -17820,7 +17884,13 @@ _SCREEN_EXEC_CMDS = frozenset((
 def _screen_argv_hit(args) -> bool:
     for k, a in enumerate(args):
         if a.startswith("-") and not a.startswith("--") and "X" in a[1:]:
-            return any(x.lower() in _SCREEN_EXEC_CMDS for x in args[k + 1:])
+            tail = args[k + 1:]
+            if any(x.lower() in _SCREEN_EXEC_CMDS for x in tail):
+                return True
+            # writebuf/bufferfile/hardcopy/log aimed at a gated config file
+            return (any(x.lower() in ("writebuf", "bufferfile", "hardcopy", "log", "deflog")
+                        for x in tail)
+                    and any(TERM_MUX_PATH_RE.search(x) or term_mux_glob_hit(x) for x in tail))
     return False
 
 
@@ -17832,7 +17902,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         return False
     # Cheap pre-filter, with quotes/backslashes removed first (`tm\\ux`,
     # `t'm'ux` are still tmux to bash -- QA round 2).
-    if not re.search(r"tmux|screen", re.sub(r"[\\'\"$]", "", text), re.IGNORECASE):
+    if not re.search(r"tmux|screen|byobu|tmate", re.sub(r"[\\'\"$]", "", text), re.IGNORECASE):
         return False
     cmds, cmd, piped = [], [], False
     for t in _sh_lex(text) + [_OP]:
@@ -17880,18 +17950,49 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             continue
         b = _basename(words[i])
         rest = words[i + 1:]
-        if b in ("tmux", "tmux.exe"):
+        if b in _TMUX_BINARIES:
             if _tmux_argv_hit(rest, piped, _depth):
                 return True
         elif b == "screen":
             if _screen_argv_hit(rest):
                 return True
-        elif b in _SHELLS:
+        elif b in _SHELLS or b in ("su", "script", "flock", "runuser"):
             for k, a in enumerate(rest):
-                if a.startswith("-") and "c" in a[1:] and k + 1 < len(rest):
+                if a in ("<<<",) and k + 1 < len(rest):
+                    if term_mux_live_hit(rest[k + 1], _depth + 1):
+                        return True
+                if (a.startswith("-") and not a.startswith("--") and "c" in a[1:]
+                        or a == "--command") and k + 1 < len(rest):
                     if term_mux_live_hit(rest[k + 1], _depth + 1):
                         return True
                     break
+                if a.startswith("--command="):
+                    if term_mux_live_hit(a.split("=", 1)[1], _depth + 1):
+                        return True
+            if b == "flock":
+                # flock [opts] file cmd args...
+                k, _ = _getopt_end(rest, "wEc")
+                if k + 1 < len(rest) and term_mux_live_hit(" ".join(rest[k + 1:]), _depth + 1):
+                    return True
+        elif b == "watch":
+            k, _ = _getopt_end(rest, "nqd")
+            if term_mux_live_hit(" ".join(rest[k:]), _depth + 1):
+                return True
+        elif b in ("find", "fd", "fdfind"):
+            for k, a in enumerate(rest):
+                if a in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X", "--exec-batch"):
+                    tail = []
+                    for x in rest[k + 1:]:
+                        if x in (";", "+"):
+                            break
+                        tail.append(x)
+                    if term_mux_live_hit(" ".join(tail), _depth + 1):
+                        return True
+        elif b in _INTERPRETERS:
+            # python -c / perl -e / node -e ... spawning tmux with a gated
+            # subcommand as a string literal.
+            if _INTERP_TMUX_RE.search(" ".join(rest)):
+                return True
         elif b == "eval":
             if term_mux_live_hit(" ".join(rest), _depth + 1):
                 return True
@@ -17911,7 +18012,7 @@ def term_mux_tmux_tool_hit(text: str) -> bool:
 # Shell write targets: redirect / tee destinations, so a READ with an
 # unrelated redirect (`diff ~/.tmux.conf x 2>/dev/null`) is not a write.
 _REDIRECT_TARGET_RE = re.compile(
-    r"(?<![<>])(?:\d|&)?>>?\|?[ \t]*(?!&)(['\"]?)([^\s;&|<>'\"]{1,4096})\1?")
+    r"(?<![<>])(?:\d|&)?>>?[|&]?[ \t]*(?![\d-](?:[\s;&|)]|$))(['\"]?)([^\s;&|<>'\"]{1,4096})\1?")
 _TEE_ARGS_RE = re.compile(r"(?:^|[\s;&|(`])tee\b((?:[ \t]+[^\s;&|<>]{1,4096}){1,40})")
 TERM_MUX_CD_RE = re.compile(r"(?:^|[\s;&|(`])(?:cd|pushd)[ \t]+(['\"]?)([^\s;&|<>'\"]{1,4096})")
 
@@ -17943,22 +18044,28 @@ _TERM_MUX_NAMES = (".tmux.conf", ".screenrc", ".byobu", ".tmuxinator",
                    ".tmuxp", "zellij", "config.kdl", "tmux.conf")
 
 
+@functools.lru_cache(maxsize=4096)
 def term_mux_glob_hit(word: str) -> bool:
-    import fnmatch as _fn
     if not word or not any(ch in word for ch in "*?["):
         return False
     # The word must carry a distinctive literal fragment of a target (3+
     # chars of `.tmux.conf`/`screenrc`/`zellij`/...) -- a bare `*/*` or
     # jq's `["x"]` is not a multiplexer path (QA round 2).
+    if len(word) > 1024:
+        # Pathologically long glob with a target fragment (checked below):
+        # matching it would cost more than it is worth -- judge it a hit.
+        return any(t in word.lower() for t in _TERM_MUX_NAMES)
     runs = [r for r in re.split(r"[*?\[\]/\\]+", word.lower()) if len(r) >= 3]
     if not any(any(r in t for t in _TERM_MUX_NAMES) for r in runs):
         return False
-    w = _HOME_PREFIX_RE.sub("~", word.replace("\\", "/"))
+    w = _HOME_PREFIX_RE.sub("~", word.replace("\\", "/")).lower()
+    try:
+        rx = re.compile(fnmatch.translate(w))
+        rel = (re.compile(fnmatch.translate("*/" + w.lstrip("./")))
+               if not w.startswith(("~", "/")) else None)
+    except re.error:
+        return False
     for c in _TERM_MUX_CANON:
-        if _fn.fnmatchcase(c.lower(), w.lower()):
-            return True
-        # relative / leading-wildcard spellings: match against the tail
-        if not w.startswith(("~", "/")) and _fn.fnmatchcase(
-                c.lower(), "*/" + w.lower().lstrip("./")):
+        if rx.match(c) or (rel is not None and rel.match(c)):
             return True
     return False
