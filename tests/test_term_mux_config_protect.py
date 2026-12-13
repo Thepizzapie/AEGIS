@@ -1357,3 +1357,56 @@ def test_round9_perf(cmd):
     start = time.time()
     rule_term_mux_config_protect(_shell(cmd), EMPTY)
     assert time.time() - start < 1.0
+
+
+# ---- QA round 9 (robustness) regressions ---------------------------------------------
+
+_DEEP_CD = "cd /" + "a/" * 127 + "\n"
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ((_DEEP_CD + "cd .\n" * 200000)[:500000], None),
+    ("cd ..\n" * 83000, None),
+    ("cd .\n" * 100000, "/" + "a/" * 100),
+], ids=["deep-cd-dot", "cd-dotdot", "deep-cwd"])
+def test_round9b_cd_perf(cmd, cwd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd, cwd=cwd), EMPTY)
+    assert time.time() - start < 1.0
+
+
+@pytest.mark.parametrize("tool,key,cmd", [
+    ("mcp__tmux__send_keys", "keys", "echo tmux;sh\n" * 38000),
+    ("mcp__tmux__execute_command", "command", "echo tmux|bash\n" * 33000),
+    ("mcp__tmux__execute_command", "command", "cd ..\n" * 83000),
+], ids=["sendkeys", "piped", "cd"])
+def test_round9b_mcp_tmux_perf(tool, key, cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_mcp(tool, **{key: cmd}), EMPTY)
+    assert time.time() - start < 1.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -n '/tmux bind-key/p' docs/tmux.md",
+    "awk '/tmux set-hook/' x.md",
+    "sed -i 's/tmux source-file/tmux source/' docs/tmux.md",
+])
+def test_round9b_sed_awk_data_mentions(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_round9b_sendkeys_commit_message_and_still_gated():
+    assert not _ours(evaluate(_mcp("mcp__tmux__send_keys",
+                                   keys="git commit -m 'tmux set-hook doc'"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__tmux__send_keys", keys="tmux source /x"), EMPTY))
+    assert _ours(evaluate(_shell("tmux 'set-hook -g a b'"), EMPTY))
+    assert _ours(evaluate(_shell("sed -n '1e tmux set-hook -g a b' x"), EMPTY))
+
+
+def test_round9b_non_dict_shell_args():
+    from aegis.rules import rule_term_mux_config_protect
+    e = _shell("x")
+    e.args = "tmux set-hook x"
+    assert rule_term_mux_config_protect(e, EMPTY) is None

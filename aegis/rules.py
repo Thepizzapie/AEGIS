@@ -29403,6 +29403,13 @@ _TERM_MUX_MAX_DEPTH = 6
 _TERM_MUX_MAX_CUR = 256
 
 
+@functools.lru_cache(maxsize=4096)
+def _term_mux_cd(cur: str, d: str) -> str:
+    """Memoized `cd` transition (QA round 9: `cd .` x 80k on a deep cwd
+    re-normalized it every time)."""
+    return _term_mux_cur(_term_mux_join(cur, d))
+
+
 def _term_mux_cur(cur: str) -> str:
     """Normalized, bounded `cd` state (QA round 5: `cd a; cd a; ...` grew it
     without bound and every later command re-scanned it)."""
@@ -29414,6 +29421,11 @@ def _term_mux_cur(cur: str) -> str:
     # Keep the last few components: a gated dir is matched by its trailing
     # components (`.config/tmux`, `.tmux/plugins/x`).
     return "/__deep__/" + "/".join(c.replace("\\", "/").split("/")[-6:])
+
+
+@functools.lru_cache(maxsize=1024)
+def _term_mux_dir_named(cur: str) -> bool:
+    return bool(cur and _TERM_MUX_NAME_RE.search(cur))
 
 
 @functools.lru_cache(maxsize=1024)
@@ -29458,7 +29470,7 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
         cur = _term_mux_cur(str(cwd or ""))
         dirstack = []
         gated_here = _term_mux_gated_dir(cur)
-        cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
+        cur_named = _term_mux_dir_named(cur)
         cmds = []
         cmd = []
         for t in patterns._sh_lex(s):
@@ -29489,15 +29501,15 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
             if head == "popd":
                 cur = dirstack.pop() if dirstack else cur
                 gated_here = _term_mux_gated_dir(cur)
-                cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
+                cur_named = _term_mux_dir_named(cur)
                 continue
             if head in ("cd", "pushd"):
                 if head == "pushd" and len(dirstack) < 64:
                     dirstack.append(cur)
                 d = next((a for a in argv[i + 1:] if not a.startswith("-")), "~")
-                cur = _term_mux_cur(_term_mux_join(cur, d))
+                cur = _term_mux_cd(cur, d)
                 gated_here = _term_mux_gated_dir(cur)
-                cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
+                cur_named = _term_mux_dir_named(cur)
                 continue
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
             if head in patterns._SHELLS or head in ("su", "eval"):
@@ -29527,7 +29539,7 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                 if envdir:
                     cur = _term_mux_cur(_term_mux_join(cur, envdir))
                     gated_here = _term_mux_gated_dir(cur)
-                    cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
+                    cur_named = _term_mux_dir_named(cur)
             is_writer, dests = _term_mux_cmd_dests(argv)
             for t in targets + (dests if is_writer else []):
                 if not t:
@@ -29805,6 +29817,8 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "cannot."))
 
     if _is_shell(ev):
+        if not isinstance(ev.args, dict):
+            return None              # no command to judge (adapter shape)
         raw = _cmd(ev)
         # Fast exit: no multiplexer name (quotes/escapes stripped), no glob,
         # no `cd`, and a cwd outside every gated dir -> nothing to judge.

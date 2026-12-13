@@ -17959,7 +17959,13 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
         elif name in _TMUX_NESTING_CMDS:
             if any(_tmux_cmdline_hit(a, depth + 1) for a in pos):
                 return True
-        if name in _TMUX_SHELL_ARG_CMDS or name is None:
+        if name is None:
+            # `tmux 'set-hook -g ...'`: one argument holding a whole command
+            # line. Anything else is a tmux error, or (via an MCP tmux tool)
+            # ordinary text such as a commit message (QA round 9).
+            if len(cmd) == 1 and " " in cmd[0] and _tmux_cmdline_hit(cmd[0], depth + 1):
+                return True
+        elif name in _TMUX_SHELL_ARG_CMDS:
             if pos and term_mux_live_hit(" ".join(pos), depth + 1):
                 return True
             if any(term_mux_live_hit(a, depth + 1) for a in pos if " " in a):
@@ -18127,7 +18133,8 @@ def piped_shell_payloads(text: str) -> list:
     """Command text handed to a shell as DATA: `echo 'X' | bash`,
     `printf '%s\\n' 'X' | sh`, `bash <(echo 'X')`, `source <(printf 'X')`
     (QA round 8). Returns each payload (the echo/printf words joined)."""
-    if "sh" not in text and "source" not in text and ". <(" not in text:
+    if ("|" not in text and "<(" not in text) or (
+            "sh" not in text and "source" not in text and ". <(" not in text):
         return []
     out = []
     for m in _PIPED_SHELL_RE.finditer(text):
@@ -18278,7 +18285,12 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             code = " ".join(rest)[:200000]
             code += "".join(w[len(HEREDOC_MARK):][:200000] for w in rest
                             if w.startswith(HEREDOC_MARK))
-            if _INTERP_TMUX_RE.search(code) or _INTERP_TMUX_MENTION_RE.search(code):
+            if b in ("sed", "gsed") and not re.search(r"(?:^|[;{}\s0-9$/!])e(?:\s|$)", code):
+                pass                       # no `e` command: the text is data
+            elif b in ("awk", "gawk", "mawk", "nawk") and not re.search(
+                    r"\bsystem\s*\(|\|", code):
+                pass                       # no system()/pipe: the text is data
+            elif _INTERP_TMUX_RE.search(code) or _INTERP_TMUX_MENTION_RE.search(code):
                 return True
         elif b == "eval":
             j = 0
