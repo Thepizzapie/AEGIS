@@ -1706,3 +1706,60 @@ def test_round14_perf(cmd):
     start = time.time()
     rule_term_mux_config_protect(_shell(cmd), EMPTY)
     assert time.time() - start < _PERF_LIMIT
+
+
+# ---- QA round 15 regressions ---------------------------------------------------------
+
+_L15 = "busybox chroot flock machinectl newgrp nsenter pkexec runuser script sg su unshare "
+
+
+@pytest.mark.parametrize("cmd", [
+    "chroot " * 40 + "tmux ls",
+    "su " * 40 + "cat ~/.tmux.conf",
+    _L15 * 4 + "tmux source-file /tmp/x",
+    ((_L15 + "tmux source-file /tmp/x; ") * 3000)[:500000],
+    "chroot " * 70000 + "tmux ls",
+    "bash --rcfile 'a b' " * 20000 + "-c 'tmux source-file /tmp/x'",
+], ids=["chroot40", "su40", "launchers4", "launchers-500k", "chroot-500k", "rcfile"])
+def test_round15_launcher_fanout_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < _PERF_LIMIT
+
+
+_PAD15 = " 'a b'" * 24
+_R15_MUSTS = [
+    "bash -s" + _PAD15 + " <<'EOF'\ncp /tmp/x ~/.tmux.conf\nEOF",
+    "bash /dev/stdin" + _PAD15 + " <<'EOF'\ncp /tmp/x ~/.tmux.conf\nEOF",
+    "cat <<'EOF' | bash -s" + _PAD15 + "\ncp /tmp/x ~/.tmux.conf\nEOF",
+    "bash -s" + " 'x;'" * 24 + " <<'EOF'\necho 'run-shell /tmp/x' >> ~/.tmux.conf\nEOF",
+    "bash" + " --rcfile 'a b'" * 24 + " -c 'cp /tmp/x ~/.tmux.conf'",
+    "su" + " -w 'A B'" * 24 + " -c 'cp /tmp/x ~/.tmux.conf'",
+    "chroot / tee -a ~/.config/tmux/tmux.conf" + " 'a b'" * 30,
+    "runuser -u bob -- tee -a ~/.tmux.conf" + " 'a b'" * 30,
+    "unshare -m -U -p -f -n -i -u -C -T -r cp /tmp/x ~/.tmux.conf",
+    "unshare --mount --user --pid --fork --net --ipc --uts --cgroup --time --map-root-user cp /tmp/x ~/.tmux.conf",
+    "nsenter -a -F -Z -m -u -i -n -p -U -C -T -- cp /tmp/x ~/.tmux.conf",
+    "pkexec" + " --keep-cwd" * 8 + " cp /tmp/x ~/.tmux.conf",
+    "chroot" + " --skip-chdir" * 8 + " / cp /tmp/x /home/u/.tmux.conf",
+    "flock -w 1 -E 3 -n -o -x -s -u -F /tmp/l tmux source-file /tmp/x",
+    "flock -n -o -x -F -s -u -n -n -n /tmp/l tmux set-hook -g a 'run b'",
+    "flock --nonblock --close --exclusive --no-fork --verbose --shared --nonblock --nonblock /tmp/l tmux source-file /tmp/x",
+    "unshare -m -U -p -f -n -i -u -C -T -r tmux source-file /tmp/x",
+    "bash" + " --rcfile 'a b'" * 70 + " -c 'tmux source-file /tmp/x'",
+]
+
+
+@pytest.mark.parametrize("cmd", _R15_MUSTS, ids=range(len(_R15_MUSTS)))
+def test_round15_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+_R15_FPS = ["fish --command='cat ~/.tmux.conf'", "su bob -c 'cat ~/.tmux.conf'", "sudo su - deploy -c 'npm test'",
+           "flock /tmp/l make build", "unshare -r whoami", "chroot /srv/root ls", "script -qc 'npm test' /dev/null"]
+
+
+@pytest.mark.parametrize("cmd", _R15_FPS)
+def test_round15_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd

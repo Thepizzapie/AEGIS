@@ -18201,18 +18201,20 @@ def shell_code_candidates(args) -> list:
     `bash -c - CODE`, `bash -oc pipefail CODE`, `bash +c CODE`, `bash
     --rcfile F -c CODE`, `su root -c CODE`): each argument that looks like
     a command line, plus the first plain operand after any c-flag."""
-    out = [a for a in args if _CODEISH_RE.search(a) and not a.startswith(HEREDOC_MARK)]
-    seen_c = False
+    first, seen_c = [], False
     for a in args:
         if a.startswith("--command="):
-            out.append(a.split("=", 1)[1])
+            first.append(a.split("=", 1)[1])
         if _C_FLAG_RE.match(a) or a == "--command":
             seen_c = True
             continue
         if seen_c and a not in ("-", "--") and not a.startswith(("-", "+")):
-            out.append(a)
+            first.append(a)
             seen_c = False
-    return out[:64]
+    # the `-c` operands FIRST (QA round 15: padding pushed them past a cap)
+    rest = [a for a in args if _CODEISH_RE.search(a) and not a.startswith(HEREDOC_MARK)
+            and not a.startswith("--command=")]
+    return list(dict.fromkeys(first + rest))
 
 
 def requote(words) -> str:
@@ -18323,13 +18325,16 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             if any(term_mux_live_hit(code, _depth + 1) for code in shell_code_candidates(rest)):
                 return True
             if b in LAUNCHERS:
-                # `flock /tmp/l bash -c X`, `busybox sh -c X`, `chroot / tmux
-                # ...`: the remainder, re-quoted, as a command line -- and
-                # every suffix that starts at a plain word (the launcher's
-                # own operands are unknowable)
-                for k in range(min(len(rest), 8)):
-                    if not rest[k].startswith(("-", "+")) and term_mux_live_hit(
-                            requote(rest[k:]), _depth + 1):
+                # `flock -w 1 ... /tmp/l tmux ...`, `chroot / su -c ...`: the
+                # remainder from each position holding a program we model
+                # (tmux, a shell, a launcher, a wrapper), re-quoted, as a
+                # command line. Positions are not capped (QA round 15); the
+                # nested-analysis budget bounds the cost.
+                for k in range(len(rest)):
+                    bk = _basename(rest[k])
+                    if (bk in _TMUX_BINARIES or bk in _SHELLS or bk in LAUNCHERS
+                            or bk in _WRAPPERS or bk in ("screen", "eval")) and \
+                            term_mux_live_hit(requote(rest[k:]), _depth + 1):
                         return True
         elif b == "watch":
             k, _ = _getopt_end(rest, "nqd")

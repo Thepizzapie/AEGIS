@@ -29719,28 +29719,30 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
             if head in patterns._SHELLS or head in patterns.LAUNCHERS or head == "eval":
                 inner = []
-                if head != "eval":
-                    inner += patterns.shell_code_candidates(argv[i + 1:])
-                    # `bash -s <<< 'code'`: the here-string is the script
+                if head in patterns._SHELLS:
+                    # scripts a shell reads FIRST (QA round 15): here-strings
+                    # and here-doc bodies
                     for k4, w4 in enumerate(words):
-                        if w4 == "<<<" and k4 + 1 < len(words) and head in patterns._SHELLS:
+                        if w4 == "<<<" and k4 + 1 < len(words):
                             inner.append(words[k4 + 1])
-                if head in patterns.LAUNCHERS:
-                    for k5 in range(i + 1, min(len(argv), i + 9)):
-                        if not argv[k5].startswith(("-", "+")):
-                            inner.append(patterns.requote(argv[k5:]))
+                    inner += [w[len(patterns.HEREDOC_MARK):] for w in words
+                              if w.startswith(patterns.HEREDOC_MARK)]
                 if head == "eval":
                     j2 = i + 1
                     while j2 < len(argv) and argv[j2] == "eval":
                         j2 += 1
                     inner.append(" ".join(argv[j2:]))
-                inner += [w[len(patterns.HEREDOC_MARK):] for w in words
-                          if w.startswith(patterns.HEREDOC_MARK)] if head in patterns._SHELLS else []
-                for code in inner[:24]:
+                else:
+                    inner += patterns.shell_code_candidates(argv[i + 1:])
+                inner = list(dict.fromkeys(inner))
+                for code in inner[:256]:
                     l2, w2, p2 = _term_mux_shell_findings(ev, [code], cur, _depth + 1)
                     if w2 or l2:
                         write = True
                         paths.extend(p2)
+                if any(_TERM_MUX_CMD_HINT_RE.search(c) for c in inner[256:]):
+                    write = True                  # too many to judge: fail closed
+                    paths.append("\x00too-many-code-strings")
             is_writer, dests = _term_mux_cmd_dests(argv)
             for t in targets + (dests if is_writer else []):
                 if not t:
@@ -29766,9 +29768,17 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                         write = True
                         paths.extend(p2)
             readonly = _term_mux_readonly(argv, i)
-            if (head in patterns._SHELLS and patterns.shell_has_c(argv[i + 1:])) \
-                    or head in patterns.LAUNCHERS:
+            if head in patterns._SHELLS and patterns.shell_has_c(argv[i + 1:]):
                 readonly = True       # its code strings were judged as commands above
+            elif head in patterns.LAUNCHERS:
+                # read-only only when every gated path it names sits inside a
+                # judged code string (`su -c 'cat ~/.tmux.conf'`); a plain word
+                # (`unshare -m ... cp x ~/.tmux.conf`) keeps the inverted
+                # posture (QA round 15)
+                readonly = not any(
+                    " " not in a and (patterns.TERM_MUX_PATH_RE.search(a)
+                                      or patterns.term_mux_glob_hit(a))
+                    for a in argv[i + 1:])
             if head.replace("\\", "/").rsplit("/", 1)[-1] in patterns._TMUX_BINARIES or head == "screen":
                 # One-shot tmux/screen commands carry SHELL TEXT: judge that
                 # text as a command (`new-window 'tail -f ~/.tmux.conf'` is a
