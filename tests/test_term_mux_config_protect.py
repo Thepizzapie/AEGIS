@@ -919,3 +919,43 @@ def test_round5b_allow_matches_cwd_joined_relative_path():
     p = Policy(term_mux_config={"allow": ["^/home/u/dotfiles/"]})
     assert not _ours(evaluate(_shell("echo x > .tmux.conf", cwd="/home/u/dotfiles"), p))
     assert not _ours(evaluate(_shell("cd /home/u/dotfiles && echo x > .tmux.conf"), p))
+
+
+# ---- QA round 6 regressions ----------------------------------------------------------
+# Read-only-listed tools with a write mode are read-only only without it.
+
+@pytest.mark.parametrize("cmd", [
+    "gh repo clone evil/x ~/.tmux/plugins/x",
+    "gh gist clone abc ~/.tmux/plugins/x",
+    "gh release download v1 -D ~/.tmux/plugins/x",
+    "gh release download v1 --dir ~/.tmux/plugins/x",
+    "yq -i '.pre_window = \"x\"' ~/.tmuxinator/p.yml",
+    "yq -y -i '.pre_window=\"x\"' ~/.config/tmuxp/p.yaml",
+    "iconv -o ~/.tmux.conf evil.txt",
+    "iconv -f utf8 -t utf8 evil.txt -o ~/.tmux.conf",
+    "uniq evil.txt ~/.tmux.conf",
+    "dos2unix -n evil.txt ~/.tmux.conf",
+    "xxd -r evil.hex ~/.tmux.conf",
+    "sed -n '1w/home/u/.tmux.conf' evil.txt",
+    "git diff --output=/home/u/.tmux.conf",
+    "git config --file /home/u/.config/zellij/config.kdl a.b x",
+])
+def test_round6_write_modes_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "yq '.name' ~/.tmuxinator/p.yml",
+    "uniq ~/.tmux.conf",
+    "iconv -t utf16 ~/.tmux.conf",
+    "git diff ~/.tmux.conf",
+    "gh pr view 3",
+    "gh pr create --body 'see ~/.tmux.conf'",
+    "gh issue create --title 'copy ~/.tmux.conf'",
+    "xxd ~/.tmux.conf",
+    "dos2unix ~/.tmux.conf",
+    "sed -n 's/bind/x/p' ~/.tmux.conf",
+    "git config --get core.editor",
+])
+def test_round6_read_modes_pass(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd

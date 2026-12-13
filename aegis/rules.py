@@ -29185,21 +29185,27 @@ _TERM_MUX_READONLY = frozenset((
     "rg", "ag", "ack", "zgrep", "diff", "colordiff", "cmp", "comm", "ls", "ll",
     "dir", "stat", "file", "wc", "md5sum", "sha1sum", "sha256sum", "sha512sum",
     "b2sum", "cksum", "sum", "realpath", "readlink", "basename", "dirname",
-    "test", "[", "[[", "echo", "printf", "bat", "batcat", "jq", "yq", "nl", "od",
-    "hexdump", "xxd", "strings", "column", "cut", "tr", "uniq", "fold", "fmt",
+    "test", "[", "[[", "echo", "printf", "bat", "batcat", "jq", "nl", "od",
+    "hexdump", "strings", "column", "cut", "tr", "fold", "fmt",
     "true", "false", ":", "type", "which", "whereis", "du", "tree", "exa", "eza",
     "lsd", "glow", "view", "shellcheck", "locate", "rm", "rmdir", "unlink",
-    "trash", "trash-put", "gh", "open", "xdg-open", "code", "pbcopy", "xclip",
+    "trash", "trash-put", "open", "xdg-open", "code", "pbcopy", "xclip",
     "wl-copy", "chmod", "chown", "touch", "getfacl", "lsattr", "fold", "expand",
-    "unexpand", "paste", "join", "look", "pr", "iconv", "dos2unix",
+    "unexpand", "paste", "join", "look", "pr",
 ))
+# Read-only UNLESS a write mode is used (QA round 6: list membership alone
+# let `gh repo clone x ~/.tmux/plugins/x`, `yq -i`, `iconv -o`, `uniq IN
+# OUT`, `dos2unix -n`, `xxd -r` write a gated file).
+_TERM_MUX_COND_READONLY = frozenset(("gh", "yq", "iconv", "uniq", "dos2unix",
+                                     "unix2dos", "xxd"))
 _TERM_MUX_GIT_READONLY = frozenset((
     "log", "show", "diff", "status", "commit", "add", "grep", "blame", "ls-files",
     "rev-parse", "branch", "tag", "remote", "fetch", "push", "describe", "shortlog",
     "reflog", "cat-file", "check-ignore", "notes", "config", "help", "version",
     "rm", "mv",
 ))
-_TERM_MUX_SED_WRITE_RE = re.compile(r"(?:^|[;{}\s/!0-9$])[wWe](?:\s+\S|$)")
+# sed `w FILE` / `W FILE` / `e`, including GNU's glued `1w/path` (QA round 6).
+_TERM_MUX_SED_WRITE_RE = re.compile(r"(?:^|[;{}\s/!0-9$])[wWe](?:\s*\S|$)")
 
 
 def _term_mux_readonly(argv: list, i: int) -> bool:
@@ -29210,12 +29216,39 @@ def _term_mux_readonly(argv: list, i: int) -> bool:
     args = argv[i + 1:]
     if b in _TERM_MUX_READONLY:
         return True
+    if b in _TERM_MUX_COND_READONLY:
+        flags = [a for a in args if a.startswith("-")]
+        if b == "gh":
+            sub = [a.lower() for a in args if not a.startswith("-")][:2]
+            if (len(sub) == 2 and sub[1] in ("clone", "download", "fork", "checkout", "sync")) \
+                    or any(a in ("-D", "--dir", "-O", "--output", "--clobber") or
+                           a.startswith(("--dir=", "--output=")) for a in args):
+                return False
+            return True
+        if b == "yq":
+            return not any(a in ("-i", "--inplace", "--in-place") or
+                           (not a.startswith("--") and "i" in a[1:]) for a in flags)
+        if b == "iconv":
+            return not any(a in ("-o", "--output") or a.startswith(("-o", "--output="))
+                           for a in flags)
+        if b == "uniq":
+            return len([a for a in args if not a.startswith("-")]) <= 1
+        if b in ("dos2unix", "unix2dos"):
+            return not any(a in ("-n", "--newfile") or (not a.startswith("--") and "n" in a[1:])
+                           for a in flags)
+        if b == "xxd":
+            return not any(a in ("-r", "-revert") or (not a.startswith("--") and "r" in a[1:])
+                           for a in flags)
     if b in ("vim", "vi", "nvim", "view") and any(a in ("-R", "-M") for a in args):
         return True
     if any(a in ("--help", "-h", "--version") for a in args[:3]) and b not in _TERM_MUX_INTERP:
         return True
     if b == "git":
         k, _ = patterns._getopt_end(args, "Cc", 0, ("git-dir", "work-tree"))
+        if any(a.startswith(("--output", "-o")) for a in args[k:]) or (
+                k < len(args) and args[k].lower() == "config"
+                and any(a in ("-f", "--file") or a.startswith("--file=") for a in args[k:])):
+            return False                  # `git diff --output=`, `git config --file`
         if k + 1 < len(args) and args[k].lower() in ("stash", "worktree", "submodule") \
                 and args[k + 1].lower() in ("list", "status", "show", "summary"):
             return True
