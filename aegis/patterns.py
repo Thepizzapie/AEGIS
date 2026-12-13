@@ -17943,12 +17943,78 @@ def _screen_argv_hit(args) -> bool:
     return False
 
 
+_HD_OPEN_RE = re.compile(r"<<-?[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\(\w+)|(\w+))")
+
+
+def _mask_inert_quotes(s: str) -> str:
+    """Blank out text bash never expands: single-quoted spans and QUOTED
+    here-doc bodies (`<<'EOF'`), so a markdown code span in a commit
+    message (`` `tmux source-file x` ``) is not read as a command
+    substitution (QA round 5). Linear."""
+    if "'" not in s and "<<" not in s:
+        return s
+    out = list(s)
+    i, n, dq = 0, len(s), False
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if dq:
+            if c == '"':
+                dq = False
+            i += 1
+            continue
+        if c == '"':
+            dq = True
+            i += 1
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            j = n if j < 0 else j
+            out[i + 1:j] = " " * (j - i - 1)
+            i = j + 1
+            continue
+        if c == "<" and s.startswith("<<", i) and not s.startswith("<<<", i):
+            m = _HD_OPEN_RE.match(s, i)
+            if not m:
+                i += 2
+                continue
+            quoted = m.group(4) is None
+            delim = m.group(1) or m.group(2) or m.group(3) or m.group(4) or ""
+            nl = s.find("\n", m.end())
+            if nl < 0:
+                i = m.end()
+                continue
+            pos = nl + 1
+            end = n
+            while pos < n:
+                e = s.find("\n", pos)
+                le = n if e < 0 else e
+                if s[pos:le].lstrip("\t") == delim:
+                    end = pos
+                    break
+                pos = n if e < 0 else e + 1
+            if quoted:
+                out[nl + 1:end] = " " * (end - nl - 1)
+                i = end          # resume after the (masked) body
+            else:
+                i = m.end()
+            continue
+        i += 1
+    return "".join(out)
+
+
 def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     """True when a shell command line installs an exec-bearing hook, binding,
     option, environment entry or config file into a running tmux/screen
     server. Linear in the input length."""
-    if _depth > 4 or not text:
+    if not text:
         return False
+    if _depth > 6:
+        # Deeper nesting than any real command: fail closed on a tmux/screen
+        # mention rather than silently stop looking (QA round 5).
+        return bool(re.search(r"tmux|screen|byobu|tmate", text, re.IGNORECASE))
     # Cheap pre-filter, with quotes/backslashes removed first (`tm\\ux`,
     # `t'm'ux` are still tmux to bash -- QA round 2).
     if not re.search(r"tmux|screen|byobu|tmate", re.sub(r"[\\'\"$]", "", text), re.IGNORECASE):
@@ -18050,7 +18116,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         elif b == "eval":
             if term_mux_live_hit(" ".join(rest), _depth + 1):
                 return True
-    for m in _SUBST_RE.finditer(text):
+    for m in _SUBST_RE.finditer(_mask_inert_quotes(text)):
         inner = m.group(1) or m.group(2) or ""
         if inner and term_mux_live_hit(inner, _depth + 1):
             return True

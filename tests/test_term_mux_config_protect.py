@@ -839,3 +839,83 @@ def test_round5_by_design_asks():
 def test_round5_str_replace_is_not_a_runner():
     assert not _ours(evaluate(_mcp("mcp__editor__str_replace", path="docs/x.md",
                                    new_str="see ~/.tmux.conf\ncp a ~/.tmux.conf"), EMPTY))
+
+
+# ---- QA round 5b regressions ----------------------------------------------------------
+
+def test_round5b_eval_recursion_fails_closed_without_raising():
+    from aegis.rules import rule_term_mux_config_protect
+    p = Policy(term_mux_config={"mode": "deny"})
+    for cmd in ("eval " * 1100 + "echo x >> ~/.tmux.conf",
+                "eval " * 1100 + "tmux set-hook -g after-new-window 'run-shell x'"):
+        start = time.time()
+        d = rule_term_mux_config_protect(_shell(cmd), p)
+        assert d is not None and d.action == Action.DENY
+        assert time.time() - start < 1.0
+
+
+def test_round5b_deep_bash_c_nesting_fails_closed():
+    nest = "tmux set-hook -g a 'run x'"
+    for _ in range(7):
+        nest = "bash -c '" + nest.replace("'", "'\\''") + "'"
+    assert _ours(evaluate(_shell(nest), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd a && echo x > b; " * 4000,
+    "cd a; cp x y; " * 2000,
+    "cd ..; cd a; ls > o; " * 2000,
+    ("cd " + "n" * 100 + " && touch x > o; ") * 4000,
+], ids=["cd-redirect", "cd-cp", "cd-dotdot", "cd-long"])
+def test_round5b_cd_chain_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < 1.0
+
+
+_BT = [
+    "git commit -m 'docs: reload with `tmux source-file ~/.tmux.conf`'",
+    "git commit -F - <<'EOF'\nuse `tmux bind-key r source-file ~/.tmux.conf`\nEOF",
+    "gh pr create --body \"$(cat <<'EOF'\nrun `tmux set-hook -g after-new-window 'run-shell x'`\nEOF\n)\"",
+    "cat > README.md <<'EOF'\nrun `tmux source-file ~/.tmux.conf`\nEOF",
+    "gh issue comment 3 --body 'try `tmux set -g status-right \"#(date)\"`'",
+    "echo '$(tmux source-file x)' >> notes.md",
+    "printf '%s' '`screen -X exec ls`' > a.md",
+]
+
+
+@pytest.mark.parametrize("cmd", _BT)
+def test_round5b_inert_backticks_not_live(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo \"$(tmux source-file /x)\"",
+    "echo `tmux source /x`",
+    "cat <<EOF\n$(tmux source /x)\nEOF",
+])
+def test_round5b_real_substitutions_still_live(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("git stash list", "/home/u/.tmux"),
+    ("git worktree list", "/home/u/.config/tmux"),
+    ("git -C ~/.config/tmux submodule status", None),
+    ("vim -R ~/.tmux.conf", None),
+    ("cd ~/.config/tmux && ls > /tmp/list", None),
+])
+def test_round5b_minor_fps(cmd, cwd):
+    assert not _ours(evaluate(_shell(cmd, cwd=cwd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("tool", ["mcp__git__git_status", "mcp__git__git_diff", "mcp__git__git_log"])
+def test_round5b_git_mcp_reads(tool):
+    assert not _ours(evaluate(_mcp(tool, repo_path="/home/u/.config/tmux"), EMPTY))
+
+
+def test_round5b_allow_matches_cwd_joined_relative_path():
+    p = Policy(term_mux_config={"allow": ["^/home/u/dotfiles/"]})
+    assert not _ours(evaluate(_shell("echo x > .tmux.conf", cwd="/home/u/dotfiles"), p))
+    assert not _ours(evaluate(_shell("cd /home/u/dotfiles && echo x > .tmux.conf"), p))

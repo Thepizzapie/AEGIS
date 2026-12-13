@@ -28901,7 +28901,8 @@ def _term_mux_path_hit(p: str, cwd=None) -> bool:
 
 _TERM_MUX_MCP_READONLY_RE = re.compile(
     r"(?:^|[_\-.])(?:read|get|list|ls|stat|search|view|show|cat|head|tail|info"
-    r"|find|glob|grep|tree|exists|open|describe|query)(?:[_\-.]|$)", re.IGNORECASE)
+    r"|find|glob|grep|tree|exists|open|describe|query|status|diff|log|blame)(?:[_\-.]|$)",
+    re.IGNORECASE)
 _TERM_MUX_MCP_WRITEY_RE = re.compile(
     r"write|edit|create|put|save|copy|move|rename|append|patch|upload|set|mkdir"
     r"|insert|replace|link|symlink|install|clone|extract|unzip|apply|restore", re.IGNORECASE)
@@ -29080,6 +29081,8 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
                 out.append(dest.rstrip("/") + "/.tmux.conf")     # unknown names into ~
         return True, out
     if b in _TERM_MUX_ALL_ARGS:
+        if b in ("vim", "vi", "nvim") and any(a in ("-R", "-M") for a in args):
+            return False, []               # read-only view
         return True, pos
     if b == "dd":
         return True, [a[3:] for a in args if a.startswith("of=")]
@@ -29148,6 +29151,8 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
             return True, []
         if verb in ("pull", "checkout", "switch", "restore", "reset", "merge", "worktree",
                     "submodule", "apply", "am", "stash", "rebase", "cherry-pick"):
+            if len(sub) > 1 and sub[1].lower() in ("list", "status", "show", "summary"):
+                return False, []           # `git stash list`, `git worktree list`
             return True, [gitdir or "."]
         return False, []
     if b in ("find", "fd", "fdfind"):
@@ -29205,8 +29210,15 @@ def _term_mux_readonly(argv: list, i: int) -> bool:
     args = argv[i + 1:]
     if b in _TERM_MUX_READONLY:
         return True
+    if b in ("vim", "vi", "nvim", "view") and any(a in ("-R", "-M") for a in args):
+        return True
+    if any(a in ("--help", "-h", "--version") for a in args[:3]) and b not in _TERM_MUX_INTERP:
+        return True
     if b == "git":
         k, _ = patterns._getopt_end(args, "Cc", 0, ("git-dir", "work-tree"))
+        if k + 1 < len(args) and args[k].lower() in ("stash", "worktree", "submodule") \
+                and args[k + 1].lower() in ("list", "status", "show", "summary"):
+            return True
         return k < len(args) and args[k].lower() in _TERM_MUX_GIT_READONLY
     if b in ("sed", "gsed"):
         return not any((a.startswith("-") and not a.startswith("--") and "i" in a[1:])
@@ -29236,7 +29248,8 @@ def _term_mux_arg_hits(argv: list, i: int, cur: str) -> list:
             a = a[:200000]
         m = patterns.TERM_MUX_PATH_RE.search(a)
         if m:
-            out.append(a if " " not in a else m.group(0).strip(" '\"=;&|)"))
+            out.append(_term_mux_join(cur, a) if " " not in a
+                       else m.group(0).strip(" '\"=;&|)"))
             continue
         if " " in a:
             continue
@@ -29260,7 +29273,29 @@ def _term_mux_arg_hits(argv: list, i: int, cur: str) -> list:
 _TERM_MUX_NAME_RE = re.compile(r"tmux|screen|zellij|byobu|tmate", re.IGNORECASE)
 
 
-def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
+_TERM_MUX_MAX_DEPTH = 6
+_TERM_MUX_MAX_CUR = 256
+
+
+def _term_mux_cur(cur: str) -> str:
+    """Normalized, bounded `cd` state (QA round 5: `cd a; cd a; ...` grew it
+    without bound and every later command re-scanned it)."""
+    if not cur:
+        return cur
+    c = _term_mux_norm(cur) if ("/." in cur or "//" in cur or cur.startswith(".")) else cur
+    if len(c) <= _TERM_MUX_MAX_CUR:
+        return c
+    # Keep the last few components: a gated dir is matched by its trailing
+    # components (`.config/tmux`, `.tmux/plugins/x`).
+    return "/__deep__/" + "/".join(c.replace("\\", "/").split("/")[-6:])
+
+
+@functools.lru_cache(maxsize=1024)
+def _term_mux_gated_dir(cur: str) -> bool:
+    return bool(cur and _term_mux_path_hit(cur.rstrip("/\\") + "/"))
+
+
+def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tuple:
     """(live, write, paths) for a shell command. `live`: an exec installed
     into a running tmux/screen server. `write`: some simple command WRITES
     (redirect target, or the destination argument of cp/mv/ln/install/
@@ -29270,10 +29305,18 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
     (`grep copy-mode ~/.tmux.conf`, a commit message) is not a write.
     `paths`: every gated destination, for the allow-regex check."""
     raw = scans[0] if scans else ""
-    live = patterns.term_mux_live_hit(raw)
+    if _depth > _TERM_MUX_MAX_DEPTH:
+        # Nesting deeper than any real command (`eval eval eval ...`, many
+        # `bash -c` layers): fail CLOSED when it names a target or a
+        # multiplexer, instead of recursing until the stack overflows.
+        hit = bool(patterns.TERM_MUX_PATH_RE.search(raw) or _TERM_MUX_NAME_RE.search(raw))
+        return hit, hit, ([raw[:200]] if hit else [])
+    live = patterns.term_mux_live_hit(raw) if _depth == 0 else False
     write, paths = False, []
     for s in scans[:2]:
-        cur = str(cwd or "")
+        cur = _term_mux_cur(str(cwd or ""))
+        gated_here = _term_mux_gated_dir(cur)
+        cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
         cmds = []
         cmd = []
         for t in patterns._sh_lex(s):
@@ -29291,7 +29334,9 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
             head = argv[i].lower() if i < len(argv) else ""
             if head in ("cd", "pushd"):
                 d = next((a for a in argv[i + 1:] if not a.startswith("-")), "~")
-                cur = _term_mux_join(cur, d)
+                cur = _term_mux_cur(_term_mux_join(cur, d))
+                gated_here = _term_mux_gated_dir(cur)
+                cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
                 continue
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
             if head in patterns._SHELLS or head in ("su", "eval"):
@@ -29307,25 +29352,31 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
                 inner += [w[len(patterns.HEREDOC_MARK):] for w in words
                           if w.startswith(patterns.HEREDOC_MARK)] if head in patterns._SHELLS else []
                 for code in inner[:8]:
-                    if len(scans) < 64:
-                        _l, w2, p2 = _term_mux_shell_findings(ev, [code], cur)
-                        if w2:
-                            write = True
-                            paths.extend(p2)
-            gated_here = bool(cur and _term_mux_path_hit(cur.rstrip("/\\") + "/"))
+                    l2, w2, p2 = _term_mux_shell_findings(ev, [code], cur, _depth + 1)
+                    if w2 or l2:
+                        write = True
+                        paths.extend(p2)
             is_writer, dests = _term_mux_cmd_dests(argv)
             for t in targets + (dests if is_writer else []):
                 if not t:
                     continue
-                j = _term_mux_join(cur, t)
-                if _term_mux_path_hit(t) or _term_mux_path_hit(j):
+                if _term_mux_path_hit(t):
                     write = True
-                    paths.append(j if not _term_mux_path_hit(t) else t)
+                    # the cwd-joined form, so an allow regex can match it
+                    paths.append(_term_mux_join(cur, t))
+                    continue
+                # Joining can only create a hit via a multiplexer name in the
+                # target or the cwd (bounded work per command).
+                if cur and (cur_named or _TERM_MUX_NAME_RE.search(t)):
+                    j = _term_mux_join(cur, t)
+                    if _term_mux_path_hit(j):
+                        write = True
+                        paths.append(j)
             # `env -S 'cp x ~/.tmux.conf'`: the command line is a wrapper
             # option value, before the command word.
             for a in argv[:i]:
-                if " " in a and len(scans) < 64:
-                    _l, w2, p2 = _term_mux_shell_findings(ev, [a], cur)
+                if " " in a:
+                    _l, w2, p2 = _term_mux_shell_findings(ev, [a], cur, _depth + 1)
                     if w2:
                         write = True
                         paths.extend(p2)
@@ -29469,7 +29520,11 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     not gated (run only by an explicit ``tmuxinator``/``tmuxp load``); the
     shell lexer is an approximation of POSIX quoting (no here-doc bodies,
     no arithmetic/brace expansion); cost is linear (well under 1 s per 500 KB in
-    the test suite); MCP path detection reads only
+    the test suite; nesting past 6 levels of ``eval``/``bash -c`` fails
+    closed instead of recursing; the tracked ``cd`` state keeps its last
+    components once it exceeds 256 chars); inert text (single quotes,
+    quoted here-docs) is masked before ``$(...)``/backtick scanning, so a
+    markdown code span in a commit message is not a live command; MCP path detection reads only
     path-ish keys (``path``/``destination``/``dst``/``to``/...), so a
     remote-repo tool writing ``tmux/.tmux.conf`` asks while prose fields
     never do."""
