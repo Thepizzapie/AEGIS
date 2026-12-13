@@ -28970,7 +28970,9 @@ def _term_mux_mcp_command(a) -> str:
                     walk(x, depth + 1)
         elif isinstance(v, (list, tuple)):
             if v and all(isinstance(x, str) for x in v):
-                parts.append(" ".join(v))
+                # an argv list: quote each element so a message stays one word
+                parts.append(" ".join(shlex.quote(x) for x in v[:20000]))
+                return
             for x in v:
                 walk(x, depth + 1)
 
@@ -29084,11 +29086,15 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
         if not rest:
             return True, []
         dest = rest[-1]
+        if re.match(r"^[\w.@-]{2,}:(?!//)", dest):
+            return True, []                  # a remote destination
         out = {dest}
         spill_tool = b in ("rsync", "ditto", "rclone")
         tflag = "T" in seen or "--no-target-directory" in seen
         parent = bool(_TERM_MUX_GATED_PARENT_RE.match(dest))
         for s in rest[:-1][:4096]:
+            if re.match(r"^[\w.@-]{2,}:(?!//)", s):
+                continue                      # remote source: name unknown locally
             base = s.rstrip("/").replace("\\", "/").rsplit("/", 1)[-1]
             if base and base != ".":
                 out.add(_term_mux_join(dest, base))
@@ -29250,14 +29256,61 @@ def _term_mux_sed_scripts(args: list) -> list:
     return scripts
 
 
+def _term_mux_sed_skip_delimited(t: str, i: int, delim: str) -> int:
+    """Index just past the next unescaped `delim` at/after i (len(t) if none)."""
+    n = len(t)
+    while i < n:
+        c = t[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == delim or c == "\n":
+            return i + 1
+        i += 1
+    return n
+
+
 def _term_mux_sed_writes(script: str) -> bool:
-    """A `w`/`W` write or `e` exec command in a sed script -- with `s`
-    bodies and `/re/` addresses removed first, so `/window/p` is not a
-    `w` command (QA round 7)."""
-    t = re.sub(r"s([^\\\n\w\s])(?:\\.|(?!\1).){0,2000}?\1(?:\\.|(?!\1).){0,2000}?\1", "s;", script)
-    t = re.sub(r"/(?:\\.|[^/\\\n]){0,2000}/", " ", t)
-    t = re.sub(r"\\(.)(?:\\.|(?!\1).){0,2000}?\1", " ", t)
-    return bool(re.search(r"(?:^|[;{}\s!0-9$,])[wWe](?:\s*\S|$)", t))
+    """A `w`/`W` write or `e` exec command (or an `s///w`/`e` flag) in a sed
+    script. A linear one-pass scanner (QA round 10: the regex version had
+    catastrophic backtracking on `\\a\\b\\b...`). Addresses (`/re/`,
+    `\\cREc`) and `s`/`y` bodies are skipped, so `/window/p` is not `w`."""
+    t, i, n = script[:200000], 0, min(len(script), 200000)
+    while i < n:
+        c = t[i]
+        if c in " \t\n;{}!,0123456789$+~":
+            i += 1
+            continue
+        if c == "/":
+            i = _term_mux_sed_skip_delimited(t, i + 1, "/")
+            while i < n and t[i] in "IM":
+                i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            i = _term_mux_sed_skip_delimited(t, i + 2, t[i + 1])
+            continue
+        if c in "wWe":
+            return True
+        if c in "sy" and i + 1 < n and t[i + 1] not in " \t\n\\;":
+            d = t[i + 1]
+            i = _term_mux_sed_skip_delimited(t, i + 2, d)
+            i = _term_mux_sed_skip_delimited(t, i, d)
+            if c == "s":
+                j = i
+                while j < n and t[j] not in ";\n}":
+                    if t[j] in "we":
+                        return True
+                    j += 1
+                i = j
+            continue
+        if c in "aicrRbtTv:#qQlL":
+            # text / file / label arguments run to the end of the command
+            stop = "\n;" if c in "btTv:" else "\n"
+            while i < n and t[i] not in stop:
+                i += 1
+            continue
+        i += 1
+    return False
 
 
 def _term_mux_script_side_effects(b: str, args: list) -> bool:
@@ -29724,8 +29777,9 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``cat ~/.tmux.conf; npm install`` passes); project-local ``.tmuxinator.yml``/``.tmuxp.yaml`` are
     not gated (run only by an explicit ``tmuxinator``/``tmuxp load``); the
     shell lexer is an approximation of POSIX quoting (no here-doc bodies,
-    no arithmetic/brace expansion); cost is linear (well under 1 s per 500 KB in
-    the test suite; nesting past 6 levels of ``eval``/``bash -c`` fails
+    no arithmetic/brace expansion); cost is linear (under 1 s per 500 KB measured in
+    isolation -- sed scripts are scanned by a one-pass scanner, not
+    backtracking regexes; nesting past 6 levels of ``eval``/``bash -c`` fails
     closed instead of recursing; the tracked ``cd`` state keeps its last
     components once it exceeds 256 chars); inert text (single quotes,
     quoted here-docs) is masked before ``$(...)``/backtick scanning, so a
