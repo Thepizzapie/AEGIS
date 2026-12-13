@@ -29004,6 +29004,18 @@ def _term_mux_mcp_command(a) -> str:
     return "\n".join(parts)
 
 
+# Programs worth re-judging behind a launcher (`chroot / <prog> ...`): ones
+# that can write files or run code. A launcher's own operands (`su bob`)
+# are never mistaken for the program this way.
+_TERM_MUX_KNOWN_WRITERS = frozenset((
+    "cp", "mv", "ln", "link", "install", "rsync", "scp", "ditto", "rclone", "tee", "sponge",
+    "dd", "sed", "gsed", "awk", "gawk", "mawk", "nawk", "perl", "ruby", "python", "python2",
+    "python3", "node", "nodejs", "deno", "bun", "php", "lua", "sort", "uniq", "iconv", "xxd",
+    "yq", "gh", "git", "tar", "bsdtar", "unzip", "7z", "7za", "cpio", "curl", "wget",
+    "aria2c", "patch", "vim", "vi", "nvim", "nano", "emacs", "ed", "ex", "truncate",
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "ash", "eval", "xargs", "find",
+    "tmux", "tmate", "byobu", "screen", "chezmoi", "yadm", "stow", "dos2unix", "unix2dos",
+    "make", "env", "sudo", "doas", "nohup", "timeout", "nice", "stdbuf", "setsid"))
 _TERM_MUX_REMOTE_TOOLS = frozenset(("scp", "rsync", "rclone"))
 _TERM_MUX_REMOTE_RE = re.compile(r"^[\w.@-]{2,}:(?!//)")
 _TERM_MUX_DEST_LAST = frozenset(("cp", "mv", "ln", "link", "install", "rsync",
@@ -29596,6 +29608,7 @@ _TERM_MUX_CMD_HINT_RE = re.compile(
 _TERM_MUX_JOIN_LITERALS_RE = re.compile(
     r"['\"]\.config['\"]\s*[,/)+]\s*(?:\w+\s*\(\s*)?['\"](?:tmux|zellij|byobu|tmuxinator|tmuxp)['\"]"
     r"|['\"](?:\.tmux|\.byobu|\.tmuxinator|\.tmuxp)['\"]\s*[,/)+]")
+_TERM_MUX_BUDGET: dict = {}
 _TERM_MUX_MAX_DEPTH = 6
 _TERM_MUX_MAX_CUR = 256
 
@@ -29641,18 +29654,26 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
     (`grep copy-mode ~/.tmux.conf`, a commit message) is not a write.
     `paths`: every gated destination, for the allow-regex check."""
     raw = scans[0] if scans else ""
+    # One re-analysis budget per top-level call (QA round 16: launcher
+    # remainders re-judged recursively cost seconds): past ~4x the input,
+    # fail closed on a multiplexer/target mention.
+    if _depth == 0:
+        _TERM_MUX_BUDGET["left"] = max(200_000, 2 * len(raw))
+    else:
+        _TERM_MUX_BUDGET["left"] = _TERM_MUX_BUDGET.get("left", 200_000) - len(raw)
+        if _TERM_MUX_BUDGET["left"] < 0:
+            # cheap literal check only: this path runs once per dropped string
+            hit = bool(_TERM_MUX_NAME_RE.search(raw) or ".config" in raw or "screenrc" in raw)
+            return False, hit, ([raw[:200]] if hit else [])
     if _depth > _TERM_MUX_MAX_DEPTH:
         # Nesting deeper than any real command (`eval eval eval ...`, many
         # `bash -c` layers): fail CLOSED when it names a target or a
         # multiplexer, instead of recursing until the stack overflows.
-        hit = bool(patterns.TERM_MUX_PATH_RE.search(raw) or _TERM_MUX_NAME_RE.search(raw))
+        hit = bool(_TERM_MUX_NAME_RE.search(raw) or ".config" in raw or "screenrc" in raw)
         return hit, hit, ([raw[:200]] if hit else [])
     live = patterns.term_mux_live_hit(raw) if _depth == 0 else False
     write, paths = False, []
-    _masked = patterns._mask_inert_quotes(raw)
-    for m in list(patterns._SUBST_RE.finditer(_masked))[:256] + \
-            list(patterns._PROCSUB_RE.finditer(_masked))[:256]:
-        inner = m.group(1) or (m.group(2) if m.lastindex and m.lastindex >= 2 else "") or ""
+    for inner in patterns.subst_bodies(raw):
         if inner and _TERM_MUX_CMD_HINT_RE.search(inner):
             _l, w2, p2 = _term_mux_shell_findings(ev, [inner], cwd, _depth + 1, need_paths)
             if w2:
@@ -29719,7 +29740,28 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
             if head in patterns._SHELLS or head in patterns.LAUNCHERS or head == "eval":
                 inner = []
-                if head in patterns._SHELLS:
+                if head in patterns.LAUNCHERS:
+                    # `chroot / python3 -c ...`, `unshare -m cp x ~/a b.conf`:
+                    # the remainder from each position holding a non-read-
+                    # only program, re-quoted (first 64; QA round 16)
+                    tried, qw = 0, None
+                    for k5 in range(i + 1, len(argv)):
+                        w5 = argv[k5]
+                        b5 = w5.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                        if w5.startswith(("-", "+")) or b5 not in _TERM_MUX_KNOWN_WRITERS:
+                            continue
+                        tried += 1
+                        if tried > 64:
+                            write = True
+                            paths.append("\x00too-many-launcher-targets")
+                            break
+                        if qw is None:
+                            qw = patterns.QuotedWords(argv)
+                            hd = next((w[len(patterns.HEREDOC_MARK):] for w in words
+                                       if w.startswith(patterns.HEREDOC_MARK)), None)
+                        inner.append(qw.suffix(k5) + (
+                            " <<'AEGIS_HD_EOF'\n" + hd + "\nAEGIS_HD_EOF" if hd is not None else ""))
+                if head in patterns._SHELLS or head in patterns.LAUNCHERS:
                     # scripts a shell reads FIRST (QA round 15): here-strings
                     # and here-doc bodies
                     for k4, w4 in enumerate(words):

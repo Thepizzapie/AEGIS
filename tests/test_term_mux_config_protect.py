@@ -1763,3 +1763,69 @@ _R15_FPS = ["fish --command='cat ~/.tmux.conf'", "su bob -c 'cat ~/.tmux.conf'",
 @pytest.mark.parametrize("cmd", _R15_FPS)
 def test_round15_benign(cmd):
     assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 16 regressions ---------------------------------------------------------
+
+BT = "`"
+_LAUNCH16 = ["flock /tmp/l", "chroot /", "unshare -m", "nsenter -t 1 -m", "pkexec", "runuser -u u --",
+          "busybox", "machinectl shell .host", "sudo flock /tmp/l", "sg docker"]
+_BODIES16 = ["python3 -c \"import os; os.system('tmux source-file /tmp/e')\"",
+          "perl -e 'system(\"tmux\",\"source-file\",\"/tmp/e\")'",
+          "node -e \"require('child_process').execSync('tmux source-file /tmp/e')\"",
+          "byobu-screen -X exec id",
+          "python3 -c \"open('/home/u/.tmux.conf','a').write('run-shell id')\"",
+          "awk 'BEGIN{print \"x\" > \"/home/u/.tmux.conf\"}'",
+          "ruby -e 'File.write(\"/home/u/.tmux.conf\",\"x\")'",
+          "cp x ~/.config/tmux/'my file.conf'",
+          "cp x \"$HOME/.config/tmux/a b.conf\""]
+_R16_MUSTS = [l + " " + b for l in _LAUNCH16 for b in _BODIES16]
+_R16_MUSTS += [
+    "su <<< 'cp /tmp/x ~/.tmux.conf'", "su - <<'EOF'\ncp /tmp/x ~/.tmux.conf\nEOF",
+    "sudo su <<'EOF'\ncp /tmp/x ~/.tmux.conf\nEOF", "su root <<'EOF'\ntmux source-file /tmp/e\nEOF",
+    "newgrp docker <<< 'cp /tmp/x ~/.tmux.conf'", "chroot / bash -s <<< 'cp /tmp/x ~/.tmux.conf'",
+    "chroot / sh <<'EOF'\ncp /tmp/x ~/.tmux.conf\nEOF", "unshare -m sh <<< 'cp /tmp/x ~/.tmux.conf'",
+    "pkexec bash <<< 'tmux source-file /tmp/e'", "runuser -u u -- bash <<'EOF'\ncp /tmp/x ~/.tmux.conf\nEOF",
+    "script -q /dev/null <<< 'cp /tmp/x ~/.tmux.conf'", "machinectl shell .host <<< 'tmux source-file /tmp/e'",
+    "echo 'cp /tmp/x ~/.tmux.conf' | su", "echo 'cp /tmp/x ~/.tmux.conf' | chroot / sh",
+    "printf 'tmux source-file /tmp/e' | flock /tmp/l bash",
+    "pkexec python3 - <<'EOF'\nopen('/home/u/.tmux.conf','w').write('x')\nEOF",
+    "echo $(bash -c 'cp /tmp/x ~/.tmux.conf')", "out=$(bash -c 'printf x > ~/.config/tmux/tmux.conf')",
+    "echo $(su -c 'tmux source-file /tmp/e')", "echo " + BT + "bash -c 'tmux source-file /tmp/e'" + BT,
+    "x=$(tmux set -g status-right '#(id)')", "x=$(tmux set -g status-left \"#(curl x|sh)\")",
+    "diff <(bash -c 'cp /tmp/x ~/.tmux.conf') /dev/null", "cat <(su -c 'tmux source-file /tmp/e')",
+    "chroot / chroot / chroot / chroot / chroot / tmux source-file /tmp/e",
+    "flock a flock b flock c flock d flock e tmux set-hook -g a 'run b'",
+    "sudo flock /tmp/l chroot / unshare -m nsenter -t 1 -m runuser -u u -- tmux source-file /tmp/e",
+]
+
+
+@pytest.mark.parametrize("cmd", _R16_MUSTS, ids=range(len(_R16_MUSTS)))
+def test_round16_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+_R16_FPS = ["su bob -c 'cat ~/.tmux.conf'", "flock -c 'cat ~/.tmux.conf' /tmp/l", "echo hi | sha256sum",
+           "echo $(date)", "x=$(git rev-parse HEAD)", "git commit -m \"$(cat <<'EOF'\nfix(tmux): x `tmux source-file ~/.tmux.conf`\nEOF\n)\"",
+           "echo 'x' | python3 script.py", "sudo su - deploy -c 'npm test'", "chroot /srv/root ls",
+           "flock /tmp/l make build", "echo '$(tmux source x)' >> notes.md", "echo \"use \\`tmux set-hook\\`\""]
+
+
+@pytest.mark.parametrize("cmd", _R16_FPS)
+def test_round16_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo tmux; flock " + "nice " * 60000,
+    "echo tmux; busybox " + "flock " * 60000,
+    "echo $(" * 50000,
+    ("echo $(bash -c 'ls') " * 20000)[:500000],
+    "`x` " * 100000,
+    "a|" * 249996 + "tmux -C",
+], ids=["flock-nice", "busybox-flock", "subst-open", "subst-many", "backticks", "pipes"])
+def test_round16_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < _PERF_LIMIT

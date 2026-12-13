@@ -17894,8 +17894,8 @@ _BUDGET: dict = {}
 
 
 def _tmux_cmds_hit(args, depth: int = 0) -> bool:
-    if depth > 4:
-        return False
+    if depth > 6:
+        return True                   # deeper than any real template: fail closed
     for cmd in _tmux_split(args):
         name = _tmux_resolve(cmd[0])
         rest = cmd[1:]
@@ -17976,7 +17976,9 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
 def _tmux_cmdline_hit(text: str, depth: int = 0) -> bool:
     """A string that is itself a tmux command line (an if-shell/bind
     template, an MCP tmux tool's command)."""
-    if depth > 4 or not text.strip():
+    if depth > 6:
+        return bool(text.strip())     # fail closed (QA round 16)
+    if not text.strip():
         return False
     words = [w for w in _sh_lex(text) if w is not _OP and w is not _PIPE]
     return bool(words) and _tmux_cmds_hit(words, depth)
@@ -18124,17 +18126,48 @@ def _mask_inert_quotes(s: str) -> str:
 _PIPED_SHELL_RE = re.compile(
     r"(?:^|[\s;&|(`])(?:echo|printf)((?:[ \t]+(?:'[^'\n]{0,20000}'|\"(?:\\.|[^\"\\\n]){0,20000}\""
     r"|[^\s|;&'\"()]{1,2000})){1,64})[ \t]*\|[ \t]*(?:sudo[ \t]+(?:-\S+[ \t]+)*)?"
-    r"(?:\S*/)?(?:ba|z|da|k|mk|a)?sh(?:[ \t]+-(?:s|-)?)?(?=[ \t]*(?:$|[;&|)\n]))"
-    r"|(?:^|[\s;&|(`])(?:(?:\S*/)?(?:ba|z|da|k|mk|a)?sh|source|\.)[ \t]+<\([ \t]*(?:echo|printf)"
+    # into a shell, or a launcher that reads commands / runs a shell (QA r16)
+    r"(?:[^\s|;&()<>/]{0,256}/){0,16}(?:(?:ba|z|da|k|mk|a)?sh|su|newgrp|sg|script|machinectl|chroot|flock"
+    r"|unshare|pkexec|runuser|nsenter|busybox)\b"
+    r"|(?:^|[\s;&|(`])(?:(?:[^\s|;&()<>/]{0,256}/){0,16}(?:ba|z|da|k|mk|a)?sh|source|\.)[ \t]+<\([ \t]*(?:echo|printf)"
     r"((?:[ \t]+(?:'[^'\n]{0,20000}'|\"(?:\\.|[^\"\\\n]){0,20000}\"|[^\s|;&'\"()]{1,2000})){1,64})[ \t]*\)")
+
+
+def subst_bodies(text: str) -> list:
+    """Bodies of `$(...)`, `<(...)`, `>(...)` and backticks bash really
+    expands: located on the inert-masked text, cut from the ORIGINAL text
+    with balanced parens, so quoting inside the body survives (QA round 16:
+    `echo $(bash -c 'cp x ~/.tmux.conf')` lost its quoted argument)."""
+    if "(" not in text and "`" not in text:
+        return []
+    masked = _mask_inert_quotes(text)
+    out, i, n = [], 0, len(masked)
+    while i < n and len(out) < 256:
+        c = masked[i]
+        if c in "$<>" and i + 1 < n and masked[i + 1] == "(" and text[i:i + 2] == masked[i:i + 2]:
+            end = _balanced_paren_end(text, i + 1)
+            body = text[i + 2:end - 1] if end - 1 > i + 2 else text[i + 2:end]
+            if body.startswith("("):
+                body = body[1:-1] if body.endswith(")") else body[1:]   # $(( ))
+            out.append(body)
+            i = i + 2                     # nested ones are found by recursion
+            continue
+        if c == "`" and text[i] == "`":
+            j = masked.find("`", i + 1)
+            if j < 0:
+                break
+            out.append(text[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return out
 
 
 def piped_shell_payloads(text: str) -> list:
     """Command text handed to a shell as DATA: `echo 'X' | bash`,
     `printf '%s\\n' 'X' | sh`, `bash <(echo 'X')`, `source <(printf 'X')`
     (QA round 8). Returns each payload (the echo/printf words joined)."""
-    if ("|" not in text and "<(" not in text) or (
-            "sh" not in text and "source" not in text and ". <(" not in text):
+    if ("|" not in text and "<(" not in text) or ("echo" not in text and "printf" not in text):
         return []
     out = []
     for m in _PIPED_SHELL_RE.finditer(text):
@@ -18223,6 +18256,26 @@ def requote(words) -> str:
                     else '"' + re.sub(r'([\\"$`])', r"\\\1", w) + '"' for w in words)
 
 
+class QuotedWords:
+    """`requote(words[k:])` for many k from ONE quoting pass (QA round 16:
+    re-quoting the remainder per launcher position was quadratic)."""
+
+    def __init__(self, words):
+        q = requote(words)
+        self.text = q
+        # requote joins with single spaces and never emits an unquoted
+        # space inside a word, so word starts are recoverable by quoting
+        # each word once more and summing lengths
+        offs, pos = [], 0
+        for w in words:
+            offs.append(pos)
+            pos += len(requote([w])) + 1
+        self.offs = offs
+
+    def suffix(self, k: int) -> str:
+        return self.text[self.offs[k]:] if k < len(self.offs) else ""
+
+
 def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     """True when a shell command line installs an exec-bearing hook, binding,
     option, environment entry or config file into a running tmux/screen
@@ -18231,7 +18284,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         return False
     if _depth == 0:
         _SPLIT_STATE.clear()
-        _BUDGET["left"] = max(2_000_000, 4 * len(text))
+        _BUDGET["left"] = max(200_000, 2 * len(text))
         _BUDGET["seen"] = set()
     else:
         # Each distinct nested text is judged once per call (QA round 8:
@@ -18241,7 +18294,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             return False
         if len(seen) < 100_000:
             seen.add(text)
-        _BUDGET["left"] = _BUDGET.get("left", 2_000_000) - len(text)
+        _BUDGET["left"] = _BUDGET.get("left", 200_000) - len(text)
         if _BUDGET["left"] < 0:
             # Nested re-analysis (substitutions, send-keys text, template
             # args) beyond ~4x the input: fail CLOSED on a multiplexer
@@ -18330,11 +18383,26 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                 # (tmux, a shell, a launcher, a wrapper), re-quoted, as a
                 # command line. Positions are not capped (QA round 15); the
                 # nested-analysis budget bounds the cost.
+                # Only the first 64 positions holding a program that runs
+                # something (tmux, an interpreter, screen, a shell): QA round
+                # 16 -- every position re-quoted was quadratic.
+                tried, qw = 0, None
                 for k in range(len(rest)):
                     bk = _basename(rest[k])
-                    if (bk in _TMUX_BINARIES or bk in _SHELLS or bk in LAUNCHERS
-                            or bk in _WRAPPERS or bk in ("screen", "eval")) and \
-                            term_mux_live_hit(requote(rest[k:]), _depth + 1):
+                    if bk in _TMUX_BINARIES or bk in _INTERPRETERS or bk in _SHELLS \
+                            or bk in ("screen", "byobu-screen", "eval"):
+                        tried += 1
+                        if tried > 64:
+                            return True          # fail closed
+                        qw = qw or QuotedWords(rest)
+                        if term_mux_live_hit(qw.suffix(k), _depth + 1):
+                            return True
+                # a launcher fed a script on stdin (`su <<< ...`, `chroot / sh <<EOF`)
+                for k, a in enumerate(rest):
+                    if a.startswith(HEREDOC_MARK) and term_mux_live_hit(
+                            a[len(HEREDOC_MARK):], _depth + 1):
+                        return True
+                    if a == "<<<" and k + 1 < len(rest) and term_mux_live_hit(rest[k + 1], _depth + 1):
                         return True
         elif b == "watch":
             k, _ = _getopt_end(rest, "nqd")
@@ -18376,12 +18444,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     for payload in piped_shell_payloads(text):
         if term_mux_live_hit(payload, _depth + 1):
             return True
-    _masked = _mask_inert_quotes(text)
-    for m in _PROCSUB_RE.finditer(_masked):
-        if m.group(1) and term_mux_live_hit(m.group(1), _depth + 1):
-            return True
-    for m in _SUBST_RE.finditer(_masked):
-        inner = m.group(1) or m.group(2) or ""
+    for inner in subst_bodies(text):
         if inner and term_mux_live_hit(inner, _depth + 1):
             return True
     return False
