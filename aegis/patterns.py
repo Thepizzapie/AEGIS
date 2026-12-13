@@ -17377,7 +17377,9 @@ def term_mux_find_hit(cmd: str) -> bool:
 # surface: `install(1)`, `git clone/pull/checkout/...` into ~/.tmux/plugins
 # (exactly how TPM plugins land), `patch`, archive extractors given a dest.
 TERM_MUX_EXTRA_WRITE_RE = re.compile(
-    r"(?:^|[\s;&|(`])(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit|ln|link|cp|dd|sponge|scp|rclone|ditto|gio|mcopy|ex|vim?|nvim|ed)\b"
+    r"(?:^|[;&|(`!{]|\b(?:sudo|doas|env|command|xargs|exec|then|do|nohup|time))[ \t]*"
+    r"(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit|ln|link|cp|dd"
+    r"|sponge|scp|rclone|ditto|gio|mcopy|ex|vim?|nvim|ed)(?=[ \t])"
     r"|\bgit\b[^|;&\n]{0,200}?\b(?:clone|pull|checkout|switch|restore|reset|merge|worktree|submodule)\b",
     re.IGNORECASE,
 )
@@ -17480,11 +17482,18 @@ _SH_KEYWORDS = frozenset(("{", "}", "!", "then", "do", "else", "elif", "if",
                           "while", "until", "function", "coproc", "[[", "]]"))
 _OP = object()    # a shell control operator (`;`, `&`, `&&`, `||`, newline, parens)
 _PIPE = object()  # a `|` pipe: the next command reads the previous one's stdout
-_ANSI_HEX_RE = re.compile(r"[0-9A-Fa-f]{1,8}")
+_ANSI_HEX_WIDTH = {"x": re.compile(r"[0-9A-Fa-f]{1,2}"),
+                   "u": re.compile(r"[0-9A-Fa-f]{1,4}"),
+                   "U": re.compile(r"[0-9A-Fa-f]{1,8}")}
 _ANSI_OCT_RE = re.compile(r"[0-7]{1,3}")
 _ANSI_ESC = {"n": "\n", "t": "\t", "r": "\r", "e": "\x1b", "E": "\x1b",
              "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
 _SUBST_RE = re.compile(r"\$\(([^()]{0,20000})\)|`([^`]{0,20000})`")
+
+
+_LEX_SPECIAL = frozenset(" \t\r\\'\"$<>;&|\n()#")
+_LEX_PLAIN_RE = re.compile(r"[^ \t\r\\'\"$<>;&|\n()#]+")
+_LEX_WS_RE = re.compile(r"[ \t\r]+")
 
 
 def _sh_lex(s: str):
@@ -17503,9 +17512,16 @@ def _sh_lex(s: str):
 
     while i < n:
         c = s[i]
+        if c not in _LEX_SPECIAL:
+            # Fast path: a whole run of ordinary word characters at once.
+            m = _LEX_PLAIN_RE.match(s, i)
+            cur.append(m.group(0))
+            i = m.end()
+            continue
         if c in " \t\r":
             flush()
-            i += 1
+            m = _LEX_WS_RE.match(s, i)
+            i = m.end()
         elif c == "\\":
             if i + 1 < n and s[i + 1] != "\n":
                 cur.append(s[i + 1])
@@ -17517,9 +17533,13 @@ def _sh_lex(s: str):
             while i < n and s[i] != "'":
                 if s[i] == "\\" and i + 1 < n:
                     e = s[i + 1]
-                    m = _ANSI_HEX_RE.match(s, i + 2) if e in "xu" else None
+                    # bash widths: \xHH, \uHHHH, \UHHHHHHHH (QA round 3: a
+                    # chr() past 0x10FFFF raised and failed the hook open).
+                    hre = _ANSI_HEX_WIDTH.get(e)
+                    m = hre.match(s, i + 2) if hre else None
                     if m and m.group(0):
-                        cur.append(chr(int(m.group(0), 16)))
+                        cp = int(m.group(0), 16)
+                        cur.append(chr(cp) if cp <= 0x10FFFF else "\ufffd")
                         i = m.end()
                         continue
                     m = _ANSI_OCT_RE.match(s, i + 1) if e in "01234567" else None
@@ -17594,8 +17614,13 @@ def _sh_commands(s: str):
         yield cmd
 
 
+_ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=")
+_REDIR_WORD_RE = re.compile(r"^\d*[<>]")
+_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+
+
 def _basename(w: str) -> str:
-    return re.split(r"[/\\]", w)[-1].lower()
+    return w.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
 def _tmux_resolve(word: str):
@@ -17670,7 +17695,8 @@ def _tmux_unescape(s: str) -> str:
             if m.group(1):
                 return chr(int(m.group(1), 8))
             if m.group(2) or m.group(3):
-                return chr(int(m.group(2) or m.group(3), 16))
+                cp = int(m.group(2) or m.group(3), 16)
+                return chr(cp) if cp <= 0x10FFFF else "\ufffd"
         except (ValueError, OverflowError):
             return ""
         return _TMUX_ESC_MAP.get(m.group(4), m.group(4))
@@ -17826,30 +17852,27 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             if w in _SH_KEYWORDS:
                 i += 1
                 continue
-            if re.match(r"^\d*[<>]", w):
+            if _REDIR_WORD_RE.match(w):
                 i += 2
                 continue
-            if re.match(r"^[A-Za-z_]\w*=", w):
+            if _ASSIGN_RE.match(w):
                 i += 1
                 continue
             if b in _WRAPPERS:
                 i += 1
+                k2, wseen = _getopt_end(words, _WRAPPER_ARG_FLAGS.get(b, ""), i)
                 if b == "env":
-                    for k2 in range(i, len(words)):
-                        w2 = words[k2]
-                        if w2 in ("-S", "--split-string") and k2 + 1 < len(words):
-                            if term_mux_live_hit(words[k2 + 1], _depth + 1):
-                                return True
-                        elif w2.startswith(("-S", "--split-string=")) and len(w2) > 2:
-                            if term_mux_live_hit(w2.split("=", 1)[-1] if w2.startswith("--")
-                                                 else w2[2:], _depth + 1):
-                                return True
-                k2, _ = _getopt_end(words, _WRAPPER_ARG_FLAGS.get(b, ""), i)
+                    # Only THIS env's own flags (QA round 3: scanning every
+                    # later word per `env` was quadratic).
+                    splits = list(wseen.get("S*", []))
+                    splits += [w2.split("=", 1)[1] for w2 in words[i:k2]
+                               if w2.startswith("--split-string=")]
+                    if any(term_mux_live_hit(x, _depth + 1) for x in splits):
+                        return True
                 i = k2
-                if b == "timeout" and i < len(words) and re.match(
-                        r"^\d+(?:\.\d+)?[smhd]?$", words[i]):
+                if b == "timeout" and i < len(words) and _DURATION_RE.match(words[i]):
                     i += 1
-                while i < len(words) and re.match(r"^[A-Za-z_]\w*=", words[i]):
+                while i < len(words) and _ASSIGN_RE.match(words[i]):
                     i += 1
                 continue
             break

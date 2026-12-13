@@ -520,3 +520,74 @@ def test_round3_env_flag_gated(cmd):
 ])
 def test_round3_env_flag_benign(cmd):
     assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 3 (design) regressions --------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tmux set-hook -g after-new-window 'run-shell /tmp/x'; : $'\\xFFFFFFFF'",
+    "echo 'run-shell /tmp/x' >> ~/.tmux.conf; : $'\\xFFFFFFFF'",
+    "tmux source-file /tmp/evil.conf && true $'\\x110000'",
+    "tmux source-file /tmp/evil.conf && true $'\\UFFFFFFFF'",
+    "tmux set -g status-left '#\\U00110000(x)'; tmux source /tmp/x",
+])
+def test_round3_lexer_never_raises(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    d = rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("allow", ["^/x/", 5, None, {"a": 1}, ["("]])
+def test_round3_malformed_allow_fails_closed(allow):
+    p = Policy(term_mux_config={"allow": allow})
+    assert _ours(evaluate(_write("/home/u/.tmux.conf"), p))
+
+
+def test_round3_string_allow_still_works():
+    p = Policy(term_mux_config={"allow": "^/home/u/dotfiles/"})
+    assert not _ours(evaluate(_write("/home/u/dotfiles/.tmux.conf"), p))
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__filesystem__edit_file", {"path": "README.md",
+                                    "edits": [{"oldText": "a", "newText": "Add set -g mouse on to ~/.tmux.conf"}]}),
+    ("mcp__editor__str_replace", {"path": "docs/x.md", "new_str": "see ~/.tmux.conf for config"}),
+    ("mcp__github__create_issue", {"name": "Document ~/.tmux.conf setup"}),
+    ("mcp__notes__save_note", {"file_name": "notes.md", "output": "Check your ~/.screenrc today"}),
+    ("mcp__slack__post_message", {"text": "~/.tmux.conf"}),
+])
+def test_round3_mcp_prose_not_paths(tool, args):
+    assert not _ours(evaluate(_mcp(tool, **args), EMPTY)), (tool, args)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat ~/.tmux.conf; npm install",
+    "cat ~/.tmux.conf; git pull",
+    "ls ~/.config/tmux && git pull",
+    "ls ~/.tmux/plugins && git checkout main",
+    "grep -n status ~/.tmux.conf && rm -rf build",
+])
+def test_round3_read_plus_unrelated_verb(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd ~/.tmux/plugins/x && git pull",
+    "sudo install -m644 e /etc/tmux.conf",
+    "cat /tmp/x | sponge ~/.tmux.conf",
+])
+def test_round3_writes_still_gated(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux\n" * 100000,
+    "tmux if-shell 'x' 'y' \\; " * 25000,
+    "env -S 'tmux ls' " * 30000,
+    "sh -c 'tmux ls' " * 30000,
+], ids=lambda c: f"len{len(c)}-{c[:10]!r}")
+def test_round3_perf_500k(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd, cwd="/home/u/.tmux"), EMPTY)
+    assert time.time() - start < 1.0

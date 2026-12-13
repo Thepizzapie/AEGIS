@@ -28873,7 +28873,12 @@ def _term_mux_norm(p: str) -> str:
 
 
 def _term_mux_config_allowed_by_policy(cfg: dict, text: str) -> bool:
-    for pat in (cfg.get("allow") or []):
+    pats = cfg.get("allow") or []
+    if isinstance(pats, str):
+        pats = [pats]          # QA round 3: a bare string iterated per char
+    elif not isinstance(pats, (list, tuple)):
+        return False           # ...and a scalar raised (fail-open)
+    for pat in pats:
         try:
             if re.search(str(pat), text, re.IGNORECASE):
                 return True
@@ -28903,17 +28908,21 @@ _TERM_MUX_MCP_WRITEY_RE = re.compile(
 _TERM_MUX_MCP_RUNNER_RE = re.compile(
     r"run|exec|shell|terminal|command|bash|tmux|send[_\-]?keys|process|spawn"
     r"|console|pty|repl|script", re.IGNORECASE)
+# Path-ish key names (QA round 3: `new`/`name`/`output` matched prose fields
+# like `newText`/`file_name`/`name`).
 _TERM_MUX_MCP_PATH_KEY_RE = re.compile(
-    r"path|file|dest|target|^to$|uri|url|name|output|location|dir|folder|new", re.IGNORECASE)
+    r"path$|^(?:file|filename|file_?path|dest|dst|destination|target|target_?file"
+    r"|to|uri|location|dir|directory|folder|output_?(?:file|path)|p|fp)$", re.IGNORECASE)
 _TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)(?:_?path|_?file)?$|^old", re.IGNORECASE)
 _TERM_MUX_MCP_CMD_KEYS = ("command", "cmd", "script", "keys", "input", "text",
                           "code", "line", "commands", "args", "argv")
 
 
 def _term_mux_mcp_paths(v, key: str = "", _depth: int = 0) -> list:
-    """Every path-shaped string leaf, under ANY key except a copy/move
-    SOURCE (`src`/`source`/`from`/`old*`): a known path-ish key name, or a
-    single whitespace-free token (`dst`, `p`, `to`, ... -- QA round 2)."""
+    """Every single-token string leaf under a path-ish key (`path`,
+    `destination`, `dst`, `to`, `p`, ...; QA round 2), except a copy/move
+    SOURCE (`src`/`source`/`from`/`old*`). Prose fields (`text`, `newText`,
+    `name`, `content`) are never read as paths (QA round 3)."""
     if _depth > 12:
         return []
     out = []
@@ -28926,8 +28935,12 @@ def _term_mux_mcp_paths(v, key: str = "", _depth: int = 0) -> list:
     elif isinstance(v, str) and "\n" not in v and len(v) < 4096:
         if _TERM_MUX_MCP_SRC_KEY_RE.match(key):
             return out
-        if _TERM_MUX_MCP_PATH_KEY_RE.search(key) or not re.search(r"\s", v.strip()):
-            out.append(v.strip())
+        t = v.strip()
+        # A path-ish key, and a value that is a single path token (spaces
+        # allowed only inside a macOS "Application Support" component).
+        if _TERM_MUX_MCP_PATH_KEY_RE.search(key) and not re.search(
+                r"\s", t.replace("Application Support", "")):
+            out.append(t)
     return out
 
 
@@ -28952,6 +28965,22 @@ def _term_mux_mcp_command(a) -> str:
 
     walk(a)
     return "\n".join(parts)
+
+
+_TERM_MUX_STMT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\n|&(?!>))\s*")
+
+
+def _term_mux_scans(raw: str, scan: str) -> list:
+    """The raw command plus only what normalization ADDED: scan_surface
+    typically repeats the raw text and appends decoded variants, and lexing
+    that copy again doubled the cost on large inputs (QA round 3)."""
+    out = [raw] if raw else []
+    if scan and scan != raw:
+        extra = scan.replace(raw, "\n", 1) if raw and raw in scan else scan
+        extra = extra.replace(raw, "\n") if raw and len(raw) > 64 else extra
+        if extra.strip() and extra.strip() != raw.strip():
+            out.append(extra)
+    return out
 
 
 def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
@@ -28989,12 +29018,19 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
                 break
         if write:
             continue
-        if (patterns.DELETE_OR_MOVE_VERB_RE.search(s)
-                or patterns.DESTRUCTIVE_DELETE_RE.search(s)
-                or patterns.INPLACE_WRITE_RE.search(s)
-                or patterns.FORCED_LINK_WRITE_RE.search(s)
-                or patterns.ARCHIVE_SYNC_VERB_RE.search(s)
-                or patterns.TERM_MUX_EXTRA_WRITE_RE.search(s)):
+        # A verb only counts in a statement that itself names a gated path
+        # (or anywhere, when the cwd / a `cd` is inside a gated dir) -- QA
+        # round 3: `cat ~/.tmux.conf; npm install` is a read.
+        stmts = [s] if in_gated_dir else [
+            st for st in _TERM_MUX_STMT_SPLIT_RE.split(s)
+            if patterns.TERM_MUX_PATH_RE.search(st) or patterns.term_mux_find_hit(st)
+            or any(patterns.term_mux_glob_hit(w) for w in st.split())]
+        if any(patterns.DELETE_OR_MOVE_VERB_RE.search(st)
+                or patterns.DESTRUCTIVE_DELETE_RE.search(st)
+                or patterns.INPLACE_WRITE_RE.search(st)
+                or patterns.FORCED_LINK_WRITE_RE.search(st)
+                or patterns.ARCHIVE_SYNC_VERB_RE.search(st)
+                or patterns.TERM_MUX_EXTRA_WRITE_RE.search(st) for st in stmts):
             write = True
             if in_gated_dir:
                 paths.append(cd_dirs[-1] if cd_dirs else str(cwd or ""))
@@ -29084,10 +29120,15 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     source`` step; ``SCREENRC``/``ZELLIJ_CONFIG_DIR``/``ZELLIJ_CONFIG_FILE``
     relocation is a shell-env plant (shell_persist's surface); a copy/move
     verb in a command that merely READS a gated path (``cp ~/.tmux.conf
-    /tmp/bak``) asks; project-local ``.tmuxinator.yml``/``.tmuxp.yaml`` are
+    /tmp/bak``) asks -- but a verb in a different statement does not
+    (``cat ~/.tmux.conf; npm install`` passes); project-local ``.tmuxinator.yml``/``.tmuxp.yaml`` are
     not gated (run only by an explicit ``tmuxinator``/``tmuxp load``); the
     shell lexer is an approximation of POSIX quoting (no here-doc bodies,
-    no arithmetic/brace expansion)."""
+    no arithmetic/brace expansion); cost is linear but not tiny (~0.5 s per
+    500 KB of tmux-dense shell text); MCP path detection reads only
+    path-ish keys (``path``/``destination``/``dst``/``to``/...), so a
+    remote-repo tool writing ``tmux/.tmux.conf`` asks while prose fields
+    never do."""
     cfg = getattr(policy, "term_mux_config", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -29166,8 +29207,8 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
             scan = _shell_scan(ev)
             if not _TERM_MUX_FAST_RE.search(re.sub(r"[\\'\"$]", "", scan)):
                 return None
-        scans = [s for s in dict.fromkeys((raw, _shell_scan(ev))) if s]
-        return _shell_decision(raw, scans, _override_allowed(ev))
+        return _shell_decision(raw, _term_mux_scans(raw, _shell_scan(ev)),
+                               _override_allowed(ev))
     return None
 
 
