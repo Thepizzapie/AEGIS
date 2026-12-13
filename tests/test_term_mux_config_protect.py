@@ -1542,3 +1542,65 @@ _R11_FPS = [
 @pytest.mark.parametrize("cmd,cwd", _R11_FPS)
 def test_round11_benign(cmd, cwd):
     assert not _ours(evaluate(_shell(cmd, cwd=cwd), EMPTY)), cmd
+
+
+# ---- QA round 12 regressions ---------------------------------------------------------
+# The sed scanner fails CLOSED on ambiguity (backslash delimiter, oversized
+# script) and follows GNU on `[`/space delimiters, label ends, and `\\`
+# line ends in a/i/c text.
+
+BS = chr(92)
+SED12 = {
+    "s[a[b[w F": True, "s[a[b[;w F": True, BS + "[x[w F": True, "/a/," + BS + "[b[w F": True,
+    "s[.*[CMD[e": True,
+    "a " + BS * 2 + "\nw F": True, "a foo" + BS * 2 + "\nw F": True, "c" + BS + "\nfoo" + BS * 2 + "\nw F": True,
+    "a foo" + BS * 4 + "\nw F": True, "a foo" + BS + "\nw F": False,
+    "s a b w F": True, "s\ta\tb\tw F": True, "y a b ;w F": True, "s" + BS + "a" + BS + "b" + BS + "w F": True,
+    ":a w F": True, ": a w F": True, "b a w F": True, "ba w F": True, "t a w F": True, "v 4.2 w F": True,
+    "1{:a w F\n}": True, "#" + "x" * 210000 + "\nw F": True,
+    "/[/]/p": False, "s/x/y/g": False, "/window/p": False, ":a;N;ba": False, "b end;p": False,
+}
+
+
+@pytest.mark.parametrize("script", list(SED12), ids=range(len(SED12)))
+def test_round12_sed_scanner(script):
+    from aegis.rules import _term_mux_sed_writes
+    assert _term_mux_sed_writes(script) is SED12[script]
+
+
+@pytest.mark.parametrize("args", [
+    {"keys": ["cat", " > ~/.tmux.conf", "Enter"]},
+    {"keys": ["echo", " 'run-shell evil' >> ~/.tmux.conf", "Enter"]},
+    {"keys": ["true", ";cp /tmp/x ~/.tmux.conf", "Enter"]},
+], ids=["cat", "echo", "true"])
+def test_round12_sendkeys_lists_concatenate(args):
+    assert evaluate(_mcp("mcp__tmux__send_keys", **args), EMPTY).action != Action.ALLOW
+
+
+def test_round12_commands_list_lines():
+    assert _ours(evaluate(_mcp("mcp__shell__run_commands",
+                               commands=["true", "echo x >> ~/.tmux.conf"]), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", ["bash -c 'cat ~/.tmux.conf'", "bash -c 'ls ~/.config/tmux'",
+                                 "sh -c 'grep bind ~/.tmux.conf'"])
+def test_round12_shell_c_reads_pass(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_round12_shell_c_writes_and_argv():
+    assert _ours(evaluate(_shell("bash -c 'echo x >> ~/.tmux.conf'"), EMPTY))
+    assert not _ours(evaluate(_mcp("mcp__x__exec", command=["bash", "-c", "ls ~/.config/tmux"]), EMPTY))
+    assert not _ours(evaluate(_mcp("mcp__x__exec", command=["git", "commit", "-m", "tmux set-hook"]), EMPTY))
+
+
+@pytest.mark.parametrize("args", [
+    {"command": ["tmux", "'" * 499950]},
+    {"command": ["tmux", "set", "'" * 499900]},
+    {"command": ["cp"] + ["f%d" % i for i in range(124000)]},
+], ids=["quotes", "set-quotes", "many-args"])
+def test_round12_mcp_list_perf(args):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_mcp("mcp__tmux__run_command", **args), EMPTY)
+    assert time.time() - start < _PERF_LIMIT

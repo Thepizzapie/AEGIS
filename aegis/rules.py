@@ -28953,12 +28953,25 @@ _TERM_MUX_PROSE_KEY_RE = re.compile(
     r"|label|purpose|intent|rationale)$", re.IGNORECASE)
 
 
+_TERM_MUX_LINES_KEY_RE = re.compile(
+    r"keys|lines|commands|input|text|script|stdin|body", re.IGNORECASE)
+_TERM_MUX_KEY_TEXT = {"enter": "\n", "c-m": "\n", "c-j": "\n", "space": " ", "tab": "\t"}
+
+
+def _term_mux_dq(x: str) -> str:
+    """Double-quote one argv element for re-lexing (1x size, unlike
+    shlex.quote's 5x on `'`; QA round 12)."""
+    if x and not re.search(r"[\s'\"\\$`;&|<>()*?\[\]{}#~!]", x):
+        return x
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", x) + '"'
+
+
 def _term_mux_mcp_command(a) -> str:
     """Every string leaf of a shell-runner MCP tool's args, any key name
     (`commandline`, `cmdline`, ... -- QA round 2), list leaves joined."""
     parts = []
 
-    def walk(v, depth=0):
+    def walk(v, depth=0, key=""):
         if depth > 12:
             return
         if isinstance(v, str):
@@ -28967,19 +28980,25 @@ def _term_mux_mcp_command(a) -> str:
             for k, x in v.items():
                 # prose fields are not commands (QA round 7)
                 if not _TERM_MUX_PROSE_KEY_RE.search(str(k)):
-                    walk(x, depth + 1)
+                    walk(x, depth + 1, str(k))
         elif isinstance(v, (list, tuple)):
-            if v and all(isinstance(x, str) for x in v):
-                if not re.search(r"[\s;&|<>`$()]", v[0]):
-                    # an argv list (`["git","commit","-m","msg"]`): quote each
-                    # element so a message stays one word
-                    parts.append(" ".join(shlex.quote(x) for x in v))
+            strs = [x if isinstance(x, str) else str(x) for x in v
+                    if isinstance(x, (str, int, float))]
+            if strs and len(strs) == len(v):
+                if _TERM_MUX_LINES_KEY_RE.search(key) or re.search(r"[\s;&|<>`$()]", strs[0]):
+                    # keys typed / lines run (send-keys ["cat", " > f", "Enter"]
+                    # types them back to back): judge the concatenation and
+                    # each line (QA round 12)
+                    parts.append("".join(
+                        _TERM_MUX_KEY_TEXT.get(x.lower(), x) for x in strs))
+                    parts.extend(strs)
                 else:
-                    # lines of text / commands (send-keys ["cp ... ", "Enter"])
-                    parts.extend(v)
+                    # an argv list (`["git","commit","-m","msg"]`): quote each
+                    # element so a message stays one word -- 1x expansion
+                    parts.append(" ".join(_term_mux_dq(x) for x in strs))
                 return
             for x in v:
-                walk(x, depth + 1)
+                walk(x, depth + 1, key)
 
     walk(a)
     return "\n".join(parts)
@@ -29335,6 +29354,8 @@ def _term_mux_sed_skip_delimited(t: str, i: int, delim: str, regex: bool = False
         if c == "\\":
             i += 2
             continue
+        if c == delim or c == "\n":
+            return i + 1
         if regex and c == "[":
             j = i + 1
             if j < n and t[j] == "^":
@@ -29361,7 +29382,9 @@ def _term_mux_sed_writes(script: str) -> bool:
     catastrophic backtracking on `\\a\\b\\b...`). Addresses (`/re/`,
     `\\cREc`, bracket expressions) and `s`/`y` bodies are skipped, so
     `/window/p` is not `w`; `q`/`Q`/`l`/`L`/labels end at `;` (QA round 11)."""
-    t, i, n = script[:200000], 0, min(len(script), 200000)
+    if len(script) > 200000:
+        return True                  # too long to scan: fail closed (QA round 12)
+    t, i, n = script, 0, len(script)
     while i < n:
         c = t[i]
         if c in " \t\n;{}!,0123456789$+~":
@@ -29377,8 +29400,10 @@ def _term_mux_sed_writes(script: str) -> bool:
             continue
         if c in "wWe":
             return True
-        if c in "sy" and i + 1 < n and t[i + 1] not in " \t\n\\":
-            d = t[i + 1]                       # any delimiter, `;` included
+        if c in "sy" and i + 1 < n and t[i + 1] != "\n":
+            d = t[i + 1]                       # any delimiter, `;`/space included
+            if d == "\\":
+                return True                    # backslash delimiter: fail closed
             i = _term_mux_sed_skip_delimited(t, i + 2, d, c == "s")
             i = _term_mux_sed_skip_delimited(t, i, d)
             if c == "s":
@@ -29390,23 +29415,35 @@ def _term_mux_sed_writes(script: str) -> bool:
                 i = j
             continue
         if c in "aic":
-            # text to end of line, continued while a line ends with `\`
+            # text to end of line, continued while the line ends with an ODD
+            # run of backslashes (`\\\\` at the end is a literal backslash;
+            # QA round 12)
             while i < n:
                 nl = t.find("\n", i)
                 if nl < 0:
                     i = n
                     break
-                if nl > 0 and t[nl - 1] == "\\":
-                    i = nl + 1
-                    continue
+                k = nl - 1
+                while k >= i and t[k] == "\\":
+                    k -= 1
                 i = nl + 1
+                if (nl - 1 - k) % 2 == 1:
+                    continue
                 break
             continue
         if c in "rR#":
             while i < n and t[i] != "\n":
                 i += 1
             continue
-        if c in "btTv:qQlL":
+        if c in "btTv:":
+            # label / version: GNU ends it at whitespace or `;` (QA round 12)
+            i += 1
+            while i < n and t[i] in " \t":
+                i += 1
+            while i < n and t[i] not in " \t\n;":
+                i += 1
+            continue
+        if c in "qQlL":
             while i < n and t[i] not in "\n;":
                 i += 1
             continue
@@ -29667,6 +29704,14 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                 gated_here = _term_mux_gated_dir(cur)
                 cur_named = _term_mux_dir_named(cur)
                 continue
+            # `env -C DIR cmd` / `env --chdir=DIR cmd` runs cmd in DIR
+            for k3, a3 in enumerate(argv[:i]):
+                envdir = (argv[k3 + 1] if a3 in ("-C", "--chdir") and k3 + 1 < i
+                          else a3.split("=", 1)[1] if a3.startswith("--chdir=") else "")
+                if envdir:
+                    cur = _term_mux_cur(_term_mux_join(cur, envdir))
+                    gated_here = _term_mux_gated_dir(cur)
+                    cur_named = _term_mux_dir_named(cur)
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
             if head in patterns._SHELLS or head in ("su", "eval"):
                 inner = []
@@ -29688,14 +29733,6 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                     if w2 or l2:
                         write = True
                         paths.extend(p2)
-            # `env -C DIR cmd` / `env --chdir=DIR cmd` runs cmd in DIR
-            for k3, a3 in enumerate(argv[:i]):
-                envdir = (argv[k3 + 1] if a3 in ("-C", "--chdir") and k3 + 1 < i
-                          else a3.split("=", 1)[1] if a3.startswith("--chdir=") else "")
-                if envdir:
-                    cur = _term_mux_cur(_term_mux_join(cur, envdir))
-                    gated_here = _term_mux_gated_dir(cur)
-                    cur_named = _term_mux_dir_named(cur)
             is_writer, dests = _term_mux_cmd_dests(argv)
             for t in targets + (dests if is_writer else []):
                 if not t:
@@ -29721,6 +29758,10 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                         write = True
                         paths.extend(p2)
             readonly = _term_mux_readonly(argv, i)
+            if head in patterns._SHELLS and any(
+                    a.startswith("-") and not a.startswith("--") and "c" in a[1:]
+                    for a in argv[i + 1:i + 4]):
+                readonly = True       # its code string was judged as a command above
             if head.replace("\\", "/").rsplit("/", 1)[-1] in patterns._TMUX_BINARIES or head == "screen":
                 # One-shot tmux/screen commands carry SHELL TEXT: judge that
                 # text as a command (`new-window 'tail -f ~/.tmux.conf'` is a
@@ -29845,7 +29886,10 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     written to README) is not a write. Live-server detection reads the raw
     command only (quote-stripped normalizer output turned prose into
     commands -- QA round 4); here-doc bodies are lexed as code only where a
-    shell or ``tmux -C`` reads them.
+    shell or ``tmux -C`` reads them. A sed script is scanned by a one-pass
+    GNU-like scanner that fails closed on ambiguity (backslash delimiter,
+    scripts over 200 KB); scripts read via ``-f`` (incl. ``-f -``/
+    ``/dev/stdin``) are not inspected.
 
     MCP: read-only tools (``read_file``/``list_*``/...) pass; a write tool's
     path is taken from any path-ish key (``path``/``destination``/
