@@ -18149,6 +18149,38 @@ def piped_shell_payloads(text: str) -> list:
     return out
 
 
+def shell_c_code(args):
+    """The command string a shell runs for `-c`: the FIRST operand after the
+    options, wherever `-c` sits among them (`bash -c -e 'code'`, `bash -ec
+    code`, `bash -o pipefail -c code`, `bash -c -- code`; QA round 13).
+    Returns None when there is no `-c`, "" when the string is missing."""
+    has_c, k, n = False, 0, len(args)
+    while k < n:
+        a = args[k]
+        if a == "--":
+            k += 1
+            break
+        if a in ("--command",):
+            return args[k + 1] if k + 1 < n else ""
+        if a.startswith("--command="):
+            return a.split("=", 1)[1]
+        if a.startswith("--"):
+            k += 1
+            continue
+        if (a.startswith("-") or a.startswith("+")) and len(a) > 1:
+            if "c" in a[1:] and a[0] == "-":
+                has_c = True
+            if a[-1] in "oO":
+                k += 2                        # `-o pipefail`, `-eo pipefail`, `+O extglob`
+                continue
+            k += 1
+            continue
+        break
+    if not has_c:
+        return None
+    return args[k] if k < n else ""
+
+
 def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     """True when a shell command line installs an exec-bearing hook, binding,
     option, environment entry or config file into a running tmux/screen
@@ -18248,14 +18280,9 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                 if a in ("<<<",) and k + 1 < len(rest):
                     if term_mux_live_hit(rest[k + 1], _depth + 1):
                         return True
-                if (a.startswith("-") and not a.startswith("--") and "c" in a[1:]
-                        or a == "--command") and k + 1 < len(rest):
-                    if term_mux_live_hit(rest[k + 1], _depth + 1):
-                        return True
-                    break
-                if a.startswith("--command="):
-                    if term_mux_live_hit(a.split("=", 1)[1], _depth + 1):
-                        return True
+            code = shell_c_code(rest)
+            if code and term_mux_live_hit(code, _depth + 1):
+                return True
             if b == "flock":
                 # flock [opts] file cmd args...
                 k, _ = _getopt_end(rest, "wEc")

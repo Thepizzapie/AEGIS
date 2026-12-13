@@ -1604,3 +1604,47 @@ def test_round12_mcp_list_perf(args):
     start = time.time()
     rule_term_mux_config_protect(_mcp("mcp__tmux__run_command", **args), EMPTY)
     assert time.time() - start < _PERF_LIMIT
+
+
+# ---- QA round 13 regressions ---------------------------------------------------------
+
+@pytest.mark.parametrize("args,want", [
+    (["-c", "-e", "X"], "X"), (["-c", "X"], "X"), (["-ec", "X"], "X"),
+    (["-o", "pipefail", "-c", "X"], "X"), (["-c", "-o", "pipefail", "X"], "X"),
+    (["-eo", "pipefail", "-c", "X"], "X"), (["-c", "+e", "X"], "X"),
+    (["-c", "-e", "--", "X"], "X"), (["script.sh"], None), (["-x", "script.sh"], None),
+    (["--command", "X"], "X"),
+])
+def test_round13_shell_c_code(args, want):
+    from aegis.patterns import shell_c_code
+    assert shell_c_code(args) == want
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash -c -e 'cp /tmp/evil ~/.tmux.conf'",
+    "bash -c -x 'echo run-shell x >> ~/.tmux.conf'",
+    "bash -c -o pipefail 'tee -a ~/.tmux.conf'",
+    "bash -c +e 'cp /tmp/e ~/.tmux.conf'",
+    "bash -c -e -- 'cp a ~/.tmux.conf'",
+    "bash -c -eu -o pipefail 'cp a ~/.tmux.conf'",
+    "sh -c -e 'cp a ~/.tmux.conf'",
+    "env X=1 bash -c -e 'cp a ~/.tmux.conf'",
+    "bash -c -e 'tmux source /x'",
+    "sed -n $'tx# s/\\nw .tmux.conf\\n:x' payload.txt",
+])
+def test_round13_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("script,want", [
+    ("tx# s/\nw .tmux.conf\n:x", True), ("tx# s/\ne touch P\n:x", True),
+    ("q#s/\nw .tmux.conf", True), ("v#s/\nw x", True), ("s/a/b/", False), ("s/a/b/\np", False),
+])
+def test_round13_sed_unterminated_s(script, want):
+    from aegis.rules import _term_mux_sed_writes
+    assert _term_mux_sed_writes(script) is want
+
+
+@pytest.mark.parametrize("cmd", ["bash -c -e 'cat ~/.tmux.conf'", "bash script.sh", "bash -x ./deploy.sh"])
+def test_round13_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd

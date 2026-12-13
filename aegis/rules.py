@@ -29405,7 +29405,11 @@ def _term_mux_sed_writes(script: str) -> bool:
             if d == "\\":
                 return True                    # backslash delimiter: fail closed
             i = _term_mux_sed_skip_delimited(t, i + 2, d, c == "s")
+            if i > 0 and t[i - 1] == "\n" and d != "\n":
+                continue                       # unterminated: next line is new commands
             i = _term_mux_sed_skip_delimited(t, i, d)
+            if i > 0 and t[i - 1] == "\n" and d != "\n":
+                continue
             if c == "s":
                 j = i
                 while j < n and t[j] not in ";\n}":
@@ -29715,12 +29719,9 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
             if head in patterns._SHELLS or head in ("su", "eval"):
                 inner = []
-                for k2, a in enumerate(argv[i + 1:], i + 1):
-                    if a.startswith("-") and not a.startswith("--") and "c" in a[1:] and k2 + 1 < len(argv):
-                        nxt = k2 + 1
-                        if argv[nxt] == "--" and nxt + 1 < len(argv):
-                            nxt += 1                    # `bash -c -- 'code'`
-                        inner.append(argv[nxt])
+                shell_code = patterns.shell_c_code(argv[i + 1:]) if head != "eval" else None
+                if shell_code:
+                    inner.append(shell_code)
                 if head == "eval":
                     j2 = i + 1
                     while j2 < len(argv) and argv[j2] == "eval":
@@ -29758,9 +29759,7 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                         write = True
                         paths.extend(p2)
             readonly = _term_mux_readonly(argv, i)
-            if head in patterns._SHELLS and any(
-                    a.startswith("-") and not a.startswith("--") and "c" in a[1:]
-                    for a in argv[i + 1:i + 4]):
+            if head in patterns._SHELLS and patterns.shell_c_code(argv[i + 1:]):
                 readonly = True       # its code string was judged as a command above
             if head.replace("\\", "/").rsplit("/", 1)[-1] in patterns._TMUX_BINARIES or head == "screen":
                 # One-shot tmux/screen commands carry SHELL TEXT: judge that
