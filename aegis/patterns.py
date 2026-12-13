@@ -17644,6 +17644,7 @@ def _getopt_end(args, with_arg: str, start: int = 0):
                     k += 1
                     val = args[k]
                 seen[ch] = val
+                seen.setdefault(ch + "*", []).append(val)
                 break
             seen[ch] = ""
             j += 1
@@ -17703,7 +17704,24 @@ _TMUX_SHELL_ARG_CMDS = frozenset((
 _TMUX_ARG_FLAGS = {
     "set-option": "t", "set-window-option": "t",
     "run-shell": "dtc", "if-shell": "t",
+    "new-window": "cenFt", "split-window": "celFt", "new-session": "cefFnstxyX",
+    "respawn-pane": "cet", "respawn-window": "cet",
+    "display-popup": "bcdehsStTwxy",
 }
+# `-e VAR=val` on these plants an environment entry into the new pane's
+# shell, the per-window sibling of set-environment (QA round 3). Only
+# exec-bearing variable names are gated: `-e NODE_ENV=production` is routine.
+_TMUX_ENV_FLAG_CMDS = frozenset(("new-window", "split-window", "new-session",
+                                 "respawn-pane", "respawn-window", "display-popup"))
+_EXEC_ENV_VAR_RE = re.compile(
+    r"^(?:LD_[A-Z_]+|DYLD_[A-Z_]+|BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS"
+    r"|PROMPT_COMMAND|PS[0-4]|ZDOTDIR|PATH|PERL5OPT|PERL5LIB|PERLLIB"
+    r"|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONINSPECT|NODE_OPTIONS|NODE_PATH"
+    r"|RUBYOPT|RUBYLIB|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS"
+    r"|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EDITOR|GIT_PAGER|GIT_ASKPASS"
+    r"|GIT_CONFIG_[A-Z_0-9]+|SSH_ASKPASS|EDITOR|VISUAL|PAGER|LESSOPEN|LESSCLOSE"
+    r"|MANPAGER|BROWSER|SHELL|TMUX_TMPDIR|INPUTRC|HISTFILE|XDG_CONFIG_HOME"
+    r"|XDG_CONFIG_DIRS|HOME|IFS)$")
 
 
 def _tmux_cmds_hit(args, depth: int = 0) -> bool:
@@ -17722,6 +17740,10 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
                 return True
         k, seen = _getopt_end(rest, _TMUX_ARG_FLAGS.get(name, "t"))
         pos = rest[k:]
+        if name in _TMUX_ENV_FLAG_CMDS:
+            for v in seen.get("e*", []):
+                if _EXEC_ENV_VAR_RE.match(v.split("=", 1)[0].strip()):
+                    return True
         if name == "run-shell" and "C" in seen:
             if any(_tmux_cmdline_hit(a, depth + 1) for a in pos):
                 return True

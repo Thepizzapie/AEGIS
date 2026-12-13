@@ -396,7 +396,7 @@ def test_round1_allow_regex_normalized():
 
 @pytest.mark.parametrize("cmd", [
     "tmux set " * 20000,
-    "tmux set-option -g mouse on \; " * 3000,
+    "tmux set-option -g mouse on \\; " * 3000,
     "$(" * 20000,
     "`" * 20000,
     "screen -X " * 20000,
@@ -496,4 +496,27 @@ def test_round2b_bypasses_closed(cmd):
     "if tmux has -t work; then tmux attach -t work; fi",
 ])
 def test_round2b_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 3 regressions ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tmux new-window -e LD_PRELOAD=/tmp/evil.so sh",
+    "tmux split-window -e LD_LIBRARY_PATH=/tmp/evil",
+    "tmux new-session -d -e LD_PRELOAD=/tmp/evil.so -s w",
+    "tmux neww -de BASH_ENV=/tmp/x",
+    "tmux new-window -e PROMPT_COMMAND='sh /tmp/x'",
+    "tmux respawn-pane -k -e PERL5OPT=-Mevil",
+])
+def test_round3_env_flag_gated(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux new-window -e NODE_ENV=production npm start",
+    "tmux new-session -d -s dev -e TERM=xterm-256color vim",
+    "tmux split-window -c /repo -e DEBUG=1",
+])
+def test_round3_env_flag_benign(cmd):
     assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
