@@ -28885,7 +28885,7 @@ def _term_mux_config_allowed_by_policy(cfg: dict, text: str) -> bool:
 def _term_mux_path_hit(p: str, cwd=None) -> bool:
     if not p:
         return False
-    if patterns.TERM_MUX_PATH_RE.search(p):
+    if patterns.TERM_MUX_PATH_RE.search(p) or patterns.term_mux_glob_hit(p):
         return True
     # A relative path resolved against a session cwd already inside a gated
     # dir (`plugins/evil.tmux` with cwd `~/.tmux`).
@@ -28905,12 +28905,15 @@ _TERM_MUX_MCP_RUNNER_RE = re.compile(
     r"|console|pty|repl|script", re.IGNORECASE)
 _TERM_MUX_MCP_PATH_KEY_RE = re.compile(
     r"path|file|dest|target|^to$|uri|url|name|output|location|dir|folder|new", re.IGNORECASE)
-_TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)", re.IGNORECASE)
+_TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)(?:_?path|_?file)?$|^old", re.IGNORECASE)
 _TERM_MUX_MCP_CMD_KEYS = ("command", "cmd", "script", "keys", "input", "text",
                           "code", "line", "commands", "args", "argv")
 
 
 def _term_mux_mcp_paths(v, key: str = "", _depth: int = 0) -> list:
+    """Every path-shaped string leaf, under ANY key except a copy/move
+    SOURCE (`src`/`source`/`from`/`old*`): a known path-ish key name, or a
+    single whitespace-free token (`dst`, `p`, `to`, ... -- QA round 2)."""
     if _depth > 12:
         return []
     out = []
@@ -28921,19 +28924,33 @@ def _term_mux_mcp_paths(v, key: str = "", _depth: int = 0) -> list:
         for x in v:
             out.extend(_term_mux_mcp_paths(x, key, _depth + 1))
     elif isinstance(v, str) and "\n" not in v and len(v) < 4096:
-        if _TERM_MUX_MCP_PATH_KEY_RE.search(key) and not _TERM_MUX_MCP_SRC_KEY_RE.match(key):
-            out.append(v)
+        if _TERM_MUX_MCP_SRC_KEY_RE.match(key):
+            return out
+        if _TERM_MUX_MCP_PATH_KEY_RE.search(key) or not re.search(r"\s", v.strip()):
+            out.append(v.strip())
     return out
 
 
-def _term_mux_mcp_command(a: dict) -> str:
+def _term_mux_mcp_command(a) -> str:
+    """Every string leaf of a shell-runner MCP tool's args, any key name
+    (`commandline`, `cmdline`, ... -- QA round 2), list leaves joined."""
     parts = []
-    for k in _TERM_MUX_MCP_CMD_KEYS:
-        v = a.get(k)
+
+    def walk(v, depth=0):
+        if depth > 12:
+            return
         if isinstance(v, str):
             parts.append(v)
-        elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
-            parts.append(" ".join(v))
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            if v and all(isinstance(x, str) for x in v):
+                parts.append(" ".join(v))
+            for x in v:
+                walk(x, depth + 1)
+
+    walk(a)
     return "\n".join(parts)
 
 
@@ -28947,12 +28964,15 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
         cd_dirs = [m.group(2) for m in patterns.TERM_MUX_CD_RE.finditer(s)]
         in_gated_dir = bool((cwd and patterns.TERM_MUX_PATH_RE.search(
             str(cwd).rstrip("/\\") + "/")) or any(_term_mux_path_hit(d, cwd) for d in cd_dirs))
-        named = bool(patterns.TERM_MUX_PATH_RE.search(s))
-        if named:
+        words = [w for w in patterns._sh_lex(s) if isinstance(w, str)]
+        named = False
+        for w in words:
             # Whole shell words, so an allow regex sees the full path.
-            for w in patterns._sh_lex(s):
-                if isinstance(w, str) and patterns.TERM_MUX_PATH_RE.search(w):
-                    paths.append(w.split("=", 1)[-1] if re.match(r"^[\w-]+=", w) else w)
+            w2 = w.split("=", 1)[-1] if re.match(r"^[\w-]+=", w) else w
+            if patterns.TERM_MUX_PATH_RE.search(w) or patterns.term_mux_glob_hit(w2):
+                paths.append(w2)
+                named = True
+        named = named or bool(patterns.TERM_MUX_PATH_RE.search(s))
         names = named or patterns.term_mux_find_hit(s) or in_gated_dir
         if not names or write:
             continue
@@ -28961,6 +28981,11 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
                 continue
             if _term_mux_path_hit(t, cwd) or (in_gated_dir and not re.match(r"^[/~$]", t)):
                 write = True
+                if not _term_mux_path_hit(t):
+                    # A relative target inside a gated cwd/cd dir: it must
+                    # itself satisfy an allow regex (QA round 2).
+                    base = (cd_dirs[-1] if cd_dirs else str(cwd or ""))
+                    paths.append(base.rstrip("/\\") + "/" + t)
                 break
         if write:
             continue
@@ -28971,6 +28996,8 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
                 or patterns.ARCHIVE_SYNC_VERB_RE.search(s)
                 or patterns.TERM_MUX_EXTRA_WRITE_RE.search(s)):
             write = True
+            if in_gated_dir:
+                paths.append(cd_dirs[-1] if cd_dirs else str(cwd or ""))
     return live, write, paths
 
 
@@ -29091,7 +29118,7 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "a spawned agent cannot."))
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
-        a = ev.args or {}
+        a = ev.args if isinstance(ev.args, dict) else {}
         tool = str(ev.tool or "")
         is_mcp = ev.action == ActionClass.MCP
         if is_mcp and _TERM_MUX_MCP_RUNNER_RE.search(tool):
@@ -29107,7 +29134,7 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
         if is_mcp and _TERM_MUX_MCP_READONLY_RE.search(tool) \
                 and not _TERM_MUX_MCP_WRITEY_RE.search(tool):
             return None
-        cands = [_path(ev)] + (_term_mux_mcp_paths(a) if is_mcp else [])
+        cands = ([_path(ev)] if a else []) + (_term_mux_mcp_paths(a) if is_mcp else [])
         hits = [p for p in cands if p and _term_mux_path_hit(p, ev.cwd)]
         if not hits:
             return None

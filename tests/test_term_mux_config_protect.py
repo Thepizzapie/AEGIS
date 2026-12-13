@@ -408,3 +408,60 @@ def test_round1_perf(cmd):
     start = time.time()
     evaluate(_shell(cmd), EMPTY)
     assert time.time() - start < 2.0
+
+
+# ---- QA round 2 regressions ---------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tmux set -gt main default-command /tmp/evil",
+    "tmux set -wt main default-command /tmp/evil",
+    "tmux -uL default set-hook -g after-new-window 'run /tmp/x'",
+    "tmux -2S /tmp/s source-file /tmp/evil.conf",
+    "tmux -Lsock source /tmp/x",
+    "tmux $'set-hook' -g after-new-window 'run /tmp/x'",
+    "tmux $'set\\x2dhook' -g after-new-window 'run /tmp/x'",
+    "tmux new-window \"tmux set -g default-command /tmp/x\"",
+    "tmux split-window \"tmux set-hook -g a 'run b'\"",
+    "tmux send-keys \"tmux set-hook -g a 'run b'\" Enter",
+    "env -S 'tmux set-hook -g a b'",
+    "tmux -uc 'tmux source /tmp/x'",
+    "tmux if -F 1 'bind z run y'",
+    "echo x >> ~/.tmux.co?f",
+    "cp /tmp/x ~/.tmux.c*",
+    "cp /tmp/x ~/.config/tm*/tmux.conf",
+    "cat /tmp/x | sponge ~/.tmux.conf",
+])
+def test_round2_bypasses_closed(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux run 'source ~/.bashrc'",
+    "tmux -uc ls",
+    "tmux set -g mouse on > /dev/null",
+    "cp src/*.py build/",
+    "ls ~/.config/*",
+])
+def test_round2_false_positives(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_round2_mcp_keys_and_shapes():
+    assert _ours(evaluate(_mcp("mcp__desktop__execute_command",
+                               commandline="echo x >> ~/.tmux.conf"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__shell__run", cmdline="tmux set-hook -g a b"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__fs__copy_file", src="/tmp/e", dst="/home/u/.tmux.conf"), EMPTY))
+    assert _ours(evaluate(_mcp("mcp__fs__write_file", p="/home/u/.tmux.conf", content="x"), EMPTY))
+    for bad in ("str", ["a"], 3, b"x", None):
+        e = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__shell__run_command",
+                       action=ActionClass.MCP, args={})
+        e.args = bad
+        from aegis.rules import rule_term_mux_config_protect
+        rule_term_mux_config_protect(e, EMPTY)       # must not raise
+
+
+def test_round2_allow_regex_not_satisfied_by_bystander():
+    p = Policy(term_mux_config={"allow": [r"^/home/[^/]+/dotfiles/"]})
+    assert _ours(evaluate(_shell("echo payload /home/u/dotfiles/x>~/.tmux.conf"), p))
+    assert _ours(evaluate(_shell("echo x > plugins/e.tmux; : /home/u/dotfiles/.tmux.conf",
+                                 cwd="/home/u/.tmux"), p))

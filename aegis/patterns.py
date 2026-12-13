@@ -17377,7 +17377,7 @@ def term_mux_find_hit(cmd: str) -> bool:
 # surface: `install(1)`, `git clone/pull/checkout/...` into ~/.tmux/plugins
 # (exactly how TPM plugins land), `patch`, archive extractors given a dest.
 TERM_MUX_EXTRA_WRITE_RE = re.compile(
-    r"(?:^|[\s;&|(`])(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit|ln|link|cp|dd)\b"
+    r"(?:^|[\s;&|(`])(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit|ln|link|cp|dd|sponge|scp|rclone|ditto|gio|mcopy|ex|vim?|nvim|ed)\b"
     r"|\bgit\b[^|;&\n]{0,200}?\b(?:clone|pull|checkout|switch|restore|reset|merge|worktree|submodule)\b",
     re.IGNORECASE,
 )
@@ -17441,9 +17441,8 @@ _TMUX_GATED_CMDS = frozenset((
     "set-hook", "source-file", "bind-key", "set-environment"))
 # Arguments of these are themselves tmux command lines (templates).
 _TMUX_NESTING_CMDS = frozenset((
-    "if-shell", "confirm-before", "command-prompt", "display-menu",
-    "choose-tree", "choose-client", "choose-buffer", "run-shell",
-    "display-popup"))
+    "confirm-before", "command-prompt", "display-menu",
+    "choose-tree", "choose-client", "choose-buffer"))
 # Option slots whose value tmux runs as a program, or that load code.
 _TMUX_EXEC_OPTIONS = (
     "default-command", "default-shell", "default-client-command",
@@ -17472,6 +17471,10 @@ _WRAPPER_ARG_FLAGS = frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-r",
                                 "-e", "-i", "-I", "-L", "-P", "-d"))
 _OP = object()    # a shell control operator (`;`, `&`, `&&`, `||`, newline, parens)
 _PIPE = object()  # a `|` pipe: the next command reads the previous one's stdout
+_ANSI_HEX_RE = re.compile(r"[0-9A-Fa-f]{1,8}")
+_ANSI_OCT_RE = re.compile(r"[0-7]{1,3}")
+_ANSI_ESC = {"n": "\n", "t": "\t", "r": "\r", "e": "\x1b", "E": "\x1b",
+             "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
 _SUBST_RE = re.compile(r"\$\(([^()]{0,20000})\)|`([^`]{0,20000})`")
 
 
@@ -17499,6 +17502,38 @@ def _sh_lex(s: str):
                 cur.append(s[i + 1])
                 has = True
             i += 2
+        elif c == "$" and i + 1 < n and s[i + 1] == "'":
+            # ANSI-C quoting: $'set\x2dhook' is `set-hook` to bash.
+            i += 2
+            while i < n and s[i] != "'":
+                if s[i] == "\\" and i + 1 < n:
+                    e = s[i + 1]
+                    m = _ANSI_HEX_RE.match(s, i + 2) if e in "xu" else None
+                    if m and m.group(0):
+                        cur.append(chr(int(m.group(0), 16)))
+                        i = m.end()
+                        continue
+                    m = _ANSI_OCT_RE.match(s, i + 1) if e in "01234567" else None
+                    if m:
+                        cur.append(chr(int(m.group(0), 8) & 0xFF))
+                        i = m.end()
+                        continue
+                    cur.append(_ANSI_ESC.get(e, e))
+                    i += 2
+                    continue
+                cur.append(s[i])
+                i += 1
+            has = True
+            i += 1
+        elif c == "$" and i + 1 < n and s[i + 1] == '"':
+            i += 1                        # $"..." is a (locale) double quote
+        elif c in "<>":
+            flush()
+            j = i
+            while j < n and j - i < 3 and s[j] in "<>&|":
+                j += 1
+            out.append(s[i:j])
+            i = j
         elif c == "'":
             j = s.find("'", i + 1)
             j = n if j < 0 else j
@@ -17580,6 +17615,33 @@ def _tmux_option_is_exec(name: str) -> bool:
         if not o.startswith("@"))
 
 
+def _getopt_end(args, with_arg: str, start: int = 0):
+    """Index of the first positional arg after getopt-style flags, honoring
+    clusters (`-gt main`, `-uLsock`, `-2S /tmp/s`), plus the set of flag
+    letters seen and their values. `--` ends the flags."""
+    k, seen = start, {}
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            return k + 1, seen
+        if not a.startswith("-") or len(a) < 2:
+            break
+        j = 1
+        while j < len(a):
+            ch = a[j]
+            if ch in with_arg:
+                val = a[j + 1:]
+                if not val and k + 1 < len(args):
+                    k += 1
+                    val = args[k]
+                seen[ch] = val
+                break
+            seen[ch] = ""
+            j += 1
+        k += 1
+    return k, seen
+
+
 def _tmux_split(args):
     cmds, cur = [], []
     for a in args:
@@ -17596,6 +17658,19 @@ def _tmux_split(args):
     return [c for c in cmds if c]
 
 
+# Commands whose positional args are SHELL text tmux runs (one-shot, not
+# gated themselves) -- scanned for a nested `tmux ...` plant.
+_TMUX_SHELL_ARG_CMDS = frozenset((
+    "new-window", "split-window", "new-session", "respawn-pane",
+    "respawn-window", "display-popup", "pipe-pane", "send-keys", "run-shell",
+    "if-shell"))
+# getopt letters that take a value, per command (only where it matters).
+_TMUX_ARG_FLAGS = {
+    "set-option": "t", "set-window-option": "t",
+    "run-shell": "dtc", "if-shell": "t",
+}
+
+
 def _tmux_cmds_hit(args, depth: int = 0) -> bool:
     if depth > 4:
         return False
@@ -17607,15 +17682,28 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
         if name in ("set-option", "set-window-option"):
             if any("#(" in a for a in rest):
                 return True
-            k = 0
-            while k < len(rest) and rest[k].startswith("-") and len(rest[k]) > 1:
-                k += 2 if rest[k] in ("-t",) else 1
+            k, _ = _getopt_end(rest, _TMUX_ARG_FLAGS[name])
             if k < len(rest) and _tmux_option_is_exec(rest[k]):
                 return True
-        if name in _TMUX_NESTING_CMDS:
-            for a in rest:
-                if not a.startswith("-") and _tmux_cmdline_hit(a, depth + 1):
-                    return True
+        k, seen = _getopt_end(rest, _TMUX_ARG_FLAGS.get(name, "t"))
+        pos = rest[k:]
+        if name == "run-shell" and "C" in seen:
+            if any(_tmux_cmdline_hit(a, depth + 1) for a in pos):
+                return True
+        elif name == "if-shell":
+            # if-shell [-F] shell-cmd tmux-cmd [tmux-cmd]
+            if pos and "F" not in seen and term_mux_live_hit(pos[0], depth + 1):
+                return True
+            if any(_tmux_cmdline_hit(a, depth + 1) for a in pos[1:]):
+                return True
+        elif name in _TMUX_NESTING_CMDS:
+            if any(_tmux_cmdline_hit(a, depth + 1) for a in pos):
+                return True
+        if name in _TMUX_SHELL_ARG_CMDS or name is None:
+            if pos and term_mux_live_hit(" ".join(pos), depth + 1):
+                return True
+            if any(term_mux_live_hit(a, depth + 1) for a in pos if " " in a):
+                return True
     return False
 
 
@@ -17628,29 +17716,16 @@ def _tmux_cmdline_hit(text: str, depth: int = 0) -> bool:
     return bool(words) and _tmux_cmds_hit(words, depth)
 
 
-def _tmux_argv_hit(args, piped: bool) -> bool:
-    k = 0
-    control = False
-    while k < len(args):
-        a = args[k]
-        if a == "--":
-            k += 1
-            break
-        if not a.startswith("-") or len(a) < 2:
-            break
-        if "C" in a[1:]:
-            control = True
-        if a[1] == "c":
-            return False                 # `tmux -c cmd`: one-shot shell
-        if a[1] in "fLST" and len(a) == 2:
-            k += 2
-            continue
-        k += 1
+def _tmux_argv_hit(args, piped: bool, depth: int = 0) -> bool:
+    k, seen = _getopt_end(args, "cfLST")
+    if "c" in seen:
+        # `tmux -c cmd`: one-shot shell (login-shell compat) -- scan its text.
+        return term_mux_live_hit(seen["c"], depth + 1)
     # Control mode reads tmux commands from stdin: `printf 'set-hook ...' |
     # tmux -C attach` -- the commands never appear as tmux argv.
-    if control and (piped or any(x.startswith("<") for x in args)):
+    if "C" in seen and (piped or any(x.startswith("<") for x in args)):
         return True
-    return _tmux_cmds_hit(args[k:])
+    return _tmux_cmds_hit(args[k:], depth)
 
 
 _SCREEN_EXEC_CMDS = frozenset((
@@ -17687,11 +17762,21 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         while i < len(words):
             w = words[i]
             b = _basename(w)
-            if re.match(r"^[A-Za-z_]\w*=", w):
-                i += 1
+            if re.match(r"^[A-Za-z_]\w*=", w) or re.match(r"^\d*[<>]", w):
+                i += 1 if not re.match(r"^\d*[<>]", w) else 2
                 continue
             if b in _WRAPPERS:
                 i += 1
+                if b == "env":
+                    for k2 in range(i, len(words)):
+                        w2 = words[k2]
+                        if w2 in ("-S", "--split-string") and k2 + 1 < len(words):
+                            if term_mux_live_hit(words[k2 + 1], _depth + 1):
+                                return True
+                        elif w2.startswith(("-S", "--split-string=")) and len(w2) > 2:
+                            if term_mux_live_hit(w2.split("=", 1)[-1] if w2.startswith("--")
+                                                 else w2[2:], _depth + 1):
+                                return True
                 while i < len(words) and (words[i].startswith("-")
                                           or re.match(r"^\d+(?:\.\d+)?[smhd]?$", words[i])
                                           or re.match(r"^[A-Za-z_]\w*=", words[i])):
@@ -17705,7 +17790,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         b = _basename(words[i])
         rest = words[i + 1:]
         if b in ("tmux", "tmux.exe"):
-            if _tmux_argv_hit(rest, piped):
+            if _tmux_argv_hit(rest, piped, _depth):
                 return True
         elif b == "screen":
             if _screen_argv_hit(rest):
@@ -17746,3 +17831,33 @@ def term_mux_redirect_targets(cmd: str) -> list:
         out.extend(a.strip("'\"") for a in m.group(1).split()
                    if not a.startswith("-"))
     return out
+
+
+# Glob spellings (`~/.tmux.co?f`, `~/.config/tm*/tmux.conf`): bash expands
+# them to the real config, but no literal path regex sees one. A word with a
+# glob metachar is matched (fnmatch) against canonical target spellings.
+_TERM_MUX_CANON = (
+    "~/.tmux.conf", "~/.tmux.conf.local", "~/.screenrc", "/etc/tmux.conf",
+    "/etc/screenrc", "~/.config/tmux/tmux.conf", "~/.config/tmux/x",
+    "~/.tmux/plugins/x/x.tmux", "~/.tmux/x", "~/.byobu/x", "~/.config/byobu/x",
+    "~/.config/zellij/config.kdl", "~/.config/zellij/x",
+    "~/.tmuxinator/x", "~/.config/tmuxinator/x", "~/.tmuxp/x",
+    "~/.config/tmuxp/x",
+)
+_HOME_PREFIX_RE = re.compile(
+    r"^(?:~[\w.-]*|\$\{?HOME\}?|/home/[^/]+|/Users/[^/]+|/root)(?=/|$)")
+
+
+def term_mux_glob_hit(word: str) -> bool:
+    import fnmatch as _fn
+    if not word or not any(ch in word for ch in "*?["):
+        return False
+    w = _HOME_PREFIX_RE.sub("~", word.replace("\\", "/"))
+    for c in _TERM_MUX_CANON:
+        if _fn.fnmatchcase(c.lower(), w.lower()):
+            return True
+        # relative / leading-wildcard spellings: match against the tail
+        if not w.startswith(("~", "/")) and _fn.fnmatchcase(
+                c.lower(), "*/" + w.lower().lstrip("./")):
+            return True
+    return False
