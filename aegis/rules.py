@@ -29156,18 +29156,24 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
             return True, [gitdir or "."]
         return False, []
     if b in ("find", "fd", "fdfind"):
-        for k, a in enumerate(args):
-            if a in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X", "--exec-batch"):
-                tail = []
-                for x in args[k + 1:]:
-                    if x in (";", "+"):
-                        break
-                    tail.append(x)
-                w, d = _term_mux_cmd_dests(tail, depth + 1)
+        k = 0
+        found = None
+        while k < len(args):                 # one pass, no per-exec slicing
+            if args[k] in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X",
+                           "--exec-batch"):
+                j = k + 1
+                while j < len(args) and args[j] not in (";", "+"):
+                    j += 1
+                w, d = _term_mux_cmd_dests(args[k + 1:j], depth + 1)
                 if w:
-                    if patterns.term_mux_find_hit(" ".join(argv)):
-                        d = d + ["~/.tmux.conf"]       # {} resolves to a gated file
-                    return True, d
+                    found = d
+                    break
+                k = j
+            k += 1
+        if found is not None:
+            if patterns.term_mux_find_hit(" ".join(argv[:2000])):
+                found = found + ["~/.tmux.conf"]       # {} resolves to a gated file
+            return True, found
         return False, []
     if b == "xargs":
         k, _ = patterns._getopt_end(args, "IiLlPdnsEa")
@@ -29348,6 +29354,7 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tu
     write, paths = False, []
     for s in scans[:2]:
         cur = _term_mux_cur(str(cwd or ""))
+        dirstack = []
         gated_here = _term_mux_gated_dir(cur)
         cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
         cmds = []
@@ -29365,7 +29372,14 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tu
             argv, targets = _term_mux_split_redirects(words)
             i = _term_mux_cmd_start(argv)
             head = argv[i].lower() if i < len(argv) else ""
+            if head == "popd":
+                cur = dirstack.pop() if dirstack else cur
+                gated_here = _term_mux_gated_dir(cur)
+                cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
+                continue
             if head in ("cd", "pushd"):
+                if head == "pushd" and len(dirstack) < 64:
+                    dirstack.append(cur)
                 d = next((a for a in argv[i + 1:] if not a.startswith("-")), "~")
                 cur = _term_mux_cur(_term_mux_join(cur, d))
                 gated_here = _term_mux_gated_dir(cur)
@@ -29381,7 +29395,10 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tu
                             nxt += 1                    # `bash -c -- 'code'`
                         inner.append(argv[nxt])
                 if head == "eval":
-                    inner.append(" ".join(argv[i + 1:]))
+                    j2 = i + 1
+                    while j2 < len(argv) and argv[j2] == "eval":
+                        j2 += 1
+                    inner.append(" ".join(argv[j2:]))
                 inner += [w[len(patterns.HEREDOC_MARK):] for w in words
                           if w.startswith(patterns.HEREDOC_MARK)] if head in patterns._SHELLS else []
                 for code in inner[:8]:
@@ -29414,6 +29431,18 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tu
                         write = True
                         paths.extend(p2)
             readonly = _term_mux_readonly(argv, i)
+            if head.replace("\\", "/").rsplit("/", 1)[-1] in patterns._TMUX_BINARIES or head == "screen":
+                # One-shot tmux/screen commands carry SHELL TEXT: judge that
+                # text as a command (`new-window 'tail -f ~/.tmux.conf'` is a
+                # read, `pipe-pane 'cat >> ~/.tmux.conf'` a write); the live
+                # branch owns tmux's own commands (QA round 6).
+                readonly = True
+                for a in argv[i + 1:]:
+                    if " " in a and patterns.TERM_MUX_PATH_RE.search(a):
+                        _l, w2, p2 = _term_mux_shell_findings(ev, [a], cur, _depth + 1)
+                        if w2:
+                            write = True
+                            paths.extend(p2)
             hb = head.replace("\\", "/").rsplit("/", 1)[-1]
             if (not readonly and hb in ("sed", "gsed", "perl", "ruby", "awk", "gawk")
                     and is_writer):
@@ -29646,7 +29675,10 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 _TERM_MUX_FAST_RE = re.compile(
-    r"tmux|tmate|screen|zellij|byobu|XDG_CONFIG|[*?\[]|(?:^|[\s;&|(`])(?:cd|pushd)\b",
+    r"tmux|tmate|screen|zellij|byobu|XDG_CONFIG|[*?\[]|(?:^|[\s;&|(`])(?:cd|pushd)\b"
+    # a bare home / ~/.config / /etc destination (`tar -C ~`, `rsync -a e/ ~/`)
+    r"|(?:^|[\s='\"])(?:~|\$\{?HOME\}?|/root|/home/[^/\s'\"]+|/Users/[^/\s'\"]+)"
+    r"(?:/\.config)?/?(?=[\s;&|)'\"]|$)|(?:^|[\s='\"])/etc/?(?=[\s;&|)'\"]|$)",
     re.IGNORECASE)
 
 

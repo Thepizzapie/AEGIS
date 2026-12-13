@@ -959,3 +959,55 @@ def test_round6_write_modes_gated(cmd):
 ])
 def test_round6_read_modes_pass(cmd):
     assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 6 (robustness) regressions ---------------------------------------------
+
+_BS, _BT = chr(92), "`"
+_SEMI = " " + _BS + "; "
+
+
+@pytest.mark.parametrize("cmd,cwd", [
+    ("find . " + ("-exec ls {}" + _SEMI) * 33000 + "-name tmux", None),
+    ("fd . " + ("-x tmux ls" + _SEMI) * 35000, None),
+    ("find . " + ("-exec ls {}" + _SEMI) * 33000, "/home/u/.config/tmux"),
+    ("find . " + ("-exec cp {} ~/.tmux/" + _SEMI) * 20000, None),
+    ("eval " * 100000, "/home/u/.config/tmux"),
+    ("eval " * 99990 + "tmux source x", None),
+], ids=["find-exec", "fd-x", "find-gated", "find-cp", "eval-gated", "eval-tmux"])
+def test_round6b_perf(cmd, cwd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd, cwd=cwd), EMPTY)
+    assert time.time() - start < 1.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr create --title t --body \"Adds docs for " + _BS + _BT + "tmux set-hook" + _BS + _BT + "\"",
+    "gh issue comment 12 --body \"Try " + _BS + _BT + "tmux source ~/.tmux.conf" + _BS + _BT + " after\"",
+    "git commit -m \"docs: explain " + _BS + _BT + "tmux bind r source-file ~/.tmux.conf" + _BS + _BT + "\"",
+    "git commit -m \"mention " + _BS + _BT + "screen -X exec foo" + _BS + _BT + "\"",
+    "echo \"use " + _BS + _BT + "tmux set-hook" + _BS + _BT + "\"",
+    "git commit -m \"docs: " + _BS + "$(tmux source x) is bad\"",
+    "tmux split-window 'tail -f ~/.tmux.conf'",
+    "tmux new-window -n x 'cd ~/.config/tmux && ls'",
+])
+def test_round6b_false_positives_fixed(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+def test_round6b_popd_restores_cwd():
+    assert not _ours(evaluate(_shell("pushd ~/.config/tmux && ls && popd && npm test",
+                                     cwd="/home/u/project"), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"x " + _BT + "tmux source /x" + _BT + "\"",
+    "tmux pipe-pane -o 'cat >> ~/.tmux.conf'",
+    "tmux run-shell 'cp /tmp/e ~/.tmux.conf'",
+    "cp -r e/ ~/",
+    "rsync -a e/ ~/",
+    "tar -xf x.tar -C ~",
+])
+def test_round6b_still_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd

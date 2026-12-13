@@ -17909,6 +17909,7 @@ def _tmux_argv_hit(args, piped: bool, depth: int = 0) -> bool:
     return _tmux_cmds_hit(args[k:], depth)
 
 
+_TMUX_NAME_HINT_RE = re.compile(r"tmux|screen|byobu|tmate|eval|sh\b|-c", re.IGNORECASE)
 _TMUX_BINARIES = frozenset(("tmux", "tmux.exe", "byobu", "byobu-tmux", "tmate"))
 _INTERPRETERS = frozenset(("python", "python2", "python3", "perl", "ruby", "node",
                            "nodejs", "deno", "bun", "php", "lua", "tclsh", "osascript"))
@@ -17951,13 +17952,18 @@ def _mask_inert_quotes(s: str) -> str:
     here-doc bodies (`<<'EOF'`), so a markdown code span in a commit
     message (`` `tmux source-file x` ``) is not read as a command
     substitution (QA round 5). Linear."""
-    if "'" not in s and "<<" not in s:
+    if "'" not in s and "<<" not in s and "\\" not in s:
         return s
     out = list(s)
     i, n, dq = 0, len(s), False
     while i < n:
         c = s[i]
         if c == "\\":
+            # `\``, `\$(` are literal text to bash (QA round 6: an escaped
+            # markdown code span in `-m "..."` read as a substitution).
+            if i + 1 < n and s[i + 1] in "`$":
+                out[i] = " "
+                out[i + 1] = " "
             i += 2
             continue
         if dq:
@@ -18099,22 +18105,31 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             if term_mux_live_hit(" ".join(rest[k:]), _depth + 1):
                 return True
         elif b in ("find", "fd", "fdfind"):
-            for k, a in enumerate(rest):
-                if a in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X", "--exec-batch"):
-                    tail = []
-                    for x in rest[k + 1:]:
-                        if x in (";", "+"):
-                            break
-                        tail.append(x)
-                    if term_mux_live_hit(" ".join(tail), _depth + 1):
+            # Index walk, one pass (QA round 6: slicing the rest per -exec
+            # was quadratic on long -exec chains).
+            k = 0
+            while k < len(rest):
+                if rest[k] in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X",
+                               "--exec-batch"):
+                    j = k + 1
+                    while j < len(rest) and rest[j] not in (";", "+"):
+                        j += 1
+                    tail = rest[k + 1:j]
+                    if any(_TMUX_NAME_HINT_RE.search(x) for x in tail) and \
+                            term_mux_live_hit(" ".join(tail), _depth + 1):
                         return True
+                    k = j
+                k += 1
         elif b in _INTERPRETERS:
             # python -c / perl -e / node -e ... spawning tmux with a gated
             # subcommand as a string literal.
             if _INTERP_TMUX_RE.search(" ".join(rest)):
                 return True
         elif b == "eval":
-            if term_mux_live_hit(" ".join(rest), _depth + 1):
+            j = 0
+            while j < len(rest) and rest[j] == "eval":
+                j += 1                      # `eval eval eval ...` is one eval
+            if term_mux_live_hit(" ".join(rest[j:]), _depth + 1):
                 return True
     for m in _SUBST_RE.finditer(_mask_inert_quotes(text)):
         inner = m.group(1) or m.group(2) or ""
