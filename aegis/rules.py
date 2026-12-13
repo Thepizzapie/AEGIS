@@ -29024,7 +29024,7 @@ _TERM_MUX_GATED_PARENT_RE = re.compile(
     r"^(?:~[\w.-]*|\$\{?HOME\}?|/home/[^/]+|/Users/[^/]+|/root|(?:~|\$\{?HOME\}?|/home/[^/]+"
     r"|/Users/[^/]+|/root)/\.config|\$\{?XDG_CONFIG_HOME\}?|/etc)/?$")
 _TERM_MUX_WRAP_FLAGS = {
-    "chrt": "", "runuser": "ugl", "systemd-run": "upEM",
+    "chrt": "", "systemd-run": "upEM",
     "unbuffer": "", "parallel": "jdaS", "flock": "wEc", "xargs": "IiLlPdnsEa",
     "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
     "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
@@ -29717,11 +29717,18 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                     gated_here = _term_mux_gated_dir(cur)
                     cur_named = _term_mux_dir_named(cur)
             # A shell handed a string (`bash -c "..."`, `su -c`) or a body.
-            if head in patterns._SHELLS or head in ("su", "eval"):
+            if head in patterns._SHELLS or head in patterns.LAUNCHERS or head == "eval":
                 inner = []
-                shell_code = patterns.shell_c_code(argv[i + 1:]) if head != "eval" else None
-                if shell_code:
-                    inner.append(shell_code)
+                if head != "eval":
+                    inner += patterns.shell_code_candidates(argv[i + 1:])
+                    # `bash -s <<< 'code'`: the here-string is the script
+                    for k4, w4 in enumerate(words):
+                        if w4 == "<<<" and k4 + 1 < len(words) and head in patterns._SHELLS:
+                            inner.append(words[k4 + 1])
+                if head in patterns.LAUNCHERS:
+                    for k5 in range(i + 1, min(len(argv), i + 9)):
+                        if not argv[k5].startswith(("-", "+")):
+                            inner.append(patterns.requote(argv[k5:]))
                 if head == "eval":
                     j2 = i + 1
                     while j2 < len(argv) and argv[j2] == "eval":
@@ -29729,7 +29736,7 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                     inner.append(" ".join(argv[j2:]))
                 inner += [w[len(patterns.HEREDOC_MARK):] for w in words
                           if w.startswith(patterns.HEREDOC_MARK)] if head in patterns._SHELLS else []
-                for code in inner[:8]:
+                for code in inner[:24]:
                     l2, w2, p2 = _term_mux_shell_findings(ev, [code], cur, _depth + 1)
                     if w2 or l2:
                         write = True
@@ -29759,8 +29766,9 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                         write = True
                         paths.extend(p2)
             readonly = _term_mux_readonly(argv, i)
-            if head in patterns._SHELLS and patterns.shell_c_code(argv[i + 1:]):
-                readonly = True       # its code string was judged as a command above
+            if (head in patterns._SHELLS and patterns.shell_has_c(argv[i + 1:])) \
+                    or head in patterns.LAUNCHERS:
+                readonly = True       # its code strings were judged as commands above
             if head.replace("\\", "/").rsplit("/", 1)[-1] in patterns._TMUX_BINARIES or head == "screen":
                 # One-shot tmux/screen commands carry SHELL TEXT: judge that
                 # text as a command (`new-window 'tail -f ~/.tmux.conf'` is a

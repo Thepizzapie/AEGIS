@@ -17498,7 +17498,7 @@ _SHELLS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish",
 _WRAPPERS = frozenset(("sudo", "doas", "env", "nohup", "exec", "command",
                        "time", "nice", "ionice", "timeout", "stdbuf",
                        "setsid", "xargs", "builtin", "caffeinate", "chronic",
-                       "unbuffer", "parallel", "chrt", "runuser", "systemd-run"))
+                       "unbuffer", "parallel", "chrt", "systemd-run"))
 # Per-wrapper getopt letters that take a value (QA round 2: a shared list
 # made `command -p tmux ...` swallow `tmux` as -p's value).
 _WRAPPER_LONG_ARGS = {
@@ -17513,7 +17513,7 @@ _WRAPPER_LONG_ARGS = {
                     "working-directory", "setenv", "on-calendar", "machine", "host"),
 }
 _WRAPPER_ARG_FLAGS = {
-    "chrt": "", "runuser": "ugl", "systemd-run": "upEM",
+    "chrt": "", "systemd-run": "upEM",
     "unbuffer": "", "parallel": "jdaS",
     "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
     "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
@@ -18181,6 +18181,46 @@ def shell_c_code(args):
     return args[k] if k < n else ""
 
 
+_C_FLAG_RE = re.compile(r"^[-+][A-Za-z]*c[A-Za-z]*$")
+_CODEISH_RE = re.compile(r"[\s;&|<>$`()]")
+# Programs that run a command line given as an argument, with option
+# grammars too varied to model exactly (su, script, flock, runuser,
+# busybox, pkexec, nsenter, chroot, unshare) -- QA round 14.
+LAUNCHERS = frozenset(("su", "script", "flock", "runuser", "busybox", "pkexec",
+                       "nsenter", "chroot", "unshare", "sg", "newgrp", "machinectl"))
+
+
+def shell_has_c(args) -> bool:
+    return any(_C_FLAG_RE.match(a) or a == "--command" or a.startswith("--command=")
+               for a in args)
+
+
+def shell_code_candidates(args) -> list:
+    """Every string a shell/launcher might run as code, fail-closed (QA round
+    14: picking THE `-c` string per shell grammar kept missing forms like
+    `bash -c - CODE`, `bash -oc pipefail CODE`, `bash +c CODE`, `bash
+    --rcfile F -c CODE`, `su root -c CODE`): each argument that looks like
+    a command line, plus the first plain operand after any c-flag."""
+    out = [a for a in args if _CODEISH_RE.search(a) and not a.startswith(HEREDOC_MARK)]
+    seen_c = False
+    for a in args:
+        if a.startswith("--command="):
+            out.append(a.split("=", 1)[1])
+        if _C_FLAG_RE.match(a) or a == "--command":
+            seen_c = True
+            continue
+        if seen_c and a not in ("-", "--") and not a.startswith(("-", "+")):
+            out.append(a)
+            seen_c = False
+    return out[:64]
+
+
+def requote(words) -> str:
+    """Re-join lexed words so the result re-lexes to the same words."""
+    return " ".join(w if w and not _CODEISH_RE.search(w) and not re.search(r"['\"\\#*?\[\]{}~!]", w)
+                    else '"' + re.sub(r'([\\"$`])', r"\\\1", w) + '"' for w in words)
+
+
 def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     """True when a shell command line installs an exec-bearing hook, binding,
     option, environment entry or config file into a running tmux/screen
@@ -18270,7 +18310,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         elif b in ("screen", "byobu-screen"):
             if _screen_argv_hit(rest):
                 return True
-        elif b in _SHELLS or b in ("su", "script", "flock", "runuser"):
+        elif b in _SHELLS or b in LAUNCHERS:
             if b in _SHELLS:
                 for a in rest:
                     if a.startswith(HEREDOC_MARK) and term_mux_live_hit(
@@ -18280,14 +18320,17 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                 if a in ("<<<",) and k + 1 < len(rest):
                     if term_mux_live_hit(rest[k + 1], _depth + 1):
                         return True
-            code = shell_c_code(rest)
-            if code and term_mux_live_hit(code, _depth + 1):
+            if any(term_mux_live_hit(code, _depth + 1) for code in shell_code_candidates(rest)):
                 return True
-            if b == "flock":
-                # flock [opts] file cmd args...
-                k, _ = _getopt_end(rest, "wEc")
-                if k + 1 < len(rest) and term_mux_live_hit(" ".join(rest[k + 1:]), _depth + 1):
-                    return True
+            if b in LAUNCHERS:
+                # `flock /tmp/l bash -c X`, `busybox sh -c X`, `chroot / tmux
+                # ...`: the remainder, re-quoted, as a command line -- and
+                # every suffix that starts at a plain word (the launcher's
+                # own operands are unknowable)
+                for k in range(min(len(rest), 8)):
+                    if not rest[k].startswith(("-", "+")) and term_mux_live_hit(
+                            requote(rest[k:]), _depth + 1):
+                        return True
         elif b == "watch":
             k, _ = _getopt_end(rest, "nqd")
             if term_mux_live_hit(" ".join(rest[k:]), _depth + 1):

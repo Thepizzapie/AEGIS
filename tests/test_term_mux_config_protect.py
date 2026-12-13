@@ -1648,3 +1648,61 @@ def test_round13_sed_unterminated_s(script, want):
 @pytest.mark.parametrize("cmd", ["bash -c -e 'cat ~/.tmux.conf'", "bash script.sh", "bash -x ./deploy.sh"])
 def test_round13_benign(cmd):
     assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 14 regressions ---------------------------------------------------------
+# Shell/launcher code strings are judged fail-closed: every command-line-like
+# argument plus the operand after any c-flag (exact per-shell option grammar
+# kept regressing).
+
+_P14 = "'tmux set-hook -g after-new-window \"run-shell /tmp/x\"'"
+_F14 = "'cp /tmp/x ~/.tmux.conf'"
+
+
+_R14_MUSTS = []
+for pl in (_P14, _F14):
+    _R14_MUSTS += [
+        "su root -c " + pl, "su - root -c " + pl, "su -l root -c " + pl, "su --login root -c " + pl,
+        "su - -c " + pl, "su -s /bin/bash -c " + pl, "su -s /bin/bash root -c " + pl,
+        "su root -s /bin/sh -c " + pl, "su root --command " + pl, "sudo su root -c " + pl,
+        "script /dev/null -c " + pl, "script -T /tmp/t -c " + pl, "script -B /tmp/log -c " + pl,
+        "script -E never -c " + pl, "flock /tmp/l bash -c " + pl, "flock /tmp/l -c " + pl,
+        "busybox sh -c " + pl, "bash --rcfile /dev/null -c " + pl, "bash --init-file /dev/null -c " + pl,
+        "bash --login --rcfile /dev/null -c " + pl, "bash -c - " + pl, "sh -c - " + pl, "dash -c - " + pl,
+        "bash -oc pipefail " + pl, "bash -Oc extglob " + pl, "bash +c " + pl, "sh +c " + pl,
+        "runuser -l root -c " + pl, "runuser --login root -c " + pl, "runuser root -c " + pl,
+        "bash -s <<< " + pl, "pkexec bash -c " + pl, "nsenter -t 1 -m bash -c " + pl,
+        "chroot / bash -c " + pl, "unshare -m bash -c " + pl,
+    ]
+_R14_MUSTS += ["sh -s -- -x <<< 'cd ~/.config/tmux && cp /tmp/x tmux.conf'",
+              "echo " + _P14 + " | bash", "bash <(echo " + _P14 + ")"]
+
+
+@pytest.mark.parametrize("cmd", _R14_MUSTS, ids=range(len(_R14_MUSTS)))
+def test_round14_shell_and_launcher_code(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+_R14_FPS = ["bash --rcfile /dev/null -c 'cat ~/.tmux.conf'", "bash --rcfile /dev/null -c 'grep x ~/.tmux.conf'",
+           "su -c 'cat ~/.tmux.conf'", "bash -c 'ls ~/.config/tmux'", "sudo su - deploy -c 'npm test'",
+           "flock /tmp/l make build", "script -q /dev/null -c 'npm test'", "unshare -r whoami",
+           "bash -c 'echo hello world'", "chroot /srv/root ls"]
+
+
+@pytest.mark.parametrize("cmd", _R14_FPS)
+def test_round14_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "su root -c " + "'a b' " * 80000,
+    "flock /tmp/l " * 40000 + "x",
+    "bash -c " + "'x y' " * 80000,
+    "busybox " * 60000,
+    "chroot / " * 50000 + "ls",
+], ids=["su", "flock", "bash", "busybox", "chroot"])
+def test_round14_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < _PERF_LIMIT
