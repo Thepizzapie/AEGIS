@@ -17710,10 +17710,13 @@ def _tmux_option_is_exec(name: str) -> bool:
         if not o.startswith("@"))
 
 
-def _getopt_end(args, with_arg: str, start: int = 0):
+def _getopt_end(args, with_arg: str, start: int = 0, long_with_arg=()):
     """Index of the first positional arg after getopt-style flags, honoring
     clusters (`-gt main`, `-uLsock`, `-2S /tmp/s`), plus the set of flag
-    letters seen and their values. `--` ends the flags."""
+    letters seen and their values. `--` ends the flags. A GNU `--long` /
+    `--long=value` is one flag (QA round 5: `--depth` was read as a `-d`
+    cluster); `long_with_arg` names long options whose value is the NEXT
+    word (`--depth 1`). Long values are recorded under `--name`."""
     k, seen = start, {}
     while k < len(args):
         a = args[k]
@@ -17721,6 +17724,14 @@ def _getopt_end(args, with_arg: str, start: int = 0):
             return k + 1, seen
         if not a.startswith("-") or len(a) < 2:
             break
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if not eq and name in long_with_arg and k + 1 < len(args):
+                k += 1
+                val = args[k]
+            seen["--" + name] = val
+            k += 1
+            continue
         j = 1
         while j < len(a):
             ch = a[j]

@@ -28905,13 +28905,15 @@ _TERM_MUX_MCP_READONLY_RE = re.compile(
 _TERM_MUX_MCP_WRITEY_RE = re.compile(
     r"write|edit|create|put|save|copy|move|rename|append|patch|upload|set|mkdir"
     r"|insert|replace|link|symlink|install|clone|extract|unzip|apply|restore", re.IGNORECASE)
+# Whole name TOKENS (QA round 5: `repl` matched inside `str_replace`).
 _TERM_MUX_MCP_RUNNER_RE = re.compile(
-    r"run|exec|shell|terminal|command|bash|tmux|send[_\-]?keys|process|spawn"
-    r"|console|pty|repl|script", re.IGNORECASE)
+    r"(?:^|[_\-.])(?:run|exec|execute|shell|terminal|command|cmd|bash|sh|zsh|tmux"
+    r"|keys|sendkeys|process|spawn|console|pty|repl|script|start)(?=[_\-.]|$)",
+    re.IGNORECASE)
 # Path-ish key names (QA round 3: `new`/`name`/`output` matched prose fields
 # like `newText`/`file_name`/`name`).
 _TERM_MUX_MCP_PATH_KEY_RE = re.compile(
-    r"path$|pathname|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
+    r"path$|pathname|dir$|directory$|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
     r"|destination|target|target_?file|to|uri|location|dir|directory|folder"
     r"|out|outfile|output_?(?:file|path)|p|fp)$", re.IGNORECASE)
 _TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)(?:_?path|_?file)?$|^old", re.IGNORECASE)
@@ -29054,10 +29056,17 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
     args = argv[i + 1:]
     pos = [a for a in args if not a.startswith("-")]
     if b in _TERM_MUX_DEST_LAST:
-        k, seen = patterns._getopt_end(args, "tSbmogBe" if b == "install" else "t")
-        if "t" in seen:
-            return True, [seen["t"]] + [_term_mux_join(seen["t"], s.rstrip("/").rsplit("/", 1)[-1])
-                                        for s in args[k:]]
+        k, seen = patterns._getopt_end(
+            args, "tSbmogBe" if b == "install" else "t", 0,
+            ("target-directory", "suffix", "backup", "mode", "owner", "group",
+             "files-from", "exclude", "include", "filter", "rsh", "rsync-path",
+             "chmod", "chown", "log-file", "partial-dir", "temp-dir", "compare-dest",
+             "copy-dest", "link-dest", "exclude-from", "include-from", "sparse",
+             "reflink", "preserve", "no-preserve", "context"))
+        tdir = seen.get("t") or seen.get("--target-directory")
+        if tdir:
+            return True, [tdir] + [_term_mux_join(tdir, s.rstrip("/").rsplit("/", 1)[-1])
+                                   for s in args[k:] if not s.startswith("-")]
         rest = [a for a in args[k:] if not a.startswith("-")] or pos
         if not rest:
             return True, []
@@ -29104,26 +29113,32 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
                           patterns.TERM_MUX_PATH_RE.finditer(code)][:16]
         return False, []
     if b in ("tar", "bsdtar", "gtar", "unzip", "7z", "7za", "cpio", "bsdcpio"):
-        k, seen = patterns._getopt_end(args, "CdfoT" if "tar" in b else "d")
+        k, seen = patterns._getopt_end(args, "CdfT" if "tar" in b else "d", 0,
+                                       ("directory", "file", "files-from"))
         extracting = (b in ("unzip", "7z", "7za", "cpio", "bsdcpio")
-                      or any(a.startswith("-") and "x" in a or a.startswith("x") or a == "--extract"
-                             for a in args[:2] + args))
+                      or any(a.startswith("-") and not a.startswith("--") and "x" in a
+                             or a.startswith("x") or a in ("--extract", "--get") for a in args))
         if not extracting:
             return False, []
-        dest = seen.get("C") or seen.get("d") or next(
-            (a.split("=", 1)[1] for a in args if a.startswith(("--directory=", "-o"))), "")
-        dest = dest[2:] if dest.startswith("-o") else dest
+        dest = seen.get("C") or seen.get("d") or seen.get("--directory") or ""
+        if not dest and b in ("7z", "7za"):
+            dest = next((a[2:] for a in args if a.startswith("-o") and len(a) > 2), "")
         return True, ([dest, dest.rstrip("/") + "/.tmux.conf"]
                       if dest and _TERM_MUX_GATED_PARENT_RE.match(dest) else [dest] if dest else [])
     if b == "git":
-        k, seen = patterns._getopt_end(args, "Cc")
+        k, seen = patterns._getopt_end(args, "Cc", 0, ("git-dir", "work-tree", "namespace",
+                                                        "exec-path", "config-env"))
         sub = args[k:] if k < len(args) else []
         if not sub:
             return False, []
         verb = sub[0].lower()
         gitdir = seen.get("C", "")
         if verb == "clone":
-            sk, _ = patterns._getopt_end(sub[1:], "bcojuQ")
+            sk, _ = patterns._getopt_end(sub[1:], "bcojuQ", 0, (
+                "depth", "branch", "origin", "jobs", "upload-pack", "template",
+                "reference", "reference-if-able", "separate-git-dir", "config",
+                "shallow-since", "shallow-exclude", "filter", "server-option",
+                "bundle-uri", "ref-format"))
             p2 = [a for a in sub[1 + sk:] if not a.startswith("-")]
             if len(p2) >= 2:
                 return True, [_term_mux_join(gitdir, p2[1])]
@@ -29153,6 +29168,96 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
         k, _ = patterns._getopt_end(args, "IiLlPdnsEa")
         return _term_mux_cmd_dests(args[k:], depth + 1)
     return False, []
+
+
+# Commands that only READ (or delete/inspect) the paths they name. Any OTHER
+# command naming a gated path is judged a write (QA round 5: modelling every
+# writer -- sort -o, awk print >, perl -e, flock/unbuffer/parallel wrappers,
+# curl -fsSLo, wget -P, aria2c -d -- one by one could not converge; this is
+# the editor-startup guard's inverted posture).
+_TERM_MUX_READONLY = frozenset((
+    "cat", "tac", "less", "more", "most", "head", "tail", "grep", "egrep", "fgrep",
+    "rg", "ag", "ack", "zgrep", "diff", "colordiff", "cmp", "comm", "ls", "ll",
+    "dir", "stat", "file", "wc", "md5sum", "sha1sum", "sha256sum", "sha512sum",
+    "b2sum", "cksum", "sum", "realpath", "readlink", "basename", "dirname",
+    "test", "[", "[[", "echo", "printf", "bat", "batcat", "jq", "yq", "nl", "od",
+    "hexdump", "xxd", "strings", "column", "cut", "tr", "uniq", "fold", "fmt",
+    "true", "false", ":", "type", "which", "whereis", "du", "tree", "exa", "eza",
+    "lsd", "glow", "view", "shellcheck", "locate", "rm", "rmdir", "unlink",
+    "trash", "trash-put", "gh", "open", "xdg-open", "code", "pbcopy", "xclip",
+    "wl-copy", "chmod", "chown", "touch", "getfacl", "lsattr", "fold", "expand",
+    "unexpand", "paste", "join", "look", "pr", "iconv", "dos2unix",
+))
+_TERM_MUX_GIT_READONLY = frozenset((
+    "log", "show", "diff", "status", "commit", "add", "grep", "blame", "ls-files",
+    "rev-parse", "branch", "tag", "remote", "fetch", "push", "describe", "shortlog",
+    "reflog", "cat-file", "check-ignore", "notes", "config", "help", "version",
+    "rm", "mv",
+))
+_TERM_MUX_SED_WRITE_RE = re.compile(r"(?:^|[;{}\s/!0-9$])[wWe](?:\s+\S|$)")
+
+
+def _term_mux_readonly(argv: list, i: int) -> bool:
+    """True when argv[i:] is a command that cannot write the paths it names."""
+    if i >= len(argv):
+        return True
+    b = argv[i].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    args = argv[i + 1:]
+    if b in _TERM_MUX_READONLY:
+        return True
+    if b == "git":
+        k, _ = patterns._getopt_end(args, "Cc", 0, ("git-dir", "work-tree"))
+        return k < len(args) and args[k].lower() in _TERM_MUX_GIT_READONLY
+    if b in ("sed", "gsed"):
+        return not any((a.startswith("-") and not a.startswith("--") and "i" in a[1:])
+                       or a.startswith("--in-place") for a in args) and not any(
+            _TERM_MUX_SED_WRITE_RE.search(a) for a in args if not a.startswith("-"))
+    if b in ("awk", "gawk", "mawk", "nawk"):
+        return "inplace" not in args and not any(
+            re.search(r">|\|\s*\"|system\s*\(", a) for a in args)
+    if b == "sort":
+        return not any(a.startswith(("-o", "--output")) or
+                       (a.startswith("-") and not a.startswith("--") and "o" in a[1:])
+                       for a in args)
+    if b in ("find", "fd", "fdfind"):
+        return not any(a in ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-x", "-X",
+                             "--exec", "--exec-batch") or a.startswith(("-fprint", "-fls"))
+                       for a in args)
+    return False
+
+
+def _term_mux_arg_hits(argv: list, i: int, cur: str) -> list:
+    """Gated paths named anywhere in argv[i+1:] (substring for multi-word
+    code/shell-text args, whole-word / glob / cwd-joined for plain ones)."""
+    out = []
+    globs = 0
+    for a in argv[i + 1:]:
+        if len(a) > 200000:
+            a = a[:200000]
+        m = patterns.TERM_MUX_PATH_RE.search(a)
+        if m:
+            out.append(a if " " not in a else m.group(0).strip(" '\"=;&|)"))
+            continue
+        if " " in a:
+            continue
+        if any(ch in a for ch in "*?["):
+            globs += 1
+            if globs > 256:
+                out.append(a)          # too many globs to resolve: judge a hit
+                break
+            if patterns.term_mux_glob_hit(a):
+                out.append(a)
+                continue
+        # Joining with the cwd can only create a hit through a multiplexer
+        # name in the word itself (a gated cwd is handled by the caller).
+        if cur and not re.match(r"^[-/~$]", a) and _TERM_MUX_NAME_RE.search(a):
+            j = _term_mux_join(cur, a)
+            if patterns.TERM_MUX_PATH_RE.search(j):
+                out.append(j)
+    return out
+
+
+_TERM_MUX_NAME_RE = re.compile(r"tmux|screen|zellij|byobu|tmate", re.IGNORECASE)
 
 
 def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
@@ -29193,7 +29298,10 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
                 inner = []
                 for k2, a in enumerate(argv[i + 1:], i + 1):
                     if a.startswith("-") and not a.startswith("--") and "c" in a[1:] and k2 + 1 < len(argv):
-                        inner.append(argv[k2 + 1])
+                        nxt = k2 + 1
+                        if argv[nxt] == "--" and nxt + 1 < len(argv):
+                            nxt += 1                    # `bash -c -- 'code'`
+                        inner.append(argv[nxt])
                 if head == "eval":
                     inner.append(" ".join(argv[i + 1:]))
                 inner += [w[len(patterns.HEREDOC_MARK):] for w in words
@@ -29213,7 +29321,40 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd) -> tuple:
                 if _term_mux_path_hit(t) or _term_mux_path_hit(j):
                     write = True
                     paths.append(j if not _term_mux_path_hit(t) else t)
-            if (targets or is_writer) and gated_here:
+            # `env -S 'cp x ~/.tmux.conf'`: the command line is a wrapper
+            # option value, before the command word.
+            for a in argv[:i]:
+                if " " in a and len(scans) < 64:
+                    _l, w2, p2 = _term_mux_shell_findings(ev, [a], cur)
+                    if w2:
+                        write = True
+                        paths.extend(p2)
+            readonly = _term_mux_readonly(argv, i)
+            hb = head.replace("\\", "/").rsplit("/", 1)[-1]
+            if (not readonly and hb in ("sed", "gsed", "perl", "ruby", "awk", "gawk")
+                    and is_writer):
+                # `sed -i 's|~/.tmux.conf|...|' README.md`: the script names
+                # the path as DATA; the walker already checked the FILE args.
+                readonly = True
+            if not readonly:
+                # Inverted posture: a non-read-only command that names a
+                # gated path (or an interpreter whose here-doc script does).
+                hits = _term_mux_arg_hits(argv, i, cur)
+                if head.replace("\\", "/").rsplit("/", 1)[-1] in _TERM_MUX_INTERP:
+                    for w in words:
+                        if w.startswith(patterns.HEREDOC_MARK):
+                            m = patterns.TERM_MUX_PATH_RE.search(w)
+                            if m:
+                                hits.append(m.group(0).strip(" '\"=;&|)"))
+                if hits:
+                    write = True
+                    paths.extend(hits)
+            # In a gated cwd: a relative redirect target, or any non-read-
+            # only command (QA round 5: an absolute redirect elsewhere,
+            # `git log > /tmp/log`, is not a write here).
+            if gated_here and (any(t and not re.match(r"^[/~$]|^[A-Za-z]:[/\\]", t)
+                                   for t in targets)
+                               or (i < len(argv) and not readonly)):
                 write = True
                 paths.append(cur)
         if write:
@@ -29269,7 +29410,16 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     'x'``, ``send-keys``, ``screen -X stuff``) are NOT gated: their text sits
     in the agent's own hooked command line where every other guard scans it.
 
-    Shell file writes are judged per simple command by where the verb
+    Shell file writes, two complementary checks per simple command (cwd-
+    and ``cd``-tracked). (1) INVERTED posture (QA round 5, as the editor-
+    startup guard does): a command that names a gated path is a write
+    unless it is known read-only (cat/grep/rg/diff/ls/echo/printf/git log|
+    show|diff|commit|.../gh/rm/chmod/..., or sed/awk/sort/find without
+    their write features) -- so ``sort -o``, ``perl -e``, ``flock cp``,
+    ``curl -fsSLo``, ``wget -P`` and interpreter one-liners or here-doc
+    scripts naming a gated path all ask, even when they only read it.
+    (2) A destination walker for writes whose target is not spelled out
+    as one word: where the verb
     actually writes: a redirect target, or the destination argument of
     ``cp``/``mv``/``ln``/``install``/``rsync``/``scp`` (incl. ``-t`` and
     ``source -> dest/basename``), ``tee``/``sponge``/editors, ``sed -i``/
