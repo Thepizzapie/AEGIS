@@ -17506,6 +17506,7 @@ _WRAPPER_ARG_FLAGS = {
 # (`{ tmux ...; }`, `if x; then tmux ...`, `! tmux ...`, `do tmux ...`).
 _SH_KEYWORDS = frozenset(("{", "}", "!", "then", "do", "else", "elif", "if",
                           "while", "until", "function", "coproc", "[[", "]]"))
+HEREDOC_MARK = "\x00HEREDOC\x00"  # prefix of a word holding a here-doc body
 _OP = object()    # a shell control operator (`;`, `&`, `&&`, `||`, newline, parens)
 _PIPE = object()  # a `|` pipe: the next command reads the previous one's stdout
 _ANSI_HEX_WIDTH = {"x": re.compile(r"[0-9A-Fa-f]{1,2}"),
@@ -17529,6 +17530,7 @@ def _sh_lex(s: str):
     is tmux's own command separator, distinct from the shell's."""
     out, cur, has = [], [], False
     i, n = 0, len(s)
+    pending = []          # indexes in `out` of `<<` operators awaiting a body
 
     def flush():
         nonlocal cur, has
@@ -17587,7 +17589,10 @@ def _sh_lex(s: str):
             j = i
             while j < n and j - i < 3 and s[j] in "<>&|":
                 j += 1
-            out.append(s[i:j])
+            op = s[i:j]
+            if op.startswith("<<") and not op.startswith("<<<"):
+                pending.append(len(out))
+            out.append(op)
             i = j
         elif c == "'":
             j = s.find("'", i + 1)
@@ -17608,6 +17613,31 @@ def _sh_lex(s: str):
             i += 1
         elif c in ";&|\n()":
             flush()
+            if c == "\n" and pending:
+                # Here-doc bodies follow this newline, in operator order.
+                pos = i + 1
+                for p in pending:
+                    if p + 1 >= len(out) or not isinstance(out[p + 1], str):
+                        continue
+                    delim = out[p + 1].lstrip("-")
+                    body_start, end = pos, n
+                    while pos < n:
+                        nl = s.find("\n", pos)
+                        line_end = n if nl < 0 else nl
+                        if s[pos:line_end].lstrip("\t") == delim:
+                            end = pos
+                            pos = n if nl < 0 else nl + 1
+                            break
+                        pos = n if nl < 0 else nl + 1
+                    else:
+                        end = n
+                    out.append(HEREDOC_MARK + s[body_start:end])
+                pending = []
+                i = pos - 1           # land on the newline that ends the body
+                if not out or out[-1] is not _OP:
+                    out.append(_OP)
+                i += 1
+                continue
             if c == "|" and i + 1 < n and s[i + 1] == "|":
                 i += 1                    # `||` is a list operator, not a pipe
             elif c == "|" and not (i > 0 and s[i - 1] == ">"):
@@ -17871,10 +17901,18 @@ def _tmux_argv_hit(args, piped: bool, depth: int = 0) -> bool:
 _TMUX_BINARIES = frozenset(("tmux", "tmux.exe", "byobu", "byobu-tmux", "tmate"))
 _INTERPRETERS = frozenset(("python", "python2", "python3", "perl", "ruby", "node",
                            "nodejs", "deno", "bun", "php", "lua", "tclsh", "osascript"))
+# An interpreter spawning tmux with a gated subcommand: argv-list style
+# (`["tmux","set-hook",...]`, `system("tmux","source",...)`) or a shell
+# string handed to system/popen/exec/spawn/run. A bare string that merely
+# mentions `tmux set-hook` (`print('tmux set-hook')`) is not a spawn.
 _INTERP_TMUX_RE = re.compile(
-    r"tmux['\"]?[\s,]{1,6}(?:\[?\s*)?['\"]?(?:-\w+['\"]?[\s,]{1,6}['\"]?\S*['\"]?[\s,]{1,6}['\"]?)*"
+    r"['\"]tmux['\"]\s*,\s*(?:['\"]-[^'\"]{0,40}['\"]\s*,\s*)*['\"]"
     r"(?:set-hook|set-h|source-file|source|sourc|bind-key|bind|set-environment|setenv"
-    r"|set-option|set|setw)\b", re.IGNORECASE)
+    r"|set-option|set|setw)\b"
+    r"|(?:system|popen|exec\w*|spawn\w*|run|call|check_output|check_call|Popen|qx|`)"
+    r"\s*\(?\s*\[?\s*['\"`]\s*tmux\s+[^'\"`]{0,200}?(?<![\w-])"
+    r"(?:set-hook|source-file|source|bind-key|bind|set-environment|setenv)(?![\w-])",
+    re.IGNORECASE)
 _SCREEN_EXEC_CMDS = frozenset((
     "exec", "backtick", "source", "bind", "bindkey", "shell", "defshell",
     "eval", "setenv", "logfile", "blankerprg", "idle", "at", "register",
@@ -17957,6 +17995,11 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             if _screen_argv_hit(rest):
                 return True
         elif b in _SHELLS or b in ("su", "script", "flock", "runuser"):
+            if b in _SHELLS:
+                for a in rest:
+                    if a.startswith(HEREDOC_MARK) and term_mux_live_hit(
+                            a[len(HEREDOC_MARK):], _depth + 1):
+                        return True
             for k, a in enumerate(rest):
                 if a in ("<<<",) and k + 1 < len(rest):
                     if term_mux_live_hit(rest[k + 1], _depth + 1):
