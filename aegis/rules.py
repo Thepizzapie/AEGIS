@@ -29394,6 +29394,11 @@ _TERM_MUX_CMD_HINT_RE = re.compile(
     r"|(?:^|/)etc\b|\.config|(?:^|[\s/])(?:cd|pushd|popd|eval|source|su|(?:ba|z|da|k|mk|a)?sh)"
     r"(?=\s|$)|^\.(?=\s|$)|\x00HEREDOC|^\.\.?/?$",
     re.IGNORECASE)
+# `'.config', 'tmux'` / `'.config'/'zellij'` passed as separate path
+# components (os.path.join, pathlib `/`, path.join) -- QA round 9.
+_TERM_MUX_JOIN_LITERALS_RE = re.compile(
+    r"['\"]\.config['\"]\s*[,/)+]\s*(?:\w+\s*\(\s*)?['\"](?:tmux|zellij|byobu|tmuxinator|tmuxp)['\"]"
+    r"|['\"](?:\.tmux|\.byobu|\.tmuxinator|\.tmuxp)['\"]\s*[,/)+]")
 _TERM_MUX_MAX_DEPTH = 6
 _TERM_MUX_MAX_CUR = 256
 
@@ -29435,6 +29440,15 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
         return hit, hit, ([raw[:200]] if hit else [])
     live = patterns.term_mux_live_hit(raw) if _depth == 0 else False
     write, paths = False, []
+    _masked = patterns._mask_inert_quotes(raw)
+    for m in list(patterns._SUBST_RE.finditer(_masked))[:256] + \
+            list(patterns._PROCSUB_RE.finditer(_masked))[:256]:
+        inner = m.group(1) or (m.group(2) if m.lastindex and m.lastindex >= 2 else "") or ""
+        if inner and _TERM_MUX_CMD_HINT_RE.search(inner):
+            _l, w2, p2 = _term_mux_shell_findings(ev, [inner], cwd, _depth + 1, need_paths)
+            if w2:
+                write = True
+                paths.extend(p2)
     for payload in patterns.piped_shell_payloads(raw):
         _l, w2, p2 = _term_mux_shell_findings(ev, [payload], cwd, _depth + 1, need_paths)
         if w2:
@@ -29506,6 +29520,14 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                     if w2 or l2:
                         write = True
                         paths.extend(p2)
+            # `env -C DIR cmd` / `env --chdir=DIR cmd` runs cmd in DIR
+            for k3, a3 in enumerate(argv[:i]):
+                envdir = (argv[k3 + 1] if a3 in ("-C", "--chdir") and k3 + 1 < i
+                          else a3.split("=", 1)[1] if a3.startswith("--chdir=") else "")
+                if envdir:
+                    cur = _term_mux_cur(_term_mux_join(cur, envdir))
+                    gated_here = _term_mux_gated_dir(cur)
+                    cur_named = bool(cur and _TERM_MUX_NAME_RE.search(cur))
             is_writer, dests = _term_mux_cmd_dests(argv)
             for t in targets + (dests if is_writer else []):
                 if not t:
@@ -29554,6 +29576,9 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                 # gated path (or an interpreter whose here-doc script does).
                 hits = _term_mux_arg_hits(argv, i, cur)
                 if head.replace("\\", "/").rsplit("/", 1)[-1] in _TERM_MUX_INTERP:
+                    code = " ".join(w for w in words)[:400000]
+                    if _TERM_MUX_JOIN_LITERALS_RE.search(code):
+                        hits.append("~/.config/<joined>")   # os.path.join / Path / path.join
                     for w in words:
                         if w.startswith(patterns.HEREDOC_MARK):
                             m = patterns.TERM_MUX_PATH_RE.search(w)

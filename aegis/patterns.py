@@ -17525,6 +17525,36 @@ _WRAPPER_ARG_FLAGS = {
 _SH_KEYWORDS = frozenset(("{", "}", "!", "then", "do", "else", "elif", "if",
                           "while", "until", "function", "coproc", "[[", "]]"))
 HEREDOC_MARK = "\x00HEREDOC\x00"  # prefix of a word holding a here-doc body
+SUBST_MARK = "\x00S\x00"          # stands in for a `$(...)` / `<(...)` word part
+
+
+def _balanced_paren_end(s: str, i: int) -> int:
+    """Index just past the `)` matching the `(` at s[i] (quotes and escapes
+    respected); len(s) when unbalanced. Linear."""
+    depth, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = s.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
 _OP = object()    # a shell control operator (`;`, `&`, `&&`, `||`, newline, parens)
 _PIPE = object()  # a `|` pipe: the next command reads the previous one's stdout
 _ANSI_HEX_WIDTH = {"x": re.compile(r"[0-9A-Fa-f]{1,2}"),
@@ -17533,6 +17563,7 @@ _ANSI_HEX_WIDTH = {"x": re.compile(r"[0-9A-Fa-f]{1,2}"),
 _ANSI_OCT_RE = re.compile(r"[0-7]{1,3}")
 _ANSI_ESC = {"n": "\n", "t": "\t", "r": "\r", "e": "\x1b", "E": "\x1b",
              "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+_PROCSUB_RE = re.compile(r"(?<![<>])[<>]\(([^()]{0,20000})\)")
 _SUBST_RE = re.compile(r"\$\(([^()]{0,20000})\)|`([^`]{0,20000})`")
 
 
@@ -17602,6 +17633,21 @@ def _sh_lex(s: str):
             i += 1
         elif c == "$" and i + 1 < n and s[i + 1] == '"':
             i += 1                        # $"..." is a (locale) double quote
+        elif c == "$" and i + 1 < n and s[i + 1] == "(":
+            # `$(...)` / `$((...))` stays ONE word of the outer command (QA
+            # round 9: splitting on its parens hid every later argument, e.g.
+            # the destination of `ln -sf $(realpath x) ~/.tmux.conf`). The
+            # inner text is judged separately by the callers.
+            j = _balanced_paren_end(s, i + 1)
+            cur.append(SUBST_MARK)
+            has = True
+            i = j
+        elif c in "<>" and i + 1 < n and s[i + 1] == "(" and not cur and not has:
+            # process substitution `<(...)` / `>(...)`: one argument word
+            j = _balanced_paren_end(s, i + 1)
+            cur.append(SUBST_MARK)
+            has = True
+            i = j
         elif c in "<>":
             flush()
             j = i
@@ -18243,7 +18289,11 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     for payload in piped_shell_payloads(text):
         if term_mux_live_hit(payload, _depth + 1):
             return True
-    for m in _SUBST_RE.finditer(_mask_inert_quotes(text)):
+    _masked = _mask_inert_quotes(text)
+    for m in _PROCSUB_RE.finditer(_masked):
+        if m.group(1) and term_mux_live_hit(m.group(1), _depth + 1):
+            return True
+    for m in _SUBST_RE.finditer(_masked):
         inner = m.group(1) or m.group(2) or ""
         if inner and term_mux_live_hit(inner, _depth + 1):
             return True
