@@ -17466,9 +17466,18 @@ _SHELLS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish",
 _WRAPPERS = frozenset(("sudo", "doas", "env", "nohup", "exec", "command",
                        "time", "nice", "ionice", "timeout", "stdbuf",
                        "setsid", "xargs", "builtin", "caffeinate", "chronic"))
-_WRAPPER_ARG_FLAGS = frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-r",
-                                "-t", "-U", "-n", "-c", "-s", "-k", "-o",
-                                "-e", "-i", "-I", "-L", "-P", "-d"))
+# Per-wrapper getopt letters that take a value (QA round 2: a shared list
+# made `command -p tmux ...` swallow `tmux` as -p's value).
+_WRAPPER_ARG_FLAGS = {
+    "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
+    "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
+    "xargs": "IiLlPdnsEa", "setsid": "", "nohup": "", "exec": "a",
+    "command": "", "builtin": "", "caffeinate": "tw", "chronic": "",
+}
+# Shell reserved words / grouping that can precede a simple command
+# (`{ tmux ...; }`, `if x; then tmux ...`, `! tmux ...`, `do tmux ...`).
+_SH_KEYWORDS = frozenset(("{", "}", "!", "then", "do", "else", "elif", "if",
+                          "while", "until", "function", "coproc", "[[", "]]"))
 _OP = object()    # a shell control operator (`;`, `&`, `&&`, `||`, newline, parens)
 _PIPE = object()  # a `|` pipe: the next command reads the previous one's stdout
 _ANSI_HEX_RE = re.compile(r"[0-9A-Fa-f]{1,8}")
@@ -17642,9 +17651,35 @@ def _getopt_end(args, with_arg: str, start: int = 0):
     return k, seen
 
 
+_TMUX_ESC_RE = re.compile(
+    r"\\(?:([0-7]{3})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))", re.DOTALL)
+_TMUX_ESC_MAP = {"e": "\x1b", "n": "\n", "r": "\r", "t": "\t", "a": "\a",
+                 "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _tmux_unescape(s: str) -> str:
+    """tmux's own command-string escapes (`\\050` = `(`, `\\u0028`), which
+    tmux applies when it re-parses an argument -- so `#\\050id)` stores as
+    `#(id)` (QA round 2)."""
+    if "\\" not in s:
+        return s
+
+    def sub(m):
+        try:
+            if m.group(1):
+                return chr(int(m.group(1), 8))
+            if m.group(2) or m.group(3):
+                return chr(int(m.group(2) or m.group(3), 16))
+        except (ValueError, OverflowError):
+            return ""
+        return _TMUX_ESC_MAP.get(m.group(4), m.group(4))
+    return _TMUX_ESC_RE.sub(sub, s)
+
+
 def _tmux_split(args):
     cmds, cur = [], []
     for a in args:
+        a = _tmux_unescape(a)
         if a == ";":
             cmds.append(cur)
             cur = []
@@ -17747,14 +17782,18 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     server. Linear in the input length."""
     if _depth > 4 or not text:
         return False
-    if not re.search(r"tmux|screen", text, re.IGNORECASE):
+    # Cheap pre-filter, with quotes/backslashes removed first (`tm\\ux`,
+    # `t'm'ux` are still tmux to bash -- QA round 2).
+    if not re.search(r"tmux|screen", re.sub(r"[\\'\"$]", "", text), re.IGNORECASE):
         return False
     cmds, cmd, piped = [], [], False
     for t in _sh_lex(text) + [_OP]:
         if t is _OP or t is _PIPE:
             if cmd:
                 cmds.append((cmd, piped))
-            cmd, piped = [], t is _PIPE
+            # A pipe into a group (`... | (tmux -C)`, `... | { tmux -C; }`)
+            # still feeds the group's first command (QA round 2).
+            cmd, piped = [], (t is _PIPE) or (piped and not cmd)
         else:
             cmd.append(t)
     for words, piped in cmds:
@@ -17762,8 +17801,14 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         while i < len(words):
             w = words[i]
             b = _basename(w)
-            if re.match(r"^[A-Za-z_]\w*=", w) or re.match(r"^\d*[<>]", w):
-                i += 1 if not re.match(r"^\d*[<>]", w) else 2
+            if w in _SH_KEYWORDS:
+                i += 1
+                continue
+            if re.match(r"^\d*[<>]", w):
+                i += 2
+                continue
+            if re.match(r"^[A-Za-z_]\w*=", w):
+                i += 1
                 continue
             if b in _WRAPPERS:
                 i += 1
@@ -17777,11 +17822,12 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                             if term_mux_live_hit(w2.split("=", 1)[-1] if w2.startswith("--")
                                                  else w2[2:], _depth + 1):
                                 return True
-                while i < len(words) and (words[i].startswith("-")
-                                          or re.match(r"^\d+(?:\.\d+)?[smhd]?$", words[i])
-                                          or re.match(r"^[A-Za-z_]\w*=", words[i])):
-                    if words[i] in _WRAPPER_ARG_FLAGS and i + 1 < len(words):
-                        i += 1
+                k2, _ = _getopt_end(words, _WRAPPER_ARG_FLAGS.get(b, ""), i)
+                i = k2
+                if b == "timeout" and i < len(words) and re.match(
+                        r"^\d+(?:\.\d+)?[smhd]?$", words[i]):
+                    i += 1
+                while i < len(words) and re.match(r"^[A-Za-z_]\w*=", words[i]):
                     i += 1
                 continue
             break
@@ -17838,19 +17884,29 @@ def term_mux_redirect_targets(cmd: str) -> list:
 # glob metachar is matched (fnmatch) against canonical target spellings.
 _TERM_MUX_CANON = (
     "~/.tmux.conf", "~/.tmux.conf.local", "~/.screenrc", "/etc/tmux.conf",
-    "/etc/screenrc", "~/.config/tmux/tmux.conf", "~/.config/tmux/x",
-    "~/.tmux/plugins/x/x.tmux", "~/.tmux/x", "~/.byobu/x", "~/.config/byobu/x",
-    "~/.config/zellij/config.kdl", "~/.config/zellij/x",
-    "~/.tmuxinator/x", "~/.config/tmuxinator/x", "~/.tmuxp/x",
-    "~/.config/tmuxp/x",
+    "/etc/screenrc", "~/.config/tmux/tmux.conf", "~/.config/tmux/\x00",
+    "~/.tmux/plugins/\x00/\x00.tmux", "~/.tmux/\x00", "~/.byobu/\x00", "~/.config/byobu/\x00",
+    "~/.config/zellij/config.kdl", "~/.config/zellij/\x00",
+    "~/.tmuxinator/\x00", "~/.config/tmuxinator/\x00", "~/.tmuxp/\x00",
+    "~/.config/tmuxp/\x00",
 )
 _HOME_PREFIX_RE = re.compile(
     r"^(?:~[\w.-]*|\$\{?HOME\}?|/home/[^/]+|/Users/[^/]+|/root)(?=/|$)")
 
 
+_TERM_MUX_NAMES = (".tmux.conf", ".screenrc", ".byobu", ".tmuxinator",
+                   ".tmuxp", "zellij", "config.kdl", "tmux.conf")
+
+
 def term_mux_glob_hit(word: str) -> bool:
     import fnmatch as _fn
     if not word or not any(ch in word for ch in "*?["):
+        return False
+    # The word must carry a distinctive literal fragment of a target (3+
+    # chars of `.tmux.conf`/`screenrc`/`zellij`/...) -- a bare `*/*` or
+    # jq's `["x"]` is not a multiplexer path (QA round 2).
+    runs = [r for r in re.split(r"[*?\[\]/\\]+", word.lower()) if len(r) >= 3]
+    if not any(any(r in t for t in _TERM_MUX_NAMES) for r in runs):
         return False
     w = _HOME_PREFIX_RE.sub("~", word.replace("\\", "/"))
     for c in _TERM_MUX_CANON:

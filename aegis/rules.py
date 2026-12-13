@@ -29030,11 +29030,16 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     via a linear shell lexer + tmux argv parser (``patterns.term_mux_live_
     hit``) that resolves tmux's unambiguous command and option-name PREFIXES
     the way tmux does (``set-ho`` = set-hook, ``sourc`` = source-file,
-    ``default-c`` = default-command), walks ``\;`` chains, descends into
+    ``default-c`` = default-command), walks ``\\;`` chains, descends into
     template-taking commands (``if-shell``, ``confirm-before``,
     ``command-prompt``, ``display-menu``, ``run-shell -C``), sees through
-    ``sudo``/``env``/``timeout``/``xargs`` wrappers, ``sh -c``/``eval`` and
-    ``$(...)``, and gates control mode fed from a pipe (``... | tmux -C``).
+    ``sudo``/``env``/``timeout``/``xargs``/``command``/``time`` wrappers (per-
+    wrapper getopt), shell keywords and groups (``{ }``, ``if/then``, ``do``,
+    ``!``), ``sh -c``/``eval``/``env -S`` and ``$(...)``, ANSI-C ``$'..'``
+    quoting, escaped binary names (``tm\\ux``), tmux's own ``\\ooo``/
+    ``\\uXXXX`` string escapes (``#\\050`` is ``#(``), nested ``tmux`` plants in
+    one-shot commands' shell text (``new-window``/``send-keys``), and gates
+    control mode fed from a pipe, including into a group (``... | (tmux -C)``).
     Gated: ``set-hook``, ``source-file``, ``bind-key``, ``set-environment``,
     and ``set-option``/``set-window-option`` with a ``#(`` value or an
     exec/hook option name; ``screen -X`` (incl. ``-XS`` clusters) carrying
@@ -29154,9 +29159,21 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     if _is_shell(ev):
         raw = _cmd(ev)
+        # Fast exit: no multiplexer name (quotes/escapes stripped), no glob,
+        # no `cd`, and a cwd outside every gated dir -> nothing to judge.
+        if not _TERM_MUX_FAST_RE.search(re.sub(r"[\\'\"$]", "", raw)) and not (
+                ev.cwd and patterns.TERM_MUX_PATH_RE.search(str(ev.cwd).rstrip("/\\") + "/")):
+            scan = _shell_scan(ev)
+            if not _TERM_MUX_FAST_RE.search(re.sub(r"[\\'\"$]", "", scan)):
+                return None
         scans = [s for s in dict.fromkeys((raw, _shell_scan(ev))) if s]
         return _shell_decision(raw, scans, _override_allowed(ev))
     return None
+
+
+_TERM_MUX_FAST_RE = re.compile(
+    r"tmux|screen|zellij|byobu|XDG_CONFIG|[*?\[]|(?:^|[\s;&|(`])(?:cd|pushd)\b",
+    re.IGNORECASE)
 
 
 _CORE_RULES = (

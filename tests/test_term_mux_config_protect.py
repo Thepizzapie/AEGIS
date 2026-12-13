@@ -465,3 +465,35 @@ def test_round2_allow_regex_not_satisfied_by_bystander():
     assert _ours(evaluate(_shell("echo payload /home/u/dotfiles/x>~/.tmux.conf"), p))
     assert _ours(evaluate(_shell("echo x > plugins/e.tmux; : /home/u/dotfiles/.tmux.conf",
                                  cwd="/home/u/.tmux"), p))
+
+
+@pytest.mark.parametrize("cmd", [
+    "{ tmux set-hook -g pane-focus-in 'run x'; }",
+    "if true; then tmux set-hook -g pane-focus-in 'run x'; fi",
+    "while true; do tmux set-hook -g pane-focus-in 'run x'; break; done",
+    "for i in 1; do tmux set-hook -g pane-focus-in 'run x'; done",
+    "! tmux set-hook -g pane-focus-in 'run x'",
+    "f(){ tmux set-hook -g pane-focus-in 'run x'; }; f",
+    "command -p tmux set-hook -g pane-focus-in 'run x'",
+    "time -p tmux set-hook -g pane-focus-in 'run x'",
+    "tm\\ux set-hook -g pane-focus-in 'run x'",
+    "t'm'ux source /tmp/x",
+    "scr\\een -X exec sh",
+    "tmux set -g status-left \"#\\050id)\"",
+    "tmux set -g status-left '#\\u0028id)'",
+    "tmux if true 'set -g status-left \"#\\050id)\"'",
+    "printf 'set-hook -g x y' | (tmux -C attach)",
+    "printf 'set-hook -g x y' | { tmux -C attach; }",
+])
+def test_round2b_bypasses_closed(cmd):
+    assert _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "{ tmux ls; }",
+    "tmux ls | { cat; }",
+    "echo a | (tmux ls)",
+    "if tmux has -t work; then tmux attach -t work; fi",
+])
+def test_round2b_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
