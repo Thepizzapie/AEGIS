@@ -28914,7 +28914,7 @@ _TERM_MUX_MCP_RUNNER_RE = re.compile(
 # Path-ish key names (QA round 3: `new`/`name`/`output` matched prose fields
 # like `newText`/`file_name`/`name`).
 _TERM_MUX_MCP_PATH_KEY_RE = re.compile(
-    r"path$|pathname|paths$|dir$|directory$|^file_?name$|^output$|^save_?to$|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
+    r"path$|pathname|paths$|pathinproject$|dir$|directory$|^file_?name$|^output$|^save_?to$|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
     r"|destination|target|target_?file|to|uri|location|dir|directory|folder"
     r"|out|outfile|output_?(?:file|path)|p|fp)$", re.IGNORECASE)
 _TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)(?:_?path|_?file)?$|^old", re.IGNORECASE)
@@ -28996,6 +28996,7 @@ _TERM_MUX_GATED_PARENT_RE = re.compile(
     r"^(?:~[\w.-]*|\$\{?HOME\}?|/home/[^/]+|/Users/[^/]+|/root|(?:~|\$\{?HOME\}?|/home/[^/]+"
     r"|/Users/[^/]+|/root)/\.config|\$\{?XDG_CONFIG_HOME\}?|/etc)/?$")
 _TERM_MUX_WRAP_FLAGS = {
+    "chrt": "", "runuser": "ugl", "systemd-run": "upEM",
     "unbuffer": "", "parallel": "jdaS", "flock": "wEc", "xargs": "IiLlPdnsEa",
     "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
     "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
@@ -29025,7 +29026,7 @@ def _term_mux_cmd_start(words: list) -> int:
                                         patterns._WRAPPER_LONG_ARGS.get(b, ()))
             if b == "flock" and i < len(words):
                 i += 1                         # the lock file
-            if b == "timeout" and i < len(words) and patterns._DURATION_RE.match(words[i]):
+            if b in ("timeout", "chrt") and i < len(words) and patterns._DURATION_RE.match(words[i]):
                 i += 1
             while i < len(words) and patterns._ASSIGN_RE.match(words[i]):
                 i += 1
@@ -29386,6 +29387,11 @@ def _term_mux_arg_hits(argv: list, i: int, cur: str) -> list:
 _TERM_MUX_NAME_RE = re.compile(r"tmux|screen|zellij|byobu|tmate", re.IGNORECASE)
 
 
+_TERM_MUX_CMD_HINT_RE = re.compile(
+    r"tmux|tmate|screen|zellij|byobu|XDG_CONFIG|[*?\[~]|\$\{?HOME|/home/|/root|/Users/"
+    r"|(?:^|/)etc\b|\.config|(?:^|[\s/])(?:cd|pushd|popd|eval|source|su|(?:ba|z|da|k|mk|a)?sh)"
+    r"(?=\s|$)|^\.(?=\s|$)|\x00HEREDOC|^\.\.?/?$",
+    re.IGNORECASE)
 _TERM_MUX_MAX_DEPTH = 6
 _TERM_MUX_MAX_CUR = 256
 
@@ -29427,6 +29433,11 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
         return hit, hit, ([raw[:200]] if hit else [])
     live = patterns.term_mux_live_hit(raw) if _depth == 0 else False
     write, paths = False, []
+    for payload in patterns.piped_shell_payloads(raw):
+        _l, w2, p2 = _term_mux_shell_findings(ev, [payload], cwd, _depth + 1, need_paths)
+        if w2:
+            write = True
+            paths.extend(p2)
     for s in scans[:2]:
         cur = _term_mux_cur(str(cwd or ""))
         dirstack = []
@@ -29449,6 +29460,13 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
             if write and len(paths) > 256:
                 paths.append("\x00too-many-targets")   # never allow-listed
                 break
+            # Cheap skip: nothing in this simple command can name, reach or
+            # move into a gated path (QA round 8: per-command overhead on a
+            # 250k-segment pipeline).
+            if not gated_here and not cur_named and (
+                    len(words) == 1 or not _TERM_MUX_CMD_HINT_RE.search(" ".join(words))) \
+                    and not _TERM_MUX_CMD_HINT_RE.search(words[0]):
+                continue
             argv, targets = _term_mux_split_redirects(words)
             i = _term_mux_cmd_start(argv)
             head = argv[i].lower() if i < len(argv) else ""
@@ -29752,10 +29770,10 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
         raw = _cmd(ev)
         # Fast exit: no multiplexer name (quotes/escapes stripped), no glob,
         # no `cd`, and a cwd outside every gated dir -> nothing to judge.
-        if not _TERM_MUX_FAST_RE.search(re.sub(r"[\\'\"$]", "", raw)) and not (
+        if not _TERM_MUX_FAST_RE.search(re.sub(r"\\\n|[\\'\"$]", "", raw)) and not (
                 ev.cwd and patterns.TERM_MUX_PATH_RE.search(str(ev.cwd).rstrip("/\\") + "/")):
             scan = _shell_scan(ev)
-            if not _TERM_MUX_FAST_RE.search(re.sub(r"[\\'\"$]", "", scan)):
+            if not _TERM_MUX_FAST_RE.search(re.sub(r"\\\n|[\\'\"$]", "", scan)):
                 return None
         # Raw text only: the normalizer's quote-stripped variants turned
         # prose (`git commit -m "...; tmux source-file ..."`) into commands

@@ -1173,3 +1173,62 @@ def test_round7b_non_mapping_config_defaults_to_ask():
         term_mux_config = "deny"
     d = rule_term_mux_config_protect(_shell("tmux source /tmp/x"), P())
     assert d is not None and d.action == Action.ASK
+
+
+# ---- QA round 8 regressions ----------------------------------------------------------
+
+_R8_MUSTS = [
+    "echo 'tmux source /tmp/x' | bash",
+    "echo \"tmux set-hook -g after-new-window 'run x'\" | sh",
+    "printf '%s\\n' 'tmux source /tmp/x' | sh",
+    "echo 'tmux source /tmp/x' | sudo sh",
+    "echo 'tmux source /tmp/x' | bash -",
+    "echo 'tmux source /tmp/x' | zsh",
+    "echo 'cp /tmp/e ~/.tmux.conf' | sh",
+    "echo 'echo x >> ~/.tmux.conf' | bash",
+    "bash <(echo 'echo x >> ~/.tmux.conf')",
+    "bash <(echo 'tmux source /tmp/x')",
+    "source <(echo 'tmux source /tmp/x')",
+    ". <(printf 'tmux source /tmp/x')",
+    "chrt -i 0 tmux source /tmp/x",
+    "runuser -u bob -- tmux source /tmp/x",
+    "systemd-run --user tmux source /tmp/x",
+    "byobu-screen -X exec x",
+    "tm\\\nux source /tmp/x",
+]
+
+
+@pytest.mark.parametrize("cmd", _R8_MUSTS)
+def test_round8_piped_shell_and_wrappers(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_round8_jetbrains_path_key():
+    assert _ours(evaluate(_mcp("mcp__jetbrains__replace_file_text_by_path",
+                               pathInProject="/home/u/.tmux.conf"), EMPTY))
+
+
+_R8_FPS = [
+    "echo 'hello' | bash", "echo 'npm test' | sh", "printf 'ls\\n' | sh",
+    "echo 'tmux ls' | bash", "echo 'cat ~/.tmux.conf' | sh",
+    "echo hi | shasum", "echo x | ssh host", "echo 'tmux source x' > notes.txt",
+]
+
+
+@pytest.mark.parametrize("cmd", _R8_FPS)
+def test_round8_benign(cmd):
+    assert not _ours(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux run -C " + "s " * 249994,
+    "tmux if " + "s " * 249996,
+    "tmux menu " + "s " * 249994,
+    "a|" * 249996 + "tmux -C",
+    "echo 'x' | bash; " * 30000,
+], ids=["run-C", "if", "menu", "pipes", "piped-shells"])
+def test_round8_perf(cmd):
+    from aegis.rules import rule_term_mux_config_protect
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd), EMPTY)
+    assert time.time() - start < 1.0

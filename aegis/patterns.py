@@ -17495,7 +17495,7 @@ _SHELLS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish",
 _WRAPPERS = frozenset(("sudo", "doas", "env", "nohup", "exec", "command",
                        "time", "nice", "ionice", "timeout", "stdbuf",
                        "setsid", "xargs", "builtin", "caffeinate", "chronic",
-                       "unbuffer", "parallel"))
+                       "unbuffer", "parallel", "chrt", "runuser", "systemd-run"))
 # Per-wrapper getopt letters that take a value (QA round 2: a shared list
 # made `command -p tmux ...` swallow `tmux` as -p's value).
 _WRAPPER_LONG_ARGS = {
@@ -17505,8 +17505,12 @@ _WRAPPER_LONG_ARGS = {
     "nice": ("adjustment",), "stdbuf": ("input", "output", "error"),
     "xargs": ("max-args", "max-procs", "delimiter", "arg-file", "replace", "max-lines"),
     "parallel": ("jobs", "delimiter", "arg-file", "joblog", "results", "workdir"),
+    "runuser": ("user", "group", "supp-group", "shell", "command"),
+    "systemd-run": ("unit", "property", "description", "slice", "uid", "gid",
+                    "working-directory", "setenv", "on-calendar", "machine", "host"),
 }
 _WRAPPER_ARG_FLAGS = {
+    "chrt": "", "runuser": "ugl", "systemd-run": "upEM",
     "unbuffer": "", "parallel": "jdaS",
     "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
     "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
@@ -17690,6 +17694,7 @@ def _basename(w: str) -> str:
     return w.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
+@functools.lru_cache(maxsize=4096)
 def _tmux_resolve(word: str):
     w = word.lower()
     if w in _TMUX_ALIASES:
@@ -18060,6 +18065,33 @@ def _mask_inert_quotes(s: str) -> str:
     return "".join(out)
 
 
+_PIPED_SHELL_RE = re.compile(
+    r"(?:^|[\s;&|(`])(?:echo|printf)((?:[ \t]+(?:'[^'\n]{0,20000}'|\"(?:\\.|[^\"\\\n]){0,20000}\""
+    r"|[^\s|;&'\"()]{1,2000})){1,64})[ \t]*\|[ \t]*(?:sudo[ \t]+(?:-\S+[ \t]+)*)?"
+    r"(?:\S*/)?(?:ba|z|da|k|mk|a)?sh(?:[ \t]+-(?:s|-)?)?(?=[ \t]*(?:$|[;&|)\n]))"
+    r"|(?:^|[\s;&|(`])(?:(?:\S*/)?(?:ba|z|da|k|mk|a)?sh|source|\.)[ \t]+<\([ \t]*(?:echo|printf)"
+    r"((?:[ \t]+(?:'[^'\n]{0,20000}'|\"(?:\\.|[^\"\\\n]){0,20000}\"|[^\s|;&'\"()]{1,2000})){1,64})[ \t]*\)")
+
+
+def piped_shell_payloads(text: str) -> list:
+    """Command text handed to a shell as DATA: `echo 'X' | bash`,
+    `printf '%s\\n' 'X' | sh`, `bash <(echo 'X')`, `source <(printf 'X')`
+    (QA round 8). Returns each payload (the echo/printf words joined)."""
+    if "sh" not in text and "source" not in text and ". <(" not in text:
+        return []
+    out = []
+    for m in _PIPED_SHELL_RE.finditer(text):
+        args = m.group(1) or m.group(2) or ""
+        words = [w for w in _sh_lex(args) if isinstance(w, str)]
+        words = [w for w in words if not (w.startswith("-") and len(w) <= 3)]
+        if words and "%" in words[0]:
+            words = words[1:]                  # printf format string
+        out.append("\n".join(w.replace("\\n", "\n") for w in words))
+        if len(out) >= 64:
+            break
+    return out
+
+
 def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     """True when a shell command line installs an exec-bearing hook, binding,
     option, environment entry or config file into a running tmux/screen
@@ -18074,7 +18106,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         return bool(re.search(r"tmux|screen|byobu|tmate", text, re.IGNORECASE))
     # Cheap pre-filter, with quotes/backslashes removed first (`tm\\ux`,
     # `t'm'ux` are still tmux to bash -- QA round 2).
-    if not re.search(r"tmux|screen|byobu|tmate", re.sub(r"[\\'\"$]", "", text), re.IGNORECASE):
+    if not re.search(r"tmux|screen|byobu|tmate", re.sub(r"\\\n|[\\'\"$]", "", text), re.IGNORECASE):
         return False
     cmds, cmd, piped = [], [], False
     for t in _sh_lex(text) + [_OP]:
@@ -18117,7 +18149,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                     if any(term_mux_live_hit(x, _depth + 1) for x in splits):
                         return True
                 i = k2
-                if b == "timeout" and i < len(words) and _DURATION_RE.match(words[i]):
+                if b in ("timeout", "chrt") and i < len(words) and _DURATION_RE.match(words[i]):
                     i += 1
                 while i < len(words) and _ASSIGN_RE.match(words[i]):
                     i += 1
@@ -18130,7 +18162,7 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
         if b in _TMUX_BINARIES:
             if _tmux_argv_hit(rest, piped, _depth):
                 return True
-        elif b == "screen":
+        elif b in ("screen", "byobu-screen"):
             if _screen_argv_hit(rest):
                 return True
         elif b in _SHELLS or b in ("su", "script", "flock", "runuser"):
@@ -18188,6 +18220,9 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                 j += 1                      # `eval eval eval ...` is one eval
             if term_mux_live_hit(" ".join(rest[j:]), _depth + 1):
                 return True
+    for payload in piped_shell_payloads(text):
+        if term_mux_live_hit(payload, _depth + 1):
+            return True
     for m in _SUBST_RE.finditer(_mask_inert_quotes(text)):
         inner = m.group(1) or m.group(2) or ""
         if inner and term_mux_live_hit(inner, _depth + 1):
