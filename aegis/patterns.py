@@ -17359,7 +17359,8 @@ TERM_MUX_PATH_RE = re.compile(
     # directory too, for `rsync -a evil/ ~/.tmux/`-style placement.
     + r"|(?:^|[\s'\"/\\=])\.(?:tmux|byobu|tmuxinator|tmuxp)" + _WIN_TRIM
     + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
-    + r"|(?:(?:^|[\s'\"/\\=])\.config|\$\{?XDG_CONFIG_HOME\}?|(?:^|[\s'\"/\\=])XDG_CONFIG_HOME)" + _WIN_TRIM + _SEP
+    + r"|(?:(?:^|[\s'\"/\\=])\.config|\$\{?XDG_CONFIG_HOME\}?|(?:^|[\s'\"/\\=])XDG_CONFIG_HOME"
+    + r"|\$\{XDG_CONFIG_HOME:?[-=][^}\s]{0,200}\})" + _WIN_TRIM + _SEP
     + _MUX_CONFIG_DIRS + _WIN_TRIM + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
     # macOS Zellij config dir.
     + r"|org\.Zellij-Contributors\.Zellij",
@@ -17493,10 +17494,20 @@ _SHELLS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish",
                      "ash", "busybox"))
 _WRAPPERS = frozenset(("sudo", "doas", "env", "nohup", "exec", "command",
                        "time", "nice", "ionice", "timeout", "stdbuf",
-                       "setsid", "xargs", "builtin", "caffeinate", "chronic"))
+                       "setsid", "xargs", "builtin", "caffeinate", "chronic",
+                       "unbuffer", "parallel"))
 # Per-wrapper getopt letters that take a value (QA round 2: a shared list
 # made `command -p tmux ...` swallow `tmux` as -p's value).
+_WRAPPER_LONG_ARGS = {
+    "sudo": ("user", "group", "host", "prompt", "chdir", "close-from", "role",
+             "type", "other-user", "chroot"),
+    "timeout": ("signal", "kill-after"), "env": ("unset", "chdir", "split-string"),
+    "nice": ("adjustment",), "stdbuf": ("input", "output", "error"),
+    "xargs": ("max-args", "max-procs", "delimiter", "arg-file", "replace", "max-lines"),
+    "parallel": ("jobs", "delimiter", "arg-file", "joblog", "results", "workdir"),
+}
 _WRAPPER_ARG_FLAGS = {
+    "unbuffer": "", "parallel": "jdaS",
     "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
     "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
     "xargs": "IiLlPdnsEa", "setsid": "", "nohup": "", "exec": "a",
@@ -17689,7 +17700,8 @@ def _tmux_resolve(word: str):
     return cands[0] if len(cands) == 1 else None
 
 
-_TMUX_USER_EXEC_OPT_RE = re.compile(r"hook|command|cmd|program|exec|shell|script")
+_TMUX_USER_EXEC_OPT_RE = re.compile(
+    r"hook|command|cmd|program|exec|shell|script|action|open|tool|browser|editor")
 
 
 def _tmux_option_is_exec(name: str) -> bool:
@@ -17823,6 +17835,9 @@ _EXEC_ENV_VAR_RE = re.compile(
     r"|XDG_CONFIG_DIRS|HOME|IFS)$")
 
 
+_SPLIT_STATE: dict = {}
+
+
 def _tmux_cmds_hit(args, depth: int = 0) -> bool:
     if depth > 4:
         return False
@@ -17846,9 +17861,14 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
             # (`-a`) starting with `(` onto a value ending in `#`, a value
             # that ends in `#` (first half of that split), or a `-F` value
             # whose formats can yield `#` next to a `(`.
+            # A split `#` + `(...)` needs BOTH halves; record each and judge the
+            # pair per tool call (QA round 7: either alone -- ' #H #' or
+            # `-ga status-right '(#S)'` -- is ordinary styling).
             if any(v.rstrip().endswith("#") and not v.rstrip().endswith("##") for v in vals):
-                return True
+                _SPLIT_STATE["hash_end"] = True
             if "a" in sflags and any(v.lstrip().startswith("(") for v in vals):
+                _SPLIT_STATE["paren_append"] = True
+            if _SPLIT_STATE.get("hash_end") and _SPLIT_STATE.get("paren_append"):
                 return True
             if "F" in sflags and any("#{" in v and "(" in v for v in vals):
                 return True
@@ -17916,7 +17936,23 @@ def _tmux_argv_hit(args, piped: bool, depth: int = 0) -> bool:
 _TMUX_NAME_HINT_RE = re.compile(r"tmux|screen|byobu|tmate|eval|sh\b|-c", re.IGNORECASE)
 _TMUX_BINARIES = frozenset(("tmux", "tmux.exe", "byobu", "byobu-tmux", "tmate"))
 _INTERPRETERS = frozenset(("python", "python2", "python3", "perl", "ruby", "node",
-                           "nodejs", "deno", "bun", "php", "lua", "tclsh", "osascript"))
+                           "nodejs", "deno", "bun", "php", "lua", "tclsh", "osascript",
+                           "awk", "gawk", "mawk", "nawk", "sed", "gsed"))
+# Interpreter code that names tmux/screen near a gated subcommand: spawn APIs
+# are unbounded (spawnSync('tmux', [...]), %x(...), `...`, Deno.Command,
+# awk system(), sed `e`), so any such mention asks (QA round 7) -- the same
+# inverted posture the file branch takes for interpreter code.
+_INTERP_TMUX_MENTION_RE = re.compile(
+    r"(?:tmux|byobu|tmate)\W{1,16}(?:[\w@.~/-]{1,60}\W{1,16}){0,6}?"
+    r"(?<![\w-])(?:set-hook|set-h|source-file|source|sourc|bind-key|bind|set-environment"
+    r"|setenv|save-buffer|saveb)(?![\w-])"
+    r"|(?:tmux|byobu|tmate)\W{1,16}(?:[\w@.~/-]{1,60}\W{1,16}){0,6}?(?<![\w-])"
+    r"(?:set|set-option|setw)\W{1,16}(?:[\w@.~/-]{1,60}\W{1,16}){0,4}?"
+    r"(?:default-command|default-shell|lock-command|copy-command|editor|@plugin)"
+    r"|screen\W{1,16}(?:[\w.-]{1,60}\W{1,16}){0,4}?-X\W{1,8}(?:exec|backtick|source|bind|setenv)"
+    # control mode fed by the program (`print ... | "tmux -C attach"`)
+    r"|(?:tmux|tmate)\W{1,8}(?:-[\w]{1,4}\W{1,8}(?:[\w./-]{1,60}\W{1,8})?){0,3}-C{1,2}\b",
+    re.IGNORECASE)
 # An interpreter spawning tmux with a gated subcommand: argv-list style
 # (`["tmux","set-hook",...]`, `system("tmux","source",...)`) or a shell
 # string handed to system/popen/exec/spawn/run. A bare string that merely
@@ -18015,9 +18051,10 @@ def _mask_inert_quotes(s: str) -> str:
                 pos = n if e < 0 else e + 1
             if quoted:
                 out[nl + 1:end] = " " * (end - nl - 1)
-                i = end          # resume after the (masked) body
-            else:
-                i = m.end()
+            # Resume after the body either way: re-scanning an unquoted body
+            # for further `<<` was quadratic (QA round 7). Its text stays
+            # unmasked, so a real `$(...)` inside it is still seen.
+            i = max(end, m.end())
             continue
         i += 1
     return "".join(out)
@@ -18029,6 +18066,8 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
     server. Linear in the input length."""
     if not text:
         return False
+    if _depth == 0:
+        _SPLIT_STATE.clear()
     if _depth > 6:
         # Deeper nesting than any real command: fail closed on a tmux/screen
         # mention rather than silently stop looking (QA round 5).
@@ -18053,7 +18092,11 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
             w = words[i]
             b = _basename(w)
             if w in _SH_KEYWORDS:
-                i += 1
+                # `function f { ...; }`: the name is not the command
+                i += 2 if w == "function" else 1
+                continue
+            if w.isdigit() and i + 1 < len(words) and words[i + 1][:1] in "<>":
+                i += 1                        # `2>/dev/null tmux ...`: the fd
                 continue
             if _REDIR_WORD_RE.match(w):
                 i += 2
@@ -18063,7 +18106,8 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                 continue
             if b in _WRAPPERS:
                 i += 1
-                k2, wseen = _getopt_end(words, _WRAPPER_ARG_FLAGS.get(b, ""), i)
+                k2, wseen = _getopt_end(words, _WRAPPER_ARG_FLAGS.get(b, ""), i,
+                                        _WRAPPER_LONG_ARGS.get(b, ()))
                 if b == "env":
                     # Only THIS env's own flags (QA round 3: scanning every
                     # later word per `env` was quadratic).
@@ -18133,9 +18177,10 @@ def term_mux_live_hit(text: str, _depth: int = 0) -> bool:
                     k = j
                 k += 1
         elif b in _INTERPRETERS:
-            # python -c / perl -e / node -e ... spawning tmux with a gated
-            # subcommand as a string literal.
-            if _INTERP_TMUX_RE.search(" ".join(rest)):
+            code = " ".join(rest)[:200000]
+            code += "".join(w[len(HEREDOC_MARK):][:200000] for w in rest
+                            if w.startswith(HEREDOC_MARK))
+            if _INTERP_TMUX_RE.search(code) or _INTERP_TMUX_MENTION_RE.search(code):
                 return True
         elif b == "eval":
             j = 0

@@ -28914,7 +28914,7 @@ _TERM_MUX_MCP_RUNNER_RE = re.compile(
 # Path-ish key names (QA round 3: `new`/`name`/`output` matched prose fields
 # like `newText`/`file_name`/`name`).
 _TERM_MUX_MCP_PATH_KEY_RE = re.compile(
-    r"path$|pathname|dir$|directory$|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
+    r"path$|pathname|paths$|dir$|directory$|^file_?name$|^output$|^save_?to$|^(?:file|filename|fname|file_?path|file_?uri|dest|dst|dest_?file"
     r"|destination|target|target_?file|to|uri|location|dir|directory|folder"
     r"|out|outfile|output_?(?:file|path)|p|fp)$", re.IGNORECASE)
 _TERM_MUX_MCP_SRC_KEY_RE = re.compile(r"^(?:src|source|from|old)(?:_?path|_?file)?$|^old", re.IGNORECASE)
@@ -28996,6 +28996,7 @@ _TERM_MUX_GATED_PARENT_RE = re.compile(
     r"^(?:~[\w.-]*|\$\{?HOME\}?|/home/[^/]+|/Users/[^/]+|/root|(?:~|\$\{?HOME\}?|/home/[^/]+"
     r"|/Users/[^/]+|/root)/\.config|\$\{?XDG_CONFIG_HOME\}?|/etc)/?$")
 _TERM_MUX_WRAP_FLAGS = {
+    "unbuffer": "", "parallel": "jdaS", "flock": "wEc", "xargs": "IiLlPdnsEa",
     "sudo": "ughpCDrtUT", "doas": "uC", "env": "uSCP", "timeout": "sk",
     "nice": "n", "ionice": "cnpPt", "stdbuf": "ioe", "time": "of",
     "nohup": "", "exec": "a", "command": "", "builtin": "", "setsid": "",
@@ -29017,10 +29018,13 @@ def _term_mux_cmd_start(words: list) -> int:
         w = words[i]
         b = w.replace("\\", "/").rsplit("/", 1)[-1].lower()
         if w in _TERM_MUX_KEYWORDS or patterns._ASSIGN_RE.match(w):
-            i += 1
+            i += 2 if w == "function" else 1
             continue
         if b in _TERM_MUX_WRAP_FLAGS:
-            i, _ = patterns._getopt_end(words, _TERM_MUX_WRAP_FLAGS[b], i + 1)
+            i, _ = patterns._getopt_end(words, _TERM_MUX_WRAP_FLAGS[b], i + 1,
+                                        patterns._WRAPPER_LONG_ARGS.get(b, ()))
+            if b == "flock" and i < len(words):
+                i += 1                         # the lock file
             if b == "timeout" and i < len(words) and patterns._DURATION_RE.match(words[i]):
                 i += 1
             while i < len(words) and patterns._ASSIGN_RE.match(words[i]):
@@ -29228,6 +29232,41 @@ _TERM_MUX_GIT_READONLY = frozenset((
 _TERM_MUX_SED_WRITE_RE = re.compile(r"(?:^|[;{}\s/!0-9$])[wWe](?:\s*\S|$)")
 
 
+_TERM_MUX_PERL_SIDE_RE = re.compile(
+    r"\bopen\b|\bsystem\b|\bexec\b|`|\bqx\b|%x|File\.|IO\.|\bspawn|\bsyscall|"
+    r"\bsysopen\b|\brename\b|\bsymlink\b|\blink\b|>>?\s*['\"]?[~/$]", re.IGNORECASE)
+_TERM_MUX_AWK_SIDE_RE = re.compile(
+    r"\bprintf?\b[^;}\n]{0,500}?(?:>>?|\|)|\bsystem\s*\(|\|\s*getline|\bclose\s*\(")
+
+
+def _term_mux_sed_scripts(args: list) -> list:
+    k, seen = patterns._getopt_end(args, "ef", 0, ("expression", "file"))
+    scripts = list(seen.get("e*", []))
+    if "--expression" in seen:
+        scripts.append(seen["--expression"])
+    if not scripts and "f" not in seen and k < len(args):
+        scripts.append(args[k])
+    return scripts
+
+
+def _term_mux_sed_writes(script: str) -> bool:
+    """A `w`/`W` write or `e` exec command in a sed script -- with `s`
+    bodies and `/re/` addresses removed first, so `/window/p` is not a
+    `w` command (QA round 7)."""
+    t = re.sub(r"s([^\\\n\w\s])(?:\\.|(?!\1).){0,2000}?\1(?:\\.|(?!\1).){0,2000}?\1", "s;", script)
+    t = re.sub(r"/(?:\\.|[^/\\\n]){0,2000}/", " ", t)
+    t = re.sub(r"\\(.)(?:\\.|(?!\1).){0,2000}?\1", " ", t)
+    return bool(re.search(r"(?:^|[;{}\s!0-9$,])[wWe](?:\s*\S|$)", t))
+
+
+def _term_mux_script_side_effects(b: str, args: list) -> bool:
+    if b in ("sed", "gsed"):
+        return any(_term_mux_sed_writes(s) for s in _term_mux_sed_scripts(args))
+    if b in ("perl", "ruby"):
+        return any(_TERM_MUX_PERL_SIDE_RE.search(a) for a in args if " " in a or "(" in a)
+    return any(_TERM_MUX_AWK_SIDE_RE.search(a) for a in args)
+
+
 def _term_mux_readonly(argv: list, i: int) -> bool:
     """True when argv[i:] is a command that cannot write the paths it names."""
     if i >= len(argv):
@@ -29252,7 +29291,9 @@ def _term_mux_readonly(argv: list, i: int) -> bool:
             return not any(a in ("-o", "--output") or a.startswith(("-o", "--output="))
                            for a in flags)
         if b == "uniq":
-            return len([a for a in args if not a.startswith("-")]) <= 1
+            k, _ = patterns._getopt_end(args, "fsw", 0, ("skip-fields", "skip-chars",
+                                                          "check-chars", "group"))
+            return len([a for a in args[k:] if not a.startswith("-")]) <= 1
         if b in ("dos2unix", "unix2dos"):
             return not any(a in ("-n", "--newfile") or (not a.startswith("--") and "n" in a[1:])
                            for a in flags)
@@ -29269,6 +29310,15 @@ def _term_mux_readonly(argv: list, i: int) -> bool:
                 k < len(args) and args[k].lower() == "config"
                 and any(a in ("-f", "--file") or a.startswith("--file=") for a in args[k:])):
             return False                  # `git diff --output=`, `git config --file`
+        if k < len(args) and args[k].lower() == "remote":
+            sub2 = [a for a in args[k + 1:] if not a.startswith("-")]
+            return not sub2 or sub2[0].lower() in ("show", "get-url")
+        if k < len(args) and args[k].lower() == "config":
+            rest2 = args[k + 1:]
+            if any(a in ("--get", "--get-all", "--get-regexp", "-l", "--list", "--show-origin")
+                   or a.startswith("--get") for a in rest2):
+                return True
+            return len([a for a in rest2 if not a.startswith("-")]) <= 1
         if k + 1 < len(args) and args[k].lower() in ("stash", "worktree", "submodule") \
                 and args[k + 1].lower() in ("list", "status", "show", "summary"):
             return True
@@ -29276,10 +29326,9 @@ def _term_mux_readonly(argv: list, i: int) -> bool:
     if b in ("sed", "gsed"):
         return not any((a.startswith("-") and not a.startswith("--") and "i" in a[1:])
                        or a.startswith("--in-place") for a in args) and not any(
-            _TERM_MUX_SED_WRITE_RE.search(a) for a in args if not a.startswith("-"))
+            _term_mux_sed_writes(s) for s in _term_mux_sed_scripts(args))
     if b in ("awk", "gawk", "mawk", "nawk"):
-        return "inplace" not in args and not any(
-            re.search(r">|\|\s*\"|system\s*\(", a) for a in args)
+        return "inplace" not in args and not any(_TERM_MUX_AWK_SIDE_RE.search(a) for a in args)
     if b == "sort":
         return not any(a.startswith(("-o", "--output")) or
                        (a.startswith("-") and not a.startswith("--") and "o" in a[1:])
@@ -29476,7 +29525,7 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
                             paths.extend(p2)
             hb = head.replace("\\", "/").rsplit("/", 1)[-1]
             if (not readonly and hb in ("sed", "gsed", "perl", "ruby", "awk", "gawk")
-                    and is_writer):
+                    and is_writer and not _term_mux_script_side_effects(hb, argv[i + 1:])):
                 # `sed -i 's|~/.tmux.conf|...|' README.md`: the script names
                 # the path as DATA; the walker already checked the FILE args.
                 readonly = True
@@ -29561,7 +29610,13 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     show|diff|commit|.../gh/rm/chmod/..., or sed/awk/sort/find without
     their write features) -- so ``sort -o``, ``perl -e``, ``flock cp``,
     ``curl -fsSLo``, ``wget -P`` and interpreter one-liners or here-doc
-    scripts naming a gated path all ask, even when they only read it.
+    scripts naming a gated path all ask, even when they only read it;
+    likewise interpreter code (python/node/perl/ruby/deno/awk/sed ``e``)
+    that mentions tmux next to a gated subcommand or ``-C`` asks, since
+    spawn APIs are unbounded. In-place editors (``sed -i``/``perl -i``/
+    ``awk -i inplace``) are judged by their FILE args only when their
+    script has no side-write/exec (``w``/``e``, ``open``/``system``/
+    backticks, ``print >``).
     (2) A destination walker for writes whose target is not spelled out
     as one word: where the verb
     actually writes: a redirect target, or the destination argument of
@@ -29622,6 +29677,8 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
     remote-repo tool writing ``tmux/.tmux.conf`` asks while prose fields
     never do."""
     cfg = getattr(policy, "term_mux_config", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}                     # malformed -> defaults (ask), never fail open
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
     if mode in ("off", "false") or raw_mode is False:
