@@ -28970,8 +28970,13 @@ def _term_mux_mcp_command(a) -> str:
                     walk(x, depth + 1)
         elif isinstance(v, (list, tuple)):
             if v and all(isinstance(x, str) for x in v):
-                # an argv list: quote each element so a message stays one word
-                parts.append(" ".join(shlex.quote(x) for x in v[:20000]))
+                if not re.search(r"[\s;&|<>`$()]", v[0]):
+                    # an argv list (`["git","commit","-m","msg"]`): quote each
+                    # element so a message stays one word
+                    parts.append(" ".join(shlex.quote(x) for x in v))
+                else:
+                    # lines of text / commands (send-keys ["cp ... ", "Enter"])
+                    parts.extend(v)
                 return
             for x in v:
                 walk(x, depth + 1)
@@ -28980,6 +28985,8 @@ def _term_mux_mcp_command(a) -> str:
     return "\n".join(parts)
 
 
+_TERM_MUX_REMOTE_TOOLS = frozenset(("scp", "rsync", "rclone"))
+_TERM_MUX_REMOTE_RE = re.compile(r"^[\w.@-]{2,}:(?!//)")
 _TERM_MUX_DEST_LAST = frozenset(("cp", "mv", "ln", "link", "install", "rsync",
                                  "scp", "ditto", "rclone", "gcp", "gmv"))
 _TERM_MUX_ALL_ARGS = frozenset(("tee", "sponge", "vim", "vi", "nvim", "nano",
@@ -29086,17 +29093,24 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
         if not rest:
             return True, []
         dest = rest[-1]
-        if re.match(r"^[\w.@-]{2,}:(?!//)", dest):
+        remote_ok = b in _TERM_MUX_REMOTE_TOOLS
+        if remote_ok and _TERM_MUX_REMOTE_RE.match(dest):
             return True, []                  # a remote destination
         out = {dest}
         spill_tool = b in ("rsync", "ditto", "rclone")
         tflag = "T" in seen or "--no-target-directory" in seen
         parent = bool(_TERM_MUX_GATED_PARENT_RE.match(dest))
+        dest_relevant = bool(parent or not re.match(r"^[/~$]", dest)
+                             or _term_mux_path_hit(dest.rstrip("/") + "/"))
         for s in rest[:-1][:4096]:
-            if re.match(r"^[\w.@-]{2,}:(?!//)", s):
-                continue                      # remote source: name unknown locally
+            remote_src = remote_ok and bool(_TERM_MUX_REMOTE_RE.match(s))
+            if remote_src:
+                # a remote source still lands locally under its basename
+                s = _TERM_MUX_REMOTE_RE.sub("", s, 1) or "."
             base = s.rstrip("/").replace("\\", "/").rsplit("/", 1)[-1]
-            if base and base != ".":
+            # rsync `src/` copies the CONTENTS (spill logic below), not `src`
+            contents_only = b == "rsync" and s.endswith("/")
+            if base and base != "." and not contents_only and (not remote_src or dest_relevant):
                 out.add(_term_mux_join(dest, base))
             # Contents (not the dir) land in a home/.config/etc parent:
             # rsync `src/`, cp `src/.` or `-T` (QA round 7: `cp -r dir/ ~/`
@@ -29246,23 +29260,94 @@ _TERM_MUX_AWK_SIDE_RE = re.compile(
     r"\bprintf?\b[^;}\n]{0,500}?(?:>>?|\|)|\bsystem\s*\(|\|\s*getline|\bclose\s*\(")
 
 
+_SED_LONG_OPTS = ("expression", "file", "line-length", "in-place", "null-data",
+                  "zero-terminated", "quiet", "silent", "regexp-extended", "separate",
+                  "sandbox", "debug", "posix", "follow-symlinks", "binary", "unbuffered",
+                  "help", "version")
+_SED_LONG_WITH_ARG = frozenset(("expression", "file", "line-length"))
+
+
+def _sed_long_name(name: str) -> str:
+    """GNU getopt: an unambiguous prefix names the long option."""
+    if name in _SED_LONG_OPTS:
+        return name
+    cands = [o for o in _SED_LONG_OPTS if o.startswith(name)] if name else []
+    return cands[0] if len(cands) == 1 else name
+
+
 def _term_mux_sed_scripts(args: list) -> list:
-    k, seen = patterns._getopt_end(args, "ef", 0, ("expression", "file"))
-    scripts = list(seen.get("e*", []))
-    if "--expression" in seen:
-        scripts.append(seen["--expression"])
-    if not scripts and "f" not in seen and k < len(args):
-        scripts.append(args[k])
+    """Every script a sed invocation runs: each -e/--expression (repeated,
+    clustered `-ne`, abbreviated `--expr=`), else the first operand. `-f`
+    files are unreadable here. Skips `-l N` / `--line-length N` values
+    (QA round 11)."""
+    scripts, has_file, k, n = [], False, 0, len(args)
+    operands = []
+    while k < n:
+        a = args[k]
+        if a == "--":
+            operands.extend(args[k + 1:])
+            break
+        if a.startswith("--") and len(a) > 2:
+            name, eq, val = a[2:].partition("=")
+            name = _sed_long_name(name)
+            if name in _SED_LONG_WITH_ARG and not eq and k + 1 < n:
+                k += 1
+                val = args[k]
+            if name == "expression":
+                scripts.append(val)
+            elif name == "file":
+                has_file = True
+            k += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in "efl":
+                    val = a[j + 1:]
+                    if not val and k + 1 < n:
+                        k += 1
+                        val = args[k]
+                    if ch == "e":
+                        scripts.append(val)
+                    elif ch == "f":
+                        has_file = True
+                    break
+                if ch == "i":
+                    break                     # -i[SUFFIX]: rest is the suffix
+                j += 1
+            k += 1
+            continue
+        operands.append(a)
+        k += 1
+    if not scripts and not has_file and operands:
+        scripts.append(operands[0])
     return scripts
 
 
-def _term_mux_sed_skip_delimited(t: str, i: int, delim: str) -> int:
-    """Index just past the next unescaped `delim` at/after i (len(t) if none)."""
+def _term_mux_sed_skip_delimited(t: str, i: int, delim: str, regex: bool = False) -> int:
+    """Index just past the next unescaped `delim` at/after i (len(t) if none).
+    In a regex part a `[...]` bracket expression is skipped whole: GNU reads
+    `/[/]/` as one address (QA round 11)."""
     n = len(t)
     while i < n:
         c = t[i]
         if c == "\\":
             i += 2
+            continue
+        if regex and c == "[":
+            j = i + 1
+            if j < n and t[j] == "^":
+                j += 1
+            if j < n and t[j] == "]":
+                j += 1                        # a leading `]` is literal
+            while j < n and t[j] != "]" and t[j] != "\n":
+                if t[j] == "[" and j + 1 < n and t[j + 1] in ":.=":
+                    close = t.find(t[j + 1] + "]", j + 2)
+                    j = (close + 2) if close >= 0 else n
+                    continue
+                j += 1
+            i = j + 1
             continue
         if c == delim or c == "\n":
             return i + 1
@@ -29274,7 +29359,8 @@ def _term_mux_sed_writes(script: str) -> bool:
     """A `w`/`W` write or `e` exec command (or an `s///w`/`e` flag) in a sed
     script. A linear one-pass scanner (QA round 10: the regex version had
     catastrophic backtracking on `\\a\\b\\b...`). Addresses (`/re/`,
-    `\\cREc`) and `s`/`y` bodies are skipped, so `/window/p` is not `w`."""
+    `\\cREc`, bracket expressions) and `s`/`y` bodies are skipped, so
+    `/window/p` is not `w`; `q`/`Q`/`l`/`L`/labels end at `;` (QA round 11)."""
     t, i, n = script[:200000], 0, min(len(script), 200000)
     while i < n:
         c = t[i]
@@ -29282,18 +29368,18 @@ def _term_mux_sed_writes(script: str) -> bool:
             i += 1
             continue
         if c == "/":
-            i = _term_mux_sed_skip_delimited(t, i + 1, "/")
+            i = _term_mux_sed_skip_delimited(t, i + 1, "/", True)
             while i < n and t[i] in "IM":
                 i += 1
             continue
         if c == "\\" and i + 1 < n:
-            i = _term_mux_sed_skip_delimited(t, i + 2, t[i + 1])
+            i = _term_mux_sed_skip_delimited(t, i + 2, t[i + 1], True)
             continue
         if c in "wWe":
             return True
-        if c in "sy" and i + 1 < n and t[i + 1] not in " \t\n\\;":
-            d = t[i + 1]
-            i = _term_mux_sed_skip_delimited(t, i + 2, d)
+        if c in "sy" and i + 1 < n and t[i + 1] not in " \t\n\\":
+            d = t[i + 1]                       # any delimiter, `;` included
+            i = _term_mux_sed_skip_delimited(t, i + 2, d, c == "s")
             i = _term_mux_sed_skip_delimited(t, i, d)
             if c == "s":
                 j = i
@@ -29303,10 +29389,25 @@ def _term_mux_sed_writes(script: str) -> bool:
                     j += 1
                 i = j
             continue
-        if c in "aicrRbtTv:#qQlL":
-            # text / file / label arguments run to the end of the command
-            stop = "\n;" if c in "btTv:" else "\n"
-            while i < n and t[i] not in stop:
+        if c in "aic":
+            # text to end of line, continued while a line ends with `\`
+            while i < n:
+                nl = t.find("\n", i)
+                if nl < 0:
+                    i = n
+                    break
+                if nl > 0 and t[nl - 1] == "\\":
+                    i = nl + 1
+                    continue
+                i = nl + 1
+                break
+            continue
+        if c in "rR#":
+            while i < n and t[i] != "\n":
+                i += 1
+            continue
+        if c in "btTv:qQlL":
+            while i < n and t[i] not in "\n;":
                 i += 1
             continue
         i += 1
@@ -29410,11 +29511,13 @@ def _term_mux_arg_hits(argv: list, i: int, cur: str) -> list:
     code/shell-text args, whole-word / glob / cwd-joined for plain ones)."""
     out = []
     globs = 0
+    head = argv[i].replace("\\", "/").rsplit("/", 1)[-1].lower() if i < len(argv) else ""
+    remote_cmd = head in _TERM_MUX_REMOTE_TOOLS or head in ("ssh", "mosh", "sftp")
     for a in argv[i + 1:]:
         if len(a) > 200000:
             a = a[:200000]
-        if re.match(r"^[\w.@-]{2,}:(?!//)", a):
-            continue                         # a remote `host:path`
+        if remote_cmd and _TERM_MUX_REMOTE_RE.match(a):
+            continue                         # a remote `host:path` (scp/rsync/ssh)
         m = patterns.TERM_MUX_PATH_RE.search(a)
         if m:
             out.append(_term_mux_join(cur, a) if " " not in a

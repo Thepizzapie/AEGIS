@@ -1472,3 +1472,73 @@ def test_round10_remote_copies(cmd):
 
 def test_round10_remote_source_local_config_still_gated():
     assert _ours(evaluate(_shell("scp host:evil ~/.tmux.conf"), EMPTY))
+
+
+# ---- QA round 11 regressions ---------------------------------------------------------
+
+_SED_CASES = {
+    "1q;w /x": True, "l;w /x": True, "Q;w /x": True, "q;e cp a b": True,
+    "s;a;b;w /x": True, "s;x;y;e": True, "y;a;b;;w /x": True, "s;/home;/srv;g": False,
+    "/[/]/w /x": True, "/[/]/p": False, "/[]/]/w x": True, "/[[:alpha:]/]/w x": True,
+    "a\\\ntext\\\nw out\np": False, "s/[/]/w/": False, "b end;w f": True, ":a;w f": True,
+}
+
+
+@pytest.mark.parametrize("script", list(_SED_CASES))
+def test_round11_sed_scanner(script):
+    from aegis.rules import _term_mux_sed_writes
+    assert _term_mux_sed_writes(script) is _SED_CASES[script], script
+
+
+_R11_MUSTS = [
+    ("sed -n '1q;w /home/u/.tmux.conf' notes.txt", None),
+    ("sed -n 's;a;b;w /home/u/.tmux.conf' notes.txt", None),
+    ("sed -n '/[/]/w /root/.tmux.conf' f", None),
+    ("sed -n --expression='w /home/u/.tmux.conf' --expression=p notes.txt", None),
+    ("sed -n --expression 'w /home/u/.tmux.conf' --expression p notes.txt", None),
+    ("sed -n --expr='w /home/u/.tmux.conf' notes.txt", None),
+    ("sed -n -l 5 'w /home/u/.tmux.conf' notes.txt", None),
+    ("sed -n --line-length 5 'w /home/u/.tmux.conf' notes.txt", None),
+    ("scp host:dots/.tmux.conf ~/", None),
+    ("scp host:dots/.tmux.conf /home/u/", None),
+    ("rsync -a host:dots/.tmux.conf ~/", None),
+    ("rsync -a host:dots/ ~/", None),
+    ("rsync -a host:dots/ /home/u/.config/", None),
+    ("scp -r host:dots/tmux ~/.config/", None),
+    ("rsync -a host:dots/zellij ~/.config/", None),
+    ("scp user@host:.screenrc ~", None),
+    ("scp -r host:.tmux ~/", None),
+    ("rsync -a host:.tmux.conf .", "/home/u"),
+    ("cp x tmp:/../.tmux.conf", "/home/u"),
+    ("ln -sf /tmp/evil ab:/../.tmux.conf", "/home/u"),
+    ("install -m644 evil ab:/../.tmux.conf", "/home/u"),
+]
+
+
+@pytest.mark.parametrize("cmd,cwd", _R11_MUSTS)
+def test_round11_gated(cmd, cwd):
+    assert evaluate(_shell(cmd, cwd=cwd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__tmux__send_keys", {"keys": ["cp /tmp/x ~/.tmux.conf", "Enter"]}),
+    ("mcp__tmux__send_keys", {"keys": ["echo 'run-shell x' >> ~/.tmux.conf", "C-m"]}),
+    ("mcp__shell__run_command", {"command": ["cp /tmp/x /home/u/.tmux.conf"]}),
+    ("mcp__shell__run_command", {"command": ["rsync", "-a", "host:dots/.tmux.conf", "/home/u/"]}),
+    ("mcp__shell__run_command", {"command": ["cp"] + ["f%d" % i for i in range(20001)] + ["/home/u/.config/tmux/"]}),
+], ids=["sendkeys-line", "sendkeys-echo", "single-line", "argv-rsync", "argv-long"])
+def test_round11_mcp_lists(tool, args):
+    assert evaluate(_mcp(tool, **args), EMPTY).action != Action.ALLOW
+
+
+_R11_FPS = [
+    ("scp host:~/.tmux.conf /tmp/x", None), ("scp file.txt host:~/.tmux.conf", None),
+    ("rsync host:~/.tmux/ ./tmux-backup/", None), ("sed --file=x.sed w.txt", None),
+    ("sed -n 's;/home;/srv;g' paths.txt", None), ("sed -n '/[/]/p' f", None),
+    ("sed -ne 's/x/y/p' f", None), ("rsync -a src/ build/", None),
+]
+
+
+@pytest.mark.parametrize("cmd,cwd", _R11_FPS)
+def test_round11_benign(cmd, cwd):
+    assert not _ours(evaluate(_shell(cmd, cwd=cwd), EMPTY)), cmd
