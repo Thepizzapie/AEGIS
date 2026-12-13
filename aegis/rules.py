@@ -28948,6 +28948,11 @@ def _term_mux_mcp_paths(v, key: str = "", _depth: int = 0) -> list:
     return out
 
 
+_TERM_MUX_PROSE_KEY_RE = re.compile(
+    r"^(?:description|desc|title|name|comment|summary|reason|explanation|note|notes"
+    r"|label|purpose|intent|rationale)$", re.IGNORECASE)
+
+
 def _term_mux_mcp_command(a) -> str:
     """Every string leaf of a shell-runner MCP tool's args, any key name
     (`commandline`, `cmdline`, ... -- QA round 2), list leaves joined."""
@@ -28959,8 +28964,10 @@ def _term_mux_mcp_command(a) -> str:
         if isinstance(v, str):
             parts.append(v)
         elif isinstance(v, dict):
-            for x in v.values():
-                walk(x, depth + 1)
+            for k, x in v.items():
+                # prose fields are not commands (QA round 7)
+                if not _TERM_MUX_PROSE_KEY_RE.search(str(k)):
+                    walk(x, depth + 1)
         elif isinstance(v, (list, tuple)):
             if v and all(isinstance(x, str) for x in v):
                 parts.append(" ".join(v))
@@ -28995,7 +29002,7 @@ _TERM_MUX_WRAP_FLAGS = {
     "chronic": "", "caffeinate": "tw",
 }
 _TERM_MUX_KEYWORDS = frozenset(("{", "}", "!", "then", "do", "else", "elif",
-                                "if", "while", "until", "function", "[[", "]]"))
+                                "if", "while", "until", "function"))
 
 
 def _term_mux_join(base: str, p: str) -> str:
@@ -29072,14 +29079,21 @@ def _term_mux_cmd_dests(argv: list, depth: int = 0):
         if not rest:
             return True, []
         dest = rest[-1]
-        out = [dest]
-        for s in rest[:-1]:
+        out = {dest}
+        spill_tool = b in ("rsync", "ditto", "rclone")
+        tflag = "T" in seen or "--no-target-directory" in seen
+        parent = bool(_TERM_MUX_GATED_PARENT_RE.match(dest))
+        for s in rest[:-1][:4096]:
             base = s.rstrip("/").replace("\\", "/").rsplit("/", 1)[-1]
-            if base:
-                out.append(_term_mux_join(dest, base))
-            if s.endswith("/") and _TERM_MUX_GATED_PARENT_RE.match(dest):
-                out.append(dest.rstrip("/") + "/.tmux.conf")     # unknown names into ~
-        return True, out
+            if base and base != ".":
+                out.add(_term_mux_join(dest, base))
+            # Contents (not the dir) land in a home/.config/etc parent:
+            # rsync `src/`, cp `src/.` or `-T` (QA round 7: `cp -r dir/ ~/`
+            # creates ~/dir, it does not spill).
+            if parent and ((spill_tool and s.endswith("/")) or s.rstrip("/").endswith("/.")
+                           or s == "." or tflag):
+                out.add(dest.rstrip("/") + "/.tmux.conf")
+        return True, list(out)
     if b in _TERM_MUX_ALL_ARGS:
         if b in ("vim", "vi", "nvim") and any(a in ("-R", "-M") for a in args):
             return False, []               # read-only view
@@ -29271,9 +29285,20 @@ def _term_mux_readonly(argv: list, i: int) -> bool:
                        (a.startswith("-") and not a.startswith("--") and "o" in a[1:])
                        for a in args)
     if b in ("find", "fd", "fdfind"):
-        return not any(a in ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-x", "-X",
-                             "--exec", "--exec-batch") or a.startswith(("-fprint", "-fls"))
-                       for a in args)
+        if any(a == "-delete" or a.startswith(("-fprint", "-fls")) for a in args):
+            return False
+        k = 0
+        while k < len(args):                  # every -exec'd command read-only
+            if args[k] in ("-exec", "-execdir", "-ok", "-okdir", "-x", "-X", "--exec",
+                           "--exec-batch"):
+                j = k + 1
+                while j < len(args) and args[j] not in (";", "+"):
+                    j += 1
+                if j == k + 1 or not _term_mux_readonly(args[k + 1:j], 0):
+                    return False
+                k = j
+            k += 1
+        return True
     return False
 
 
@@ -29334,7 +29359,8 @@ def _term_mux_gated_dir(cur: str) -> bool:
     return bool(cur and _term_mux_path_hit(cur.rstrip("/\\") + "/"))
 
 
-def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tuple:
+def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0,
+                              need_paths: bool = True) -> tuple:
     """(live, write, paths) for a shell command. `live`: an exec installed
     into a running tmux/screen server. `write`: some simple command WRITES
     (redirect target, or the destination argument of cp/mv/ln/install/
@@ -29368,7 +29394,12 @@ def _term_mux_shell_findings(ev: Event, scans: list, cwd, _depth: int = 0) -> tu
                 cmd.append(t)
         if cmd:
             cmds.append(cmd)
-        for words in cmds[:20000]:
+        for words in cmds:
+            if write and not need_paths:
+                break                # one write decides; paths only feed `allow`
+            if write and len(paths) > 256:
+                paths.append("\x00too-many-targets")   # never allow-listed
+                break
             argv, targets = _term_mux_split_redirects(words)
             i = _term_mux_cmd_start(argv)
             head = argv[i].lower() if i < len(argv) else ""
@@ -29604,7 +29635,8 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
         return would
 
     def _shell_decision(raw: str, scans: list, human_escape: bool) -> Optional[Decision]:
-        live, write, paths = _term_mux_shell_findings(ev, scans, ev.cwd)
+        live, write, paths = _term_mux_shell_findings(
+            ev, scans, ev.cwd, need_paths=bool(cfg.get("allow")))
         if not (live or write):
             return None
         if human_escape or os.environ.get("AEGIS_ALLOW_TERM_MUX_CONFIG"):
@@ -29626,7 +29658,8 @@ def rule_term_mux_config_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         a = ev.args if isinstance(ev.args, dict) else {}
-        tool = str(ev.tool or "")
+        # camelCase -> snake tokens (`getDiagnostics`, `readFile`; QA round 7)
+        tool = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(ev.tool or ""))
         is_mcp = ev.action == ActionClass.MCP
         if is_mcp and _TERM_MUX_MCP_RUNNER_RE.search(tool):
             cmd = _term_mux_mcp_command(a)

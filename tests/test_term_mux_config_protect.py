@@ -1005,9 +1005,75 @@ def test_round6b_popd_restores_cwd():
     "git commit -m \"x " + _BT + "tmux source /x" + _BT + "\"",
     "tmux pipe-pane -o 'cat >> ~/.tmux.conf'",
     "tmux run-shell 'cp /tmp/e ~/.tmux.conf'",
-    "cp -r e/ ~/",
+    "cp -r e/. ~/",
     "rsync -a e/ ~/",
     "tar -xf x.tar -C ~",
 ])
 def test_round6b_still_gated(cmd):
     assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+# ---- QA round 7 regressions ----------------------------------------------------------
+
+BT = "`"
+_R7_FPS = [
+    "git commit -m \"$(cat <<'EOF'\nfix(tmux): quote\n\nAlso " + BT + "tmux source-file ~/.tmux.conf" + BT + ".\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nStep 1) run " + BT + "tmux set -g status-right '#(date)'" + BT + "\nEOF\n)\"",
+    "gh pr create --title \"feat(tmux): status\" --body \"$(cat <<'EOF'\n- Users add " + BT + "set -g status-right '#(~/bin/status)'" + BT + "\n- [x] " + BT + "tmux source-file ~/.tmux.conf" + BT + " reloads\nEOF\n)\"",
+    "[[ -f ~/.tmux.conf ]] && echo exists",
+    "[[ -d ~/.tmux/plugins/tpm ]] || echo \"no tpm\"",
+    "if [[ -f ~/.config/tmux/tmux.conf ]]; then echo xdg; fi",
+    "[[ -e ~/.screenrc ]] && cat ~/.screenrc",
+    "mv *.conf backup/", "cp ~/*.conf /tmp/", "tar czf confs.tgz *.conf", "zip backup.zip *.conf",
+    "python3 lint.py *.conf", "npx prettier --write \"**/*.conf\"",
+    "cp -r scripts/ ~/", "sudo cp -r nginx/ /etc/", "cp -r config/ ~/.config/",
+    "tmux source-file -n ~/.tmux.conf",
+    "find ~/.tmux -exec grep -l bind {} +", "fd . ~/.tmux -x cat",
+]
+
+
+@pytest.mark.parametrize("cmd", _R7_FPS)
+def test_round7_false_positives_fixed(cmd):
+    assert not _ours(evaluate(_shell(cmd, cwd="/home/u/projects/app"), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__ide__getDiagnostics", {"uri": "file:///home/u/.tmux.conf"}),
+    ("mcp__fs__readFile", {"path": "/home/u/.tmux.conf"}),
+    ("mcp__fs__readTextFile", {"path": "/home/u/.tmux.conf"}),
+    ("mcp__fs__listDirectory", {"path": "/home/u/.tmux"}),
+    ("mcp__shell__run_command", {"command": "npm test", "description": "Reload ~/.tmux.conf docs check"}),
+])
+def test_round7_mcp_reads_and_prose(tool, args):
+    assert not _ours(evaluate(_mcp(tool, **args), EMPTY)), tool
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<EOF\nx\nEOF\n)\" && tmux source /x",
+    "echo \"$(cat <<'EOF'\nx\nEOF\n)\" \"$(tmux source /x)\"",
+    "cp -r e/. ~/",
+    "cp -rT e ~/",
+    "rsync -a e/ ~/",
+    "find ~/.tmux -exec cp /tmp/e {} \\;",
+    "cp x ~/.tmux.c*",
+])
+def test_round7_still_gated(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+def test_round7_camelcase_write_tool_still_gated():
+    assert _ours(evaluate(_mcp("mcp__fs__writeFile", path="/home/u/.tmux.conf", content="x"), EMPTY))
+
+
+@pytest.mark.parametrize("cmd,cwd,allow", [
+    ("rsync " + "x/ " * 166000 + " ~/.config/", "/home/u/.config/tmux", None),
+    ("rsync -a " + "./ " * 166000 + "/home/u/", "/home/u/.tmux", None),
+    ("cd tmux; cp a tmux.conf; " * 20000, None, None),
+    ("cd tmux; cp a tmux.conf; " * 20000, None, ["^/x/"]),
+], ids=["rsync-many", "rsync-dot", "cd-cp", "cd-cp-allow"])
+def test_round7_perf(cmd, cwd, allow):
+    from aegis.rules import rule_term_mux_config_protect
+    p = Policy(term_mux_config={"allow": allow}) if allow else EMPTY
+    start = time.time()
+    rule_term_mux_config_protect(_shell(cmd, cwd=cwd), p)
+    assert time.time() - start < 1.0

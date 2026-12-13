@@ -479,7 +479,7 @@ class Policy:
     # starts. See rules.rule_editor_startup_protect.
     editor_startup: dict = field(default_factory=dict)
     # Terminal-multiplexer config exec-hijack protection: {mode: deny|ask|
-    # monitor|off, allow: [regex on path/command]}. Empty -> defaults
+    # monitor|off, allow: [regex on the target path]}. Empty -> defaults
     # (mode=ask). Covers tmux/screen/byobu/Zellij/tmuxinator/tmuxp config
     # and plugin dirs, plus `tmux set-hook/bind/source-file/set ... #(...)`
     # and `screen -X exec|backtick|...` into a running server. See

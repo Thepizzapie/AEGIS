@@ -17830,6 +17830,10 @@ def _tmux_cmds_hit(args, depth: int = 0) -> bool:
         name = _tmux_resolve(cmd[0])
         rest = cmd[1:]
         if name in _TMUX_GATED_CMDS:
+            if name == "source-file":
+                _k, sflags = _getopt_end(rest, "t")
+                if "n" in sflags:
+                    continue                 # -n: parse/syntax-check only
             return True
         if name in ("set-option", "set-window-option"):
             if any("#(" in a for a in rest):
@@ -17955,7 +17959,7 @@ def _mask_inert_quotes(s: str) -> str:
     if "'" not in s and "<<" not in s and "\\" not in s:
         return s
     out = list(s)
-    i, n, dq = 0, len(s), False
+    i, n, dq, dq_subst = 0, len(s), False, False
     while i < n:
         c = s[i]
         if c == "\\":
@@ -17969,10 +17973,18 @@ def _mask_inert_quotes(s: str) -> str:
         if dq:
             if c == '"':
                 dq = False
-            i += 1
-            continue
-        if c == '"':
-            dq = True
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and s[i + 1] == "(":
+                dq_subst = True
+            if not (dq_subst and c == "<" and s.startswith("<<", i)
+                    and not s.startswith("<<<", i)):
+                i += 1
+                continue
+            # `"$(cat <<'EOF' ... EOF)"`: a here-doc inside a command
+            # substitution inside double quotes (QA round 7) -- fall through.
+        if c == '"' and not dq:
+            dq, dq_subst = True, False
             i += 1
             continue
         if c == "'":
@@ -18175,8 +18187,10 @@ _HOME_PREFIX_RE = re.compile(
     r"^(?:~[\w.-]*|\$\{?HOME\}?|/home/[^/]+|/Users/[^/]+|/root)(?=/|$)")
 
 
-_TERM_MUX_NAMES = (".tmux.conf", ".screenrc", ".byobu", ".tmuxinator",
-                   ".tmuxp", "zellij", "config.kdl", "tmux.conf")
+# Distinctive fragments a glob must carry literally (QA round 7: `*.conf`
+# matched via "conf" -- and bash's `*` never matches a dotfile anyway).
+_TERM_MUX_NAMES = (".tmux", "tmux", ".screenrc", "screenrc", ".byobu", "byobu",
+                   ".tmuxinator", ".tmuxp", "zellij", "tmate")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -18191,7 +18205,7 @@ def term_mux_glob_hit(word: str) -> bool:
         # matching it would cost more than it is worth -- judge it a hit.
         return any(t in word.lower() for t in _TERM_MUX_NAMES)
     runs = [r for r in re.split(r"[*?\[\]/\\]+", word.lower()) if len(r) >= 3]
-    if not any(any(r in t for t in _TERM_MUX_NAMES) for r in runs):
+    if not any(any(r in t or t in r for t in _TERM_MUX_NAMES) for r in runs):
         return False
     w = _HOME_PREFIX_RE.sub("~", word.replace("\\", "/")).lower()
     try:
