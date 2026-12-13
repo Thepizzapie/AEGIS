@@ -47,6 +47,18 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/home/[^/]+/dotfiles/']   # regexes on the (normalized) path
 
+# Terminal-multiplexer config exec hijack (optional tuning). Built in and
+# ON by default (mode: ask): any write to ~/.tmux.conf (+ .local),
+# ~/.screenrc, /etc/tmux.conf, ~/.tmux/** (TPM plugins), ~/.config/{tmux,
+# zellij,byobu,tmuxinator,tmuxp}/**, ~/.byobu/**, and any tmux command that
+# installs a hook/binding/#(...) status command/default-command/sourced
+# file into a running server (or `screen -X exec|backtick|source|...`)
+# asks a human first. Confirm with AEGIS_ALLOW_TERM_MUX_CONFIG=1 or a
+# trailing '# aegis-allow' on a shell command; a spawned agent cannot.
+#   term_mux_config:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/home/[^/]+/dotfiles/']   # regexes on the path / command
+
 # mise / asdf config exec hijack (optional tuning). Built in and ON by
 # default (mode: ask): a write to mise.toml/.mise.toml/~/.config/mise/
 # config.toml/.tool-versions that ADDS a hook, env._.source/_.path,

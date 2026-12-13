@@ -478,6 +478,13 @@ class Policy:
     # code on the editor's next launch -- including the one `git commit`
     # starts. See rules.rule_editor_startup_protect.
     editor_startup: dict = field(default_factory=dict)
+    # Terminal-multiplexer config exec-hijack protection: {mode: deny|ask|
+    # monitor|off, allow: [regex on path/command]}. Empty -> defaults
+    # (mode=ask). Covers tmux/screen/byobu/Zellij/tmuxinator/tmuxp config
+    # and plugin dirs, plus `tmux set-hook/bind/source-file/set ... #(...)`
+    # and `screen -X exec|backtick|...` into a running server. See
+    # rules.rule_term_mux_config_protect.
+    term_mux_config: dict = field(default_factory=dict)
     # mise/asdf config exec-hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path / whole command]}. Empty -> defaults (mode=ask).
     # Covers mise.toml/.mise.toml/~/.config/mise/config.toml/.tool-versions

@@ -17311,3 +17311,119 @@ def _jsc_primitive_spans_raw(text: str) -> "collections.Counter":
                 continue
             out[(label, _line(m.start()))] += 1
     return out
+
+
+# ---- Terminal-multiplexer config exec hijack (tmux / GNU screen / byobu /
+# Zellij / tmuxinator / tmuxp) -- `rules.rule_term_mux_config_protect`.
+#
+# A multiplexer's config is a COMMAND SCRIPT, not data: tmux executes every
+# line of `~/.tmux.conf` as a tmux command when its server starts (and on
+# every `tmux source`), and several of those commands spawn `/bin/sh` as the
+# human -- `run-shell`/`if-shell`, a `#(...)` in ANY format option
+# (`status-left`/`status-right`/`window-status-format`/`set-titles-string`
+# re-run it every `status-interval`, 15 s by default, for as long as the
+# server lives), `default-command`/`default-shell` (every new window/pane),
+# `set-hook`/hook options (`after-new-window`, `pane-focus-in`, ...), key
+# bindings that `run-shell`, `copy-command`/`copy-pipe`, `source-file` of
+# another file, and TPM's `set -g @plugin 'user/repo'` (clones and RUNS the
+# repo's `*.tmux` scripts). GNU screen's `.screenrc` has the same shape
+# (`exec`, `backtick`, `screen <cmd>`, `shell`, `source`), as do byobu's
+# config dir (it generates the tmux/screen config), Zellij's `config.kdl`/
+# layouts (`command` panes) and plugin dir, and tmuxinator/tmuxp project
+# files (`pre_window`/`on_project_start`/`shell_command`). Nothing in it is
+# content-gateable in a useful way (any line can `source-file` another), so
+# the file/dir path itself is the signal -- the editor-startup guard's
+# "every write asks" posture.
+#
+# Every one of those runs OUTSIDE the agent's hooked tool loop: as the human,
+# in the human's terminal, typically long after the agent's session ended,
+# so no Aegis guard ever sees the command text.
+_TMUX_SUFFIX = r"(?:[.\-_][^\s'\"/\;&|)]{1,64})?"
+_MUX_CONFIG_DIRS = r"(?:tmux|zellij|byobu|tmuxinator|tmuxp)"
+TERM_MUX_PATH_RE = re.compile(
+    # ~/.tmux.conf (+ oh-my-tmux's .tmux.conf.local and similar suffixes),
+    # GNU screen's ~/.screenrc -- any directory (they are dotfiles of $HOME,
+    # but `screen -c`/`tmux -f`/`source-file` can load one from anywhere).
+    r"(?:^|[\s'\"/\\=])\.tmux\.conf" + _TMUX_SUFFIX + _CI_END
+    + r"|(?:^|[\s'\"/\\=])\.screenrc" + _TMUX_SUFFIX + _CI_END
+    # System-wide: /etc/tmux.conf, /etc/screenrc, and a `tmux/tmux.conf`
+    # under any parent (covers `$XDG_CONFIG_HOME/tmux/tmux.conf` with any
+    # spelling of the variable, and /usr/local/etc/tmux.conf via `etc`).
+    + r"|(?:^|[\s'\"/\\=])etc" + _WIN_TRIM + _SEP + r"(?:tmux\.conf|screenrc)" + _CI_END
+    + r"|(?:^|[\s'\"/\\=])tmux" + _WIN_TRIM + _SEP + r"tmux\.conf" + _CI_END
+    # Whole per-user dirs: ~/.tmux/** (TPM plugins `~/.tmux/plugins/*/*.tmux`,
+    # sourced conf fragments), ~/.byobu/**, ~/.tmuxinator/**, ~/.tmuxp/**,
+    # and ~/.config/{tmux,zellij,byobu,tmuxinator,tmuxp}/** -- the bare
+    # directory too, for `rsync -a evil/ ~/.tmux/`-style placement.
+    + r"|(?:^|[\s'\"/\\=])\.(?:tmux|byobu|tmuxinator|tmuxp)" + _WIN_TRIM
+    + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
+    + r"|(?:^|[\s'\"/\\=])(?:\.config|XDG_CONFIG_HOME\}?)" + _WIN_TRIM + _SEP
+    + _MUX_CONFIG_DIRS + _WIN_TRIM + r"(?:" + _SEP + _CI_SEG + r"|" + _CI_END + r")"
+    # macOS Zellij config dir.
+    + r"|org\.Zellij-Contributors\.Zellij",
+    re.IGNORECASE,
+)
+# `find -name '*tmux.conf'`/`-path '*/.tmux/*'` indirection, same reason
+# every other `*_FIND_RE` in this file exists.
+TERM_MUX_FIND_RE = _find_predicate_re(
+    r"(?:tmux\\?\.conf|screenrc|\\?\.tmux[/\\*]|\\?\.byobu|zellij)")
+
+
+def term_mux_find_hit(cmd: str) -> bool:
+    return _find_word_and_predicate_hit(cmd, TERM_MUX_FIND_RE)
+
+
+# Write verbs the shared five-verb `touches_target` set misses for this
+# surface: `install(1)`, `git clone/pull/checkout/...` into ~/.tmux/plugins
+# (exactly how TPM plugins land), `patch`, archive extractors given a dest.
+TERM_MUX_EXTRA_WRITE_RE = re.compile(
+    r"(?:^|[\s;&|(`])(?:install|patch|unzip|bsdtar|7z|cpio|stow|chezmoi|yadm|degit)\b"
+    r"|\bgit\b[^|;&\n]{0,200}?\b(?:clone|pull|checkout|switch|restore|reset|merge|worktree|submodule)\b",
+    re.IGNORECASE,
+)
+
+# Live-server persistence: a tmux/screen invocation that installs a command
+# into an ALREADY-RUNNING server (the human's own session, typically) where
+# it fires later, unattended, outside the agent's hooks -- the runtime
+# equivalent of editing the config file. Immediate, one-shot forms
+# (`tmux run-shell 'x'`, `tmux new-window 'x'`, `tmux send-keys`) are NOT
+# gated here: their command text is in the agent's own hooked command line
+# where every other guard already scans it.
+#
+# `(?:[^|&;\n]|\;)` -- a tmux command sequence uses an escaped `\;` as its
+# separator, so it must not end the scan the way a bare shell `;` does.
+# `tmux` must be the command word (string start, or after whitespace/a
+# shell operator/paren/quote/path separator) -- a bare word-boundary also
+# matched the `tmux` inside `~/.tmux.conf`, so `grep bind ~/.tmux.conf`
+# read as `tmux bind`. `(?:[^|&;\n]|\\;)`: tmux's own escaped `\;`
+# separator continues the scan; a bare shell `;` ends it.
+_TMUX_INVOKE = (r"(?:^|(?<=[\s;&|(`'\"/\\]))tmux(?:\.exe)?(?=\s)"
+                r"(?:[^|&;\n]|\\;){0,600}?")
+_TMUX_HOOK_NAMES = (
+    r"after-[a-z][a-z-]{1,40}|alert-(?:activity|bell|silence)|command-error"
+    r"|client-(?:active|attached|detached|focus-in|focus-out|resized"
+    r"|session-changed|light-theme|dark-theme)"
+    r"|pane-(?:died|exited|focus-in|focus-out|mode-changed|set-clipboard|title-changed)"
+    r"|session-(?:closed|created|renamed|window-changed)"
+    r"|window-(?:layout-changed|linked|renamed|resized|unlinked)"
+)
+TMUX_LIVE_PERSIST_RE = re.compile(
+    # Always-exec-bearing subcommands (a hook, a key binding, an alias, or
+    # loading a whole config file).
+    _TMUX_INVOKE + r"(?<![\w-])(?:set-hook|source-file|source|bind-key|bind"
+    r"|command-alias)(?![\w-])"
+    # set-option/set/setw/set-window-option whose value is a `#(...)` shell
+    # format, or whose option is itself a program/hook/plugin slot.
+    + r"|" + _TMUX_INVOKE + r"(?<![\w-])(?:set-option|set|setw|set-window-option)(?![\w-])"
+    r"(?:[^|&;\n]|\\;){0,600}?"
+    r"(?:#\(|(?<![\w-])(?:default-command|default-shell|copy-command|@plugin"
+    r"|" + _TMUX_HOOK_NAMES + r")(?![\w-]))",
+    re.IGNORECASE,
+)
+# `screen -X <cmd>` / `screen -S x -X <cmd>`: sends a command to a running
+# screen session. Gate the ones that persist an exec into it.
+SCREEN_LIVE_PERSIST_RE = re.compile(
+    r"\bscreen\b[^|&;\n]{0,300}?(?<!\S)-X\s+['\"]?"
+    r"(?:exec|backtick|source|bind|bindkey|shell|defshell|eval|register)\b",
+    re.IGNORECASE,
+)
