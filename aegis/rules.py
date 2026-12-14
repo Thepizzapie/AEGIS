@@ -17698,40 +17698,55 @@ def _ts_tmux_region_hit(seg: str, start: int, end: int) -> bool:
     return bool(st and _TS_TMUX_SETVAL_RE.search(sub, st.end()))
 
 
+def _ts_any_tmux(text: str):
+    """A match object naming tmux/byobu (always non-None for a text that
+    passed the substring prefilter)."""
+    return re.search(r"tmux|byobu", text, re.IGNORECASE) or re.search(r"^", text)
+
+
 def _ts_tmux_live_hit(text: str):
     """Live tmux-server persistence (QA rounds 3-6): a hook or key binding
     (any command), a server-global environment variable, or an option whose
     value runs code, set on a long-lived server (an orchestrator's) runs
-    code with no file written. Each tmux invocation is judged up to its
-    first `send-keys` (the payload is pane input, not a tmux command); a
-    tmux reading commands from stdin is judged on the whole text. Linear;
-    past the segment budget it fails closed."""
+    code with no file written. Each tmux invocation is split into its
+    tmux commands (at a backslash-`;`), and each command is judged up to
+    its first `send-keys` (the payload is pane input, not a tmux command --
+    but a payload that itself mentions tmux is judged in turn). A tmux
+    reading commands from stdin is judged on the whole text. Linear; past
+    the segment budget it fails closed."""
     low = text.lower()
     if "tmux" not in low and "byobu" not in low:
         return None
-    segs = re.split(r"[;&|\n]", _TS_TMUX_SEMI_RE.sub(" \x1f ", text))
+    marked = _TS_TMUX_SEMI_RE.sub(" \x1f ", text)
+    segs = re.split(r"[;&|\n]", marked)
     if len(segs) > _TS_TMUX_SEG_MAX:
-        return _TS_TMUX_RE.search(text)
+        return _ts_any_tmux(text)
     stdin_mode = re.search(r"(?<![\w-])xargs\b", text) is not None
-    for seg in segs:
-        pos = 0
-        while True:
-            t = _TS_TMUX_RE.search(seg, pos)
-            if not t:
-                break
-            s = _TS_TMUX_SEND_RE.search(seg, t.end())
-            end = s.start() if s else len(seg)
-            if _ts_tmux_region_hit(seg, t.end(), end):
+    work = list(segs)
+    budget = 4 * len(text) + 1000
+    while work:
+        seg = work.pop()
+        budget -= len(seg) + 1
+        if budget < 0:
+            return _ts_any_tmux(text)                    # fail closed
+        t = _TS_TMUX_RE.search(seg)
+        if not t:
+            continue
+        for cmd in seg[t.end():].split("\x1f"):
+            s = _TS_TMUX_SEND_RE.search(" " + cmd)
+            region = cmd if not s else cmd[:max(s.start() - 1, 0)]
+            if _ts_tmux_region_hit(region, 0, len(region)):
                 return t
-            if _TS_TMUX_STDIN_RE.search(" " + seg[t.end():end]):
+            if _TS_TMUX_STDIN_RE.search(" " + region):
                 stdin_mode = True
-            if not s:
-                break
-            pos = s.end()
+            if s:
+                payload = cmd[s.end() - 1:]
+                if _TS_TMUX_RE.search(payload):
+                    work.append(payload)
     if stdin_mode and _TS_TMUX_RE.search(text):
-        flat = " " + _TS_TMUX_SEMI_RE.sub(" \x1f ", text)
+        flat = " " + marked
         if _ts_tmux_region_hit(flat, 0, len(flat)):
-            return _TS_TMUX_RE.search(text)
+            return _ts_any_tmux(text)
     return None
 
 

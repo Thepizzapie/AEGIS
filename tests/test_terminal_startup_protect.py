@@ -780,3 +780,22 @@ def test_qa6_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux send-keys -t s hi Enter " + chr(92) + "; set-hook -g client-attached 'run /tmp/x'",
+    "tmux send -t s hi " + chr(92) + "; bind x run-shell /tmp/x",
+    "tmux send-keys -t s 'ok' Enter ';' setenv -g BASH_ENV /tmp/p",
+])
+def test_qa6_send_keys_chain_not_hidden(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tmux send-keys " * 30000 + chr(92) + "; x",
+                                 ("tmux send-keys 'tmux send-keys " * 2000) + "x",
+                                 "tmux " + (chr(92) + "; ") * 60000])
+def test_qa6_live_hit_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
