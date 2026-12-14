@@ -972,3 +972,54 @@ def test_qa10_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+# ---- QA round 11 regressions -------------------------------------------------
+QA11_IMPLICIT = [
+    "x=$(sed -e \"s/(.*//\" f); tmux set-hook -g client-attached \"run x\"",
+    "x=$(awk -F\"(\" '{print $1}' f); tmux bind -n F2 run-shell x",
+    "x=$(tr -d \"(\" < f); tmux setenv -g BASH_ENV /tmp/x",
+    "n=$(grep -c \"(\" a.c); tmux bind-key -n F1 run-shell \"x\"",
+    "x=$(echo \"(\"); tmux bind F1 run-shell x",
+    "cat <(echo \"(\") ; tmux bind F1 run x",
+    "v=$(echo ${v//(/_}); tmux bind F1 run-shell x",
+    "x=$(echo 'unterminated ; tmux bind F1 run x",
+    "tmux run -c /tmp -C 'bind F1 run x'",
+    "tmux run-shell -c \"$PWD\" -C \"set-hook -g client-attached 'run x'\"",
+    "tmux display-menu -T m A a 'display a' '' Item k 'bind F7 run x'",
+    "tmux display-panes 'bind F6 run x'",
+    "tmux displayp -d 0 'set-hook -g client-attached \"run x\"'",
+    "tmux new -d \"sh -c \\\"tmux bind F1 run x\\\"\"",
+]
+
+
+@pytest.mark.parametrize("cmd", QA11_IMPLICIT)
+def test_qa11_tmux(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+def test_qa11_deep_nesting_fails_closed():
+    inner = "tmux bind F1 run x"
+    for _ in range(6):
+        inner = "tmux new \"sh -c '" + inner.replace("'", "") + "'\""
+    d = rules.rule_terminal_startup_protect(_shell(inner), EMPTY)
+    assert d is not None and d.rule == RULE
+
+
+@pytest.mark.parametrize("cmd", [
+    "x=$(sed -e \"s/(.*//\" f); echo $x", "tmux new -d -c \"$(pwd)\" -s w",
+    "diff <(tmux ls) <(cat list.txt)", "tmux send-keys -t w \"echo $(date)\" Enter",
+    "for p in $(tmux list-panes -F '#{pane_id}'); do tmux send-keys -t $p 'q' Enter; done",
+    "tmux display-menu -T m A a 'display a' '' B b 'display b'",
+])
+def test_qa11_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["$(\"" * 50000, "tmux $(\"${(" * 30000,
+                                 "tmux new \"sh -c 'tmux new \\\"sh -c " * 3000])
+def test_qa11_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3

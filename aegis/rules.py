@@ -17549,6 +17549,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     the arguments tmux itself runs as tmux commands are re-judged
     (``if-shell`` commands, ``run-shell -C``, confirm/prompt/choose
     templates, every third ``display-menu`` positional).
+    Round 11 (code review, real tmux 3.4) found a ``(`` inside double
+    quotes in a ``$(..)`` body (``$(sed "s/(.*//" f)``) unbalancing the
+    scan and hiding later commands (HIGH regression from round 10), plus
+    ``run-shell -c DIR``, ``display-menu`` separators and
+    ``display-panes`` templates. Closed: a context-stack scanner (nested
+    parens, double quotes, ``${..}``, single quotes) finds the body end;
+    an unbalanced body, an unterminated quote or a nesting-depth limit now
+    marks the parse UNCERTAIN and the whole text is judged (fail closed);
+    multi-word arguments mentioning tmux (``sh -c "tmux ..."``) are
+    re-tokenized.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17753,7 +17763,7 @@ def _ts_any_tmux(text: str):
     return re.search(r"tmux|byobu", text, re.IGNORECASE) or re.search(r"^", text)
 
 
-def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
+def _ts_shell_commands(text: str, max_words: int = 200000, info: Optional[dict] = None) -> list:
     """Quote-aware split of shell text into simple commands (lists of
     unquoted words). Single/double quotes and backslashes are honoured, so
     a `;`/`&&`/`|` INSIDE a quoted tmux argument never ends the command
@@ -17788,7 +17798,10 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
         c = text[i]
         if c == "'":
             j = text.find("'", i + 1)
-            j = n if j < 0 else j
+            if j < 0:
+                j = n
+                if info is not None:
+                    info["uncertain"] = True
             cur.append(text[i + 1:j])
             has = True
             i = j + 1
@@ -17821,22 +17834,11 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
             # `$(..)`, `$((..))`, `<(..)`, `>(..)` stay INSIDE the current
             # word (QA round 10: splitting at `(` cut the tmux invocation and
             # hid everything after it). Balanced, quote-aware, linear.
-            j = i + 2
-            depth_ = 1
-            while j < n and depth_:
-                ch = text[j]
-                if ch == "'":
-                    k_ = text.find("'", j + 1)
-                    j = n if k_ < 0 else k_ + 1
-                    continue
-                if ch == "\\":
-                    j += 2
-                    continue
-                if ch == "(":
-                    depth_ += 1
-                elif ch == ")":
-                    depth_ -= 1
-                j += 1
+            j, ok = _ts_subst_end(text, i + 2)
+            if not ok and info is not None:
+                # Unbalanced body (QA round 11): the rest of the text cannot
+                # be split reliably -- the caller judges the whole text.
+                info["uncertain"] = True
             cur.append(text[i:j])
             has = True
             i = j
@@ -17878,6 +17880,50 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
 
 class _TsTooBig(Exception):
     pass
+
+
+def _ts_subst_end(text: str, j: int):
+    """End index of a `$(`/`<(`/`>(` body starting at `j` (just past the
+    `(`), and whether it closed. A context stack tracks nested `(..)`,
+    double-quoted strings (inside which a bare `(` is text), `${..}` and
+    single quotes, so `$(sed "s/(.*//" f)` closes where bash closes it (QA
+    round 11). Linear."""
+    n = len(text)
+    stack = ["("]
+    while j < n and stack:
+        ch = text[j]
+        top = stack[-1]
+        if ch == "\\":
+            j += 2
+            continue
+        if top == '"':
+            if ch == '"':
+                stack.pop()
+            elif ch == "$" and j + 1 < n and text[j + 1] in "({":
+                stack.append("(" if text[j + 1] == "(" else "{")
+                j += 1
+            j += 1
+            continue
+        if ch == "'":
+            k_ = text.find("'", j + 1)
+            if k_ < 0:
+                return n, False
+            j = k_ + 1
+            continue
+        if ch == '"':
+            stack.append('"')
+        elif ch == "$" and j + 1 < n and text[j + 1] == "{":
+            stack.append("{")
+            j += 1
+        elif top == "{":
+            if ch == "}":
+                stack.pop()
+        elif ch == "(":
+            stack.append("(")
+        elif ch == ")":
+            stack.pop()
+        j += 1
+    return j, not stack
 
 
 _TS_TMUX_GLOBAL_VALUE_FLAGS = frozenset("cfLST")
@@ -17924,7 +17970,7 @@ _TS_TMUX_ALIASES = {a: n for n, a in _TS_TMUX_COMMANDS.items() if a}
 _TS_TMUX_NAMES = tuple(sorted(_TS_TMUX_COMMANDS))
 # Value-taking flags per command (positional extraction for the nested kinds).
 _TS_TMUX_VALUE_FLAGS = {
-    "if-shell": "t", "run-shell": "dt", "confirm-before": "cpt",
+    "if-shell": "t", "run-shell": "cdt", "confirm-before": "cpt", "display-panes": "dt",
     "command-prompt": "IptT", "display-menu": "bcCHsStTxy",
     "choose-tree": "FfKOt", "choose-buffer": "FfKOt", "choose-client": "FfKOt",
 }
@@ -17993,7 +18039,17 @@ def _ts_tmux_nested_args(full: str, rest: list) -> list:
     if full == "run-shell":
         return pos if "C" in flags else []
     if full == "display-menu":
-        return [p for i_, p in enumerate(pos) if i_ % 3 == 2]
+        # name key command triples; an empty name is a one-argument
+        # separator (QA round 11, cmd-display-menu.c).
+        out, k = [], 0
+        while k < len(pos):
+            if pos[k] == "":
+                k += 1
+                continue
+            if k + 2 < len(pos):
+                out.append(pos[k + 2])
+            k += 3
+        return out
     return pos
 
 
@@ -18035,6 +18091,8 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
         rest = c[1:]
         if kind == "hook":
             return True
+        if kind.startswith("nested:") and depth >= 3:
+            state["uncertain"] = True              # depth limit: fail closed
         if kind.startswith("nested:") and depth < 3:
             for w in _ts_tmux_nested_args(kind[7:], rest):
                 if not w.strip():
@@ -18055,24 +18113,31 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
                 return True                      # keys via the client key table
         # Any argument that itself runs `tmux ...` (a send-keys payload,
         # new-window/run-shell command) is judged in turn.
-        if depth < 3:
-            for w in rest:
-                if "tmux" in w or "byobu" in w:
-                    if _ts_tmux_text_hit(w, depth + 1, state):
-                        return True
+        for w in rest:
+            if "tmux" in w or "byobu" in w:
+                if depth >= 3:
+                    state["uncertain"] = True      # depth limit: fail closed
+                elif _ts_tmux_text_hit(w, depth + 1, state):
+                    return True
     return False
 
 
 def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
-    for words in _ts_shell_commands(text):
-        if depth < 4:
-            # A `$(..)`/`<(..)`/`>(..)` body kept inside a word is a command
-            # of its own (`echo $(tmux set-hook ..)` -- QA round 10).
-            for w in words:
-                if "(" in w and ")" in w and ("tmux" in w or "byobu" in w):
-                    inner = w[w.index("(") + 1:w.rindex(")")]
-                    if inner and _ts_tmux_text_hit(inner, depth + 1, state):
-                        return True
+    for words in _ts_shell_commands(text, info=state):
+        # A `$(..)` body kept inside a word, or a multi-word argument such as
+        # a `sh -c "tmux ..."` script, is a command of its own (QA rounds
+        # 10-11). Past the depth limit the whole text is judged instead.
+        for w in words:
+            if ("tmux" in w or "byobu" in w) and (" " in w or "(" in w or "\t" in w
+                                                   or "\n" in w or ";" in w):
+                if depth >= 4:
+                    state["uncertain"] = True
+                    continue
+                inner = w
+                if "(" in w and ")" in w:
+                    inner = w[w.index("(") + 1:w.rindex(")")] + "\n" + w
+                if inner != text and _ts_tmux_text_hit(inner, depth + 1, state):
+                    return True
         for idx, w in enumerate(words):
             base = w.replace("\\", "/").rsplit("/", 1)[-1].lower()
             if base in _TS_TMUX_PROGS:
@@ -18117,7 +18182,7 @@ def _ts_tmux_live_hit(text: str):
         # Python API / list-form argv / `$(which tmux)`: the program word is
         # not a plain shell word, so judge the whole text (QA round 9).
         state["stdin"] = True
-    if state["stdin"]:
+    if state["stdin"] or state.get("uncertain"):
         flat = " " + text
         if _ts_tmux_region_hit(flat, 0, len(flat)):
             return _ts_any_tmux(text)
