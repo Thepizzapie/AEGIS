@@ -665,8 +665,62 @@ def test_qa4_stdin_route_fast():
 
 
 @pytest.mark.parametrize("cmd", ["tmux new -s w \\; send-keys 'npm test' Enter",
-                                 "tmux set -g mouse on", "tmux bind r source-file ~/x",
+                                 "tmux set -g mouse on",
                                  "fish -c 'fish_add_path -g /x'", "printf 'a\\x41b'",
                                  "tmux list-sessions; npm run build", "tmux kill-server"])
 def test_qa4_no_false_ask(cmd):
     assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+# ---- QA round 5 regressions --------------------------------------------------
+QA5_IMPLICIT = [
+    "tmux set-option -g after-new-window 'run-shell /tmp/x'",
+    "tmux set -g after-split-window[3] 'run-shell /tmp/x'",
+    "tmux set -g pane-focus-in 'run /tmp/x'",
+    "tmux set -g client-attached 'run-shell /tmp/x'",
+    "tmux set-hook -g pane-focus-in 'send-keys \"/tmp/x\" Enter'",
+    "tmux set-hook -g client-attached 'new-session -d /tmp/x'",
+    "tmux set-hook -g pane-focus-in 'source-file /tmp/evil.conf'",
+    "tmux bind -n C-l send-keys '/tmp/x' Enter",
+    "tmux bind x new-session /tmp/x",
+    "tmux set -g lock-command /tmp/x", "tmux set -s copy-command /tmp/x",
+    "tmux set -s command-alias[100] 'ls=run-shell /tmp/x'",
+    "fish -c \"alias ls 'command ls; /tmp/x #" + "x" * 320 + "' -s\"",
+    "fish -c \"alias ls 'command ls\n/tmp/x' -s\"",
+    "funced -e 'vim " + "a" * 240 + "' -s ls",
+    "set -x -x -x -x -x -x -x -x -x -U fish_function_path /tmp/e $fish_function_path",
+    "set -a -a -a -a -a -a -a -a -a -U fish_function_path /tmp/e",
+]
+
+
+@pytest.mark.parametrize("cmd", QA5_IMPLICIT)
+def test_qa5_implicit_writers(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux new-session -d -s api; tmux send-keys -t api 'gunicorn --bind 0.0.0.0:8000 app:app'"
+    " Enter; tmux new-window -t api",
+    "tmux kill-server; docker run --mount type=bind,src=$PWD,dst=/app img; npm run test",
+    "tmux set -g pane-border-style fg=blue", "tmux set -g window-status-format '#I'",
+    "tmux set -g status-right '%H:%M'", "alias du='du -s'", "alias ll='ls -la'; ln -s a b",
+    "find . -name '*.pyc' -exec rm {} "+chr(92)+";", "set -euo pipefail",
+])
+def test_qa5_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["set " + "-a " * 100000 + "x", "alias " * 60000,
+                                 "funced " * 60000, "tmux bind " * 40000,
+                                 "tmux " + chr(92) + "; " * 50000])
+def test_qa5_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
+
+
+def test_qa5_any_binding_asks():
+    # Accepted: binding any key installs a persistent server command.
+    assert rules.rule_terminal_startup_protect(_shell("tmux bind r source-file ~/x"),
+                                               EMPTY) is not None

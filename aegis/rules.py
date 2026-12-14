@@ -17488,6 +17488,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     MCP input (>400 KB) now fails closed; and a quadratic ``pop(0)`` in the
     shared placement analyzer (5+ s, fail-open; affected the editor guard
     too -- replaced by an O(1) stack, decisions unchanged).
+    Round 5 (fresh reviewer, real tmux 3.4) found hooks installed through
+    ``set-option`` (hooks are array options in tmux 3.x) and hook/binding
+    commands outside the exec list (``send-keys``, ``new-session``,
+    ``source-file``) -- now ANY ``bind``/``set-hook`` asks (accepted false
+    ASK: ``tmux bind r source-file ~/.tmux.conf``) and hook-named /
+    lock-/copy-command / command-alias options are gated; ``alias``/
+    ``funced`` save flags after bodies over the length cap or spanning
+    lines, and ``set`` with 9+ option words before ``-U`` (all now linear
+    procedural scans; ``alias -s`` only where fish runs, since bash has none
+    and zsh's is session-only); and the tmux ``\\;`` separator regex
+    matching every ``;`` (false ASKs on ``--bind``/``type=bind``).
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17547,7 +17558,9 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     for t in texts:
         if oversize:
             break
-        m = _TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
+        m = (_TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
+             or _ts_set_universal_hit(t)
+             or _ts_save_flag_hit(t, not _is_shell(ev) or "fish" in t.lower()))
         if m:
             break
     if not m and not oversize:
@@ -17584,7 +17597,6 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
 _TS_IMPLICIT_WRITE_RE = re.compile(
     r"(?<![\w-])(?:"
     r"funcsave"
-    r"|funced\b[^;&|\n]{0,200}?\s(?:-s|--save)"
     r"|fish_config\s+(?:prompt|theme)\s+save"
     # universal variables (persisted to fish_variables, loaded by every
     # fish): `set -U`/`-Ux`/`-gU`/`--universal`, `fish_add_path -U` /
@@ -17593,16 +17605,12 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     # Any number of option words before the universal flag (QA round 2:
     # `set --prepend --universal`, `set -p -x -U`); fish accepts unique
     # long-option prefixes (`--univ`).
-    r"|(?-i:set(?:\s+--?[A-Za-z][A-Za-z-]*){0,8}?\s+(?:-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*))"
     r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*))"
     # The non-universal flag must be a real option: before any `#` comment
     # or `--` end-of-options (QA round 4: `fish_add_path /e # -g`).
     r"|(?-i:fish_add_path(?!(?:(?!\s--(?:\s|$))[^;&|\n#]){0,200}?\s(?:-[A-Za-z]*[gnP][A-Za-z]*|--global|--dry-run|--path)(?=\s|$)))"
     # fish's argparse takes `-s` anywhere, so this is a word match; a bash
     # `alias ll='ls -s'` asks too (accepted, rare false ASK -- QA round 3).
-    # Any characters (quotes and a quoted `;` included -- QA round 4: a
-    # malicious body `'command ls; /tmp/x'` naturally contains them).
-    r"|alias\s+(?:[^\n]{0,300}?\s)?(?:-s|--save)\b"
     # plugin managers that install into conf.d / functions / custom dirs
     r"|fisher\s+(?:install|update)"
     r"|omf\s+(?:install|update|theme)"
@@ -17632,27 +17640,34 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
 
 
 _TS_TMUX_RE = re.compile(r"\btmux\b")
-# tmux accepts any unambiguous PREFIX of a command or option name (QA round
-# 4: `set-h`, `set-o`, `default-comm`, `default-sh`), so these match prefixes.
-_TS_TMUX_HOOK_RE = re.compile(r"\b(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?)\b")
-_TS_TMUX_EXEC_RE = re.compile(
-    r"\b(?:run[a-z-]*|if[a-z-]*|new-w[a-z]*|neww|split[a-z-]*|respawn[a-z-]*"
-    r"|display-p[a-z]*|popup|pipe[a-z-]*|command-p[a-z]*|confirm[a-z-]*)\b|#\(")
-_TS_TMUX_SET_RE = re.compile(r"\bset[a-z-]*\b")
-_TS_TMUX_SETVAL_RE = re.compile(r"\bdefault-(?:c[a-z]*|sh[a-z]*)\b|#\(")
-# tmux's own command separator: `\;` or a quoted `;` stays inside one tmux
-# invocation (QA round 4: `tmux new -d \; set-hook ...`).
-_TS_TMUX_SEMI_RE = re.compile(r"\;|'\s*;\s*'|\"\s*;\s*\"")
+# Installing a key binding or a hook persists a command on the server,
+# whatever the command is (QA round 5: `send-keys`, `new-session`,
+# `source-file` hooks all run code) -- any `bind*`/`set-h*` is gated.
+# tmux accepts unambiguous command/option PREFIXES (QA round 4). The verb
+# must start a word (whitespace/quote/separator before it): `--bind` or
+# `type=bind` inside a send-keys payload is not one (QA round 5).
+_TS_TMUX_HOOK_RE = re.compile(r"(?<=[\s\x1f'\"])(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?)\b")
+_TS_TMUX_SET_RE = re.compile(r"(?<=[\s\x1f'\"])set[a-z-]*\b")
+# Options whose value runs code: hooks are array OPTIONS in tmux 3.x, so
+# `set -g after-new-window 'run ...'` installs one (QA round 5); plus
+# default-command/-shell, lock-/copy-command, command-alias, `#(...)`.
+_TS_TMUX_SETVAL_RE = re.compile(
+    r"\b(?:after-[a-z-]+|alert-[a-z]+|client-[a-z-]+|command-e[a-z-]*"
+    r"|pane-(?:d|e|f|m|se)[a-z-]*|session-(?:cl|cr|ren|w)[a-z-]*"
+    r"|window-(?:la|li|pa|ren|res|u)[a-z-]*"
+    r"|default-(?:c[a-z]*|sh[a-z]*)|lock-c[a-z]*|copy-c[a-z]*|command-a[a-z]*)\b|#\(")
+# tmux's own command separator: a backslash-`;` or a quoted `;` stays
+# inside one tmux invocation (QA round 4; round 5: the pattern needs a
+# LITERAL backslash -- r"\;" alone matched every `;`).
+_TS_TMUX_SEMI_RE = re.compile(r"\\;|'\s*;\s*'|\"\s*;\s*\"")
 _TS_TMUX_SEG_MAX = 20000
 
 
 def _ts_tmux_live_hit(text: str):
-    """Live tmux-server persistence (QA round 3): a hook / key binding that
-    runs a command, or `default-command`/`default-shell`/a `#(...)` status
-    segment, set on a long-lived server (an orchestrator's) runs code with
-    no file written. Linear per segment (a nested-lazy regex was ~20 s on
-    350 KB -- a fail-open hook timeout); returns a match-like object. Past
-    the segment budget it fails closed (QA round 4)."""
+    """Live tmux-server persistence (QA rounds 3-5): a hook or key binding
+    (any command), or an option whose value runs code, set on a long-lived
+    server (an orchestrator's) runs code with no file written. Linear per
+    segment; past the segment budget it fails closed."""
     if "tmux" not in text.lower():
         return None
     segs = re.split(r"[;&|\n]", _TS_TMUX_SEMI_RE.sub(" \x1f ", text))
@@ -17662,12 +17677,55 @@ def _ts_tmux_live_hit(text: str):
         t = _TS_TMUX_RE.search(seg)
         if not t:
             continue
-        h = _TS_TMUX_HOOK_RE.search(seg, t.end())
-        if h and _TS_TMUX_EXEC_RE.search(seg, h.end()):
+        if _TS_TMUX_HOOK_RE.search(seg, t.end()):
             return t
         st = _TS_TMUX_SET_RE.search(seg, t.end())
         if st and _TS_TMUX_SETVAL_RE.search(seg, st.end()):
             return t
+    return None
+
+
+# fish `set` with the universal flag after ANY number of option words
+# (QA round 5: a fixed `{0,8}` let a ninth `-x` through). Linear scan.
+_TS_SET_WORD_RE = re.compile(r"(?<![\w-])set(?![\w-])")
+_TS_OPT_TOKEN_RE = re.compile(r"[ \t]+(?:\\\n[ \t]*)?(--?[A-Za-z][A-Za-z-]*)(?=\s|$)")
+_TS_UNIV_FLAG_RE = re.compile(r"-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*")
+# fish verbs whose save flag may come anywhere after a body of any length,
+# including multi-line quoted bodies (QA round 5).
+_TS_ALIAS_RE = re.compile(r"(?<![\w-])alias(?![\w-])")
+_TS_FUNCED_RE = re.compile(r"(?<![\w-])funced(?![\w-])")
+_TS_SAVE_FLAG_RE = re.compile(r"(?<![\w-])(?:-s|--save)(?![\w-])")
+
+
+def _ts_set_universal_hit(text: str):
+    pos, n = 0, len(text)
+    while pos < n:
+        m = _TS_SET_WORD_RE.search(text, pos)
+        if not m:
+            return None
+        p = m.end()
+        while True:
+            o = _TS_OPT_TOKEN_RE.match(text, p)
+            if not o:
+                break
+            if _TS_UNIV_FLAG_RE.fullmatch(o.group(1)):
+                return m
+            p = o.end()
+        pos = max(p, m.end())
+    return None
+
+
+def _ts_save_flag_hit(text: str, fish_ctx: bool):
+    """`funced ... -s|--save` anywhere after the verb; `alias ... -s` too
+    when the text runs fish (bash has no `alias -s`; zsh's is session-only
+    suffix aliasing) or the shell is unknown (MCP runners)."""
+    m = _TS_FUNCED_RE.search(text)
+    if m and _TS_SAVE_FLAG_RE.search(text, m.end()):
+        return m
+    if fish_ctx:
+        m = _TS_ALIAS_RE.search(text)
+        if m and _TS_SAVE_FLAG_RE.search(text, m.end()):
+            return m
     return None
 
 
