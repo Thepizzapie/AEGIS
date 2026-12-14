@@ -799,3 +799,34 @@ def test_qa6_live_hit_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+# ---- QA round 7 regressions --------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "tmux send-keys -t s 'echo hi;' set-hook -g client-attached 'run \"touch /tmp/y\"'",
+    "tmux send-keys -t s \"Enter;\" bind-key x run evil2",
+    "tmux set -g status-left \"x;\" setenv -g BASH_ENV /tmp/q",
+    "tmux new -d 'x;' set-hook -g client-attached 'run evil'",
+    "tmux set-option -t send-q -g default-shell /tmp/evil",
+    "tmux -L send set -g default-command evil",
+])
+def test_qa7_quoted_semicolon_and_send_target(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tmux new-window 'tail -f log; read'",
+                                 "tmux send-keys -t s 'make; echo done' Enter"])
+def test_qa7_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_qa7_huge_shell_fails_closed_fast():
+    cmd = "echo " + "x " * 150000
+    t = time.time()
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 1 and d is not None and d.rule == RULE
+    assert rules.rule_terminal_startup_protect(
+        _shell(cmd + " # aegis-allow"), EMPTY) is None
+    assert rules.rule_terminal_startup_protect(
+        _shell(cmd), Policy(terminal_startup={"mode": "off"})) is None

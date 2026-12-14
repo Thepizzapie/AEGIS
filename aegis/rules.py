@@ -17511,6 +17511,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     (now a whole word). ``alias -s``/``--save`` right after ``alias`` asks
     in any shell context. Residual: MCP args nested deeper than
     ``_flatten_strings``' 12 levels are not walked (shared helper).
+    Round 7 (fresh reviewer, real tmux 3.4) found a quoted tmux argument
+    ending in ``;`` (``'echo hi;' set-hook ...``) chaining a command
+    (HIGH), a target/socket named ``send`` cutting the judged region, and
+    the shared body running twice on huge inputs; closed: a ``;`` right
+    before a word-ending quote is a tmux separator, ``send`` after
+    ``-t``/``-L``/``-S``/... is a value, and a shell / shell-runner input
+    over 200 KB now fails closed (ASK) before the shared body runs.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17548,6 +17555,34 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     mere mention (``echo funcsave``, ``grep -r 'set -U' docs``) asks too
     (accepted false ASK). A verb assembled from a variable (``set f
     funcsave; $f ls``) is not caught."""
+    # QA round 7: a huge shell / shell-runner input fails closed BEFORE the
+    # shared body, which can take seconds on ~400 KB and already runs once
+    # for the editor guard (a host hook timeout would fail open).
+    _cfg0 = getattr(policy, "terminal_startup", None) or {}
+    _mode0 = str(_cfg0.get("mode", "ask")).lower() if isinstance(_cfg0, dict) else "ask"
+    if _mode0 not in ("off", "false") and not (isinstance(_cfg0, dict) and _cfg0.get("mode") is False) \
+            and not os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP"):
+        _big = False
+        try:
+            if _is_shell(ev) and isinstance(ev.args, dict):
+                _c0 = _cmd(ev)
+                _big = isinstance(_c0, str) and len(_c0) > _TS_EARLY_MAX \
+                    and not _override_allowed(ev)
+            elif ev.action == ActionClass.MCP:
+                _big = _ts_implicit_texts(ev) == [_TS_OVERSIZE]
+        except Exception:
+            _big = False
+        if _big:
+            would = Decision(Action.ASK if _mode0 == "ask" else Action.DENY,
+                             "terminal-startup-protect",
+                             "An oversized shell / shell-runner input was not inspected "
+                             "for terminal-session startup writes (fail closed). A human "
+                             "may append '# aegis-allow', or set "
+                             "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot.")
+            if _mode0 == "monitor":
+                _record_monitor(ev, would, "terminal-startup-protect-monitor")
+                return None
+            return would
     d = _startup_guard(ev, policy, _TERMINAL_GUARD)
     if d is not None:
         return d
@@ -17686,7 +17721,10 @@ _TS_TMUX_STDIN_RE = re.compile(
 # tmux's own command separator: a backslash-`;` or a quoted `;` stays
 # inside one tmux invocation (QA round 4; round 5: the pattern needs a
 # LITERAL backslash).
-_TS_TMUX_SEMI_RE = re.compile(r"\\;|'\s*;\s*'|\"\s*;\s*\"")
+# QA round 7: tmux also ends a command at ANY argument ending in `;` -- a
+# quoted `'echo hi;'` / `"Enter;"` (the `;` right before a closing quote
+# that ends the word). `'tail -f log; read'` is not one.
+_TS_TMUX_SEMI_RE = re.compile(r"\\;|'\s*;\s*'|\"\s*;\s*\"|;(?=['\"](?:\s|$))")
 _TS_TMUX_SEG_MAX = 20000
 
 
@@ -17696,6 +17734,26 @@ def _ts_tmux_region_hit(seg: str, start: int, end: int) -> bool:
         return True
     st = _TS_TMUX_SET_RE.search(sub)
     return bool(st and _TS_TMUX_SETVAL_RE.search(sub, st.end()))
+
+
+_TS_TMUX_VALUE_OPT_RE = re.compile(r"-[A-Za-z]*[tLScsfFnTe]$")
+
+
+def _ts_find_send(cmd: str):
+    """The first `send-keys`/`send` VERB in `cmd` (matched on " " + cmd),
+    skipping a `send` that is the value of a target/socket/session option
+    (`-t send-q`, `-L send` -- QA round 7)."""
+    sp = " " + cmd
+    pos = 0
+    while True:
+        m = _TS_TMUX_SEND_RE.search(sp, pos)
+        if not m:
+            return None
+        prev = sp[:m.start()].rstrip().rsplit(None, 1)
+        if prev and _TS_TMUX_VALUE_OPT_RE.fullmatch(prev[-1]):
+            pos = m.end()
+            continue
+        return m
 
 
 def _ts_any_tmux(text: str):
@@ -17733,7 +17791,7 @@ def _ts_tmux_live_hit(text: str):
         if not t:
             continue
         for cmd in seg[t.end():].split("\x1f"):
-            s = _TS_TMUX_SEND_RE.search(" " + cmd)
+            s = _ts_find_send(cmd)
             region = cmd if not s else cmd[:max(s.start() - 1, 0)]
             if _ts_tmux_region_hit(region, 0, len(region)):
                 return t
@@ -17803,7 +17861,8 @@ def _ts_save_flag_hit(text: str, fish_ctx: bool):
     return None
 
 
-_TS_TEXT_MAX = 400000
+_TS_TEXT_MAX = 200000
+_TS_EARLY_MAX = 200000
 _TS_FISH_ESC_RE = re.compile(
     r"\\(?:[xX]([0-9A-Fa-f]{1,2})|([0-7]{1,3})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})"
     r"|\n|(.))")
