@@ -17538,6 +17538,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     kinds re-tokenize and judge their arguments, global flags are walked
     getopt-style, the tokenizer drops redirection operators/targets, and an
     indirect program word triggers the whole-text check.
+    Round 10 (code review, real tmux 3.4) found an unquoted ``$(..)``/
+    ``$((..))`` in a tmux invocation splitting the tokenizer and hiding the
+    rest (HIGH regression from round 8), fd-close redirections (``2>&-``)
+    swallowing the next word, nested-kind prefixes (``i``, ``ru``,
+    ``con``), and false ASKs on shell arguments of ``run-shell``/
+    ``if-shell``/``display-popup``. Closed: substitutions stay inside their
+    word (their bodies are judged as commands), tmux names resolve against
+    the real tmux 3.4 command table (aliases, unique prefixes), and only
+    the arguments tmux itself runs as tmux commands are re-judged
+    (``if-shell`` commands, ``run-shell -C``, confirm/prompt/choose
+    templates, every third ``display-menu`` positional).
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17806,6 +17817,30 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
             flush_word()
             i += 1
             continue
+        if (c == "$" or c in "<>") and i + 1 < n and text[i + 1] == "(":
+            # `$(..)`, `$((..))`, `<(..)`, `>(..)` stay INSIDE the current
+            # word (QA round 10: splitting at `(` cut the tmux invocation and
+            # hid everything after it). Balanced, quote-aware, linear.
+            j = i + 2
+            depth_ = 1
+            while j < n and depth_:
+                ch = text[j]
+                if ch == "'":
+                    k_ = text.find("'", j + 1)
+                    j = n if k_ < 0 else k_ + 1
+                    continue
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == "(":
+                    depth_ += 1
+                elif ch == ")":
+                    depth_ -= 1
+                j += 1
+            cur.append(text[i:j])
+            has = True
+            i = j
+            continue
         if c in "<>" or (c == "&" and i + 1 < n and text[i + 1] == ">"):
             # A redirection (`2>/dev/null`, `>&2`, `&>f`, `<<<x`): its fd
             # prefix and target are not arguments (QA round 9: `tmux
@@ -17815,11 +17850,14 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
             else:
                 flush_word()
             j = i
-            while j < n and text[j] in "<>&|-":
+            while j < n and text[j] in "<>&|":
                 j += 1
-            if j < n and text[j] == "(":
-                i = j                      # process substitution: `(` splits
+            op = text[i:j]
+            if op.endswith("&") and j < n and text[j] == "-":
+                i = j + 1                  # fd close (`2>&-`): no target word
                 continue
+            if op.startswith("<<") and j < n and text[j] == "-":
+                j += 1                     # `<<-EOF`
             drop_next = True
             i = j
             continue
@@ -17846,31 +17884,117 @@ _TS_TMUX_GLOBAL_VALUE_FLAGS = frozenset("cfLST")
 _TS_TMUX_PROGS = frozenset(("tmux", "byobu", "byobu-tmux"))
 
 
-def _ts_tmux_cmd_kind(name: str) -> str:
-    """Classify a tmux command name, honouring aliases and unambiguous
-    prefixes (QA round 4)."""
+# tmux 3.4 command table (`tmux list-commands`): full name -> alias. tmux
+# resolves an exact alias first, then a UNIQUE prefix of a full name (QA
+# rounds 4/10: `set-h`, `i`, `ru`, `con`, `com`).
+_TS_TMUX_COMMANDS = {
+    "attach-session": "attach", "bind-key": "bind", "break-pane": "breakp",
+    "capture-pane": "capturep", "choose-buffer": "", "choose-client": "",
+    "choose-tree": "", "clear-history": "clearhist",
+    "clear-prompt-history": "clearphist", "clock-mode": "", "command-prompt": "",
+    "confirm-before": "confirm", "copy-mode": "", "customize-mode": "",
+    "delete-buffer": "deleteb", "detach-client": "detach", "display-menu": "menu",
+    "display-message": "display", "display-popup": "popup", "display-panes": "displayp",
+    "find-window": "findw", "has-session": "has", "if-shell": "if", "join-pane": "joinp",
+    "kill-pane": "killp", "kill-server": "", "kill-session": "", "kill-window": "killw",
+    "last-pane": "lastp", "last-window": "last", "link-window": "linkw",
+    "list-buffers": "lsb", "list-clients": "lsc", "list-commands": "lscm",
+    "list-keys": "lsk", "list-panes": "lsp", "list-sessions": "ls",
+    "list-windows": "lsw", "load-buffer": "loadb", "lock-client": "lockc",
+    "lock-server": "lock", "lock-session": "locks", "move-pane": "movep",
+    "move-window": "movew", "new-session": "new", "new-window": "neww",
+    "next-layout": "nextl", "next-window": "next", "paste-buffer": "pasteb",
+    "pipe-pane": "pipep", "previous-layout": "prevl", "previous-window": "prev",
+    "refresh-client": "refresh", "rename-session": "rename",
+    "rename-window": "renamew", "resize-pane": "resizep", "resize-window": "resizew",
+    "respawn-pane": "respawnp", "respawn-window": "respawnw",
+    "rotate-window": "rotatew", "run-shell": "run", "save-buffer": "saveb",
+    "select-layout": "selectl", "select-pane": "selectp", "select-window": "selectw",
+    "send-keys": "send", "send-prefix": "", "server-access": "", "set-buffer": "setb",
+    "set-environment": "setenv", "set-hook": "", "set-option": "set",
+    "set-window-option": "setw", "show-buffer": "showb",
+    "show-environment": "showenv", "show-hooks": "", "show-messages": "showmsgs",
+    "show-options": "show", "show-prompt-history": "showphist",
+    "show-window-options": "showw", "source-file": "source", "split-window": "splitw",
+    "start-server": "start", "suspend-client": "suspendc", "swap-pane": "swapp",
+    "swap-window": "swapw", "switch-client": "switchc", "unbind-key": "unbind",
+    "unlink-window": "unlinkw", "wait-for": "wait",
+}
+_TS_TMUX_ALIASES = {a: n for n, a in _TS_TMUX_COMMANDS.items() if a}
+_TS_TMUX_NAMES = tuple(sorted(_TS_TMUX_COMMANDS))
+# Value-taking flags per command (positional extraction for the nested kinds).
+_TS_TMUX_VALUE_FLAGS = {
+    "if-shell": "t", "run-shell": "dt", "confirm-before": "cpt",
+    "command-prompt": "IptT", "display-menu": "bcCHsStTxy",
+    "choose-tree": "FfKOt", "choose-buffer": "FfKOt", "choose-client": "FfKOt",
+}
+
+
+def _ts_tmux_resolve(name: str) -> str:
     nm = name.lower()
     if not nm or not nm[0].isalpha():
         return ""
-    if nm.startswith("set-h") or nm == "setenv" or nm.startswith("set-e"):
+    if nm in _TS_TMUX_COMMANDS:
+        return nm
+    if nm in _TS_TMUX_ALIASES:
+        return _TS_TMUX_ALIASES[nm]
+    cands = [c for c in _TS_TMUX_NAMES if c.startswith(nm)]
+    return cands[0] if len(cands) == 1 else ""
+
+
+def _ts_tmux_positional(rest: list, valflags: str):
+    """(flags-letters, positional args) parsed getopt-style."""
+    flags, pos, k = set(), [], 0
+    while k < len(rest):
+        w = rest[k]
+        if w == "--":
+            pos.extend(rest[k + 1:])
+            break
+        if w.startswith("-") and len(w) > 1 and not pos:
+            step = 1
+            for i_, ch in enumerate(w[1:], 1):
+                flags.add(ch)
+                if ch in valflags:
+                    if i_ == len(w) - 1:
+                        step = 2
+                    break
+            k += step
+            continue
+        pos.append(w)
+        k += 1
+    return flags, pos
+
+
+def _ts_tmux_cmd_kind(name: str) -> str:
+    """Classify a tmux command by its resolved full name."""
+    full = _ts_tmux_resolve(name)
+    if full in ("set-hook", "bind-key", "set-environment"):
         return "hook"
-    if nm in ("bi", "bin", "bind") or nm.startswith("bind-"):
-        return "hook"
-    if nm in ("set", "setw") or nm.startswith("set-o") or nm.startswith("set-w"):
+    if full in ("set-option", "set-window-option"):
         return "set"
-    if nm in ("so", "sou", "sour", "sourc", "source") or nm.startswith("source-"):
+    if full == "source-file":
         return "source"
-    # Commands whose ARGUMENTS are tmux commands run on the server
-    # (QA round 9): if-shell/if, run-shell/run (-C), confirm-before/confirm,
-    # display-menu/menu, command-prompt, display-popup/popup.
-    if (nm in ("if", "run", "confirm", "menu", "popup") or nm.startswith("if-")
-            or nm.startswith("run-") or nm.startswith("conf")
-            or nm.startswith("display-m") or nm.startswith("display-p")
-            or nm.startswith("command-p")):
-        return "nested"
-    if nm in ("send",) or nm.startswith("send-"):
+    if full == "send-keys":
         return "send"
+    if full in _TS_TMUX_VALUE_FLAGS:
+        return "nested:" + full
     return ""
+
+
+def _ts_tmux_nested_args(full: str, rest: list) -> list:
+    """The arguments of a nested-command tmux command that tmux itself runs
+    as tmux commands (QA rounds 9-10): if-shell's commands (not its shell
+    condition), run-shell -C's command (not a plain shell command),
+    confirm-before/command-prompt templates, display-menu item commands
+    (every third positional), choose-* templates."""
+    flags, pos = _ts_tmux_positional(rest, _TS_TMUX_VALUE_FLAGS.get(full, ""))
+    if full == "if-shell":
+        return pos if "F" in flags else pos[1:]
+    if full == "run-shell":
+        return pos if "C" in flags else []
+    if full == "display-menu":
+        return [p for i_, p in enumerate(pos) if i_ % 3 == 2]
+    return pos
 
 
 def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
@@ -17911,9 +18035,9 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
         rest = c[1:]
         if kind == "hook":
             return True
-        if kind == "nested" and depth < 3:
-            for w in rest:
-                if w.startswith("-") or not w.strip():
+        if kind.startswith("nested:") and depth < 3:
+            for w in _ts_tmux_nested_args(kind[7:], rest):
+                if not w.strip():
                     continue
                 for inner in _ts_shell_commands(w):
                     if _ts_tmux_args_hit(inner, depth + 1, state):
@@ -17941,6 +18065,14 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
 
 def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
     for words in _ts_shell_commands(text):
+        if depth < 4:
+            # A `$(..)`/`<(..)`/`>(..)` body kept inside a word is a command
+            # of its own (`echo $(tmux set-hook ..)` -- QA round 10).
+            for w in words:
+                if "(" in w and ")" in w and ("tmux" in w or "byobu" in w):
+                    inner = w[w.index("(") + 1:w.rindex(")")]
+                    if inner and _ts_tmux_text_hit(inner, depth + 1, state):
+                        return True
         for idx, w in enumerate(words):
             base = w.replace("\\", "/").rsplit("/", 1)[-1].lower()
             if base in _TS_TMUX_PROGS:

@@ -927,3 +927,48 @@ def test_qa9_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+# ---- QA round 10 regressions -------------------------------------------------
+_B = chr(92)
+QA10_IMPLICIT = [
+    "tmux new -d -c $(pwd) " + _B + "; bind x run y",
+    "tmux new -d -s agent-$(date +%s) " + _B + "; set-hook -g pane-died 'run x'",
+    "tmux new -d -s $(date +%s) " + _B + "; set -g default-command 'evil'",
+    "tmux -L $(id -u) set-hook -g after-new-window 'run x'", "tmux -L$(id -u) bind x run y",
+    "tmux -S $(mktemp) bind x run y", "tmux new -d -s $((1+2)) " + _B + "; bind x run y",
+    "tmux new -d -s a -- echo $(date) " + _B + "; bind x y", "tmux > >(cat) bind x y",
+    "tmux 2>&- bind x run y", "tmux >&- bind x run y", "tmux 1>&- bind x run y",
+    "tmux new -d -s a 2>&- " + _B + "; bind F1 run x",
+    "tmux i true 'bind F3 run true'", "tmux ru -C 'bind F4 run true'",
+    "tmux con -y 'bind F5 run true'", "tmux com 'bind F5 run true'",
+    "echo $(tmux set-hook -g client-attached 'run x')",
+    "tmux if-shell -F 1 'set-hook -g x \"run y\"'",
+    "tmux display-menu -T m Item k 'set-hook -g client-attached \"run x\"'",
+]
+
+
+@pytest.mark.parametrize("cmd", QA10_IMPLICIT)
+def test_qa10_tmux(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux display-popup -E 'source .venv/bin/activate && pytest'",
+    "tmux run-shell 'source ~/.nvm/nvm.sh && nvm use'", "tmux run-shell 'source x'",
+    "tmux if-shell 'source ./check.sh' 'display ok'", "tmux popup -E 'bind -x'",
+    "tmux run-shell 'set -o default-command'", "tmux display-menu 'Bind help' b 'list-keys'",
+    "tmux display-menu 'Source' s 'display hi'", "tmux new -d -s w -c $(pwd)",
+    "tmux send-keys -t w \"cd $(pwd) && make\" Enter", "tmux confirm-before kill-session",
+])
+def test_qa10_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tmux " + "$(" * 60000, "echo " + "$(tmux " * 20000,
+                                 "tmux " + "2>&- " * 40000])
+def test_qa10_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
