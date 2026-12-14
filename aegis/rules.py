@@ -17567,6 +17567,18 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     marks the parse uncertain when exhausted, and the uncertain fallback is
     now ``_TS_TMUX_FALLBACK_RE`` -- a persistence verb directly after a tmux
     program word (plus global options) or a tmux separator.
+    Round 13 (code review) found three regressions from round 12 (HIGH):
+    splitting a multi-word argument at its first ``(`` hid hooks inside
+    ``ssh``/``eval``/``bash -lc`` strings; unbounded runs in the hook-name
+    regex backtracked for 5+ s inside the fallback; and the fallback's
+    trailing lookahead never matched ``#(date)``. Plus false ASKs on
+    commit/PR prose ("run in tmux so it detaches"). Closed: whole-word
+    re-tokenization plus real substitution bodies; bounded runs and
+    whitespace; per-alternative lookaheads; option NAME must follow
+    ``set`` in the fallback; heredoc bodies fed to plain-data programs
+    (cat/git/gh/echo/tee...) and not piped to a shell are skipped as data;
+    plain-data programs' prose arguments and quote-stripped renderings of
+    the raw command are not re-judged as tmux commands.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17654,7 +17666,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     for t in texts:
         if oversize:
             break
-        m = (_TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
+        m = (_TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit_rendering(t, texts)
              or _ts_set_universal_hit(t)
              or _ts_save_flag_hit(t, bool(_TS_FISH_WORD_RE.search(t))))
         if m:
@@ -17752,11 +17764,14 @@ _TS_TMUX_SET_RE = re.compile(r"(?<=[\s\x1f'\"])set[a-z-]*\b")
 # default-command/-shell, lock-/copy-command, command-alias, `#(...)`, and
 # plugin hook options (`@resurrect-hook-*` -- QA round 6).
 _TS_TMUX_SETVAL_RE = re.compile(
-    r"\b(?:after-[a-z-]+|alert-[a-z]+|client-[a-z-]+|command-e[a-z-]*"
-    r"|pane-(?:d|e|f|m|se|t)[a-z-]*|session-(?:cl|cr|ren|w)[a-z-]*"
-    r"|window-(?:la|li|pa|ren|res|u)[a-z-]*"
-    r"|default-(?:c[a-z]*|sh[a-z]*)|lock-c[a-z]*|copy-c[a-z]*|command-a[a-z]*)\b|#\("
-    r"|@[\w-]*hook[\w-]*")
+    # Runs are BOUNDED (QA round 13: unbounded `[a-z-]+` backtracked for
+    # seconds inside the fallback's lazy window). Hook names are short.
+    r"\b(?:after-[a-z-]{1,40}|alert-[a-z]{1,20}|client-[a-z-]{1,40}|command-e[a-z-]{0,20}"
+    r"|pane-(?:d|e|f|m|se|t)[a-z-]{0,30}|session-(?:cl|cr|ren|w)[a-z-]{0,30}"
+    r"|window-(?:la|li|pa|ren|res|u)[a-z-]{0,30}"
+    r"|default-(?:c[a-z]{0,10}|sh[a-z]{0,10})|lock-c[a-z]{0,10}|copy-c[a-z]{0,10}"
+    r"|command-a[a-z]{0,10})\b|#\("
+    r"|@[\w-]{0,60}hook[\w-]{0,60}")
 def _ts_tmux_region_hit(seg: str, start: int, end: int) -> bool:
     sub = " " + seg[start:end]
     if _TS_TMUX_HOOK_RE.search(sub):
@@ -17775,18 +17790,27 @@ def _ts_shell_commands(text: str, max_words: int = 200000, info: Optional[dict] 
     """Quote-aware split of shell text into simple commands (lists of
     unquoted words). Single/double quotes and backslashes are honoured, so
     a `;`/`&&`/`|` INSIDE a quoted tmux argument never ends the command
-    (QA round 8). `$'..'` is read as a plain single-quoted word; heredoc
-    bodies become ordinary lines. Linear in len(text)."""
+    (QA round 8). `$'..'` is read as a plain single-quoted word. A heredoc
+    body (QA round 13) is skipped as DATA when it feeds a plain-data
+    program (`cat > notes.md <<EOF`, `git commit -F- <<EOF`) and is not
+    piped on to a shell; otherwise its lines are tokenized as commands.
+    Linear in len(text)."""
     cmds, words, cur = [], [], []
     has = False
     drop_next = False
+    hd_capture = None                  # (strip_tabs, op_pos) awaiting a delimiter
+    heredocs = []                      # pending (delim, strip_tabs, prog, op_pos)
     i, n = 0, len(text)
     total = 0
 
     def flush_word():
-        nonlocal cur, has, total, drop_next
+        nonlocal cur, has, total, drop_next, hd_capture
         if has:
-            if drop_next:
+            if hd_capture is not None:
+                heredocs.append(("".join(cur), hd_capture[0], _ts_prog_name(words),
+                                 hd_capture[1]))
+                hd_capture = None
+            elif drop_next:
                 drop_next = False          # a redirection target, not an argument
             else:
                 words.append("".join(cur))
@@ -17866,10 +17890,39 @@ def _ts_shell_commands(text: str, max_words: int = 200000, info: Optional[dict] 
             if op.endswith("&") and j < n and text[j] == "-":
                 i = j + 1                  # fd close (`2>&-`): no target word
                 continue
-            if op.startswith("<<") and j < n and text[j] == "-":
-                j += 1                     # `<<-EOF`
+            if op.startswith("<<") and not op.startswith("<<<"):
+                strip = j < n and text[j] == "-"
+                if strip:
+                    j += 1                 # `<<-EOF`
+                hd_capture = (strip, i)
+                i = j
+                continue
             drop_next = True
             i = j
+            continue
+        if c == "\n" and (heredocs or hd_capture is not None):
+            line_tail = text[heredocs[0][3] if heredocs else i:i]
+            flush_cmd()
+            i += 1
+            for delim, strip, prog, _op in heredocs:
+                # find the terminator line
+                pos_ = i
+                end_body = n
+                nxt = n
+                while pos_ < n:
+                    e = text.find("\n", pos_)
+                    e = n if e < 0 else e
+                    line = text[pos_:e]
+                    if (line.lstrip("\t") if strip else line) == delim:
+                        end_body, nxt = pos_, min(e + 1, n)
+                        break
+                    pos_ = e + 1
+                body = text[i:end_body]
+                if prog not in _TS_DATA_PROGS or _TS_PIPE_TO_SHELL_RE.search(line_tail):
+                    cmds.extend(_ts_shell_commands(body, max_words, info))
+                i = nxt
+            heredocs.clear()
+            hd_capture = None
             continue
         if c in ";&|\n()`":
             flush_cmd()
@@ -18142,19 +18195,25 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
         # A `$(..)` body kept inside a word, or a multi-word argument such as
         # a `sh -c "tmux ..."` script, is a command of its own (QA rounds
         # 10-11). Past the depth limit the whole text is judged instead.
+        prog = _ts_prog_name(words)
         for w in words:
             if ("tmux" in w or "byobu" in w) and (" " in w or "(" in w or "\t" in w
                                                    or "\n" in w or ";" in w):
                 if depth >= 4:
                     state["uncertain"] = True
                     continue
-                inner = w
-                if "(" in w and ")" in w:
-                    inner = w[w.index("(") + 1:w.rindex(")")]
-                    if _ts_tmux_text_hit(w[:w.index("(")] + " " + w[w.rindex(")") + 1:],
-                                         depth + 1, state):
+                # Real `$(..)`/`<(..)`/`>(..)` bodies are commands wherever
+                # they appear; the WHOLE word is re-tokenized too (QA round
+                # 13: splitting a `ssh h "tmux new 'x (y)' \; bind ..."`
+                # string at its first `(` hid the hook) -- except for a
+                # plain-data program's prose (`git commit -m 'run in tmux so
+                # it detaches'`, QA round 13 false ASKs).
+                for body in _ts_subst_bodies(w):
+                    if _ts_tmux_text_hit(body, depth + 1, state):
                         return True
-                if inner != text and _ts_tmux_text_hit(inner, depth + 1, state):
+                if prog in _TS_DATA_PROGS:
+                    continue
+                if w != text and _ts_tmux_text_hit(w, depth + 1, state):
                     return True
         for idx, w in enumerate(words):
             base = w.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -18165,6 +18224,40 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
                     return True
                 break
     return False
+
+
+# Programs whose string arguments are data (messages, patterns, output),
+# never run as a command line by the program itself.
+_TS_DATA_PROGS = frozenset((
+    "git", "gh", "glab", "hub", "echo", "printf", "grep", "egrep", "fgrep", "rg",
+    "ag", "ack", "jq", "yq", "notify-send", "logger", "cat", "touch", "mkdir", "ls",
+    "wc", "sort", "head", "tail", "less", "more", "jira", "linear", "say", "tee",
+))
+_TS_PIPE_TO_SHELL_RE = re.compile(
+    r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+)?(?:\S*/)?(?:ba|z|da|k|fi|c|tc)?sh\b"
+    r"|\|\s*(?:\S*/)?(?:tmux|byobu|xargs|python3?|perl|ruby|node)\b")
+_TS_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _ts_prog_name(words: list) -> str:
+    for w in words[:16]:
+        if _TS_ENV_ASSIGN_RE.match(w):
+            continue
+        return w.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return ""
+
+
+def _ts_subst_bodies(w: str) -> list:
+    """Bodies of the `$(..)`/`<(..)`/`>(..)` substitutions inside word `w`."""
+    out, k = [], 0
+    while len(out) < 64:
+        m = re.compile(r"[$<>]\(").search(w, k)
+        if not m:
+            break
+        j, ok = _ts_subst_end(w, m.end())
+        out.append(w[m.end():j - 1 if ok else j])
+        k = j if j > m.end() else m.end()
+    return out
 
 
 _TS_TMUX_INDIRECT_RE = re.compile(
@@ -18181,12 +18274,33 @@ _TS_TMUX_INDIRECT_RE = re.compile(
 # source-file and send-keys -K are covered (QA round 12 M2). Bounded.
 _TS_TMUX_FALLBACK_RE = re.compile(
     r"(?:(?<![\w-])(?:lib)?tmux|(?<![\w-])byobu|\\;|;['\"])"
-    r"(?:[ \t]+-[A-Za-z0-9]{1,8}(?:[ \t]+(?!-)[^\s;&|]{1,200})?){0,6}?"
-    r"[ \t]+['\"]?(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?|setenv|set-e[a-z]*"
-    r"|so(?:u(?:r(?:c(?:e(?:-[a-z]*)?)?)?)?)?"
-    r"|send(?:-k[a-z]*)?(?:[ \t]+[^\s;&|]{1,200}){0,8}?[ \t]+-[A-Za-z]*K"
-    r"|(?:set(?:-o[a-z]*|-w[a-z]*|w)?)[^\n;&|]{0,400}?(?:" + _TS_TMUX_SETVAL_RE.pattern + r"))"
-    r"(?![\w-])", re.IGNORECASE)
+    r"(?:[ \t]{1,50}-[A-Za-z0-9]{1,8}(?:[ \t]{1,50}(?!-)[^\s;&|]{1,200})?){0,6}?"
+    r"[ \t]{1,50}['\"]?(?:(?:set-h[a-z]{0,10}|bi(?:nd)?(?:-k[a-z]{0,10})?|setenv|set-e[a-z]{0,20}"
+    r"|source(?:-f[a-z]{0,10})?|sou(?:rc?)?)(?![\w-])"
+    r"|send(?:-k[a-z]{0,10})?(?:[ \t]{1,50}[^\s;&|]{1,200}){0,8}?[ \t]{1,50}-[A-Za-z]{0,8}K(?![\w-])"
+    # `set`: the option NAME (first non-flag word) is a code-running one, or
+    # the value holds `#(` -- prose "tmux set up the client-side" is not.
+    r"|(?:set(?:-o[a-z]{0,10}|-w[a-z]{0,20}|w)?)"
+    r"(?:[ \t]{1,50}-[A-Za-z]{1,6}(?:[ \t]{1,50}(?!-)[^\s;&|]{1,100})?){0,4}?[ \t]{1,50}['\"]?"
+    r"(?:(?:" + _TS_TMUX_SETVAL_RE.pattern + r")|[^\s;&|]{1,200}[ \t]{1,50}[^\n;&|]{0,400}?#\())",
+    re.IGNORECASE)
+
+
+_TS_QUOTE_KEY_RE = re.compile(r"[\s'\"$\\]")
+
+
+def _ts_tmux_live_hit_rendering(t: str, texts: list):
+    """The live-tmux check on one rendering. A rendering that is only the
+    raw command with its quotes stripped is skipped: the quote-aware
+    tokenizer already judged the raw text, and stripping quotes turns
+    commit-message prose (`git commit -m 'run in tmux so ...'`) into a bare
+    `tmux so ...` command (QA round 13 false ASKs). Decoded payloads
+    (base64, `bash -c` bodies that differ) are still judged."""
+    raw = texts[0] if texts else t
+    if t is not raw and len(t) < 400000 and len(raw) < 400000 and \
+            _TS_QUOTE_KEY_RE.sub("", t) == _TS_QUOTE_KEY_RE.sub("", raw):
+        return None
+    return _ts_tmux_live_hit(t)
 
 
 def _ts_tmux_live_hit(text: str):

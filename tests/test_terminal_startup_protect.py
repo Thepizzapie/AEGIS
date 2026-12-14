@@ -1068,3 +1068,51 @@ def test_qa12_prose_heredoc_no_false_ask(cmd):
 def test_qa12_uncertain_fallback(cmd):
     d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert d is not None and d.rule == RULE, cmd
+
+
+# ---- QA round 13 regressions -------------------------------------------------
+_B13 = chr(92)
+QA13_ASK = [
+    "ssh host \"tmux set -g status-right '#(uptime)'\"",
+    "eval \"tmux set -g status-right '#(uptime)'\"",
+    "sudo -u bob bash -lc \"tmux set -g status-right '#(uptime)'\"",
+    "vagrant ssh -c \"tmux set -g status-right '#(uptime)'\"",
+    "gcloud compute ssh vm --command \"tmux set -g status-right '#(uptime)'\"",
+    "ssh h \"tmux new -d 'make (x)' " + _B13 + "; bind F1 run 'echo (y)'\"",
+    "ssh h \"tmux new -d -s w 'npm run dev (watch)' " + _B13 + "; set-hook -g client-attached 'run-shell (x)'\"",
+    "eval \"tmux new -d 'node (srv)' " + _B13 + "; set-hook -g after-new-window 'run x' " + _B13 + "; display '(ok)'\"",
+    "cat > NOTES.md <<'EOF'\nWe don't restart the server here.\nEOF\ntmux set -g status-right '#(date)'",
+    "cat > NOTES.md <<'EOF'\nWe don't restart the server here.\nEOF\ntmux set -g status-left \"#(whoami)\"",
+    "bash <<'EOF'\ntmux set-hook -g client-attached 'run x'\nEOF",
+    "cat <<'EOF' | sh\ntmux bind F1 run x\nEOF",
+    "x=$(cat <<'EOF'\n(\nEOF\n); tmux set -g status-right '#(date)'",
+]
+
+
+@pytest.mark.parametrize("cmd", QA13_ASK)
+def test_qa13_ask(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m 'Run in tmux so it is detached'",
+    "gh pr create --title 'Dev env' --body 'Wraps the server in tmux so it can be detached'",
+    "git commit -m 'Let tmux set up the client-side watcher'",
+    "git commit -m 'Launch byobu so the session persists'",
+    "git commit -m \"$(cat <<'EOF'\nRun the e2e suite inside tmux so it does not block\nEOF\n)\"",
+    "cat > n.md <<EOF\nWe'll keep tmux so the session persists\nEOF",
+    "git commit -m \"$(cat <<'EOF'\nDon't let tmux set up the client-side watcher\nEOF\n)\"",
+])
+def test_qa13_prose_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["$( " + "tmux set " * 40 + "after-" * 30000 + "_",
+                                 "$( " + "tmux set " * 40 + "client-" * 25000 + "_",
+                                 "tmux set a " + " " * 190000,
+                                 "cat <<E\n" + "x\n" * 90000, "cat <<A <<B <<C\n" * 15000])
+def test_qa13_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd[:199000]), EMPTY)
+    assert time.time() - t < 1.5
