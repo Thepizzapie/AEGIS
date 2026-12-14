@@ -1104,8 +1104,14 @@ def test_qa13_ask(cmd):
     "cat > n.md <<EOF\nWe'll keep tmux so the session persists\nEOF",
     "git commit -m \"$(cat <<'EOF'\nDon't let tmux set up the client-side watcher\nEOF\n)\"",
 ])
-def test_qa13_prose_no_false_ask(cmd):
-    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+def test_qa13_prose_accepted_false_ask(cmd):
+    # Round 13 skipped these as "data"; round 14 showed every such skip hid
+    # real execution (`echo "tmux bind .." | sh`, scripts written then run,
+    # `eval "$(cat <<EOF..)"`). Prose where "tmux" is directly followed by a
+    # tmux command word (`so` = source-file, `set` + a hook-like option) now
+    # asks -- an accepted, mention-style false ASK (fail-safe direction).
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
 
 
 @pytest.mark.parametrize("cmd", ["$( " + "tmux set " * 40 + "after-" * 30000 + "_",
@@ -1113,6 +1119,43 @@ def test_qa13_prose_no_false_ask(cmd):
                                  "tmux set a " + " " * 190000,
                                  "cat <<E\n" + "x\n" * 90000, "cat <<A <<B <<C\n" * 15000])
 def test_qa13_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd[:199000]), EMPTY)
+    assert time.time() - t < 1.5
+
+
+# ---- QA round 14 regressions (round-13 "data" skips reverted) -----------------
+_H = "tmux set-hook -g client-attached 'run-shell x'"
+QA14_ASK = [
+    "echo \"tmux bind F1 run x\" | sh", "echo \"" + _H + "\" | bash",
+    "printf '%s\\n' \"tmux bind F1 run x\" | sh", "echo 'tmux bind F1 run x' | sh -s",
+    "echo 'tmux bind F1 run x' | xargs -0 sh -c", "echo 'tmux bind F1 run x' | tee /tmp/a | sh",
+    "echo \"tmux bind F1 run x\" | ssh host bash", "git rebase -x \"tmux bind F1 run x\" HEAD~3",
+    "eval \"$(cat <<'EOF'\n" + _H + "\nEOF\n)\"", "bash -c \"$(cat <<'EOF'\n" + _H + "\nEOF\n)\"",
+    "sh <(cat <<'EOF'\n" + _H + "\nEOF\n)",
+    "cat > setup.sh <<'EOF'\n#!/bin/bash\n" + _H + "\nEOF\nbash setup.sh",
+    "tee setup.sh <<'EOF'\n" + _H + "\nEOF\nsh setup.sh",
+    "cat <<'EOF' >/tmp/k.sh && bash /tmp/k.sh\ntmux bind F1 run x\nEOF",
+    "cat <<'EOF' | ssh devbox\n" + _H + "\nEOF", "cat <<'EOF' | sudo -u bob bash\n" + _H + "\nEOF",
+    "cat <<'EOF' | docker exec -i c sh\n" + _H + "\nEOF",
+    "cat <<'EOF' | kubectl exec -i p -- bash\n" + _H + "\nEOF",
+    "tmux $'set-hook' -g client-attached 'run x'", "tmux $'bind' F1 run x",
+    "bash <<< 'tmux bind F1 run x'", "sh <<< \"tmux bind F1 run x\"",
+]
+
+
+@pytest.mark.parametrize("cmd", QA14_ASK)
+def test_qa14_ask(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("prog", ["python3", "node", "ssh h", "xargs"])
+def test_qa14_nested_heredoc_linear(prog):
+    d = 800
+    cmd = "".join(f"{prog} <<D{k}\n" for k in range(d)) + "tmux ls\n"
+    tail = "".join(f"D{k}\n" for k in reversed(range(d)))
+    cmd = cmd + "x\n" * max(0, (199000 - len(cmd) - len(tail)) // 2) + tail
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd[:199000]), EMPTY)
     assert time.time() - t < 1.5

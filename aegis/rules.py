@@ -17579,6 +17579,17 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     (cat/git/gh/echo/tee...) and not piped to a shell are skipped as data;
     plain-data programs' prose arguments and quote-stripped renderings of
     the raw command are not re-judged as tmux commands.
+    Round 14 (code review, real tmux 3.4) showed every one of those
+    round-13 "data" skips hid real execution (HIGH): ``echo "tmux bind .."
+    | sh``, ``git rebase -x``, ``eval "$(cat <<EOF ..)"``, a heredoc
+    written to a script and run, ``| ssh``/``| sudo -u u bash``/``docker
+    exec``, ``tmux $'set-hook'``, plus an O(depth x N) heredoc
+    re-tokenization (8.7 s). The three skips were REVERTED: heredoc bodies
+    are ordinary lines again and every argument mentioning tmux is
+    re-judged; here-string payloads are kept as arguments. Prose in which
+    "tmux"/"byobu" is directly followed by a tmux command word ("run in
+    tmux so it detaches" -> ``so`` = source-file) asks: an accepted,
+    mention-style false ASK in the fail-safe direction.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17666,7 +17677,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     for t in texts:
         if oversize:
             break
-        m = (_TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit_rendering(t, texts)
+        m = (_TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
              or _ts_set_universal_hit(t)
              or _ts_save_flag_hit(t, bool(_TS_FISH_WORD_RE.search(t))))
         if m:
@@ -17790,27 +17801,20 @@ def _ts_shell_commands(text: str, max_words: int = 200000, info: Optional[dict] 
     """Quote-aware split of shell text into simple commands (lists of
     unquoted words). Single/double quotes and backslashes are honoured, so
     a `;`/`&&`/`|` INSIDE a quoted tmux argument never ends the command
-    (QA round 8). `$'..'` is read as a plain single-quoted word. A heredoc
-    body (QA round 13) is skipped as DATA when it feeds a plain-data
-    program (`cat > notes.md <<EOF`, `git commit -F- <<EOF`) and is not
-    piped on to a shell; otherwise its lines are tokenized as commands.
-    Linear in len(text)."""
+    (QA round 8). `$'..'` is read as a plain single-quoted word. Heredoc
+    bodies are ordinary lines (judged as commands -- QA round 14: skipping
+    "data" bodies hid scripts later run, `| ssh`, `eval "$(cat <<EOF..)"`);
+    a here-string's payload is kept as an argument. Linear in len(text)."""
     cmds, words, cur = [], [], []
     has = False
     drop_next = False
-    hd_capture = None                  # (strip_tabs, op_pos) awaiting a delimiter
-    heredocs = []                      # pending (delim, strip_tabs, prog, op_pos)
     i, n = 0, len(text)
     total = 0
 
     def flush_word():
-        nonlocal cur, has, total, drop_next, hd_capture
+        nonlocal cur, has, total, drop_next
         if has:
-            if hd_capture is not None:
-                heredocs.append(("".join(cur), hd_capture[0], _ts_prog_name(words),
-                                 hd_capture[1]))
-                hd_capture = None
-            elif drop_next:
+            if drop_next:
                 drop_next = False          # a redirection target, not an argument
             else:
                 words.append("".join(cur))
@@ -17890,39 +17894,13 @@ def _ts_shell_commands(text: str, max_words: int = 200000, info: Optional[dict] 
             if op.endswith("&") and j < n and text[j] == "-":
                 i = j + 1                  # fd close (`2>&-`): no target word
                 continue
-            if op.startswith("<<") and not op.startswith("<<<"):
-                strip = j < n and text[j] == "-"
-                if strip:
-                    j += 1                 # `<<-EOF`
-                hd_capture = (strip, i)
-                i = j
-                continue
+            if op.startswith("<<<"):
+                i = j                      # here-string: payload stays an argument
+                continue                   # (`bash <<< 'tmux bind ..'` -- QA r14)
+            if op.startswith("<<") and j < n and text[j] == "-":
+                j += 1                     # `<<-EOF`
             drop_next = True
             i = j
-            continue
-        if c == "\n" and (heredocs or hd_capture is not None):
-            line_tail = text[heredocs[0][3] if heredocs else i:i]
-            flush_cmd()
-            i += 1
-            for delim, strip, prog, _op in heredocs:
-                # find the terminator line
-                pos_ = i
-                end_body = n
-                nxt = n
-                while pos_ < n:
-                    e = text.find("\n", pos_)
-                    e = n if e < 0 else e
-                    line = text[pos_:e]
-                    if (line.lstrip("\t") if strip else line) == delim:
-                        end_body, nxt = pos_, min(e + 1, n)
-                        break
-                    pos_ = e + 1
-                body = text[i:end_body]
-                if prog not in _TS_DATA_PROGS or _TS_PIPE_TO_SHELL_RE.search(line_tail):
-                    cmds.extend(_ts_shell_commands(body, max_words, info))
-                i = nxt
-            heredocs.clear()
-            hd_capture = None
             continue
         if c in ";&|\n()`":
             flush_cmd()
@@ -18195,7 +18173,6 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
         # A `$(..)` body kept inside a word, or a multi-word argument such as
         # a `sh -c "tmux ..."` script, is a command of its own (QA rounds
         # 10-11). Past the depth limit the whole text is judged instead.
-        prog = _ts_prog_name(words)
         for w in words:
             if ("tmux" in w or "byobu" in w) and (" " in w or "(" in w or "\t" in w
                                                    or "\n" in w or ";" in w):
@@ -18205,14 +18182,13 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
                 # Real `$(..)`/`<(..)`/`>(..)` bodies are commands wherever
                 # they appear; the WHOLE word is re-tokenized too (QA round
                 # 13: splitting a `ssh h "tmux new 'x (y)' \; bind ..."`
-                # string at its first `(` hid the hook) -- except for a
-                # plain-data program's prose (`git commit -m 'run in tmux so
-                # it detaches'`, QA round 13 false ASKs).
+                # string at its first `(` hid the hook). Prose arguments
+                # are re-judged too (QA round 14: skipping "data" programs'
+                # args hid `echo "tmux bind .." | sh`, `git rebase -x`) --
+                # "run in tmux so it detaches" asks (accepted false ASK).
                 for body in _ts_subst_bodies(w):
                     if _ts_tmux_text_hit(body, depth + 1, state):
                         return True
-                if prog in _TS_DATA_PROGS:
-                    continue
                 if w != text and _ts_tmux_text_hit(w, depth + 1, state):
                     return True
         for idx, w in enumerate(words):
@@ -18224,27 +18200,6 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
                     return True
                 break
     return False
-
-
-# Programs whose string arguments are data (messages, patterns, output),
-# never run as a command line by the program itself.
-_TS_DATA_PROGS = frozenset((
-    "git", "gh", "glab", "hub", "echo", "printf", "grep", "egrep", "fgrep", "rg",
-    "ag", "ack", "jq", "yq", "notify-send", "logger", "cat", "touch", "mkdir", "ls",
-    "wc", "sort", "head", "tail", "less", "more", "jira", "linear", "say", "tee",
-))
-_TS_PIPE_TO_SHELL_RE = re.compile(
-    r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+)?(?:\S*/)?(?:ba|z|da|k|fi|c|tc)?sh\b"
-    r"|\|\s*(?:\S*/)?(?:tmux|byobu|xargs|python3?|perl|ruby|node)\b")
-_TS_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def _ts_prog_name(words: list) -> str:
-    for w in words[:16]:
-        if _TS_ENV_ASSIGN_RE.match(w):
-            continue
-        return w.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return ""
 
 
 def _ts_subst_bodies(w: str) -> list:
@@ -18284,23 +18239,6 @@ _TS_TMUX_FALLBACK_RE = re.compile(
     r"(?:[ \t]{1,50}-[A-Za-z]{1,6}(?:[ \t]{1,50}(?!-)[^\s;&|]{1,100})?){0,4}?[ \t]{1,50}['\"]?"
     r"(?:(?:" + _TS_TMUX_SETVAL_RE.pattern + r")|[^\s;&|]{1,200}[ \t]{1,50}[^\n;&|]{0,400}?#\())",
     re.IGNORECASE)
-
-
-_TS_QUOTE_KEY_RE = re.compile(r"[\s'\"$\\]")
-
-
-def _ts_tmux_live_hit_rendering(t: str, texts: list):
-    """The live-tmux check on one rendering. A rendering that is only the
-    raw command with its quotes stripped is skipped: the quote-aware
-    tokenizer already judged the raw text, and stripping quotes turns
-    commit-message prose (`git commit -m 'run in tmux so ...'`) into a bare
-    `tmux so ...` command (QA round 13 false ASKs). Decoded payloads
-    (base64, `bash -c` bodies that differ) are still judged."""
-    raw = texts[0] if texts else t
-    if t is not raw and len(t) < 400000 and len(raw) < 400000 and \
-            _TS_QUOTE_KEY_RE.sub("", t) == _TS_QUOTE_KEY_RE.sub("", raw):
-        return None
-    return _ts_tmux_live_hit(t)
 
 
 def _ts_tmux_live_hit(text: str):
