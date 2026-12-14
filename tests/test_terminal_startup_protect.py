@@ -502,3 +502,56 @@ def test_qa1_documented_everywhere():
     for f in ("README.md", "policies/example.yaml", "aegis/skills.py", "aegis/policy.py",
               "aegis/loader.py"):
         assert "terminal_startup" in (root / f).read_text(), f
+
+
+# ---- QA round 2 regressions --------------------------------------------------
+QA2_IMPLICIT = [
+    "fish -c 'set --prepend --universal fish_function_path /tmp/evil'",
+    "fish -c 'set --export --universal fish_function_path /tmp/evil $fish_function_path'",
+    "fish -c 'set --path --universal fish_function_path /tmp/evil'",
+    "fish -c 'set -p -x -U fish_function_path /tmp/evil'",
+    "fish -c 'set -q x; or set -p -x -U fish_function_path /tmp/evil'",
+    "tmux send-keys -t s 'set -x -g -U fish_function_path /tmp/evil' Enter",
+    "fish -c 'set --univ x 1'",
+    "starship config custom.x.command 'touch /tmp/pwned'",
+    "starship config custom.x.when true",
+    "zgenom load x/y", "znap source x/y", "zcomet load x/y", "zr load x/y",
+    "fundle install x", "bash-it enable plugin x", "zap plug x", "fisher add x",
+]
+
+
+@pytest.mark.parametrize("cmd", QA2_IMPLICIT)
+def test_qa2_implicit_writers(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+def test_qa2_mcp_set_universal():
+    ev = _mcp({"command": "fish -c 'set --prepend --universal fish_function_path /e'"},
+              tool="mcp__shell__run_command")
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", ["starship config", "starship config format",
+                                 "set -x -e", "set --export A 1", "fish -c 'set -gx A 1'"])
+def test_qa2_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("path", [
+    "~/powerlevel10k/powerlevel10k.zsh-theme", "~/.zgenom/x", "~/.zgen/x", "~/.znap/x",
+    "~/.zcomet/x", "~/.blerc", "~/.local/share/blesh/ble.sh",
+])
+def test_qa2_more_locations(path):
+    assert _ours(evaluate(_write(path), EMPTY)), path
+
+
+def test_qa2_docs_powerlevel10k_not_gated():
+    assert evaluate(_write("/repo/docs/powerlevel10k.md"), EMPTY).rule != RULE
+
+
+def test_qa2_non_string_cwd_no_crash():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                    args={"command": "echo x >> ~/.tmux.conf"}, cwd=["a"])
+    d = rules.rule_terminal_startup_protect(ev, EMPTY)
+    assert d is not None and d.rule == RULE

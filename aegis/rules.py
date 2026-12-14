@@ -17102,6 +17102,10 @@ _EDITOR_GUARD = _StartupGuardSpec(
 
 
 def _startup_guard(ev: Event, policy, g: "_StartupGuardSpec") -> Optional[Decision]:
+    if ev.cwd is not None and not isinstance(ev.cwd, str):
+        # terminal QA round 2: a non-string cwd raised (engine fail-open).
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=None,
+                        args=ev.args)
     with patterns.startup_profile(g.profile):
         return _startup_guard_body(ev, policy, g)
 
@@ -17458,6 +17462,13 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     session-only verbs (``omz theme use``, ``kitten themes --help``). All
     closed with regression tests. Editor-guard behaviour was verified
     byte-identical (20k+ decisions differential vs. the pre-refactor code).
+    Round 2 (fresh reviewer) found ``set`` with several option words before
+    the universal flag (``set --prepend --universal fish_function_path``,
+    ``set -p -x -U``) and ``starship config <key> <value>`` allowed (HIGH),
+    p10k manual-install / zgen(om) / znap / zcomet / ble.sh locations and
+    their verbs, a non-string ``cwd`` crash, and the implicit check
+    matching across ``scan_surface``'s space-joined renderings (a false
+    ASK on a bare ``starship config``) -- all closed with tests.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17485,7 +17496,9 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``fish_variables``, e.g. ``set -U fish_function_path /tmp/evil ...``
     autoloads attacker functions in every fish), ``alias -s``; plugin
     managers that install into conf.d/functions/custom dirs (fisher, omf,
-    tide, zinit, antidote, antigen, zplug, sheldon). These are matched by
+    tide, zinit, antidote, antigen, zplug, sheldon, zgenom, znap, zcomet,
+    zr, fundle, bash-it enable, zap), and ``starship config <key> <value>``
+    (rewrites starship.toml; QA round 2). These are matched by
     verb as a WORD anywhere in a shell command or a shell-runner MCP call's
     strings (``_TS_IMPLICIT_WRITE_RE``) -- not only in command position, so
     fish ``and``/``or``/``not``/``begin``/``eval``, ``fish -lc``,
@@ -17554,8 +17567,11 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     # fish): `set -U`/`-Ux`/`-gU`/`--universal`, `fish_add_path -U` /
     # `--universal`, `alias -s`/`--save` (== funcsave).
     # Flag letters are case-SENSITIVE (`set -eu` is bash errexit/nounset).
-    r"|(?-i:set\s+(?:-[A-Za-z]+\s+)?(?:-[A-Za-z]*U[A-Za-z]*|--universal))"
-    r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--universal))"
+    # Any number of option words before the universal flag (QA round 2:
+    # `set --prepend --universal`, `set -p -x -U`); fish accepts unique
+    # long-option prefixes (`--univ`).
+    r"|(?-i:set(?:\s+--?[A-Za-z][A-Za-z-]*){0,8}?\s+(?:-[A-Za-z]*U[A-Za-z]*|--univ[a-z]*))"
+    r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--univ[a-z]*))"
     r"|(?-i:fish_add_path(?![^;&|\n]{0,200}?\s(?:-[A-Za-z]*[gnP][A-Za-z]*|--global|--dry-run|--path)))"
     r"|alias\s+(?:[^;&|\n]{0,200}?\s)?(?:-s|--save)"
     # plugin managers that install into conf.d / functions / custom dirs
@@ -17563,6 +17579,17 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     r"|omf\s+(?:install|update|theme)"
     r"|(?:kitty\s+\+kitten|kitten)\s+themes?(?![^;&|\n]{0,200}?\s(?:-h|--help|--dump-theme)\b)"
     r"|tide\s+configure"
+    # `starship config <key> <value>` rewrites starship.toml (a key alone
+    # only reads) -- `custom.x.command` runs on every prompt (QA round 2).
+    r"|starship\s+config\s+\S+[ \t]+(?=[^\s;&|])\S*"
+    r"|(?:zgenom|zgen)\s+(?:load|oh-my-zsh|save)"
+    r"|znap\s+(?:source|install|clone|eval|prompt)"
+    r"|zcomet\s+(?:load|snippet|trigger)"
+    r"|zr\s+load"
+    r"|fundle\s+(?:install|plugin)"
+    r"|bash-it\s+enable"
+    r"|zap\s+plug"
+    r"|fisher\s+add"
     r"|omz\s+(?:plugin\s+enable|theme\s+set)"
     r"|zinit\s+(?:load|light|snippet)"
     r"|antidote\s+(?:bundle|install|update)"
@@ -17583,7 +17610,13 @@ def _ts_implicit_texts(ev: Event) -> list:
             raw = _cmd(ev)
             if not isinstance(raw, str):
                 return []
-            return [raw[:400000], (_shell_scan(ev) or "")[:400000]]
+            # Each de-obfuscated rendering separately (QA round 2: the
+            # space-joined scan surface glued `starship config` to itself).
+            try:
+                rend = normalize.scan_surface(raw[:400000], sep="\x1e").split("\x1e")
+            except Exception:
+                rend = [(_shell_scan(ev) or "")[:400000]]
+            return list(dict.fromkeys([raw[:400000]] + [r for r in rend if r]))
         if ev.action == ActionClass.MCP:
             words = _http_rc_words(str(ev.tool or "").replace("__", "_"))
             a = ev.args if isinstance(ev.args, dict) else {"value": ev.args}
