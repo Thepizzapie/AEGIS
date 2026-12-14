@@ -17478,6 +17478,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``default-command``, ``#(...)`` status segments -- a linear
     per-segment check, after a first regex draft took ~20 s on 350 KB),
     ``zi``/``zinit for``, ``starship toggle``, ``fish_update_completions``.
+    Round 4 (fresh reviewer, real tmux 3.4) found tmux ``\\;`` chaining,
+    unambiguous command/option PREFIXES (``set-h``, ``set-o``,
+    ``default-comm``), popup/pipe/respawn verbs and a segment cap that
+    skipped the tail (now fail-closed); fish ``\\xHH``/octal/``\\u``
+    escapes hiding verbs (decoded renderings); ``alias ... -s`` bodies
+    with quotes/``;``; a ``-g``/``--help`` in a ``#`` comment or after
+    ``--`` satisfying the non-universal lookahead; oversized shell-runner
+    MCP input (>400 KB) now fails closed; and a quadratic ``pop(0)`` in the
+    shared placement analyzer (5+ s, fail-open; affected the editor guard
+    too -- replaced by an O(1) stack, decisions unchanged).
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17533,11 +17543,14 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     if not texts:
         return None
     m = None
+    oversize = texts == [_TS_OVERSIZE]
     for t in texts:
+        if oversize:
+            break
         m = _TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
         if m:
             break
-    if not m:
+    if not m and not oversize:
         return None
     raw = _cmd(ev) if _is_shell(ev) else ""
     if not isinstance(raw, str):
@@ -17548,7 +17561,8 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     # Same would-be action as the shared body (monitor records DENY there).
     would = Decision(Action.ASK if mode == "ask" else Action.DENY,
                      "terminal-startup-protect",
-                     f"'{m.group(0).strip()[:80]}' persists a shell function, prompt, "
+                     (f"'{m.group(0).strip()[:80]}'" if m else "An oversized shell-runner input "
+                      "(not inspected)") + " persists a shell function, prompt, "
                      "theme, plugin or universal variable into a terminal-session "
                      "startup location (~/.config/fish/functions/, fish_variables, "
                      "~/.oh-my-zsh/, ~/.config/kitty/) "
@@ -17581,14 +17595,18 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     # long-option prefixes (`--univ`).
     r"|(?-i:set(?:\s+--?[A-Za-z][A-Za-z-]*){0,8}?\s+(?:-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*))"
     r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*))"
-    r"|(?-i:fish_add_path(?![^;&|\n]{0,200}?\s(?:-[A-Za-z]*[gnP][A-Za-z]*|--global|--dry-run|--path)))"
+    # The non-universal flag must be a real option: before any `#` comment
+    # or `--` end-of-options (QA round 4: `fish_add_path /e # -g`).
+    r"|(?-i:fish_add_path(?!(?:(?!\s--(?:\s|$))[^;&|\n#]){0,200}?\s(?:-[A-Za-z]*[gnP][A-Za-z]*|--global|--dry-run|--path)(?=\s|$)))"
     # fish's argparse takes `-s` anywhere, so this is a word match; a bash
     # `alias ll='ls -s'` asks too (accepted, rare false ASK -- QA round 3).
-    r"|alias\s+(?:[^;&|\n'\"]{0,200}?\s)?(?:-s|--save)\b"
+    # Any characters (quotes and a quoted `;` included -- QA round 4: a
+    # malicious body `'command ls; /tmp/x'` naturally contains them).
+    r"|alias\s+(?:[^\n]{0,300}?\s)?(?:-s|--save)\b"
     # plugin managers that install into conf.d / functions / custom dirs
     r"|fisher\s+(?:install|update)"
     r"|omf\s+(?:install|update|theme)"
-    r"|(?:kitty\s+\+kitten|kitten)\s+themes?(?![^;&|\n]{0,200}?\s(?:-h|--help|--dump-theme)\b)"
+    r"|(?:kitty\s+\+kitten|kitten)\s+themes?(?![^;&|\n#]{0,200}?\s(?:-h|--help|--dump-theme)\b)"
     r"|tide\s+configure"
     # `starship config <key> <value>` rewrites starship.toml (a key alone
     # only reads) -- `custom.x.command` runs on every prompt (QA round 2).
@@ -17614,11 +17632,18 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
 
 
 _TS_TMUX_RE = re.compile(r"\btmux\b")
-_TS_TMUX_HOOK_RE = re.compile(r"\b(?:set-hook|bind-key|bind)\b")
+# tmux accepts any unambiguous PREFIX of a command or option name (QA round
+# 4: `set-h`, `set-o`, `default-comm`, `default-sh`), so these match prefixes.
+_TS_TMUX_HOOK_RE = re.compile(r"\b(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?)\b")
 _TS_TMUX_EXEC_RE = re.compile(
-    r"\b(?:run-shell|run|if-shell|if|new-window|split-window|respawn-pane)\b")
-_TS_TMUX_SET_RE = re.compile(r"\b(?:set-option|set-window-option|setw|set)\b")
-_TS_TMUX_SETVAL_RE = re.compile(r"\bdefault-command\b|\bdefault-shell\b|#\(")
+    r"\b(?:run[a-z-]*|if[a-z-]*|new-w[a-z]*|neww|split[a-z-]*|respawn[a-z-]*"
+    r"|display-p[a-z]*|popup|pipe[a-z-]*|command-p[a-z]*|confirm[a-z-]*)\b|#\(")
+_TS_TMUX_SET_RE = re.compile(r"\bset[a-z-]*\b")
+_TS_TMUX_SETVAL_RE = re.compile(r"\bdefault-(?:c[a-z]*|sh[a-z]*)\b|#\(")
+# tmux's own command separator: `\;` or a quoted `;` stays inside one tmux
+# invocation (QA round 4: `tmux new -d \; set-hook ...`).
+_TS_TMUX_SEMI_RE = re.compile(r"\;|'\s*;\s*'|\"\s*;\s*\"")
+_TS_TMUX_SEG_MAX = 20000
 
 
 def _ts_tmux_live_hit(text: str):
@@ -17626,20 +17651,59 @@ def _ts_tmux_live_hit(text: str):
     runs a command, or `default-command`/`default-shell`/a `#(...)` status
     segment, set on a long-lived server (an orchestrator's) runs code with
     no file written. Linear per segment (a nested-lazy regex was ~20 s on
-    350 KB -- a fail-open hook timeout); returns a match-like object."""
+    350 KB -- a fail-open hook timeout); returns a match-like object. Past
+    the segment budget it fails closed (QA round 4)."""
     if "tmux" not in text.lower():
         return None
-    for seg in re.split(r"[;&|\n]", text)[:20000]:
+    segs = re.split(r"[;&|\n]", _TS_TMUX_SEMI_RE.sub(" \x1f ", text))
+    if len(segs) > _TS_TMUX_SEG_MAX:
+        return _TS_TMUX_RE.search(text)
+    for seg in segs:
         t = _TS_TMUX_RE.search(seg)
         if not t:
             continue
         h = _TS_TMUX_HOOK_RE.search(seg, t.end())
         if h and _TS_TMUX_EXEC_RE.search(seg, h.end()):
-            return _TS_TMUX_RE.search(seg)
+            return t
         st = _TS_TMUX_SET_RE.search(seg, t.end())
         if st and _TS_TMUX_SETVAL_RE.search(seg, st.end()):
-            return _TS_TMUX_RE.search(seg)
+            return t
     return None
+
+
+_TS_TEXT_MAX = 400000
+_TS_FISH_ESC_RE = re.compile(
+    r"\\(?:[xX]([0-9A-Fa-f]{1,2})|([0-7]{1,3})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})"
+    r"|\n|(.))")
+
+
+def _ts_unescape(t: str) -> str:
+    r"""Bash `\X` -> `X` plus fish's `\xHH`/`\XHH`/`\ooo`/`\uXXXX`/`\UXXXXXXXX`
+    escapes, which fish decodes in unquoted words (QA rounds 3-4:
+    `fun\csave`, `fun\x63save`, `set -\x55`)."""
+    def _d(m):
+        try:
+            if m.group(1):
+                return chr(int(m.group(1), 16))
+            if m.group(2):
+                return chr(int(m.group(2), 8) & 0xFF)
+            if m.group(3):
+                return chr(int(m.group(3), 16))
+            if m.group(4):
+                return chr(min(int(m.group(4), 16), 0x10FFFF))
+        except (ValueError, OverflowError):
+            return ""
+        return m.group(5) or ""
+    return _TS_FISH_ESC_RE.sub(_d, t)
+
+
+def _ts_with_unescaped(texts: list) -> list:
+    out = list(texts)
+    out += [_ts_unescape(r) for r in texts if "\\" in r]
+    return list(dict.fromkeys(out))
+
+
+_TS_OVERSIZE = "\x00aegis-oversize\x00"
 
 
 def _ts_implicit_texts(ev: Event) -> list:
@@ -17652,19 +17716,17 @@ def _ts_implicit_texts(ev: Event) -> list:
             raw = _cmd(ev)
             if not isinstance(raw, str):
                 return []
+            if len(raw) > _TS_TEXT_MAX:
+                return [_TS_OVERSIZE]
             # Each de-obfuscated rendering separately (QA round 2: the
             # space-joined scan surface glued `starship config` to itself).
             try:
                 rend = normalize.scan_surface(raw[:400000], sep="\x1e").split("\x1e")
             except Exception:
                 rend = [(_shell_scan(ev) or "")[:400000]]
-            out = [raw[:400000]] + [r for r in rend if r]
-            # A backslash inside a verb (`fun\csave`, `s\et -\U`, `om\z`)
-            # is dropped by the shell before fish/zsh see it (QA round 3):
-            # also scan each rendering with every `\X` reduced to `X`.
-            out += [re.sub(r"\\\n|\\(.)", lambda m: m.group(1) or "", r)
-                    for r in list(out) if "\\" in r]
-            return list(dict.fromkeys(out))
+            # A backslash/fish escape inside a verb is decoded before
+            # fish/zsh see it (QA rounds 3-4): scan unescaped renderings too.
+            return _ts_with_unescaped([raw] + [r for r in rend if r])
         if ev.action == ActionClass.MCP:
             words = _http_rc_words(str(ev.tool or "").replace("__", "_"))
             a = ev.args if isinstance(ev.args, dict) else {"value": ev.args}
@@ -17674,7 +17736,10 @@ def _ts_implicit_texts(ev: Event) -> list:
             if not (words & _ED_SHELL_TOOL_WORDS or lkeys & _ED_COMMAND_KEYS):
                 return []
             leaves = [str(x) for x in _flatten_strings(a)]
-            return [" ".join(leaves)[:400000]]
+            joined = "\n".join(leaves)
+            if len(joined) > _TS_TEXT_MAX:
+                return [_TS_OVERSIZE]          # QA round 4: fail closed
+            return _ts_with_unescaped([joined])
     except Exception:
         return []
     return []

@@ -8877,7 +8877,9 @@ def _ed_placement(cmd, cwd, hits, depth):
     def cur_dirs():
         return list(dict.fromkeys(seen + [state["cwd"]]))[:65]
 
-    queue = list(segs)
+    # A reversed stack: pop() from the end is O(1) (QA r4 of terminal-
+    # startup: `pop(0)` was quadratic in the segment count, 5+ s, fail-open).
+    queue = list(reversed(segs))
     last_cd_alts = None
     prev_words = None
     # Narrowing the candidate cwds after `cd X &&` is only sound for a flat
@@ -8887,7 +8889,7 @@ def _ed_placement(cmd, cwd, hits, depth):
     can_narrow = not _ED_NO_NARROW_RE.search(cmd)
     prev_cwd = [state["cwd"]]
     while queue:
-        words = queue.pop(0)
+        words = queue.pop()
         if words == [_ED_AND_MARK]:
             if last_cd_alts and can_narrow:
                 # `cd /x && ...`: what follows runs only if the cd succeeded,
@@ -8933,7 +8935,7 @@ def _ed_placement(cmd, cwd, hits, depth):
             # `eval 'cd ~ && tar xf x'`: every segment of the body, inline,
             # with the current cwd state (QA round 13 regression).
             if args:
-                queue[0:0] = _ed_tokenize(" ".join(args), False, depth + 1)
+                queue.extend(reversed(_ed_tokenize(" ".join(args), False, depth + 1)))
             continue
         if verb in _ED_SHELLS:
             # `bash -c 'cp -r x .'` runs in THIS cwd: analyze inline so the
@@ -8950,7 +8952,7 @@ def _ed_placement(cmd, cwd, hits, depth):
                         if hm:
                             # `bash -c "$(cat <<'EOF' ... EOF)"` (QA round 14)
                             body = hm.group(2)
-                        queue[0:0] = _ed_tokenize(body, False, depth + 1)
+                        queue.extend(reversed(_ed_tokenize(body, False, depth + 1)))
                     break
             else:
                 # `echo 'cmd' | sh`, `sh -s <<< 'cmd'`: the piped/here-string
@@ -8959,7 +8961,7 @@ def _ed_placement(cmd, cwd, hits, depth):
                     body_args = _pw[1:]
                     if _ed_verb(_pw[0]) == "printf" and "%" in body_args[0] and len(body_args) > 1:
                         body_args = body_args[1:]     # `printf '%s\n' 'cmd' | sh` (QA r14)
-                    queue[0:0] = _ed_tokenize("\n".join(body_args), False, depth + 1)
+                    queue.extend(reversed(_ed_tokenize("\n".join(body_args), False, depth + 1)))
             continue
         if verb in ("cd", "pushd", "set-location", "chdir"):
             ops = [a for a in args if not re.fullmatch(r"-[LPe@]+|--", a)]
@@ -8999,7 +9001,7 @@ def _ed_placement(cmd, cwd, hits, depth):
                             break
                         rest.append(b)
                     if rest:
-                        queue.insert(0, rest)
+                        queue.append(rest)
                     break
             continue
         if verb in _ED_CLONE_VERBS:

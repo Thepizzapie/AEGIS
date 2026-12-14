@@ -607,3 +607,66 @@ def test_qa3_implicit_check_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+# ---- QA round 4 regressions --------------------------------------------------
+QA4_IMPLICIT = [
+    "tmux new -d -s t2 \\; set-hook -g after-split-window 'run-shell \"/tmp/h.sh\"'",
+    "tmux new -d -s t2 ';' set-hook -g after-split-window 'run-shell /tmp/h.sh'",
+    "tmux set-h -g after-new-window 'run-shell \"/tmp/h.sh\"'",
+    "tmux set-o -g default-comm '/tmp/h.sh; exec bash'",
+    "tmux set -g default-sh /tmp/evilsh",
+    "tmux set-hook -g pane-exited 'display-popup -E /tmp/h.sh'",
+    "tmux set-hook -g pane-exited 'popup -E /tmp/h.sh'",
+    "tmux set-hook -g client-attached 'respawnp -k /tmp/h.sh'",
+    "fish -c 'fun\\x63save ls'", "fish -c 'fun\\143save ls'",
+    "fish -c 's\\x65t -U fish_function_path /tmp/e $fish_function_path'",
+    "fish -c 'set -\\x55 fish_function_path /tmp/e'", "fish -c 'fish_add_p\\x61th /tmp/evil'",
+    "fish -c \"alias ls 'command ls; /tmp/x' -s\"",
+    "fish -c \"alias ls='command ls; /tmp/x' --save\"",
+    "fish -c 'fish_add_path /tmp/evil # -g'", "fish -c 'fish_add_path -- /tmp/evil -g'",
+    "fish_add_path /tmp/evil # -P",
+    "kitten themes --reload-in=all Evil # --help",
+]
+
+
+@pytest.mark.parametrize("cmd", QA4_IMPLICIT)
+def test_qa4_implicit_writers(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("chars", [
+    "\n" * 20010 + "tmux set-hook -g client-attached 'run-shell /tmp/h.sh'\n",
+    " " * 400001 + "funcsave ls\n",
+    " " * 400001 + "echo x >> ~/.tmux.conf\n",
+])
+def test_qa4_mcp_stdin_fail_closed(chars):
+    ev = _mcp({"session_id": 1, "chars": chars}, tool="mcp__desktop__write_stdin")
+    d = rules.rule_terminal_startup_protect(ev, EMPTY)
+    assert d is not None and d.rule == RULE
+
+
+@pytest.mark.parametrize("cmd", ["zsh " + "a&&" * 133000, "zsh " + "a;" * 199000,
+                                 "vim " + "a;" * 199000])
+def test_qa4_placement_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    rules.rule_editor_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 4
+
+
+def test_qa4_stdin_route_fast():
+    ev = _mcp({"session_id": 1, "chars": "zsh " + "a&&" * 66600 + "funcsave ls\n"},
+              tool="mcp__desktop__write_stdin")
+    t = time.time()
+    d = evaluate(ev, EMPTY)
+    assert time.time() - t < 2 and d.action != Action.ALLOW
+
+
+@pytest.mark.parametrize("cmd", ["tmux new -s w \\; send-keys 'npm test' Enter",
+                                 "tmux set -g mouse on", "tmux bind r source-file ~/x",
+                                 "fish -c 'fish_add_path -g /x'", "printf 'a\\x41b'",
+                                 "tmux list-sessions; npm run build", "tmux kill-server"])
+def test_qa4_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
