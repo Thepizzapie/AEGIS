@@ -478,6 +478,14 @@ class Policy:
     # code on the editor's next launch -- including the one `git commit`
     # starts. See rules.rule_editor_startup_protect.
     editor_startup: dict = field(default_factory=dict)
+    # Terminal-session startup hijack protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
+    # tmux/screen/byobu/Zellij, terminal emulator configs (WezTerm/kitty/
+    # Alacritty/Ghostty/foot/Hyper/Windows Terminal), prompt engines
+    # (starship.toml, .p10k.zsh) and shell frameworks/drop-in dirs
+    # (oh-my-zsh, prezto, zim, zinit, bash-it, ~/.bashrc.d, fish conf.d).
+    # See rules.rule_terminal_startup_protect.
+    terminal_startup: dict = field(default_factory=dict)
     # mise/asdf config exec-hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path / whole command]}. Empty -> defaults (mode=ask).
     # Covers mise.toml/.mise.toml/~/.config/mise/config.toml/.tool-versions

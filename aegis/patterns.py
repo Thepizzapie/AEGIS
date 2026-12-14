@@ -7776,19 +7776,20 @@ def _ed_glob_candidates(word: str, budget: int = 256) -> list:
                         bool(_ED_HOMEISH_RE.match(prev))
                         or (len(p_) >= 2 and p_[-2].lower() in ("home", "users")))
                     if _ED_PURE_WILD_RE.fullmatch(comp):
-                        pool = _ED_CHILDREN.get(prev, ()) if prev is not None else ()
+                        _prof = _edp()
+                        pool = _prof.children.get(prev, ()) if prev is not None else ()
                         if homeish:
-                            pool = pool + ("vimfiles", "appdata")
-                        if prev is not None and nxt_lit in _ED_PARENTS_OF:
+                            pool = pool + _prof.home_children
+                        if prev is not None and nxt_lit in _prof.parents_of:
                             # Only real parents of the next name (QA round 3:
                             # `apps/*/config/x.json` must not become
                             # `apps/_vimrc/config`).
-                            pool = pool + tuple(n for n in _ED_PARENTS_OF[nxt_lit]
+                            pool = pool + tuple(n for n in _prof.parents_of[nxt_lit]
                                                 if not n.startswith("."))
                     elif _ED_DOT_WILD_RE.fullmatch(comp) and not homeish:
                         pool = ()
                     else:
-                        pool = _ED_COMPONENT_NAMES
+                        pool = _edp().component_names
                     try:
                         subs = [n for n in pool
                                 if (lc.startswith(".") or not n.startswith("."))
@@ -7818,7 +7819,7 @@ def _ed_has_keyword(text: str) -> bool:
     Every alternative of the path regex contains one of these, or is
     reached only through `%XX` decoding."""
     low = text.lower()
-    return "%" in low or any(k in low for k in _ED_KEYWORDS)
+    return "%" in low or any(k in low for k in _edp().keywords)
 
 
 _ED_PREFILTER_RE = re.compile(
@@ -7842,7 +7843,8 @@ def editor_startup_path_hit(text) -> bool:
             ("(" in text or ")" in text)
             and _ed_has_keyword(re.sub(r"[()]", "", text))):
         return False                          # (zsh `~/.(e)macs` -- QA round 4)
-    if EDITOR_STARTUP_PATH_RE.search(text):
+    _path_re = _edp().path_re
+    if _path_re.search(text):
         return True
     variants = []
     # A short option glued to its path (`sort -o/etc/vimrc`, `-t/etc/vim`)
@@ -7863,7 +7865,7 @@ def editor_startup_path_hit(text) -> bool:
         if "/." in v or "\\." in v:
             variants.append(_ed_dotdot_normalize(v))
     for v in variants:
-        if v != text and EDITOR_STARTUP_PATH_RE.search(v):
+        if v != text and _path_re.search(v):
             return True
     return False
 
@@ -7969,8 +7971,9 @@ def editor_startup_shell_path_hit(cmd, cwd=None) -> bool:
         budget -= len(cands)
         if budget < 0:
             return True                       # fail closed (QA round 1 perf)
+        _path_re = _edp().path_re
         for cand in cands:
-            if EDITOR_STARTUP_PATH_RE.search(cand):
+            if _path_re.search(cand):
                 return True
     return False
 
@@ -8116,15 +8119,17 @@ def _ed_is_gated_parent(d: str) -> bool:
         return False
     if len(d) > _ED_DIR_MAX:
         raise _EdTooBig()
-    return _ed_is_gated_parent_cached(d)
+    return _ed_is_gated_parent_cached(d, _edp().name)
 
 
 @functools.lru_cache(maxsize=4096)
-def _ed_is_gated_parent_cached(d: str) -> bool:
+def _ed_is_gated_parent_cached(d: str, _profile_name: str = "editor") -> bool:
+    # `_profile_name` keys the cache per active startup profile (editor vs
+    # terminal): the same directory can be a gated parent for one only.
     d = _ed_dotdot_normalize(d.rstrip("/\\") or "/")
     if _ED_HOME_DIR_RE.match(d) or d in ("/", "/usr", "/private"):
         return True                              # `/`, `/usr`: hold etc/, share/ (QA r11)
-    for n in _ED_PROBE_NAMES:
+    for n in _edp().probe_names:
         if editor_startup_path_hit(d.rstrip("/\\") + "/" + n):
             return True
     return False
@@ -8162,9 +8167,189 @@ _ED_PLACE_SUBSTRINGS = _ED_KEYWORDS + (
     "chezmoi", "yadm", "vcsh", "work-tree")
 
 
+# ---------------------------------------------------------------------------
+# Startup-file PROFILES. The path/glob/placement machinery above was built
+# (and QA-hardened over many rounds) for the editor-startup guard; it is
+# reused, unchanged, for every "any write to this startup location is code
+# execution" family by swapping the profile it consults. The profile is a
+# ContextVar so concurrent evaluations (threads, asyncio) never see each
+# other's profile; the default is the editor profile, so every existing
+# caller of `editor_startup_*` behaves exactly as before.
+import contextvars as _contextvars
+
+
+class _StartupProfile:
+    __slots__ = ("name", "path_re", "keywords", "component_names", "children",
+                 "parents_of", "home_children", "probe_names", "place_substrings")
+
+    def __init__(self, name, path_re, keywords, component_names, children,
+                 home_children, probe_names):
+        self.name = name
+        self.path_re = path_re
+        self.keywords = tuple(keywords)
+        self.component_names = tuple(component_names)
+        self.children = dict(children)
+        self.home_children = tuple(home_children)
+        self.probe_names = tuple(probe_names)
+        parents: dict = {}
+        for par, kids in self.children.items():
+            for k in kids:
+                if par:
+                    parents.setdefault(k, []).append(par)
+        self.parents_of = parents
+        self.place_substrings = self.keywords + tuple(
+            x for x in _ED_PLACE_SUBSTRINGS if x not in _ED_KEYWORDS)
+
+
+EDITOR_STARTUP_PROFILE = _StartupProfile(
+    "editor", EDITOR_STARTUP_PATH_RE, _ED_KEYWORDS, _ED_COMPONENT_NAMES,
+    _ED_CHILDREN, ("vimfiles", "appdata"), _ED_PROBE_NAMES)
+_ED_PROFILE_VAR = _contextvars.ContextVar("aegis_startup_profile",
+                                          default=EDITOR_STARTUP_PROFILE)
+
+
+def _edp() -> "_StartupProfile":
+    return _ED_PROFILE_VAR.get()
+
+
+class startup_profile:
+    """`with startup_profile(TERMINAL_STARTUP_PROFILE): ...` -- run the
+    shared startup-path machinery against another path family."""
+
+    def __init__(self, prof):
+        self._prof = prof
+        self._tok = None
+
+    def __enter__(self):
+        self._tok = _ED_PROFILE_VAR.set(self._prof)
+        return self._prof
+
+    def __exit__(self, *exc):
+        _ED_PROFILE_VAR.reset(self._tok)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Terminal session startup hijack (`rules.rule_terminal_startup_protect`).
+#
+# Files the terminal stack executes as code, with the human's privileges and
+# no prompt, every time a terminal, multiplexer session, shell or PROMPT
+# starts -- which, for a coding agent's host, is constantly (agent
+# orchestrators and "teammate" panes are tmux sessions; every new pane runs
+# the shell framework and redraws the prompt):
+#   * tmux: `~/.tmux.conf`, oh-my-tmux `.tmux.conf.local`,
+#     `~/.config/tmux/**`, `/etc/tmux.conf` (`run-shell`, `if-shell`,
+#     `set-hook`, `#(cmd)` in status strings), `~/.tmux/**` (TPM runs every
+#     `plugins/*/*.tmux` file as a script on server start);
+#   * GNU screen `~/.screenrc`/`/etc/screenrc` (`exec`, `screen cmd`,
+#     `backtick`), byobu `~/.byobu/**`, `~/.config/byobu/**`;
+#   * Zellij `~/.config/zellij/**` (layouts name `command`s, WASM plugins);
+#   * terminal emulators: WezTerm `~/.wezterm.lua`/`~/.config/wezterm/**`
+#     (Lua: `wezterm.run_child_process`, `default_prog`), kitty
+#     `~/.config/kitty/**` (`shell`, `startup_session`, Python `watcher`s
+#     and kittens), Alacritty `~/.config/alacritty/**`/`~/.alacritty.toml`
+#     (`[terminal.shell]`, hint `command`), Ghostty `~/.config/ghostty/**`
+#     (`command`, `initial-command`) and its macOS `com.mitchellh.ghostty`,
+#     foot `~/.config/foot/**` (`shell`), Hyper `~/.hyper.js` (Node code),
+#     Windows Terminal `Packages/Microsoft.WindowsTerminal*/**`
+#     (`commandline`);
+#   * prompt engines run on EVERY prompt: starship `~/.config/starship.toml`
+#     (`[custom.*] command`/`when` are shell commands), Powerlevel10k
+#     `~/.p10k.zsh` (sourced zsh);
+#   * shell frameworks/drop-in dirs sourced on every shell start, which the
+#     shell-rc guard does not name: oh-my-zsh `~/.oh-my-zsh/**` (custom
+#     plugins/themes), prezto `~/.zprezto/**`/`.zpreztorc`, zim `.zimrc`/
+#     `~/.zim/**`, zinit `~/.zinit/**`/`~/.local/share/zinit/**`, bash-it
+#     `~/.bash_it/**`, Fedora/RHEL's `~/.bashrc.d/**`, fish
+#     `~/.config/fish/**` (`conf.d/*.fish`, autoloaded `functions/`),
+#     `/etc/fish/**` and `<prefix>/share/fish/**` (vendor conf.d).
+_TS_TOOLS = r"(?:tmux|zellij|wezterm|kitty|alacritty|ghostty|foot|byobu|fish)"
+TERMINAL_STARTUP_PATH_RE = re.compile(
+    _ED_B + r"(?:"
+    # --- multiplexers ---
+    r"[._]tmux\.conf(?:\.local)?"
+    r"|\.tmux"
+    r"|[._]screenrc"
+    r"|\.byobu"
+    r"|" + _ED_ETC + _SEP + r"(?:tmux\.conf|screenrc|byobu)"
+    # --- XDG config trees (multiplexers, emulators, fish) ---
+    r"|\.config\}?" + _SEP + _TS_TOOLS
+    + r"|\.config\}?" + _SEP + r"starship(?:\.toml)?"
+    r"|" + _ED_XDG + _TS_TOOLS
+    + r"|" + _ED_XDG + r"starship(?:\.toml)?"
+    r"|" + _ED_ETC + _SEP + r"xdg" + _SEP + _TS_TOOLS
+    + r"|" + _ED_ETC + _SEP + r"(?:fish|alacritty)"
+    r"|" + _ED_PREFIX + r"share" + _SEP + r"fish"
+    r"|" + _ED_APPDATA + r"(?:alacritty|wezterm|kitty)"
+    r"|\.var" + _SEP + r"app" + _SEP + r"[^\s'\"/\\]{1,200}" + _SEP
+    + r"config" + _SEP + _TS_TOOLS
+    # --- emulator single files ---
+    + r"|\.wezterm\.lua"
+    r"|\.alacritty\.(?:toml|ya?ml)"
+    r"|\.hyper\.js|\.hyper_plugins"
+    r"|Application Support" + _SEP + r"com\.mitchellh\.ghostty"
+    r"|Microsoft\.WindowsTerminal(?:Preview|Canary)?_[^\s'\"/\\]{1,64}"
+    # --- prompt engines / shell frameworks ---
+    r"|\.p10k\.zsh"
+    r"|\.oh-my-zsh"
+    r"|\.zprezto|[._]zpreztorc"
+    r"|[._]zimrc|\.zim"
+    r"|\.zinit|\.local" + _SEP + r"share" + _SEP + r"zinit"
+    r"|\.bash_it"
+    r"|\.bashrc\.d"
+    r")" + _ED_END,
+    re.IGNORECASE,
+)
+_TS_KEYWORDS = ("tmux", "screenrc", "byobu", "zellij", "wezterm", "kitty", "alacritty",
+                "ghostty", "foot", "fish", "starship", "hyper", "windowsterminal",
+                "p10k", "oh-my-zsh", "zprezto", "zpreztorc", "zim", "zinit", "bash_it",
+                "bashrc.d")
+_TS_CONFIG_KIDS = ("tmux", "zellij", "wezterm", "kitty", "alacritty", "ghostty", "foot",
+                   "byobu", "fish", "starship", "starship.toml")
+_TS_COMPONENT_NAMES = (
+    ".tmux.conf", "_tmux.conf", ".tmux.conf.local", "_tmux.conf.local", ".tmux",
+    "tmux", "tmux.conf", ".screenrc", "_screenrc", "screenrc", ".byobu", "byobu",
+    "zellij", "wezterm", ".wezterm.lua", "kitty", "alacritty", ".alacritty.toml",
+    ".alacritty.yml", ".alacritty.yaml", "ghostty", "foot", "fish", "starship",
+    "starship.toml", ".hyper.js", ".hyper_plugins", "com.mitchellh.ghostty",
+    "microsoft.windowsterminal_8wekyb3d8bbwe",
+    "microsoft.windowsterminalpreview_8wekyb3d8bbwe", ".p10k.zsh", ".oh-my-zsh",
+    ".zprezto", ".zpreztorc", "_zpreztorc", ".zimrc", "_zimrc", ".zim", ".zinit",
+    "zinit", ".bash_it", ".bashrc.d",
+    ".config", "config", "share", ".local", "etc", "xdg", "local", "roaming",
+    "appdata", "packages", ".var", "app", "library", "application support",
+    "usr", "homebrew", "private",
+)
+_TS_CHILDREN = {
+    ".config": _TS_CONFIG_KIDS, "config": _TS_CONFIG_KIDS,
+    "xdg": ("tmux", "zellij", "wezterm", "kitty", "alacritty", "ghostty", "foot",
+            "byobu", "fish"),
+    "etc": ("tmux.conf", "screenrc", "byobu", "xdg", "fish", "alacritty"),
+    ".local": ("share",), "local": ("share", "packages"), "share": ("fish", "zinit"),
+    "usr": ("share", "local"), "homebrew": ("share",),
+    "appdata": ("local", "roaming"), "roaming": ("alacritty", "wezterm", "kitty"),
+    "packages": ("microsoft.windowsterminal_8wekyb3d8bbwe",
+                 "microsoft.windowsterminalpreview_8wekyb3d8bbwe"),
+    "application support": ("com.mitchellh.ghostty",),
+    "library": ("application support",), ".var": ("app",),
+    "": ("etc", "usr", "private", "opt"), "private": ("etc",),
+    "~": ("appdata", "library"), "$home": ("appdata", "library"),
+    "${home}": ("appdata", "library"), "%userprofile%": ("appdata",),
+}
+_TS_PROBE_NAMES = ("tmux", "zellij", "wezterm", "kitty", "alacritty", "ghostty", "foot",
+                   "byobu", "fish", "starship.toml", "tmux.conf", "screenrc", "zinit",
+                   "xdg/tmux", "xdg/kitty")
+# Every probe must hit ONLY under a real gated parent: a name the path regex
+# matches anywhere (`.tmux`, `.zim`, `com.mitchellh.ghostty`) would make
+# every directory a gated parent.
+TERMINAL_STARTUP_PROFILE = _StartupProfile(
+    "terminal", TERMINAL_STARTUP_PATH_RE, _TS_KEYWORDS, _TS_COMPONENT_NAMES,
+    _TS_CHILDREN, ("appdata", "library"), _TS_PROBE_NAMES)
+
+
 def _ed_place_maybe(text: str) -> bool:
     low = text.lower()
-    if any(k in low for k in _ED_PLACE_SUBSTRINGS):
+    if any(k in low for k in _edp().place_substrings):
         return True
     # A filesystem-root or /usr destination (`cp -a overlay/. /`) -- QA r11.
     return bool(re.search(r"(?:^|\s)['\"]?/(?:usr|private)?/?['\"]?(?:\s|$|[;&|])", text))
