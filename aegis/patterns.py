@@ -8323,6 +8323,8 @@ TERMINAL_STARTUP_PATH_RE = re.compile(
     # system drop-in dir (sourced on every interactive bash).
     r"|\.config\}?" + _SEP + r"blesh|" + _ED_XDG + r"blesh"
     r"|[._]bash_completion(?:\.d)?"
+    # zsh's compinit dump, sourced on every zsh start (QA round 6)
+    r"|[._]zcompdump[^\s'\"/\\]{0,200}"
     r"|" + _ED_ETC + _SEP + r"bash_completion(?:\.d)?"
     r"|" + _ED_PREFIX + r"share" + _SEP + r"bash-completion" + _SEP + r"completions"
     r"|Application Support" + _SEP + r"nushell"
@@ -8336,7 +8338,7 @@ TERMINAL_STARTUP_PATH_RE = re.compile(
     r")" + _ED_END,
     re.IGNORECASE,
 )
-_TS_KEYWORDS = ("bash_completion", "bash-completion", "powerlevel10k", "zgen", "znap", "zcomet", "blerc", "blesh", "zsh", "osh", "oh-my-bash", "omf", "nushell", "xonsh", "zap", "rio", "antidote", "antigen", "zplug", "zplugin", "sheldon",
+_TS_KEYWORDS = ("zcompdump", "bash_completion", "bash-completion", "powerlevel10k", "zgen", "znap", "zcomet", "blerc", "blesh", "zsh", "osh", "oh-my-bash", "omf", "nushell", "xonsh", "zap", "rio", "antidote", "antigen", "zplug", "zplugin", "sheldon",
                 "p10k", "windows terminal", "zellij", "fish_", "tmux", "screenrc", "byobu", "zellij", "wezterm", "kitty", "alacritty",
                 "ghostty", "foot", "fish", "starship", "hyper", "windowsterminal",
                 "p10k", "oh-my-zsh", "zprezto", "zpreztorc", "zim", "zinit", "bash_it",

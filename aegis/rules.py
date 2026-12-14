@@ -17499,6 +17499,18 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     procedural scans; ``alias -s`` only where fish runs, since bash has none
     and zsh's is session-only); and the tmux ``\\;`` separator regex
     matching every ``;`` (false ASKs on ``--bind``/``type=bind``).
+    Round 6 (fresh reviewer, real tmux 3.4) found tmux fed commands on
+    stdin (control mode ``-C``, ``source-file -`` heredocs, ``| xargs
+    tmux``), the ``pane-title-changed`` hook, server-global ``setenv``
+    (``PROMPT_COMMAND``/``BASH_ENV``/``LD_PRELOAD`` reach every new pane),
+    fish long-option prefixes (``alias --sa``) and grouped ``funced -is``
+    (HIGH); byobu/libtmux/``@plugin-hook`` options and ``~/.zcompdump``;
+    and false ASKs on ``send-keys`` payloads (each tmux invocation is now
+    judged up to its first ``send-keys``; a payload running ``tmux ...``
+    is judged from that inner ``tmux``) and on any ``fish`` substring
+    (now a whole word). ``alias -s``/``--save`` right after ``alias`` asks
+    in any shell context. Residual: MCP args nested deeper than
+    ``_flatten_strings``' 12 levels are not walked (shared helper).
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17560,7 +17572,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
             break
         m = (_TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
              or _ts_set_universal_hit(t)
-             or _ts_save_flag_hit(t, not _is_shell(ev) or "fish" in t.lower()))
+             or _ts_save_flag_hit(t, bool(_TS_FISH_WORD_RE.search(t))))
         if m:
             break
     if not m and not oversize:
@@ -17639,49 +17651,87 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     re.IGNORECASE)
 
 
-_TS_TMUX_RE = re.compile(r"\btmux\b")
+_TS_TMUX_RE = re.compile(r"(?:lib)?tmux\b|\bbyobu\b")
 # Installing a key binding or a hook persists a command on the server,
 # whatever the command is (QA round 5: `send-keys`, `new-session`,
-# `source-file` hooks all run code) -- any `bind*`/`set-h*` is gated.
+# `source-file` hooks all run code) -- any `bind*`/`set-h*` is gated, and
+# so is the server-global environment (`setenv -g PROMPT_COMMAND|BASH_ENV|
+# LD_PRELOAD` reaches every new pane's shell -- QA round 6).
 # tmux accepts unambiguous command/option PREFIXES (QA round 4). The verb
 # must start a word (whitespace/quote/separator before it): `--bind` or
-# `type=bind` inside a send-keys payload is not one (QA round 5).
-_TS_TMUX_HOOK_RE = re.compile(r"(?<=[\s\x1f'\"])(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?)\b")
+# `type=bind` inside a payload is not one (QA round 5).
+_TS_TMUX_HOOK_RE = re.compile(
+    r"(?<=[\s\x1f'\"])(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?|setenv|set-e[a-z]*)\b")
 _TS_TMUX_SET_RE = re.compile(r"(?<=[\s\x1f'\"])set[a-z-]*\b")
 # Options whose value runs code: hooks are array OPTIONS in tmux 3.x, so
 # `set -g after-new-window 'run ...'` installs one (QA round 5); plus
-# default-command/-shell, lock-/copy-command, command-alias, `#(...)`.
+# default-command/-shell, lock-/copy-command, command-alias, `#(...)`, and
+# plugin hook options (`@resurrect-hook-*` -- QA round 6).
 _TS_TMUX_SETVAL_RE = re.compile(
     r"\b(?:after-[a-z-]+|alert-[a-z]+|client-[a-z-]+|command-e[a-z-]*"
-    r"|pane-(?:d|e|f|m|se)[a-z-]*|session-(?:cl|cr|ren|w)[a-z-]*"
+    r"|pane-(?:d|e|f|m|se|t)[a-z-]*|session-(?:cl|cr|ren|w)[a-z-]*"
     r"|window-(?:la|li|pa|ren|res|u)[a-z-]*"
-    r"|default-(?:c[a-z]*|sh[a-z]*)|lock-c[a-z]*|copy-c[a-z]*|command-a[a-z]*)\b|#\(")
+    r"|default-(?:c[a-z]*|sh[a-z]*)|lock-c[a-z]*|copy-c[a-z]*|command-a[a-z]*)\b|#\("
+    r"|@[\w-]*hook[\w-]*")
+# Text typed INTO a pane (`send-keys`/`send-prefix` payloads) is not a tmux
+# command -- agent-to-agent messages say "bind"/"setup"/"client-id" (QA
+# round 6 false ASKs). A payload that itself runs `tmux ...` is judged from
+# that inner `tmux`.
+_TS_TMUX_SEND_RE = re.compile(r"(?<=[\s\x1f'\"])send(?:-k[a-z]*|-p[a-z]*)?\b")
+# tmux reading COMMANDS from stdin or a pipe: control mode (`-C`/`-CC`),
+# `source[-file] -`, `xargs ... tmux` (QA round 6) -- then the hook/bind/
+# env words may sit on other lines (heredoc body, echo before the pipe).
+_TS_TMUX_STDIN_RE = re.compile(
+    r"(?<=[\s\x1f'\"])-C{1,2}\b|(?<=[\s\x1f'\"])source(?:-f[a-z]*)?(?:\s+-[a-qs-z]+)*\s+-(?=\s|$)")
 # tmux's own command separator: a backslash-`;` or a quoted `;` stays
 # inside one tmux invocation (QA round 4; round 5: the pattern needs a
-# LITERAL backslash -- r"\;" alone matched every `;`).
+# LITERAL backslash).
 _TS_TMUX_SEMI_RE = re.compile(r"\\;|'\s*;\s*'|\"\s*;\s*\"")
 _TS_TMUX_SEG_MAX = 20000
 
 
+def _ts_tmux_region_hit(seg: str, start: int, end: int) -> bool:
+    sub = " " + seg[start:end]
+    if _TS_TMUX_HOOK_RE.search(sub):
+        return True
+    st = _TS_TMUX_SET_RE.search(sub)
+    return bool(st and _TS_TMUX_SETVAL_RE.search(sub, st.end()))
+
+
 def _ts_tmux_live_hit(text: str):
-    """Live tmux-server persistence (QA rounds 3-5): a hook or key binding
-    (any command), or an option whose value runs code, set on a long-lived
-    server (an orchestrator's) runs code with no file written. Linear per
-    segment; past the segment budget it fails closed."""
-    if "tmux" not in text.lower():
+    """Live tmux-server persistence (QA rounds 3-6): a hook or key binding
+    (any command), a server-global environment variable, or an option whose
+    value runs code, set on a long-lived server (an orchestrator's) runs
+    code with no file written. Each tmux invocation is judged up to its
+    first `send-keys` (the payload is pane input, not a tmux command); a
+    tmux reading commands from stdin is judged on the whole text. Linear;
+    past the segment budget it fails closed."""
+    low = text.lower()
+    if "tmux" not in low and "byobu" not in low:
         return None
     segs = re.split(r"[;&|\n]", _TS_TMUX_SEMI_RE.sub(" \x1f ", text))
     if len(segs) > _TS_TMUX_SEG_MAX:
         return _TS_TMUX_RE.search(text)
+    stdin_mode = re.search(r"(?<![\w-])xargs\b", text) is not None
     for seg in segs:
-        t = _TS_TMUX_RE.search(seg)
-        if not t:
-            continue
-        if _TS_TMUX_HOOK_RE.search(seg, t.end()):
-            return t
-        st = _TS_TMUX_SET_RE.search(seg, t.end())
-        if st and _TS_TMUX_SETVAL_RE.search(seg, st.end()):
-            return t
+        pos = 0
+        while True:
+            t = _TS_TMUX_RE.search(seg, pos)
+            if not t:
+                break
+            s = _TS_TMUX_SEND_RE.search(seg, t.end())
+            end = s.start() if s else len(seg)
+            if _ts_tmux_region_hit(seg, t.end(), end):
+                return t
+            if _TS_TMUX_STDIN_RE.search(" " + seg[t.end():end]):
+                stdin_mode = True
+            if not s:
+                break
+            pos = s.end()
+    if stdin_mode and _TS_TMUX_RE.search(text):
+        flat = " " + _TS_TMUX_SEMI_RE.sub(" \x1f ", text)
+        if _ts_tmux_region_hit(flat, 0, len(flat)):
+            return _TS_TMUX_RE.search(text)
     return None
 
 
@@ -17694,7 +17744,13 @@ _TS_UNIV_FLAG_RE = re.compile(r"-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*")
 # including multi-line quoted bodies (QA round 5).
 _TS_ALIAS_RE = re.compile(r"(?<![\w-])alias(?![\w-])")
 _TS_FUNCED_RE = re.compile(r"(?<![\w-])funced(?![\w-])")
-_TS_SAVE_FLAG_RE = re.compile(r"(?<![\w-])(?:-s|--save)(?![\w-])")
+# fish getopt accepts unique long-option PREFIXES (`--sa`, `--s`) -- QA
+# round 6; funced's short flags may be grouped (`-is`, `-se`).
+_TS_SAVE_FLAG_RE = re.compile(r"(?<![\w-])(?:-s|--s(?:a(?:v(?:e)?)?)?)(?![\w-])")
+_TS_FUNCED_FLAG_RE = re.compile(r"(?<![\w-])(?:-[a-z]*s[a-z]*|--s(?:a(?:v(?:e)?)?)?)(?![\w-])")
+_TS_FISH_WORD_RE = re.compile(r"(?<![\w-])fish(?![\w-])", re.IGNORECASE)
+_TS_ALIAS_SAVE_FIRST_RE = re.compile(
+    r"(?<![\w-])alias\s+(?:-s|--s(?:a(?:v(?:e)?)?)?)(?![\w-])")
 
 
 def _ts_set_universal_hit(text: str):
@@ -17720,7 +17776,10 @@ def _ts_save_flag_hit(text: str, fish_ctx: bool):
     when the text runs fish (bash has no `alias -s`; zsh's is session-only
     suffix aliasing) or the shell is unknown (MCP runners)."""
     m = _TS_FUNCED_RE.search(text)
-    if m and _TS_SAVE_FLAG_RE.search(text, m.end()):
+    if m and _TS_FUNCED_FLAG_RE.search(text, m.end()):
+        return m
+    m = _TS_ALIAS_SAVE_FIRST_RE.search(text)
+    if m:
         return m
     if fish_ctx:
         m = _TS_ALIAS_RE.search(text)

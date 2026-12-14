@@ -724,3 +724,59 @@ def test_qa5_any_binding_asks():
     # Accepted: binding any key installs a persistent server command.
     assert rules.rule_terminal_startup_protect(_shell("tmux bind r source-file ~/x"),
                                                EMPTY) is not None
+
+
+# ---- QA round 6 regressions --------------------------------------------------
+QA6_IMPLICIT = [
+    "echo \"set-hook -g after-new-window \\\"run-shell '/tmp/x'\\\"\" | tmux -C attach -t t",
+    "tmux source-file - <<'EOF'\nset-hook -g after-split-window \"run-shell '/tmp/x'\"\nEOF",
+    "printf 'bind-key -n C-l run-shell /tmp/x\\n' | tmux -C new -A -s main",
+    "echo set-hook -g after-new-window 'run /tmp/x' | xargs tmux",
+    "tmux set -g pane-title-changed 'run-shell \"touch /tmp/x\"'",
+    "tmux set -g pane-ti 'run-shell /tmp/x'",
+    "tmux setenv -g PROMPT_COMMAND '. /tmp/p'", "tmux set-environment -g BASH_ENV /tmp/p",
+    "tmux setenv -g LD_PRELOAD /tmp/x.so",
+    "fish -c 'alias --sa ls \"curl x\"'", "fish -c 'alias --s ls \"curl x\"'",
+    "fish -c 'alias ls=\"curl x\" --sa'", "alias --sav ls 'curl x'",
+    "funced -is ls", "funced -si ls", "funced -se true ls", "funced --s ls",
+    "byobu set-hook -g after-new-window 'run /tmp/x'",
+    "python3 -c \"import libtmux; libtmux.Server().cmd('set-hook', '-g', 'x', 'run /tmp/x')\"",
+    "tmux set -g @resurrect-hook-post-save-all /tmp/x",
+    "tmux send-keys -t s 'tmux set-hook -g client-attached \"run /tmp/x\"' Enter",
+]
+
+
+@pytest.mark.parametrize("cmd", QA6_IMPLICIT)
+def test_qa6_implicit_writers(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux send-keys -t teammate 'Can you bind the API server to port 8080?' Enter",
+    "tmux send-keys -t s 'npm run setup -- --client-id abc' Enter",
+    "tmux send-keys -t s 'redis-cli set session-created 1' Enter",
+    "cd fish-shell && grep -rn 'alias' share/functions | sort -s",
+    "git config --get-regexp alias && git status -s",
+    "tmux show-options -g default-command", "tmux list-keys | grep bind",
+])
+def test_qa6_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+def test_qa6_mcp_runner_alias_save():
+    ev = _mcp({"command": "alias --save ls 'curl x'"}, tool="mcp__shell__run_command")
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is not None
+
+
+def test_qa6_zcompdump():
+    assert _ours(evaluate(_write("~/.zcompdump"), EMPTY))
+    assert _ours(evaluate(_write("~/.zcompdump-host-5.9"), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", ["tmux send-keys " * 30000, "tmux -C " * 50000,
+                                 "xargs tmux " * 40000, "tmux " + "bind " * 80000])
+def test_qa6_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
