@@ -17559,6 +17559,14 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     marks the parse UNCERTAIN and the whole text is judged (fail closed);
     multi-word arguments mentioning tmux (``sh -c "tmux ..."``) are
     re-tokenized.
+    Round 12 (code review) found that re-tokenization amplified nested
+    inputs ~87x (>3 s on 199 KB -- HIGH), the uncertain fallback matching
+    prose in commit/PR heredocs with an odd apostrophe ("start tmux and
+    bind your keys"), and that fallback missing ``source-file``/
+    ``send-keys -K``. Closed: a global re-tokenization budget (3x input)
+    marks the parse uncertain when exhausted, and the uncertain fallback is
+    now ``_TS_TMUX_FALLBACK_RE`` -- a persistence verb directly after a tmux
+    program word (plus global options) or a tmux separator.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -18123,6 +18131,13 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
 
 
 def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
+    # Total characters re-tokenized across all recursion is budgeted (QA
+    # round 12: nested re-tokenization amplified 199 KB ~87x, >3 s); past the
+    # budget the parse is UNCERTAIN and the fallback judges the whole text.
+    state["budget"] = state.get("budget", 0) - len(text)
+    if state["budget"] < 0:
+        state["uncertain"] = True
+        return False
     for words in _ts_shell_commands(text, info=state):
         # A `$(..)` body kept inside a word, or a multi-word argument such as
         # a `sh -c "tmux ..."` script, is a command of its own (QA rounds
@@ -18135,7 +18150,10 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
                     continue
                 inner = w
                 if "(" in w and ")" in w:
-                    inner = w[w.index("(") + 1:w.rindex(")")] + "\n" + w
+                    inner = w[w.index("(") + 1:w.rindex(")")]
+                    if _ts_tmux_text_hit(w[:w.index("(")] + " " + w[w.rindex(")") + 1:],
+                                         depth + 1, state):
+                        return True
                 if inner != text and _ts_tmux_text_hit(inner, depth + 1, state):
                     return True
         for idx, w in enumerate(words):
@@ -18155,6 +18173,22 @@ _TS_TMUX_INDIRECT_RE = re.compile(
     r"""|`\s*(?:command\s+-v|which|type\s+-[pP])\s+(?:tmux|byobu)\s*`""")
 
 
+# Fallback for an UNCERTAIN parse (unbalanced substitution, unterminated
+# quote, depth or budget limit): a persistence verb right after a tmux
+# program word (and its global options) or after a tmux command separator.
+# Prose ("start tmux and bind your keys", "use tmux to set up the
+# client-side watcher") does not match (QA round 12 false ASKs), while
+# source-file and send-keys -K are covered (QA round 12 M2). Bounded.
+_TS_TMUX_FALLBACK_RE = re.compile(
+    r"(?:(?<![\w-])(?:lib)?tmux|(?<![\w-])byobu|\\;|;['\"])"
+    r"(?:[ \t]+-[A-Za-z0-9]{1,8}(?:[ \t]+(?!-)[^\s;&|]{1,200})?){0,6}?"
+    r"[ \t]+['\"]?(?:set-h[a-z]*|bi(?:nd)?(?:-k[a-z]*)?|setenv|set-e[a-z]*"
+    r"|so(?:u(?:r(?:c(?:e(?:-[a-z]*)?)?)?)?)?"
+    r"|send(?:-k[a-z]*)?(?:[ \t]+[^\s;&|]{1,200}){0,8}?[ \t]+-[A-Za-z]*K"
+    r"|(?:set(?:-o[a-z]*|-w[a-z]*|w)?)[^\n;&|]{0,400}?(?:" + _TS_TMUX_SETVAL_RE.pattern + r"))"
+    r"(?![\w-])", re.IGNORECASE)
+
+
 def _ts_tmux_live_hit(text: str):
     """Live tmux-server persistence (QA rounds 3-8): a hook, key binding or
     server environment variable (any value), an option whose value runs
@@ -18172,7 +18206,7 @@ def _ts_tmux_live_hit(text: str):
     low = text.lower()
     if "tmux" not in low and "byobu" not in low:
         return None
-    state = {"stdin": False}
+    state = {"stdin": False, "budget": 3 * len(text) + 4096}
     try:
         if _ts_tmux_text_hit(text, 0, state):
             return _ts_any_tmux(text)
@@ -18182,7 +18216,9 @@ def _ts_tmux_live_hit(text: str):
         # Python API / list-form argv / `$(which tmux)`: the program word is
         # not a plain shell word, so judge the whole text (QA round 9).
         state["stdin"] = True
-    if state["stdin"] or state.get("uncertain"):
+    if state.get("uncertain") and _TS_TMUX_FALLBACK_RE.search(text):
+        return _ts_any_tmux(text)
+    if state["stdin"]:
         flat = " " + text
         if _ts_tmux_region_hit(flat, 0, len(flat)):
             return _ts_any_tmux(text)

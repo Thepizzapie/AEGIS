@@ -1023,3 +1023,48 @@ def test_qa11_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+# ---- QA round 12 regressions -------------------------------------------------
+def _nest(a, b, seed="tmux new x", cap=199000):
+    out = seed
+    while len(a) + len(out) + len(b) < cap:
+        out = a + out + b
+    return out
+
+
+@pytest.mark.parametrize("a,b", [
+    ("tmux run -C sh -c $(", ")\""), ("(tmux run -C tmux if -F 1 $(", "'')"),
+    ("tmux neww $((tmux neww ", "  )"),
+    ("tmux if -F 1 $(tmux if -F 1 tmux neww tmux if -F 1 ", ") '\""),
+    ("tmux new \"<(tmux new ", ")' "),
+])
+def test_qa12_nested_amplification_bounded(a, b):
+    cmd = _nest(a, b)
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 1.5
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<'EOF'\nDon't spawn a new tmux session per test\n\n"
+    "The server can bind to port 0 now.\nEOF\n)\"",
+    "gh pr create --title \"x\" --body \"$(cat <<'EOF'\n## Summary\n- It's now using tmux to "
+    "set up the client-side watcher\nEOF\n)\"",
+    "cat > docs/dev.md <<'EOF'\nWe use a bind mount for the source tree. Don't forget to "
+    "start tmux first.\nEOF",
+    "cat > notes.md <<'EOF'\nIt's simple: start tmux and bind your keys.\nEOF",
+])
+def test_qa12_prose_heredoc_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "x=$(cat <<'EOF'\n:(\nEOF\n); tmux source /tmp/x",
+    "x=$(cat <<'EOF'\n(\nEOF\n); tmux send-keys -K -t x C-b",
+    "x=$(cat <<'EOF'\n(\nEOF\n); tmux bind F1 run x",
+    "x=$(cat <<'EOF'\n(\nEOF\n); tmux -L s set -g default-command /tmp/x",
+])
+def test_qa12_uncertain_fallback(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
