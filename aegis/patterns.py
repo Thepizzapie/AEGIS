@@ -8319,6 +8319,12 @@ TERMINAL_STARTUP_PATH_RE = re.compile(
     # QA round 2: p10k manual-install clone, zgen(om)/znap/zcomet, ble.sh
     r"|(?<![\w.-])powerlevel10k|\.zgenom|\.zgen|\.znap|\.zcomet|[._]blerc"
     r"|\.local" + _SEP + r"share" + _SEP + r"blesh"
+    # QA round 3: ble.sh XDG config; bash-completion's user file and
+    # system drop-in dir (sourced on every interactive bash).
+    r"|\.config\}?" + _SEP + r"blesh|" + _ED_XDG + r"blesh"
+    r"|[._]bash_completion(?:\.d)?"
+    r"|" + _ED_ETC + _SEP + r"bash_completion(?:\.d)?"
+    r"|" + _ED_PREFIX + r"share" + _SEP + r"bash-completion" + _SEP + r"completions"
     r"|Application Support" + _SEP + r"nushell"
     r"|\.config\}?" + _SEP + r"sheldon|\.local" + _SEP + r"share" + _SEP + r"(?:sheldon|tmux)"
     # Powerlevel10k instant-prompt cache, sourced by every p10k .zshrc.
@@ -8330,7 +8336,7 @@ TERMINAL_STARTUP_PATH_RE = re.compile(
     r")" + _ED_END,
     re.IGNORECASE,
 )
-_TS_KEYWORDS = ("powerlevel10k", "zgen", "znap", "zcomet", "blerc", "blesh", "zsh", "osh", "oh-my-bash", "omf", "nushell", "xonsh", "zap", "rio", "antidote", "antigen", "zplug", "zplugin", "sheldon",
+_TS_KEYWORDS = ("bash_completion", "bash-completion", "powerlevel10k", "zgen", "znap", "zcomet", "blerc", "blesh", "zsh", "osh", "oh-my-bash", "omf", "nushell", "xonsh", "zap", "rio", "antidote", "antigen", "zplug", "zplugin", "sheldon",
                 "p10k", "windows terminal", "zellij", "fish_", "tmux", "screenrc", "byobu", "zellij", "wezterm", "kitty", "alacritty",
                 "ghostty", "foot", "fish", "starship", "hyper", "windowsterminal",
                 "p10k", "oh-my-zsh", "zprezto", "zpreztorc", "zim", "zinit", "bash_it",

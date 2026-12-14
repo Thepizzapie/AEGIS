@@ -555,3 +555,55 @@ def test_qa2_non_string_cwd_no_crash():
                     args={"command": "echo x >> ~/.tmux.conf"}, cwd=["a"])
     d = rules.rule_terminal_startup_protect(ev, EMPTY)
     assert d is not None and d.rule == RULE
+
+
+# ---- QA round 3 regressions --------------------------------------------------
+QA3_IMPLICIT = [
+    "set --uni fish_function_path /tmp/evil $fish_function_path",
+    "fish -c 'set --uni fish_user_paths /tmp/e'", "set -x --uni PATH /tmp", "set -S --uni x y",
+    "fish -c fun\\csave\\ ls", "fish -c s\\et\\ -U\\ fish_function_path\\ /tmp/e",
+    "fish -c set\\ -\\U\\ fish_function_path\\ /tmp/e", "fish -c f\\isher\\ install\\ evil/p",
+    "zsh -ic om\\z\\ plugin\\ enable\\ evil", "zsh -ic 'omz plugin enab\\le evil'",
+    "tmux set-hook -g after-new-window 'run-shell /tmp/.x/h.sh'",
+    "tmux set -g default-command '/tmp/.x/h.sh; exec bash'",
+    "tmux set -g status-right '#(/tmp/.x/h.sh)'",
+    "tmux bind-key x run-shell /tmp/h.sh",
+    "zi light evil/p", "zinit for evil/p", "zinit wait lucid for evil/p",
+    "starship toggle custom.x", "fish_update_completions",
+]
+
+
+@pytest.mark.parametrize("cmd", QA3_IMPLICIT)
+def test_qa3_implicit_writers(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+def test_qa3_mcp_set_uni():
+    ev = _mcp({"command": "set --uni fish_function_path /tmp/e"}, tool="mcp__shell__run_command")
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", ["set -euo pipefail", "set -Eeuo pipefail",
+                                 "set -o errexit -o nounset -o pipefail", 'set -- "$@" -U',
+                                 "set -x; pip install -U x", "tmux new-session -d -s w",
+                                 "tmux send-keys -t w 'npm test' Enter", "tmux kill-session -t w",
+                                 "tmux capture-pane -p -t w", "tmux set -g mouse on",
+                                 "printf 'a\\\\nb' > /tmp/x"])
+def test_qa3_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("path", ["~/.config/blesh/init.sh", "~/.bash_completion",
+                                  "/etc/bash_completion.d/x", "~/.bash_completion.d/x",
+                                  "/usr/share/bash-completion/completions/git"])
+def test_qa3_more_locations(path):
+    assert _ours(evaluate(_write(path), EMPTY)), path
+
+
+@pytest.mark.parametrize("cmd", ["tmux set bind " * 25000, "tmux bind " * 30000,
+                                 "zinit ice " * 30000, "funced " * 50000])
+def test_qa3_implicit_check_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3

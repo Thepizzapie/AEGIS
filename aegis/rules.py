@@ -17468,7 +17468,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     p10k manual-install / zgen(om) / znap / zcomet / ble.sh locations and
     their verbs, a non-string ``cwd`` crash, and the implicit check
     matching across ``scan_surface``'s space-joined renderings (a false
-    ASK on a bare ``starship config``) -- all closed with tests.
+    ASK on a bare ``starship config``) -- all closed with tests. Round 3
+    (fresh reviewer) found ``set --uni`` (fish accepts any unique long-
+    option prefix) and backslash-split verbs (``fun\\csave``, ``s\\et -\\U``,
+    ``om\\z``) allowed (HIGH) -- the long flag is now ``--uni*`` and every
+    rendering is also scanned with ``\\X`` reduced to ``X``; plus ble.sh's
+    XDG dir, bash-completion user/system files, live tmux-server
+    persistence (``set-hook``/``bind`` running a command,
+    ``default-command``, ``#(...)`` status segments -- a linear
+    per-segment check, after a first regex draft took ~20 s on 350 KB),
+    ``zi``/``zinit for``, ``starship toggle``, ``fish_update_completions``.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17525,7 +17534,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
         return None
     m = None
     for t in texts:
-        m = _TS_IMPLICIT_WRITE_RE.search(t)
+        m = _TS_IMPLICIT_WRITE_RE.search(t) or _ts_tmux_live_hit(t)
         if m:
             break
     if not m:
@@ -17539,7 +17548,7 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     # Same would-be action as the shared body (monitor records DENY there).
     would = Decision(Action.ASK if mode == "ask" else Action.DENY,
                      "terminal-startup-protect",
-                     f"'{m.group(0).strip()}' persists a shell function, prompt, "
+                     f"'{m.group(0).strip()[:80]}' persists a shell function, prompt, "
                      "theme, plugin or universal variable into a terminal-session "
                      "startup location (~/.config/fish/functions/, fish_variables, "
                      "~/.oh-my-zsh/, ~/.config/kitty/) "
@@ -17570,10 +17579,12 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     # Any number of option words before the universal flag (QA round 2:
     # `set --prepend --universal`, `set -p -x -U`); fish accepts unique
     # long-option prefixes (`--univ`).
-    r"|(?-i:set(?:\s+--?[A-Za-z][A-Za-z-]*){0,8}?\s+(?:-[A-Za-z]*U[A-Za-z]*|--univ[a-z]*))"
-    r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--univ[a-z]*))"
+    r"|(?-i:set(?:\s+--?[A-Za-z][A-Za-z-]*){0,8}?\s+(?:-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*))"
+    r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--uni[a-z]*))"
     r"|(?-i:fish_add_path(?![^;&|\n]{0,200}?\s(?:-[A-Za-z]*[gnP][A-Za-z]*|--global|--dry-run|--path)))"
-    r"|alias\s+(?:[^;&|\n]{0,200}?\s)?(?:-s|--save)"
+    # fish's argparse takes `-s` anywhere, so this is a word match; a bash
+    # `alias ll='ls -s'` asks too (accepted, rare false ASK -- QA round 3).
+    r"|alias\s+(?:[^;&|\n'\"]{0,200}?\s)?(?:-s|--save)\b"
     # plugin managers that install into conf.d / functions / custom dirs
     r"|fisher\s+(?:install|update)"
     r"|omf\s+(?:install|update|theme)"
@@ -17582,6 +17593,8 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     # `starship config <key> <value>` rewrites starship.toml (a key alone
     # only reads) -- `custom.x.command` runs on every prompt (QA round 2).
     r"|starship\s+config\s+\S+[ \t]+(?=[^\s;&|])\S*"
+    r"|starship\s+toggle\s+\S+"
+    r"|fish_update_completions"
     r"|(?:zgenom|zgen)\s+(?:load|oh-my-zsh|save)"
     r"|znap\s+(?:source|install|clone|eval|prompt)"
     r"|zcomet\s+(?:load|snippet|trigger)"
@@ -17591,13 +17604,42 @@ _TS_IMPLICIT_WRITE_RE = re.compile(
     r"|zap\s+plug"
     r"|fisher\s+add"
     r"|omz\s+(?:plugin\s+enable|theme\s+set)"
-    r"|zinit\s+(?:load|light|snippet)"
+    r"|(?:zinit|zi)\s+(?:load|light|snippet|for\b|wait\b|lucid\b|ice\b[^;&|\n]{0,200}?\s(?:light|load|snippet)\b)"
     r"|antidote\s+(?:bundle|install|update)"
     r"|antigen\s+(?:bundle|use|theme|apply)"
     r"|zplug\s+(?:install|update)"
     r"|sheldon\s+(?:add|lock)"
     r")(?![\w-])",
     re.IGNORECASE)
+
+
+_TS_TMUX_RE = re.compile(r"\btmux\b")
+_TS_TMUX_HOOK_RE = re.compile(r"\b(?:set-hook|bind-key|bind)\b")
+_TS_TMUX_EXEC_RE = re.compile(
+    r"\b(?:run-shell|run|if-shell|if|new-window|split-window|respawn-pane)\b")
+_TS_TMUX_SET_RE = re.compile(r"\b(?:set-option|set-window-option|setw|set)\b")
+_TS_TMUX_SETVAL_RE = re.compile(r"\bdefault-command\b|\bdefault-shell\b|#\(")
+
+
+def _ts_tmux_live_hit(text: str):
+    """Live tmux-server persistence (QA round 3): a hook / key binding that
+    runs a command, or `default-command`/`default-shell`/a `#(...)` status
+    segment, set on a long-lived server (an orchestrator's) runs code with
+    no file written. Linear per segment (a nested-lazy regex was ~20 s on
+    350 KB -- a fail-open hook timeout); returns a match-like object."""
+    if "tmux" not in text.lower():
+        return None
+    for seg in re.split(r"[;&|\n]", text)[:20000]:
+        t = _TS_TMUX_RE.search(seg)
+        if not t:
+            continue
+        h = _TS_TMUX_HOOK_RE.search(seg, t.end())
+        if h and _TS_TMUX_EXEC_RE.search(seg, h.end()):
+            return _TS_TMUX_RE.search(seg)
+        st = _TS_TMUX_SET_RE.search(seg, t.end())
+        if st and _TS_TMUX_SETVAL_RE.search(seg, st.end()):
+            return _TS_TMUX_RE.search(seg)
+    return None
 
 
 def _ts_implicit_texts(ev: Event) -> list:
@@ -17616,7 +17658,13 @@ def _ts_implicit_texts(ev: Event) -> list:
                 rend = normalize.scan_surface(raw[:400000], sep="\x1e").split("\x1e")
             except Exception:
                 rend = [(_shell_scan(ev) or "")[:400000]]
-            return list(dict.fromkeys([raw[:400000]] + [r for r in rend if r]))
+            out = [raw[:400000]] + [r for r in rend if r]
+            # A backslash inside a verb (`fun\csave`, `s\et -\U`, `om\z`)
+            # is dropped by the shell before fish/zsh see it (QA round 3):
+            # also scan each rendering with every `\X` reduced to `X`.
+            out += [re.sub(r"\\\n|\\(.)", lambda m: m.group(1) or "", r)
+                    for r in list(out) if "\\" in r]
+            return list(dict.fromkeys(out))
         if ev.action == ActionClass.MCP:
             words = _http_rc_words(str(ev.tool or "").replace("__", "_"))
             a = ev.args if isinstance(ev.args, dict) else {"value": ev.args}
