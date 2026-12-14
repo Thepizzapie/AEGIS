@@ -17518,6 +17518,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     before a word-ending quote is a tmux separator, ``send`` after
     ``-t``/``-L``/``-S``/... is a value, and a shell / shell-runner input
     over 200 KB now fails closed (ASK) before the shared body runs.
+    Round 8 (fresh reviewer, real tmux 3.4) found the regex segmenting
+    still split at a quoted ``;``/``&&``/``|`` inside an earlier tmux
+    argument (hiding a ``\\;``-chained hook) and treated any word ``send``
+    as the send-keys verb (``status-right "send: #(..)"``) -- HIGH. The live
+    check was rewritten around a quote-aware shell tokenizer: tmux
+    invocations are split into commands at arguments ending in ``;`` and
+    each command is classified by NAME (aliases/prefixes), so quoting
+    changes nothing; arguments that run ``tmux ...`` are judged
+    recursively; ``source-file`` of any path and ``send-keys -K`` now ask
+    (accepted false ASK: a config reload).
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17708,26 +17718,6 @@ _TS_TMUX_SETVAL_RE = re.compile(
     r"|window-(?:la|li|pa|ren|res|u)[a-z-]*"
     r"|default-(?:c[a-z]*|sh[a-z]*)|lock-c[a-z]*|copy-c[a-z]*|command-a[a-z]*)\b|#\("
     r"|@[\w-]*hook[\w-]*")
-# Text typed INTO a pane (`send-keys`/`send-prefix` payloads) is not a tmux
-# command -- agent-to-agent messages say "bind"/"setup"/"client-id" (QA
-# round 6 false ASKs). A payload that itself runs `tmux ...` is judged from
-# that inner `tmux`.
-_TS_TMUX_SEND_RE = re.compile(r"(?<=[\s\x1f'\"])send(?:-k[a-z]*|-p[a-z]*)?\b")
-# tmux reading COMMANDS from stdin or a pipe: control mode (`-C`/`-CC`),
-# `source[-file] -`, `xargs ... tmux` (QA round 6) -- then the hook/bind/
-# env words may sit on other lines (heredoc body, echo before the pipe).
-_TS_TMUX_STDIN_RE = re.compile(
-    r"(?<=[\s\x1f'\"])-C{1,2}\b|(?<=[\s\x1f'\"])source(?:-f[a-z]*)?(?:\s+-[a-qs-z]+)*\s+-(?=\s|$)")
-# tmux's own command separator: a backslash-`;` or a quoted `;` stays
-# inside one tmux invocation (QA round 4; round 5: the pattern needs a
-# LITERAL backslash).
-# QA round 7: tmux also ends a command at ANY argument ending in `;` -- a
-# quoted `'echo hi;'` / `"Enter;"` (the `;` right before a closing quote
-# that ends the word). `'tail -f log; read'` is not one.
-_TS_TMUX_SEMI_RE = re.compile(r"\\;|'\s*;\s*'|\"\s*;\s*\"|;(?=['\"](?:\s|$))")
-_TS_TMUX_SEG_MAX = 20000
-
-
 def _ts_tmux_region_hit(seg: str, start: int, end: int) -> bool:
     sub = " " + seg[start:end]
     if _TS_TMUX_HOOK_RE.search(sub):
@@ -17736,73 +17726,204 @@ def _ts_tmux_region_hit(seg: str, start: int, end: int) -> bool:
     return bool(st and _TS_TMUX_SETVAL_RE.search(sub, st.end()))
 
 
-_TS_TMUX_VALUE_OPT_RE = re.compile(r"-[A-Za-z]*[tLScsfFnTe]$")
-
-
-def _ts_find_send(cmd: str):
-    """The first `send-keys`/`send` VERB in `cmd` (matched on " " + cmd),
-    skipping a `send` that is the value of a target/socket/session option
-    (`-t send-q`, `-L send` -- QA round 7)."""
-    sp = " " + cmd
-    pos = 0
-    while True:
-        m = _TS_TMUX_SEND_RE.search(sp, pos)
-        if not m:
-            return None
-        prev = sp[:m.start()].rstrip().rsplit(None, 1)
-        if prev and _TS_TMUX_VALUE_OPT_RE.fullmatch(prev[-1]):
-            pos = m.end()
-            continue
-        return m
-
-
 def _ts_any_tmux(text: str):
     """A match object naming tmux/byobu (always non-None for a text that
     passed the substring prefilter)."""
     return re.search(r"tmux|byobu", text, re.IGNORECASE) or re.search(r"^", text)
 
 
+def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
+    """Quote-aware split of shell text into simple commands (lists of
+    unquoted words). Single/double quotes and backslashes are honoured, so
+    a `;`/`&&`/`|` INSIDE a quoted tmux argument never ends the command
+    (QA round 8). `$'..'` is read as a plain single-quoted word; heredoc
+    bodies become ordinary lines. Linear in len(text)."""
+    cmds, words, cur = [], [], []
+    has = False
+    i, n = 0, len(text)
+    total = 0
+
+    def flush_word():
+        nonlocal cur, has, total
+        if has:
+            words.append("".join(cur))
+            total += 1
+        cur, has = [], False
+
+    def flush_cmd():
+        nonlocal words
+        flush_word()
+        if words:
+            cmds.append(words)
+        words = []
+
+    while i < n:
+        if total > max_words:
+            raise _TsTooBig()
+        c = text[i]
+        if c == "'":
+            j = text.find("'", i + 1)
+            j = n if j < 0 else j
+            cur.append(text[i + 1:j])
+            has = True
+            i = j + 1
+            continue
+        if c == '"':
+            j = i + 1
+            buf = []
+            while j < n and text[j] != '"':
+                if text[j] == "\\" and j + 1 < n and text[j + 1] in '"\\$`\n':
+                    buf.append(text[j + 1])
+                    j += 2
+                    continue
+                buf.append(text[j])
+                j += 1
+            cur.append("".join(buf))
+            has = True
+            i = j + 1
+            continue
+        if c == "\\" and i + 1 < n:
+            if text[i + 1] != "\n":
+                cur.append(text[i + 1])
+                has = True
+            i += 2
+            continue
+        if c in " \t\r":
+            flush_word()
+            i += 1
+            continue
+        if c in ";&|\n()`":
+            flush_cmd()
+            i += 1
+            continue
+        if c == "#" and not has:
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        cur.append(c)
+        has = True
+        i += 1
+    flush_cmd()
+    return cmds
+
+
+class _TsTooBig(Exception):
+    pass
+
+
+_TS_TMUX_GLOBAL_VALUE_FLAGS = frozenset("cfLST")
+_TS_TMUX_PROGS = frozenset(("tmux", "byobu", "byobu-tmux"))
+
+
+def _ts_tmux_cmd_kind(name: str) -> str:
+    """Classify a tmux command name, honouring aliases and unambiguous
+    prefixes (QA round 4)."""
+    nm = name.lower()
+    if not nm or not nm[0].isalpha():
+        return ""
+    if nm.startswith("set-h") or nm == "setenv" or nm.startswith("set-e"):
+        return "hook"
+    if nm in ("bi", "bin", "bind") or nm.startswith("bind-"):
+        return "hook"
+    if nm in ("set", "setw") or nm.startswith("set-o") or nm.startswith("set-w"):
+        return "set"
+    if nm in ("source",) or nm.startswith("source-"):
+        return "source"
+    if nm in ("send",) or nm.startswith("send-"):
+        return "send"
+    return ""
+
+
+def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
+    """Judge one tmux invocation's argv (after the program word)."""
+    k = 0
+    # global options before the first command
+    while k < len(args) and args[k].startswith("-") and len(args[k]) > 1 and args[k] != "--":
+        flag = args[k]
+        if "C" in flag[1:]:
+            state["stdin"] = True
+        k += 2 if flag[-1] in _TS_TMUX_GLOBAL_VALUE_FLAGS else 1
+    if k < len(args) and args[k] == "--":
+        k += 1
+    # split into tmux commands at any argument ending in `;` (QA rounds 4/7)
+    cmds, cur = [], []
+    for w in args[k:]:
+        if w.endswith(";"):
+            if w[:-1]:
+                cur.append(w[:-1])
+            cmds.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    cmds.append(cur)
+    for c in cmds:
+        if not c:
+            continue
+        kind = _ts_tmux_cmd_kind(c[0])
+        rest = c[1:]
+        if kind == "hook":
+            return True
+        if kind == "set":
+            if any(_TS_TMUX_SETVAL_RE.search(w) for w in rest):
+                return True
+        elif kind == "source":
+            # Loading commands into the live server from a file the agent
+            # may have written unchecked, or from stdin (QA rounds 6/8).
+            return True
+        elif kind == "send":
+            if any(w == "-K" or (w.startswith("-") and not w.startswith("--")
+                                 and "K" in w[1:] and len(w) <= 6) for w in rest):
+                return True                      # keys via the client key table
+        # Any argument that itself runs `tmux ...` (a send-keys payload,
+        # new-window/run-shell command) is judged in turn.
+        if depth < 3:
+            for w in rest:
+                if "tmux" in w or "byobu" in w:
+                    if _ts_tmux_text_hit(w, depth + 1, state):
+                        return True
+    return False
+
+
+def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
+    for words in _ts_shell_commands(text):
+        for idx, w in enumerate(words):
+            base = w.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if base in _TS_TMUX_PROGS:
+                if any(x.rsplit("/", 1)[-1] == "xargs" for x in words[:idx]):
+                    state["stdin"] = True
+                if _ts_tmux_args_hit(words[idx + 1:], depth, state):
+                    return True
+                break
+    return False
+
+
 def _ts_tmux_live_hit(text: str):
-    """Live tmux-server persistence (QA rounds 3-6): a hook or key binding
-    (any command), a server-global environment variable, or an option whose
-    value runs code, set on a long-lived server (an orchestrator's) runs
-    code with no file written. Each tmux invocation is split into its
-    tmux commands (at a backslash-`;`), and each command is judged up to
-    its first `send-keys` (the payload is pane input, not a tmux command --
-    but a payload that itself mentions tmux is judged in turn). A tmux
-    reading commands from stdin is judged on the whole text. Linear; past
-    the segment budget it fails closed."""
+    """Live tmux-server persistence (QA rounds 3-8): a hook, key binding or
+    server environment variable (any value), an option whose value runs
+    code, `source-file` of anything (a file the agent wrote unchecked, or
+    stdin), or `send-keys -K` set on a long-lived server (an
+    orchestrator's) runs code with no file written. The text is split into
+    shell commands with a quote-aware tokenizer, each tmux invocation into
+    its tmux commands (at arguments ending in `;`), and each tmux command
+    is classified by NAME (aliases and unambiguous prefixes) -- so a quoted
+    `;`/`&&`/`|` or a `send` inside an argument changes nothing (QA round
+    8). Arguments that themselves run `tmux ...` (send-keys payloads,
+    new-window commands) are judged recursively. tmux reading commands from
+    stdin (`-C`, `| xargs tmux`) is judged on the whole text. Linear; an
+    absurd word count fails closed."""
     low = text.lower()
     if "tmux" not in low and "byobu" not in low:
         return None
-    marked = _TS_TMUX_SEMI_RE.sub(" \x1f ", text)
-    segs = re.split(r"[;&|\n]", marked)
-    if len(segs) > _TS_TMUX_SEG_MAX:
-        return _ts_any_tmux(text)
-    stdin_mode = re.search(r"(?<![\w-])xargs\b", text) is not None
-    work = list(segs)
-    budget = 4 * len(text) + 1000
-    while work:
-        seg = work.pop()
-        budget -= len(seg) + 1
-        if budget < 0:
-            return _ts_any_tmux(text)                    # fail closed
-        t = _TS_TMUX_RE.search(seg)
-        if not t:
-            continue
-        for cmd in seg[t.end():].split("\x1f"):
-            s = _ts_find_send(cmd)
-            region = cmd if not s else cmd[:max(s.start() - 1, 0)]
-            if _ts_tmux_region_hit(region, 0, len(region)):
-                return t
-            if _TS_TMUX_STDIN_RE.search(" " + region):
-                stdin_mode = True
-            if s:
-                payload = cmd[s.end() - 1:]
-                if _TS_TMUX_RE.search(payload):
-                    work.append(payload)
-    if stdin_mode and _TS_TMUX_RE.search(text):
-        flat = " " + marked
+    state = {"stdin": False}
+    try:
+        if _ts_tmux_text_hit(text, 0, state):
+            return _ts_any_tmux(text)
+    except (_TsTooBig, RecursionError):
+        return _ts_any_tmux(text)                     # fail closed
+    if "libtmux" in low:
+        state["stdin"] = True                         # Python API: judge whole text
+    if state["stdin"]:
+        flat = " " + text
         if _ts_tmux_region_hit(flat, 0, len(flat)):
             return _ts_any_tmux(text)
     return None

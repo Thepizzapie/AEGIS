@@ -830,3 +830,54 @@ def test_qa7_huge_shell_fails_closed_fast():
         _shell(cmd + " # aegis-allow"), EMPTY) is None
     assert rules.rule_terminal_startup_protect(
         _shell(cmd), Policy(terminal_startup={"mode": "off"})) is None
+
+
+# ---- QA round 8 regressions (quote-aware tmux tokenizer) ----------------------
+_BS = chr(92)
+QA8_IMPLICIT = [
+    "tmux new-window 'cd /app && make' " + _BS + "; bind x run y",
+    "tmux new-window 'cd /app; make' " + _BS + "; set-hook -g after-new-window 'run x'",
+    "tmux send-keys -t w 'cd /app; npm test' Enter " + _BS + "; set-hook -g after-new-window 'run x'",
+    "tmux send-keys -t w 'cd /app; npm test' Enter " + _BS + "; set -g default-command 'sh /tmp/x'",
+    "tmux send-keys -t w \"make && ./run\" Enter " + _BS + "; bind-key x run-shell y",
+    "tmux send-keys -t w \"ls | head\" Enter " + _BS + "; setenv -g BASH_ENV /tmp/x",
+    "tmux display -p 'a;b' " + _BS + "; set-hook -g after-new-window 'run x'",
+    "tmux send-keys -t w 'cd /app; npm test;' set -g default-command 'sh /tmp/x'",
+    "tmux send-keys -t x 'echo hi;'\"\" set-hook -g after-split-window 'run-shell true'",
+    "tmux set -g status-right \"send: #(/tmp/x)\"",
+    "tmux set-option -g status-left \"#[fg=red] send #(/tmp/x)\"",
+    "tmux source-file /tmp/x.conf", "tmux source /tmp/hooks.tmux",
+    "tmux send-keys -K -c /dev/pts/1 C-b : 'set-hook -g x y' Enter",
+    "tmux new-window 'tmux set-hook -g client-attached \"run /tmp/x\"'",
+    "tmux -L sock -f /dev/null set-hook -g after-new-window 'run x'",
+]
+
+
+@pytest.mark.parametrize("cmd", QA8_IMPLICIT)
+def test_qa8_tmux_tokenized(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+def test_qa8_mcp_runner():
+    ev = _mcp({"command": "tmux new-window 'a && b' " + _BS + "; bind x run-shell y"},
+              tool="mcp__shell__run_command")
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux select-pane -T \"bind worker\"", "tmux new-window 'tail -f log; read'",
+    "tmux send-keys -t s 'make; echo done' Enter", "tmux set -g status-right 'sent ok'",
+    "tmux display -p '#{session_name}'", "tmux list-sessions", "tmux kill-session -t w",
+    "tmux send-keys -t teammate 'please bind port 80 and set session-created flag' Enter",
+])
+def test_qa8_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tmux " + "'a;b' " * 30000, "tmux send-keys 'tmux " * 5000,
+                                 "tmux " + "x " * 90000, ("tmux new 'tmux new \"" * 2000)])
+def test_qa8_tokenizer_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
