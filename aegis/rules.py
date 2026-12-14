@@ -17528,6 +17528,16 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     changes nothing; arguments that run ``tmux ...`` are judged
     recursively; ``source-file`` of any path and ``send-keys -K`` now ask
     (accepted false ASK: a config reload).
+    Round 9 (code review of the tokenizer, real tmux 3.4) found two
+    regressions from that rewrite (HIGH): tmux commands nested as
+    ARGUMENTS of ``if-shell``/``run -C``/``confirm-before``/
+    ``display-menu`` were no longer judged, and an attached global-flag
+    value ending in a value letter (``-Lsrc``) swallowed the command name;
+    plus redirections before the command name, Python list-form argv,
+    ``$(which tmux)``, and ``so``/``sou`` prefixes. Closed: nested-command
+    kinds re-tokenize and judge their arguments, global flags are walked
+    getopt-style, the tokenizer drops redirection operators/targets, and an
+    indirect program word triggers the whole-text check.
 
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
@@ -17740,14 +17750,18 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
     bodies become ordinary lines. Linear in len(text)."""
     cmds, words, cur = [], [], []
     has = False
+    drop_next = False
     i, n = 0, len(text)
     total = 0
 
     def flush_word():
-        nonlocal cur, has, total
+        nonlocal cur, has, total, drop_next
         if has:
-            words.append("".join(cur))
-            total += 1
+            if drop_next:
+                drop_next = False          # a redirection target, not an argument
+            else:
+                words.append("".join(cur))
+                total += 1
         cur, has = [], False
 
     def flush_cmd():
@@ -17792,6 +17806,23 @@ def _ts_shell_commands(text: str, max_words: int = 200000) -> list:
             flush_word()
             i += 1
             continue
+        if c in "<>" or (c == "&" and i + 1 < n and text[i + 1] == ">"):
+            # A redirection (`2>/dev/null`, `>&2`, `&>f`, `<<<x`): its fd
+            # prefix and target are not arguments (QA round 9: `tmux
+            # 2>/dev/null set-hook` read the redirect as the command name).
+            if has and "".join(cur).isdigit():
+                cur, has = [], False
+            else:
+                flush_word()
+            j = i
+            while j < n and text[j] in "<>&|-":
+                j += 1
+            if j < n and text[j] == "(":
+                i = j                      # process substitution: `(` splits
+                continue
+            drop_next = True
+            i = j
+            continue
         if c in ";&|\n()`":
             flush_cmd()
             i += 1
@@ -17827,8 +17858,16 @@ def _ts_tmux_cmd_kind(name: str) -> str:
         return "hook"
     if nm in ("set", "setw") or nm.startswith("set-o") or nm.startswith("set-w"):
         return "set"
-    if nm in ("source",) or nm.startswith("source-"):
+    if nm in ("so", "sou", "sour", "sourc", "source") or nm.startswith("source-"):
         return "source"
+    # Commands whose ARGUMENTS are tmux commands run on the server
+    # (QA round 9): if-shell/if, run-shell/run (-C), confirm-before/confirm,
+    # display-menu/menu, command-prompt, display-popup/popup.
+    if (nm in ("if", "run", "confirm", "menu", "popup") or nm.startswith("if-")
+            or nm.startswith("run-") or nm.startswith("conf")
+            or nm.startswith("display-m") or nm.startswith("display-p")
+            or nm.startswith("command-p")):
+        return "nested"
     if nm in ("send",) or nm.startswith("send-"):
         return "send"
     return ""
@@ -17840,9 +17879,18 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
     # global options before the first command
     while k < len(args) and args[k].startswith("-") and len(args[k]) > 1 and args[k] != "--":
         flag = args[k]
-        if "C" in flag[1:]:
-            state["stdin"] = True
-        k += 2 if flag[-1] in _TS_TMUX_GLOBAL_VALUE_FLAGS else 1
+        # getopt-style: at the first value-taking letter the REST of the
+        # word is its value; only a letter at the end takes the next word
+        # (QA round 9: `-Lsrc` ends in `c` but `src` is the socket name).
+        step = 1
+        for pos_, ch in enumerate(flag[1:], 1):
+            if ch == "C":
+                state["stdin"] = True
+            if ch in _TS_TMUX_GLOBAL_VALUE_FLAGS:
+                if pos_ == len(flag) - 1:
+                    step = 2
+                break
+        k += step
     if k < len(args) and args[k] == "--":
         k += 1
     # split into tmux commands at any argument ending in `;` (QA rounds 4/7)
@@ -17863,6 +17911,13 @@ def _ts_tmux_args_hit(args: list, depth: int, state: dict) -> bool:
         rest = c[1:]
         if kind == "hook":
             return True
+        if kind == "nested" and depth < 3:
+            for w in rest:
+                if w.startswith("-") or not w.strip():
+                    continue
+                for inner in _ts_shell_commands(w):
+                    if _ts_tmux_args_hit(inner, depth + 1, state):
+                        return True
         if kind == "set":
             if any(_TS_TMUX_SETVAL_RE.search(w) for w in rest):
                 return True
@@ -17897,6 +17952,12 @@ def _ts_tmux_text_hit(text: str, depth: int, state: dict) -> bool:
     return False
 
 
+_TS_TMUX_INDIRECT_RE = re.compile(
+    r"""['"](?:[\w./-]*/)?(?:tmux|byobu)['"]\s*,"""
+    r"""|\$\(\s*(?:command\s+-v|which|type\s+-[pP]|whereis)\s+(?:tmux|byobu)\s*\)"""
+    r"""|`\s*(?:command\s+-v|which|type\s+-[pP])\s+(?:tmux|byobu)\s*`""")
+
+
 def _ts_tmux_live_hit(text: str):
     """Live tmux-server persistence (QA rounds 3-8): a hook, key binding or
     server environment variable (any value), an option whose value runs
@@ -17920,8 +17981,10 @@ def _ts_tmux_live_hit(text: str):
             return _ts_any_tmux(text)
     except (_TsTooBig, RecursionError):
         return _ts_any_tmux(text)                     # fail closed
-    if "libtmux" in low:
-        state["stdin"] = True                         # Python API: judge whole text
+    if "libtmux" in low or _TS_TMUX_INDIRECT_RE.search(text):
+        # Python API / list-form argv / `$(which tmux)`: the program word is
+        # not a plain shell word, so judge the whole text (QA round 9).
+        state["stdin"] = True
     if state["stdin"]:
         flat = " " + text
         if _ts_tmux_region_hit(flat, 0, len(flat)):

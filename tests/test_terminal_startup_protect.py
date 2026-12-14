@@ -881,3 +881,49 @@ def test_qa8_tokenizer_linear(cmd):
     t = time.time()
     rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert time.time() - t < 3
+
+
+# ---- QA round 9 regressions --------------------------------------------------
+QA9_IMPLICIT = [
+    "tmux if-shell true \"set-hook -g after-new-window 'run-shell /tmp/x'\"",
+    "tmux if -F 1 'bind x run-shell /tmp/x'",
+    "tmux run-shell -C \"set-hook -g after-new-window 'run /tmp/x'\"",
+    "tmux confirm-before -y \"setenv -g BASH_ENV /tmp/x\"",
+    "tmux display-menu -T m x x \"set-hook -g client-attached 'run /tmp/x'\"",
+    "tmux display-message -p ok " + chr(92) + "; if true 'set -g default-command /tmp/x'",
+    "tmux run -C 'source-file /tmp/x.conf'",
+    "tmux -Lsrc set-hook -g after-new-window 'run-shell /tmp/x'",
+    "tmux -Lqa10c -f /dev/null set-hook -g after-new-window 'run true'",
+    "tmux -Lproc bind x run-shell /tmp/x", "tmux -uLsrc set-hook -g x 'run y'",
+    "tmux -S/tmp/s.sockT set-hook -g x 'run y'",
+    "tmux -f /dev/null -Lqa10 2>/dev/null set-hook -g after-resize-pane 'run true'",
+    "tmux 2>/dev/null set-hook -g x 'run y'", "tmux 2>&1 set-hook -g x 'run y'",
+    "tmux &>/dev/null set-hook -g x 'run y'",
+    "python3 -c 'import subprocess; subprocess.run([\"tmux\",\"set-hook\",\"-g\",\"after-new-window\",\"run-shell /tmp/x\"])'",
+    "tmux so /tmp/x.conf", "tmux sou /tmp/x.conf",
+    "$(which tmux) set-hook -g after-new-window 'run /tmp/x'",
+]
+
+
+@pytest.mark.parametrize("cmd", QA9_IMPLICIT)
+def test_qa9_tmux(cmd):
+    d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert d is not None and d.rule == RULE, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tmux new-window -n 'set-hook demo'", "tmux select-pane -T 'worker: setenv test'",
+    "tmux if-shell 'test -f x' 'display ok'", "tmux run-shell 'make test'",
+    "tmux new-session -d -s w 2>/dev/null", "tmux ls 2>&1 | grep w",
+    "tmux display-popup -E 'htop'", "tmux kill-server 2>/dev/null || true",
+])
+def test_qa9_no_false_ask(cmd):
+    assert rules.rule_terminal_startup_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["tmux if " + "'if \"if " * 3000, "tmux " + "2>x " * 40000,
+                                 "tmux -" + "u" * 150000])
+def test_qa9_linear(cmd):
+    t = time.time()
+    rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
+    assert time.time() - t < 3
