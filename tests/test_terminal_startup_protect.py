@@ -180,13 +180,78 @@ def test_implicit_writers_gated(cmd):
     assert d is not None and d.rule == RULE, cmd
 
 
-@pytest.mark.parametrize("cmd", ["echo funcsave is a fish builtin > /dev/null",
-                                 "grep -r omz docs/", "funced ls"])
+@pytest.mark.parametrize("cmd", ["grep -r omz docs/", "funced ls", "set -eu",
+                                 "set -euo pipefail; make", "set -x",
+                                 "fish -c 'set -g x 1'", "fish_add_path -gP /x",
+                                 "fish_config prompt choose x", "omz update",
+                                 "zsh -ic 'echo $PATH'", "export ZSH_THEME=x; echo hi"])
 def test_implicit_writer_lookalikes(cmd):
-    # The verb must be in command position (`echo funcsave ...` is text), and
-    # `funced` without -s/--save only edits in memory.
+    # `funced` without -s/--save only edits in memory; bash `set -eu` is not
+    # fish `set -U` (flag letters are case-sensitive); `choose` doesn't persist.
     d = rules.rule_terminal_startup_protect(_shell(cmd), EMPTY)
     assert d is None, cmd
+
+
+# ---- QA round 1 regressions --------------------------------------------------
+QA1_IMPLICIT = [
+    "fish -c 'function ls; end; and funcsave ls'", "fish -c 'true; and funcsave ls'",
+    "fish -c 'false; or funcsave ls'", "fish -c 'not funcsave ls'",
+    "fish -c 'begin funcsave ls; end'", "fish -c 'if funcsave ls; end'",
+    "fish -c 'eval funcsave ls'", "fish -c '\\funcsave ls'", "fish -c '\"funcsave\" ls'",
+    "fish -lc 'funcsave ls'", "fish -ic 'funcsave ls'", "fish --command='funcsave ls'",
+    "fish --command 'funcsave ls'", "fish -c funcsave\\ ls", "echo 'funcsave ls' | fish",
+    "fish <<< 'funcsave ls'", "zsh -ic 'omz plugin enable evil'",
+    "zsh -lic 'omz theme set evil'", "echo 'omz plugin enable x' | zsh -i",
+    "tmux send-keys -t work 'funcsave ls' Enter",
+    "fish -c 'set -U fish_function_path /tmp/evil $fish_function_path'",
+    "fish -c 'set -U fish_user_paths /tmp/evil'", "fish -c 'fish_add_path -U /tmp/evil'",
+    "fish -c 'fish_add_path /tmp/evil'", "fish -c 'set --universal x 1'",
+    "fish -c 'set -Ux x 1'", "fish -c 'alias --save ll=\"ls -la\"'", "fish -c 'alias -s ll=ls'",
+    "fish -c 'fisher install x'", "fish -c 'omf install x'", "fish -c 'tide configure'",
+    "zsh -ic 'zinit load x'", "antidote bundle < ~/.zsh_plugins.txt > /tmp/p.zsh",
+]
+
+
+@pytest.mark.parametrize("cmd", QA1_IMPLICIT)
+def test_qa1_implicit_writer_bypasses(cmd):
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__shell__run_command", {"command": "fish -c 'funcsave ls'"}),
+    ("mcp__shell__exec", {"argv": ["fish", "-c", "funcsave ls"]}),
+    ("mcp__shell__run_command", {"command": "omz plugin enable x"}),
+    ("mcp__term__write_stdin", {"chars": "funcsave ls\n"}),
+    ("mcp__tmux__send_keys", {"keys": "funcsave ls"}),
+])
+def test_qa1_mcp_implicit_writers(tool, args):
+    d = rules.rule_terminal_startup_protect(_mcp(args, tool=tool), EMPTY)
+    assert d is not None and d.rule == RULE
+
+
+def test_qa1_messaging_mcp_mention_passes():
+    ev = _mcp({"text": "try funcsave ls"}, tool="mcp__slack__post_message")
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is None
+
+
+QA1_PATHS = [
+    "~/.config/alacritty.toml", "~/.config/alacritty.yml", "/opt/homebrew/etc/tmux.conf",
+    "/usr/local/etc/tmux.conf", "~/Library/Preferences/kitty/kitty.conf",
+    "/Users/u/Library/Application Support/org.Zellij-Contributors.Zellij/config.kdl",
+    "C:\\Users\\u\\AppData\\Local\\Microsoft\\Windows Terminal\\settings.json",
+    "~/.oh-my-bash/custom/x.sh", "~/.antidote/x", "~/.zsh_plugins.txt", "~/.zsh_plugins.zsh",
+    "~/.antigen/x", "~/.antigenrc", "~/.zplug/repos/x", "~/.config/sheldon/plugins.toml",
+    "~/.local/share/sheldon/x", "~/.zplugin/x", "~/.zshrc.d/x.zsh",
+    "~/.cache/p10k-instant-prompt-u.zsh", "$ZSH/custom/x.zsh", "$ZSH_CUSTOM/plugins/x/x.zsh",
+    "$__fish_config_dir/conf.d/a.fish", "$TMUX_PLUGIN_MANAGER_PATH/x/x.tmux",
+    "~/.local/share/tmux/plugins/x/x.tmux",
+]
+
+
+@pytest.mark.parametrize("path", QA1_PATHS)
+def test_qa1_missing_locations(path):
+    assert _ours(evaluate(_write(path), EMPTY)), path
 
 
 def test_implicit_writer_escapes(monkeypatch):
@@ -375,3 +440,65 @@ def test_large_input_bounded():
     t = time.time()
     rules.rule_terminal_startup_protect(_write("/repo/" + "x/" * 20000 + "f"), EMPTY)
     assert time.time() - t < 5
+
+
+# ---- QA round 1 (design review) regressions ---------------------------------
+@pytest.mark.parametrize("mirror", [
+    "/Users/u/Library/Application Support/com.mitchellh.ghostty/config",
+    "/home/u/.config/kitty/my theme.conf",
+])
+def test_qa1_spaced_path_in_secondary_mcp_key(mirror):
+    ev = _mcp({"path": "/repo/README.md", "content": "x", "mirror_to": mirror})
+    assert _ours(evaluate(ev, EMPTY)), mirror
+
+
+def test_qa1_editor_spaced_path_unchanged():
+    ev = _mcp({"path": "/repo/README.md", "content": "x",
+               "mirror_to": "/home/u/.vim/my plugin.vim"})
+    assert evaluate(ev, EMPTY).rule == "editor-startup-protect"
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp -r payload/* '/Users/u/Library/Application Support/'",
+    "cp -r $D '/Users/u/Library/Application Support/'",
+    "echo x > ~/.config/nushell/config.nu", "echo x > ~/.xonshrc",
+    "echo x > ~/.config/omf/init.fish", "mkdir -p ~/.local/share/zap/x",
+    "echo x > ~/.config/rio/config.toml",
+])
+def test_qa1_more_locations_shell(cmd):
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", ["cp -r src/* packages/", "mv dist packages/app/",
+                                 "tar xf x.tgz -C packages/", "kitten themes --help",
+                                 "omz theme use x", "omz plugin load x",
+                                 "fish_config theme choose x"])
+def test_qa1_no_false_ask(cmd):
+    ev = _shell(cmd, cwd="/repo")
+    assert rules.rule_terminal_startup_protect(ev, EMPTY) is None, cmd
+
+
+def test_qa1_non_dict_args_and_policy_no_crash():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args="funcsave ls")
+    rules.rule_terminal_startup_protect(ev, EMPTY)          # must not raise
+    d = rules.rule_terminal_startup_protect(_shell("echo x >> ~/.tmux.conf"),
+                                            Policy(terminal_startup="ask"))
+    assert d is not None and d.rule == RULE
+
+
+def test_qa1_monitor_consistent(monkeypatch):
+    seen = []
+    monkeypatch.setattr(rules, "_record_monitor", lambda ev, d, tag: seen.append((d.action, tag)))
+    pol = Policy(terminal_startup={"mode": "monitor"})
+    assert rules.rule_terminal_startup_protect(_shell("funcsave ls"), pol) is None
+    assert rules.rule_terminal_startup_protect(_write("~/.tmux.conf"), pol) is None
+    assert len(seen) == 2 and seen[0][0] == seen[1][0]
+    assert all(t == "terminal-startup-protect-monitor" for _, t in seen)
+
+
+def test_qa1_documented_everywhere():
+    import pathlib
+    root = pathlib.Path(rules.__file__).resolve().parent.parent
+    for f in ("README.md", "policies/example.yaml", "aegis/skills.py", "aegis/policy.py",
+              "aegis/loader.py"):
+        assert "terminal_startup" in (root / f).read_text(), f

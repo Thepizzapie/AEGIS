@@ -16718,7 +16718,7 @@ def _editor_startup_path_shaped(v) -> bool:
     # tail must continue the path (`/plugin/a b.lua`), not be prose
     # (`.helix ok`, `~/.vimrc is broken` -- QA round 3).
     m = None
-    for m in patterns.EDITOR_STARTUP_PATH_RE.finditer(t):
+    for m in patterns._edp().path_re.finditer(t):   # profile-aware (terminal QA r1)
         pass
     if m is None:
         return False
@@ -16741,7 +16741,9 @@ def _editor_startup_mcp_target(ev: Event) -> str:
             return s_.strip()
     for s_ in flat:
         if patterns.editor_startup_patch_hit(s_):
-            return "<patch touching an editor init file>"
+            return ("<patch touching an editor init file>"
+                    if patterns._edp().name == "editor"
+                    else "<patch touching a terminal startup file>")
     for k_ in _http_rc_mapping_keys(a):
         if "\n" not in k_ and patterns.editor_startup_path_hit(k_.strip()) and (
                 _editor_startup_path_shaped(k_) or not re.search(r"\s", k_.strip())
@@ -17109,6 +17111,8 @@ def _startup_guard_body(ev: Event, policy, g: "_StartupGuardSpec") -> Optional[D
     `rule_editor_startup_protect` for the design and QA history. Must run
     inside `patterns.startup_profile(g.profile)`."""
     cfg = getattr(policy, g.cfg_attr, None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}                           # terminal QA r1: `key: "ask"` crashed
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
     if mode in ("off", "false") or raw_mode is False:
@@ -17427,16 +17431,40 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     see each other's tables, and the gated-parent cache is keyed by it.
 
     Config (``policy.terminal_startup``): ``mode`` (deny|ask|monitor|off,
-    default ask), ``allow`` (regexes on the normalized path / every gated
-    word of a shell command -- e.g. a dotfiles manager the human trusts).
+    default ask), ``allow`` (regexes searched in the normalized path / every
+    gated path word of a shell command -- e.g. a dotfiles manager the human
+    trusts; for the implicit-writer check below, which names no path, an
+    ``allow`` regex must FULL-match the whole command).
     Escapable only by a human: a trailing ``# aegis-allow`` on the shell
     form, or ``AEGIS_ALLOW_TERMINAL_STARTUP=1`` set before launch; a
     spawned agent can do neither.
 
+    QA round 1 (two independent reviewers, parallel): the bypass hunt found
+    the implicit-writer check matched only in command position (fish
+    ``and``/``or``/``not``/``begin``/``eval``, ``fish -lc``, ``--command=``,
+    ``| fish``, ``zsh -ic`` and MCP shell runners all hid it) and lacked
+    fish universal variables / ``alias -s`` / plugin managers -- now a
+    word match over shell text and shell-runner MCP strings with a wider
+    verb list; plus missing locations (top-level ``alacritty.toml``,
+    Homebrew ``etc/tmux.conf``, macOS kitty/Zellij, unpackaged Windows
+    Terminal, oh-my-bash/antidote/antigen/zplug/sheldon/zplugin/zap/omf,
+    ``~/.zshrc.d``, the p10k instant-prompt cache, nushell/xonsh/Rio,
+    ``$ZSH``/``$ZSH_CUSTOM``/``$__fish_config_dir``/
+    ``$TMUX_PLUGIN_MANAGER_PATH`` spellings). The design review found a
+    leftover editor-only regex in ``_editor_startup_path_shaped`` (spaced
+    terminal paths in secondary MCP keys allowed -- HIGH), ``Application
+    Support`` not a gated parent for placement, a non-dict ``args``/policy
+    crash (fail-open), inconsistent monitor records, and false ASKs on
+    session-only verbs (``omz theme use``, ``kitten themes --help``). All
+    closed with regression tests. Editor-guard behaviour was verified
+    byte-identical (20k+ decisions differential vs. the pre-refactor code).
+
     Honest scope: config relocated by env var or flag to a path with none
     of these names (``tmux -f``, ``STARSHIP_CONFIG``, ``ZDOTDIR``,
     ``WEZTERM_CONFIG_FILE``, ``KITTY_CONFIG_DIRECTORY``, ``ZSH_CUSTOM``),
-    oh-my-posh themes (no fixed path), iTerm2's binary plist, a tmux
+    oh-my-posh themes (no fixed path), iTerm2's binary plist, Tabby/
+    Konsole/terminator/xfce4-terminal/Warp profiles, tmuxinator/tmuxp
+    session files (run only when invoked), a tmux
     ``source-file`` of an ungated file (only the include is gated), paths
     assembled indirectly (variable concatenation, interpreter writes whose
     path is computed), and -- inherited from the shared engine -- every
@@ -17452,31 +17480,56 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
     naming its path -- fish ``funcsave``/``funced -s`` (an autoloaded
     function that can shadow ``ls``/``cd``/``git``), ``fish_config prompt|
     theme save``, oh-my-zsh ``omz plugin enable``/``omz theme set``, kitty's
-    ``kitten themes`` -- these are matched by verb
-    (``_TS_IMPLICIT_WRITE_RE``) and gated the same way."""
+    ``kitten themes``; fish universal variables (``set -U``,
+    ``fish_add_path`` without ``-g``/``-P`` -- persisted to
+    ``fish_variables``, e.g. ``set -U fish_function_path /tmp/evil ...``
+    autoloads attacker functions in every fish), ``alias -s``; plugin
+    managers that install into conf.d/functions/custom dirs (fisher, omf,
+    tide, zinit, antidote, antigen, zplug, sheldon). These are matched by
+    verb as a WORD anywhere in a shell command or a shell-runner MCP call's
+    strings (``_TS_IMPLICIT_WRITE_RE``) -- not only in command position, so
+    fish ``and``/``or``/``not``/``begin``/``eval``, ``fish -lc``,
+    ``--command=``, ``| fish`` and ``zsh -ic`` wrappers don't hide them; a
+    mere mention (``echo funcsave``, ``grep -r 'set -U' docs``) asks too
+    (accepted false ASK). A verb assembled from a variable (``set f
+    funcsave; $f ls``) is not caught."""
     d = _startup_guard(ev, policy, _TERMINAL_GUARD)
-    if d is not None or not _is_shell(ev):
+    if d is not None:
         return d
+    if ev.args is not None and not isinstance(ev.args, dict):
+        # QA round 1: `_cmd` on non-dict args raised (engine fail-open).
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"value": ev.args})
     cfg = getattr(policy, "terminal_startup", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
     if mode in ("off", "false") or raw_mode is False:
         return None
-    raw = _cmd(ev)
-    if not isinstance(raw, str):
+    texts = _ts_implicit_texts(ev)
+    if not texts:
         return None
-    scan = _shell_scan(ev)
-    m = _TS_IMPLICIT_WRITE_RE.search(raw) or _TS_IMPLICIT_WRITE_RE.search(scan or "")
+    m = None
+    for t in texts:
+        m = _TS_IMPLICIT_WRITE_RE.search(t)
+        if m:
+            break
     if not m:
         return None
-    if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")
-            or _ts_cmd_allowed(cfg, raw)):
+    raw = _cmd(ev) if _is_shell(ev) else ""
+    if not isinstance(raw, str):
+        raw = ""
+    if ((raw and _override_allowed(ev)) or os.environ.get("AEGIS_ALLOW_TERMINAL_STARTUP")
+            or (raw and _ts_cmd_allowed(cfg, raw))):
         return None
-    would = Decision(Action.ASK if mode in ("ask", "monitor") else Action.DENY,
+    # Same would-be action as the shared body (monitor records DENY there).
+    would = Decision(Action.ASK if mode == "ask" else Action.DENY,
                      "terminal-startup-protect",
                      f"'{m.group(0).strip()}' persists a shell function, prompt, "
-                     "theme or plugin into a terminal-session startup location "
-                     "(~/.config/fish/functions/, ~/.oh-my-zsh/, ~/.config/kitty/) "
+                     "theme, plugin or universal variable into a terminal-session "
+                     "startup location (~/.config/fish/functions/, fish_variables, "
+                     "~/.oh-my-zsh/, ~/.config/kitty/) "
                      "that runs as code the next time a shell or terminal starts. "
                      "A human may append '# aegis-allow', or set "
                      "AEGIS_ALLOW_TERMINAL_STARTUP=1; a spawned agent cannot.")
@@ -17487,19 +17540,63 @@ def rule_terminal_startup_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # CLIs that write a terminal-session startup file without naming its path.
+# Matched as a WORD anywhere in the command text, not only in command position
+# (QA round 1: fish's own `and`/`or`/`not`/`begin`/`if`/`eval`, combined
+# `-lc`/`--command=` flags, stdin-fed `| fish`, `zsh -ic`, quoted or
+# backslashed verbs all hid a command-position match). The verbs are
+# distinctive; an `echo funcsave` mention asking is an accepted false ASK.
 _TS_IMPLICIT_WRITE_RE = re.compile(
-    # Command position only (`echo funcsave` is text): line start, after a
-    # separator / `$(` / `!`, after a `fish -c '` wrapper, or after
-    # `builtin`/`command`/`sudo`/`env` prefixes.
-    r"(?:^|[;&|(`{!\n]|\$\(|\bfish\s+(?:-\w+\s+)*-c\s*['\"]|\bzsh\s+(?:-\w+\s+)*-c\s*['\"])"
-    r"\s*(?:(?:builtin|command|sudo|env|exec|time|nohup)\s+)*(?:"
-    r"funcsave\b"
-    r"|funced\s+(?:[^;&|\n]*\s)?(?:-s|--save)\b"
-    r"|fish_config\s+(?:prompt|theme)\s+(?:save|choose)\b"
-    r"|omz\s+(?:plugin\s+(?:enable|load)|theme\s+(?:set|use)|update)\b"
-    r"|(?:kitty\s+\+kitten|kitten)\s+themes?\b"
-    r")",
+    r"(?<![\w-])(?:"
+    r"funcsave"
+    r"|funced\b[^;&|\n]{0,200}?\s(?:-s|--save)"
+    r"|fish_config\s+(?:prompt|theme)\s+save"
+    # universal variables (persisted to fish_variables, loaded by every
+    # fish): `set -U`/`-Ux`/`-gU`/`--universal`, `fish_add_path -U` /
+    # `--universal`, `alias -s`/`--save` (== funcsave).
+    # Flag letters are case-SENSITIVE (`set -eu` is bash errexit/nounset).
+    r"|(?-i:set\s+(?:-[A-Za-z]+\s+)?(?:-[A-Za-z]*U[A-Za-z]*|--universal))"
+    r"|(?-i:fish_add_path\b[^;&|\n]{0,200}?\s(?:-[A-Za-z]*U[A-Za-z]*|--universal))"
+    r"|(?-i:fish_add_path(?![^;&|\n]{0,200}?\s(?:-[A-Za-z]*[gnP][A-Za-z]*|--global|--dry-run|--path)))"
+    r"|alias\s+(?:[^;&|\n]{0,200}?\s)?(?:-s|--save)"
+    # plugin managers that install into conf.d / functions / custom dirs
+    r"|fisher\s+(?:install|update)"
+    r"|omf\s+(?:install|update|theme)"
+    r"|(?:kitty\s+\+kitten|kitten)\s+themes?(?![^;&|\n]{0,200}?\s(?:-h|--help|--dump-theme)\b)"
+    r"|tide\s+configure"
+    r"|omz\s+(?:plugin\s+enable|theme\s+set)"
+    r"|zinit\s+(?:load|light|snippet)"
+    r"|antidote\s+(?:bundle|install|update)"
+    r"|antigen\s+(?:bundle|use|theme|apply)"
+    r"|zplug\s+(?:install|update)"
+    r"|sheldon\s+(?:add|lock)"
+    r")(?![\w-])",
     re.IGNORECASE)
+
+
+def _ts_implicit_texts(ev: Event) -> list:
+    """Command text the implicit-writer check scans: a shell command (raw and
+    de-obfuscated), or every string leaf of a shell-runner MCP call
+    (`run_command`, `exec{argv}`, `write_stdin{chars}`, tmux `send_keys` --
+    QA round 1)."""
+    try:
+        if _is_shell(ev):
+            raw = _cmd(ev)
+            if not isinstance(raw, str):
+                return []
+            return [raw[:400000], (_shell_scan(ev) or "")[:400000]]
+        if ev.action == ActionClass.MCP:
+            words = _http_rc_words(str(ev.tool or "").replace("__", "_"))
+            a = ev.args if isinstance(ev.args, dict) else {"value": ev.args}
+            lkeys = {str(k).lower() for k in a}
+            if words & _ED_MESSAGING_WORDS and not (words & _ED_STRONG_SHELL_WORDS):
+                return []
+            if not (words & _ED_SHELL_TOOL_WORDS or lkeys & _ED_COMMAND_KEYS):
+                return []
+            leaves = [str(x) for x in _flatten_strings(a)]
+            return [" ".join(leaves)[:400000]]
+    except Exception:
+        return []
+    return []
 
 
 def _ts_cmd_allowed(cfg: dict, cmd: str) -> bool:

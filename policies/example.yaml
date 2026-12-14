@@ -59,7 +59,8 @@
 # '# aegis-allow' on a shell command; a spawned agent cannot.
 #   terminal_startup:
 #     mode: ask            # deny | ask (default) | monitor | off
-#     allow: ['^/home/[^/]+/dotfiles/']   # regexes on the (normalized) path
+#     allow: ['^/home/[^/]+/dotfiles/']   # regexes on the (normalized) path;
+#                          # for funcsave/omz/... they must full-match the command
 
 # mise / asdf config exec hijack (optional tuning). Built in and ON by
 # default (mode: ask): a write to mise.toml/.mise.toml/~/.config/mise/

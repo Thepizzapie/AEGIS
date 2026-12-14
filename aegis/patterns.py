@@ -8288,7 +8288,7 @@ TERMINAL_STARTUP_PATH_RE = re.compile(
     r"|\.alacritty\.(?:toml|ya?ml)"
     r"|\.hyper\.js|\.hyper_plugins"
     r"|Application Support" + _SEP + r"com\.mitchellh\.ghostty"
-    r"|Microsoft\.WindowsTerminal(?:Preview|Canary)?_[^\s'\"/\\]{1,64}"
+    r"|Packages" + _SEP + r"Microsoft\.WindowsTerminal(?:Preview|Canary)?_[^\s'\"/\\]{1,64}"
     # --- prompt engines / shell frameworks ---
     r"|\.p10k\.zsh"
     r"|\.oh-my-zsh"
@@ -8297,15 +8297,44 @@ TERMINAL_STARTUP_PATH_RE = re.compile(
     r"|\.zinit|\.local" + _SEP + r"share" + _SEP + r"zinit"
     r"|\.bash_it"
     r"|\.bashrc\.d"
+    # --- QA round 1 additions ---
+    # Alacritty's top-level `$XDG_CONFIG_HOME/alacritty.toml`; Homebrew /
+    # /usr/local SYSCONFDIR (`/opt/homebrew/etc/tmux.conf`, user-writable);
+    # macOS kitty/Zellij; unpackaged Windows Terminal.
+    r"|\.config\}?" + _SEP + r"alacritty\.(?:toml|ya?ml)"
+    r"|" + _ED_XDG + r"alacritty\.(?:toml|ya?ml)"
+    r"|(?:homebrew|\.?linuxbrew|(?<=usr[/\\])local)" + _SEP + r"etc" + _SEP
+    + r"(?:tmux\.conf|screenrc|fish)"
+    r"|Library" + _SEP + r"Preferences" + _SEP + r"kitty"
+    r"|Application Support" + _SEP + r"org\.Zellij-Contributors\.Zellij"
+    r"|Microsoft" + _SEP + r"Windows Terminal"
+    # more zsh/bash frameworks and drop-in dirs
+    r"|\.oh-my-bash|\.antidote|\.zsh_plugins\.(?:txt|zsh)|\.antigen|[._]antigenrc"
+    r"|\.zplug|\.zplugin|\.zshrc\.d"
+    # oh-my-fish, nushell, xonsh, zap, Rio (QA round 1)
+    r"|\.config\}?" + _SEP + r"(?:omf|nushell|xonsh|rio)"
+    r"|" + _ED_XDG + r"(?:omf|nushell|xonsh|rio)"
+    r"|\.local" + _SEP + r"share" + _SEP + r"(?:omf|zap)"
+    r"|[._]xonshrc"
+    r"|Application Support" + _SEP + r"nushell"
+    r"|\.config\}?" + _SEP + r"sheldon|\.local" + _SEP + r"share" + _SEP + r"(?:sheldon|tmux)"
+    # Powerlevel10k instant-prompt cache, sourced by every p10k .zshrc.
+    r"|\.cache" + _SEP + r"p10k-[^\s'\"/\\]{0,200}"
+    # variable spellings of covered dirs (omz exports $ZSH; fish sets
+    # $__fish_config_dir; TPM sets $TMUX_PLUGIN_MANAGER_PATH).
+    r"|\$\{?(?:ZSH|ZSH_CUSTOM|__fish_config_dir|__fish_user_data_dir|TMUX_PLUGIN_MANAGER_PATH"
+    r"|OSH|OSH_CUSTOM|ZDOTDIR_PLUGINS|ZINIT_HOME|ANTIDOTE_HOME)\b(?::?[-=+?][^}\s]{0,200})?\}?"
     r")" + _ED_END,
     re.IGNORECASE,
 )
-_TS_KEYWORDS = ("tmux", "screenrc", "byobu", "zellij", "wezterm", "kitty", "alacritty",
+_TS_KEYWORDS = ("zsh", "osh", "oh-my-bash", "omf", "nushell", "xonsh", "zap", "rio", "antidote", "antigen", "zplug", "zplugin", "sheldon",
+                "p10k", "windows terminal", "zellij", "fish_", "tmux", "screenrc", "byobu", "zellij", "wezterm", "kitty", "alacritty",
                 "ghostty", "foot", "fish", "starship", "hyper", "windowsterminal",
                 "p10k", "oh-my-zsh", "zprezto", "zpreztorc", "zim", "zinit", "bash_it",
                 "bashrc.d")
 _TS_CONFIG_KIDS = ("tmux", "zellij", "wezterm", "kitty", "alacritty", "ghostty", "foot",
-                   "byobu", "fish", "starship", "starship.toml")
+                   "byobu", "fish", "starship", "starship.toml", "omf", "nushell", "xonsh",
+                   "rio", "sheldon", "alacritty.toml", "alacritty.yml")
 _TS_COMPONENT_NAMES = (
     ".tmux.conf", "_tmux.conf", ".tmux.conf.local", "_tmux.conf.local", ".tmux",
     "tmux", "tmux.conf", ".screenrc", "_screenrc", "screenrc", ".byobu", "byobu",
@@ -8315,7 +8344,10 @@ _TS_COMPONENT_NAMES = (
     "microsoft.windowsterminal_8wekyb3d8bbwe",
     "microsoft.windowsterminalpreview_8wekyb3d8bbwe", ".p10k.zsh", ".oh-my-zsh",
     ".zprezto", ".zpreztorc", "_zpreztorc", ".zimrc", "_zimrc", ".zim", ".zinit",
-    "zinit", ".bash_it", ".bashrc.d",
+    "zinit", ".bash_it", ".bashrc.d", ".oh-my-bash", ".antidote", ".antigen", ".antigenrc",
+    ".zplug", ".zplugin", ".zshrc.d", "sheldon", "alacritty.toml", "alacritty.yml",
+    "preferences", "org.zellij-contributors.zellij", "microsoft", "windows terminal",
+    "omf", "nushell", "xonsh", ".xonshrc", "rio", "zap",
     ".config", "config", "share", ".local", "etc", "xdg", "local", "roaming",
     "appdata", "packages", ".var", "app", "library", "application support",
     "usr", "homebrew", "private",
@@ -8330,7 +8362,8 @@ _TS_CHILDREN = {
     "appdata": ("local", "roaming"), "roaming": ("alacritty", "wezterm", "kitty"),
     "packages": ("microsoft.windowsterminal_8wekyb3d8bbwe",
                  "microsoft.windowsterminalpreview_8wekyb3d8bbwe"),
-    "application support": ("com.mitchellh.ghostty",),
+    "application support": ("com.mitchellh.ghostty", "org.zellij-contributors.zellij",
+                            "nushell"),
     "library": ("application support",), ".var": ("app",),
     "": ("etc", "usr", "private", "opt"), "private": ("etc",),
     "~": ("appdata", "library"), "$home": ("appdata", "library"),
@@ -8338,10 +8371,13 @@ _TS_CHILDREN = {
 }
 _TS_PROBE_NAMES = ("tmux", "zellij", "wezterm", "kitty", "alacritty", "ghostty", "foot",
                    "byobu", "fish", "starship.toml", "tmux.conf", "screenrc", "zinit",
-                   "xdg/tmux", "xdg/kitty")
+                   "xdg/tmux", "xdg/kitty", "com.mitchellh.ghostty",
+                   "org.zellij-contributors.zellij", "kitty", "nushell", "omf")
 # Every probe must hit ONLY under a real gated parent: a name the path regex
-# matches anywhere (`.tmux`, `.zim`, `com.mitchellh.ghostty`) would make
-# every directory a gated parent.
+# matches anywhere (`.tmux`, `.zim`) would make every directory a gated
+# parent. `com.mitchellh.ghostty` is anchored to `Application Support/`
+# (QA round 1). Windows Terminal's package dir is NOT a probe: its parent is
+# `Packages/`, and a monorepo's `packages/` must not become a gated parent.
 TERMINAL_STARTUP_PROFILE = _StartupProfile(
     "terminal", TERMINAL_STARTUP_PATH_RE, _TS_KEYWORDS, _TS_COMPONENT_NAMES,
     _TS_CHILDREN, ("appdata", "library"), _TS_PROBE_NAMES)
