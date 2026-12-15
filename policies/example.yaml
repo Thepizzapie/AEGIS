@@ -223,6 +223,19 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/repo/next\.config\.mjs$']
 
+# Ansible config / plugin-dir exec hijack (optional tuning). Built in and ON
+# by default (mode: ask): adding a password script (vault_password_file,
+# become/connection_password_file), a *_plugins dir / library / module_utils,
+# a non-standard executable (become_exe, ssh_executable, interpreter_python,
+# cowpath), ssh args with ProxyCommand/LocalCommand/-F, a non-official galaxy
+# server or a disabled cert/signature check to ansible.cfg / ~/.ansible.cfg,
+# or writing into ~/.ansible/{plugins,collections}. Diff-aware: routine keys
+# and edits beside a human-set entry pass. Human escapes:
+# AEGIS_ALLOW_ANSIBLE_EXEC=1 or a trailing '# aegis-allow'.
+#   ansible_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/repo/ansible\.cfg$']
+
 default_action: allow
 on_error: allow
 

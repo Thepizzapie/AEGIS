@@ -17311,3 +17311,420 @@ def _jsc_primitive_spans_raw(text: str) -> "collections.Counter":
                 continue
             out[(label, _line(m.start()))] += 1
     return out
+
+
+# ---- Ansible config / plugin-dir exec hijack (`rules.rule_ansible_exec_protect`)
+# ansible-core reads `ansible.cfg` from the CURRENT DIRECTORY (then
+# `~/.ansible.cfg`, then `/etc/ansible/ansible.cfg`) on EVERY `ansible`/
+# `ansible-playbook`/`ansible-vault`/`ansible-galaxy`/`ansible-inventory`
+# run, with no trust prompt (it only skips a world-writable cwd). The file
+# is parsed by `configparser.ConfigParser(inline_comment_prefixes=(';',))`
+# and every value read with `raw=True` (ansible/config/manager.py). Keys
+# that make that read run code, or change where code comes from:
+#   * `vault_password_file` / `vault_identity_list` / `become_password_file`
+#     / `connection_password_file` -- EXECUTED when the file is executable
+#     (cli/__init__.py `get_password_from_file`, vault `ScriptVaultSecret`);
+#   * `*_plugins` (callback/vars/action/lookup/filter/... dirs), `library`,
+#     `module_utils` -- Python imported in-process (a callback or vars plugin
+#     that does not require enabling runs on every playbook);
+#   * `executable`, `*_exe`/`*_executable` (become, ssh, scp, sftp, ssh-agent),
+#     `interpreter_python` (run locally for `localhost` tasks), `cowpath`
+#     (run on every playbook), `editor` (ansible-vault edit), `pager`;
+#   * `*_args`/`*_flags` (`ssh_args = -o ProxyCommand=...`, become flags
+#     spliced into a shell string), `proxy_command`, `ssh_config`;
+#   * `jinja2_extensions` (imports a module by name), `allow_unsafe_lookups`;
+#   * `home` (relocates `~/.ansible`, the root of every default plugin dir);
+#   * `[galaxy] server` / `[galaxy_server.*] url` off galaxy.ansible.com,
+#     `ignore_certs`, `disable_gpg_verify`, `gpg_keyring` -- where
+#     `ansible-galaxy install` fetches collections and how it trusts them;
+#   * reference paths (`roles_path`, `collections_path`, `inventory`) and
+#     write locations (`log_path`, `local_tmp`, ...) pointing OUTSIDE the
+#     project / Ansible's own default dirs.
+# Separately, the DEFAULT plugin and collection dirs under `~/.ansible/`
+# (and `/usr/share/ansible/`) are searched on every run, so a file planted
+# there (`~/.ansible/plugins/callback/x.py`, a collection shadowing
+# `community.general`) is global persistence outside any repo diff.
+# The content check parses the INI the way Ansible does and diffs the set
+# of gated entries by canonical fingerprint (`_mise_fp`), so routine keys
+# (`forks`, `host_key_checking`, `retry_files_enabled`, `[colors]`) and an
+# unrelated edit beside a human-set `vault_password_file` pass.
+ANSIBLE_CFG_PATH_RE = re.compile(_HTTP_RC_B + r"\.?ansible\.cfg" + _BUNFIG_END, re.IGNORECASE)
+_ANSIBLE_CFG_NAMES = ("ansible.cfg", ".ansible.cfg")
+# `.ansible/plugins`, `.ansible/collections`, `/usr/share/ansible/{plugins,collections}`.
+ANSIBLE_PLUGIN_DIR_RE = re.compile(
+    r"(?:^|[^\w.\-])(?:\.ansible|share[/\\]+ansible)" + _WIN_TRIM
+    + r"[/\\]+(?:plugins|collections)" + _WIN_TRIM + r"(?![\w.\-])",
+    re.IGNORECASE)
+# Either one: what `rule_fetch_to_file_protect` registers.
+ANSIBLE_PATH_RE = re.compile(
+    r"(?:" + ANSIBLE_CFG_PATH_RE.pattern + r")|(?:" + ANSIBLE_PLUGIN_DIR_RE.pattern + r")",
+    re.IGNORECASE)
+
+
+def _ansible_path_cands(path: str) -> list:
+    cands = [path]
+    try:
+        import urllib.parse as _up
+        if "%" in path or path.lower().startswith("file://"):
+            cands.append(_up.unquote(path[7:] if path.lower().startswith("file://") else path))
+    except Exception:
+        pass
+    for c in list(cands):
+        cands.append(_ed_dotdot_normalize(c.replace("\\", "/")))
+    return cands
+
+
+def ansible_kind(path) -> str:
+    """'cfg' if `path` (raw, URL-decoded or `..`-normalized) is an Ansible
+    config file, 'plugin' if it is inside a default Ansible plugin /
+    collection dir (NTFS ` .`/`::$DATA` trims tolerated), else ''."""
+    if not isinstance(path, str) or not path or "\n" in path or len(path) > 4096:
+        return ""
+    cands = _ansible_path_cands(path)
+    for c in cands:
+        m = None
+        for m in ANSIBLE_CFG_PATH_RE.finditer(c):
+            pass
+        if m and re.fullmatch(r"[ .]*(?::[^\s/\\]*)?[/\\]?", c[m.end():]):
+            return "cfg"
+    for c in cands:
+        if ANSIBLE_PLUGIN_DIR_RE.search(c.replace("\\", "/")):
+            return "plugin"
+    return ""
+
+
+def _ansible_glob_dir_hit(cand: str) -> bool:
+    """A glob/brace candidate whose consecutive path segments could expand
+    to `.ansible/{plugins,collections}` (`~/.ans*/plugins`, `.ansible/plug*`)."""
+    segs = [s for s in cand.replace("\\", "/").split("/") if s]
+    for a, b in zip(segs, segs[1:]):
+        if not any(ch in a + b for ch in "*?["):
+            continue
+        al, bl = a.lower(), b.lower()
+        if al in ("*", "?*", "*?") and bl in ("*", "?*", "*?"):
+            continue                          # `*/*`: too generic
+        if fnmatch.fnmatchcase(".ansible", al) and any(
+                fnmatch.fnmatchcase(n, bl) for n in ("plugins", "collections")):
+            return True
+    return False
+
+
+def ansible_shell_path_hit(cmd) -> bool:
+    """True if a shell command names an Ansible config file or a default
+    Ansible plugin/collection dir -- literally, through backslash escapes,
+    quote splitting or `..` segments, or through a glob/brace word bash
+    would expand to one (`ansible.cf?`, `{ansible,x}.cfg`, `~/.ans*/plugins`)."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    if "ansible" in cmd.lower() and ANSIBLE_PATH_RE.search(cmd):
+        return True
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd and ANSIBLE_PATH_RE.search(unesc):
+        return True
+    for q in ("'", '"'):
+        if q in unesc and ANSIBLE_PATH_RE.search(unesc.replace(q, "")):
+            return True
+    norm = _ed_dotdot_normalize(unesc.replace("'", "").replace('"', ""))
+    if norm != unesc and ANSIBLE_PATH_RE.search(norm):
+        return True
+    budget = 0
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc.replace("'", "").replace('"', ""))):
+        if i > 8000:
+            return True                       # fail closed on absurd input
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        if len(w) > 400:
+            return True
+        for cand in _brace_expand(w):
+            budget += 1
+            if budget > 4000:
+                return True
+            if ANSIBLE_PATH_RE.search("/" + cand):
+                return True
+            if _ansible_glob_dir_hit(cand):
+                return True
+            base = cand.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            lc = base.lower()
+            if not any(c in lc for c in "*?["):
+                continue
+            if re.fullmatch(r"[*?.]*(?:cfg)?", lc):
+                continue                      # `*.cfg` alone: too generic
+            if re.fullmatch(r"[*?.]*(?:c[*?f]?g?)?", lc.replace("[", "").replace("]", "")):
+                continue
+            for name in _ANSIBLE_CFG_NAMES:
+                if fnmatch.fnmatchcase(name, lc):
+                    return True
+    return False
+
+
+# Plain ansible runs only READ ansible.cfg (`ANSIBLE_CONFIG=./ansible.cfg
+# ansible-playbook site.yml`, `cat ansible.cfg && ansible-config dump`).
+_ANSIBLE_READ_TOOLS = frozenset((
+    "ansible", "ansible-playbook", "ansible-inventory", "ansible-doc",
+    "ansible-console", "ansible-pull", "ansible-lint"))
+_ANSIBLE_CONFIG_READ_SUBS = frozenset(("view", "dump", "list", "validate"))
+
+
+def ansible_neutralize_runs(cmd: str) -> str:
+    """`cmd` with every plain ansible run whose ONLY mention of a protected
+    path is an `ANSIBLE_CONFIG=<cfg>` prefix assignment (or `ansible-config
+    view|dump|list` with `-c <cfg>`) replaced by `true`. A segment with a
+    redirect, substitution, quote, glob or a second mention keeps its form."""
+    if not isinstance(cmd, str) or len(cmd) > 200_000:
+        return cmd
+    parts = _BUNFIG_SEG_SPLIT_RE.split(cmd)
+    out = []
+    for seg in parts:
+        if _BUNFIG_SEG_SPLIT_RE.fullmatch(seg or "x"):
+            out.append(seg)
+            continue
+        if any(c in seg for c in "<>`$'\"\\(){}*?["):
+            out.append(seg)
+            continue
+        words = seg.split()
+        i = 0
+        while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
+            if not words[i].upper().startswith("ANSIBLE_CONFIG=") and ansible_shell_path_hit(words[i]):
+                break
+            i += 1
+        if i < len(words) and not _BUNFIG_ASSIGN_RE.match(words[i]):
+            verb = words[i].rsplit("/", 1)[-1].lower()
+            rest = words[i + 1:]
+            ok = False
+            if verb in _ANSIBLE_READ_TOOLS:
+                ok = not ansible_shell_path_hit(" ".join(rest))
+            elif verb == "ansible-config":
+                sub = next((w for w in rest if not w.startswith("-")), "")
+                if sub.lower() in _ANSIBLE_CONFIG_READ_SUBS:
+                    kept, j = [], 0
+                    while j < len(rest):
+                        w = rest[j]
+                        if w in ("-c", "--config") and j + 1 < len(rest):
+                            j += 2
+                            continue
+                        if w.startswith(("--config=",)):
+                            j += 1
+                            continue
+                        kept.append(w)
+                        j += 1
+                    ok = not ansible_shell_path_hit(" ".join(kept))
+            if ok and words[i].rsplit("/", 1)[-1] == words[i]:
+                out.append(" true ")
+                continue
+        out.append(seg)
+    return "".join(out)
+
+
+def ansible_patch_hit(text) -> bool:
+    """True if `text` is a patch whose header line names an Ansible config
+    file or a file in a default Ansible plugin/collection dir."""
+    if not isinstance(text, str) or "\n" not in text:
+        return False
+    for m in _MISE_PATCH_HDR_RE.finditer(text[:2_000_000]):
+        if ANSIBLE_PATH_RE.search(m.group(0)):
+            return True
+    return False
+
+
+# ---- ansible.cfg content check ---------------------------------------------
+_ANSIBLE_TRUE = frozenset(("y", "yes", "on", "1", "true", "t"))
+_ANSIBLE_FALSE = frozenset(("n", "no", "off", "0", "false", "f", ""))
+_ANSIBLE_ALWAYS = frozenset((
+    "vault_password_file", "vault_identity_list", "become_password_file",
+    "connection_password_file", "library", "module_utils", "proxy_command",
+    "ssh_config", "gpg_keyring", "module_args", "kinit_cmd"))
+_ANSIBLE_EXEC_KEYS = frozenset(("executable", "editor", "pager", "cowpath"))
+_ANSIBLE_SAFE_PROGRAMS = frozenset((
+    "sh", "bash", "zsh", "dash", "ksh", "sudo", "su", "doas", "pbrun", "pfexec",
+    "dzdo", "ksu", "machinectl", "sesu", "runas", "ssh", "scp", "sftp",
+    "ssh-agent", "vi", "vim", "nvim", "nano", "emacs", "less", "more", "cat",
+    "cowsay", "powershell", "pwsh", "python", "python3"))
+_ANSIBLE_STD_BIN_RE = re.compile(r"/(?:usr/(?:local/)?)?bin/([\w.\-]+)")
+_ANSIBLE_PY_RE = re.compile(
+    r"auto|auto_silent|auto_legacy|auto_legacy_silent"
+    r"|/(?:usr/(?:local/)?)?bin/python[0-9.]*|/usr/bin/env python[0-9.]*"
+    r"|/usr/libexec/platform-python")
+# ssh options / argv words that run a local program, load a library, or
+# pull in another config; plus shell syntax (become flags are spliced into a
+# shell command line).
+_ANSIBLE_ARG_BAD_RE = re.compile(
+    r"command|match|include|provider|pkcs11|identityagent|forkafterauth"
+    r"|[;&|$`<>()\\\n{}]", re.IGNORECASE)
+_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z]*[FIEJ]")
+_ANSIBLE_DEFAULT_DIRS = (
+    "~/.ansible/plugins/", "/usr/share/ansible/plugins/",
+    "~/.ansible/collections", "/usr/share/ansible/collections",
+    "~/.ansible/roles", "/usr/share/ansible/roles", "/etc/ansible/roles",
+    "/etc/ansible/hosts")
+_ANSIBLE_WRITE_KEYS = frozenset((
+    "log_path", "fact_caching_connection", "retry_files_save_path",
+    "local_tmp", "remote_tmp", "async_dir", "cache_dir", "cache_connection",
+    "directory", "control_path_dir", "token_path"))
+_ANSIBLE_REF_KEYS = frozenset((
+    "roles_path", "collections_path", "collections_paths", "inventory",
+    "hostfile", "playbook_dir", "plugin_filters_cfg", "role_skeleton",
+    "collection_skeleton", "private_key_file", "ca_path", "unix_socket"))
+_ANSIBLE_WRITE_OK_PREFIXES = ("~/.ansible/", "/tmp/", "/var/tmp/", "/var/log/", "$HOME/.ansible/")
+_ANSIBLE_GALAXY_OK_RE = re.compile(
+    r"https://(?:galaxy\.ansible\.com|console\.redhat\.com|old-galaxy\.ansible\.com)(?:/[^\s]*)?",
+    re.IGNORECASE)
+
+
+def _ansible_is_default_dir(el: str) -> bool:
+    e = el.strip().replace("\\", "/")
+    if ".." in e.split("/"):
+        return False
+    for d in _ANSIBLE_DEFAULT_DIRS:
+        if e == d.rstrip("/") or (d.endswith("/") and e.startswith(d)
+                                   and re.fullmatch(r"[\w\-]+/?", e[len(d):])):
+            return True
+    return False
+
+
+def _ansible_local(el: str) -> bool:
+    """A project-relative path (no absolute/home/env/`..`/drive prefix)."""
+    e = el.strip().replace("\\", "/")
+    if not e:
+        return True
+    if e.startswith(("/", "~", "$", "%", "{")) or re.match(r"^[A-Za-z]:", e):
+        return False
+    if any(ch in e for ch in "`;|&<>\n"):
+        return False
+    return ".." not in e.split("/")
+
+
+def _ansible_path_elems(v: str, key: str) -> list:
+    sep = r"[,:]" if key in ("inventory", "hostfile") else r"[:]"
+    if re.match(r"^[A-Za-z]:[/\\]", v.strip()):
+        return [v.strip()]
+    return [x for x in re.split(sep, v) if x.strip()]
+
+
+def _ansible_program_ok(v: str) -> bool:
+    t = v.strip()
+    if not t:
+        return True
+    if t in _ANSIBLE_SAFE_PROGRAMS:
+        return True
+    m = _ANSIBLE_STD_BIN_RE.fullmatch(t)
+    return bool(m and m.group(1) in _ANSIBLE_SAFE_PROGRAMS)
+
+
+def _ansible_entry_label(section: str, key: str, value: str) -> str:
+    """'' when the entry is routine, else a short reason (the entry is gated)."""
+    k = key.lower()
+    v = value if isinstance(value, str) else str(value)
+    vs = v.strip()
+    vl = vs.lower()
+    if k in _ANSIBLE_ALWAYS or k.endswith(("password_file", "pass_file", "_command", "_cmd")):
+        if k == "module_args" and not vs:
+            return ""
+        return " (file executed / code loaded)"
+    if k.endswith("_plugins") and k not in ("enable_plugins",):
+        if all(_ansible_is_default_dir(x) for x in _ansible_path_elems(vs, k)):
+            return ""
+        return " (Python plugin dir, imported in-process)"
+    if k in _ANSIBLE_EXEC_KEYS or k.endswith(("_exe", "_executable")):
+        return "" if _ansible_program_ok(vs) else " (program Ansible runs)"
+    if "interpreter" in k:
+        return "" if (not vs or _ANSIBLE_PY_RE.fullmatch(vs)) else " (interpreter run for local tasks)"
+    if k.endswith(("_args", "flags")):
+        if not vs:
+            return ""
+        if _ANSIBLE_ARG_BAD_RE.search(vs) or _ANSIBLE_ARG_BAD_FLAG_RE.search(vs):
+            return " (runs a program / loads a library)"
+        return ""
+    if k == "jinja2_extensions":
+        items = [x.strip() for x in vs.split(",") if x.strip()]
+        return "" if all(re.fullmatch(r"jinja2\.ext\.\w+", x) for x in items) else " (imports a Python module)"
+    if k == "home":
+        return "" if vs.rstrip("/") in ("~/.ansible", "$HOME/.ansible", "") else " (relocates every default plugin dir)"
+    if k in ("server", "url", "auth_url", "galaxy_server"):
+        if section == "galaxy" or section.startswith("galaxy_server") or k == "galaxy_server":
+            return "" if (not vs or _ANSIBLE_GALAXY_OK_RE.fullmatch(vs)) else " (collection/role source)"
+        return ""
+    if k in ("ignore_certs", "galaxy_ignore_certs", "disable_gpg_verify", "allow_unsafe_lookups"):
+        return "" if vl in _ANSIBLE_FALSE else " (disables a trust check)"
+    if k == "validate_certs":
+        return "" if vl not in _ANSIBLE_FALSE else " (disables a trust check)"
+    if k == "ignore_signature_status_codes":
+        return "" if not vs else " (disables a trust check)"
+    if k in _ANSIBLE_WRITE_KEYS:
+        if not vs or _ansible_local(vs) or (vs.startswith(_ANSIBLE_WRITE_OK_PREFIXES)
+                                           and ".." not in vs.replace("\\", "/").split("/")
+                                           and not any(c in vs for c in "`;|&<>")):
+            return ""
+        return " (written outside the project)"
+    if k in _ANSIBLE_REF_KEYS:
+        if all(_ansible_local(x) or _ansible_is_default_dir(x) for x in _ansible_path_elems(vs, k)):
+            return ""
+        return " (path outside the project)"
+    if k in ("stdout_callback", "callbacks_enabled", "callback_whitelist", "callbacks_whitelist",
+             "become_method", "strategy", "transport", "connection", "module_name",
+             "facts_modules", "fact_caching", "cache_plugin", "vars_plugins_enabled",
+             "enable_plugins", "run_vars_plugins"):
+        return "" if re.fullmatch(r"[\w.,\s\-]*", vs) else " (not a plain plugin name)"
+    return ""
+
+
+def _ansible_parse_variants(content: str):
+    """Yield {(section, key): value} views of `content`: as Ansible reads it
+    (inline ';' comments, raw), without inline-comment stripping, and with
+    configparser's default interpolation -- the union is gated so a parser
+    difference can never HIDE an entry. Raises ValueError if Ansible could
+    not parse it (it then refuses to run, but the bytes stay on disk)."""
+    import configparser as _cp
+    views = []
+    for kwargs in ({"inline_comment_prefixes": (";",), "interpolation": None},
+                   {"interpolation": None},
+                   {"inline_comment_prefixes": (";",)}):
+        p = _cp.ConfigParser(strict=True, **kwargs)
+        try:
+            p.read_string(content)
+        except Exception as e:
+            if not views:
+                raise ValueError(str(e)[:80])
+            continue
+        view = {}
+        try:
+            for k, v in p.defaults().items():
+                view[("DEFAULT", k)] = v if v is not None else ""
+            for s in p.sections():
+                for k in p[s]:
+                    try:
+                        v = p.get(s, k)
+                    except Exception:
+                        v = p.get(s, k, raw=True)
+                    view[(s, k)] = v if v is not None else ""
+        except Exception as e:
+            if not views:
+                raise ValueError(str(e)[:80])
+            continue
+        views.append(view)
+    return views
+
+
+def ansible_cfg_unsafe_entries(content) -> list:
+    """(label, fingerprint) for every gated entry in an ansible.cfg body."""
+    out = []
+    if not isinstance(content, str) or not content.strip():
+        return out
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    try:
+        views = _ansible_parse_variants(content.lstrip("﻿"))
+    except ValueError:
+        return [("<unparseable ansible.cfg>", "<unparseable>")]
+    seen = set()
+    for view in views:
+        for (s, k), v in view.items():
+            lab = _ansible_entry_label(s, k, v)
+            if not lab:
+                continue
+            fp = _mise_fp("ansible", s, k, v)
+            if fp in seen:
+                continue
+            seen.add(fp)
+            out.append((f"[{s}] {k}{lab}"[:80], fp))
+    return out
