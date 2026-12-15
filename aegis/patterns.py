@@ -17593,10 +17593,17 @@ _ANSIBLE_PY_RE = re.compile(
 # shell command line).
 _ANSIBLE_ARG_BAD_RE = re.compile(
     r"command|match|include|provider|pkcs11|identityagent|forkafterauth|proxyjump|jumphost"
+    r"|xauth"
     r"|[;&|$`<>()\\\n{}]", re.IGNORECASE)
 # ssh argv flags: -F config, -I pkcs11 lib, -E log file, -J jump host (a
 # connection redirect -- QA round 1 bypass review); only for ssh *_args.
-_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z]*[FIEJ]")
+# Also -S/-D: ssh_args/ssh_common_args are passed to sftp/scp too, where
+# `-S <prog>` / `-D <sftp-server>` name a program run locally (QA round 3).
+# Letters before the flag exclude `o`, whose argument is the rest of the word
+# (`-oStrictHostKeyChecking=no` is not `-S`).
+_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-np-z]*[FIEJSD]")
+# su/sudo/doas flags that swap the program run (`su -s /tmp/evil`).
+_ANSIBLE_BECOME_BAD_FLAG_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z]*s|--shell)")
 # Values Ansible splices unquoted into a shell line (`mkdir -p "`echo
 # <remote_tmp>`"`, sudo `-u <become_user>`): any shell syntax gates.
 _ANSIBLE_SHELL_SPLICED = frozenset((
@@ -17718,7 +17725,12 @@ def _ansible_entry_label(section: str, key: str, value: str) -> str:
             return " (runs a program / loads a library)"
         if k.endswith("_args") and _ANSIBLE_ARG_BAD_FLAG_RE.search(vs):
             return " (runs a program / loads a library)"
+        if k.endswith("flags") and _ANSIBLE_BECOME_BAD_FLAG_RE.search(vs):
+            return " (swaps the program become runs)"
         return ""
+    if k == "cow_selection":
+        # `cowsay -f <file>`: a cow file is Perl cowsay executes (QA round 3).
+        return "" if re.fullmatch(r"[\w\-]*", vs) else " (cowsay stencil file, executed)"
     if k == "jinja2_extensions":
         items = [x.strip() for x in vs.split(",") if x.strip()]
         return "" if all(re.fullmatch(r"jinja2\.ext\.\w+", x) for x in items) else " (imports a Python module)"

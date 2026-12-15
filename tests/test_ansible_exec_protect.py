@@ -515,3 +515,31 @@ def test_qa2_write_location_prefix_gated(cmd):
 ])
 def test_qa2_search_path_prefix_read(cmd):
     assert rule_ansible_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+# ---- QA round 3 (final verification) -------------------------------------------
+@pytest.mark.parametrize("body", [
+    "[ssh_connection]\nsftp_extra_args = -S /tmp/evil\n",
+    "[ssh_connection]\nsftp_extra_args = -D /tmp/evil\n",
+    "[ssh_connection]\nscp_extra_args = -S ./evil\n",
+    "[ssh_connection]\nssh_args = -S /tmp/evil\n",
+    "[ssh_connection]\nssh_args = -C -S/tmp/evil\n",
+    "[ssh_connection]\nssh_args = -o ForwardX11=yes -o XAuthLocation=/tmp/evil\n",
+    "[ssh_connection]\nssh_args = -X -oXAuthLocation=./x\n",
+    "[defaults]\ncow_selection = ./evil.cow\n",
+    "[su_become_plugin]\nflags = -s /tmp/evil\n",
+    "[privilege_escalation]\nbecome_flags = --shell=/tmp/evil\n",
+])
+def test_qa3_gated(body):
+    assert _ours(rule_ansible_exec_protect(_write("/r/ansible.cfg", body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "[ssh_connection]\nssh_args = -C -oStrictHostKeyChecking=no -oForwardAgent=yes -oIdentitiesOnly=yes\n",
+    "[ssh_connection]\nssh_args = -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=30\n",
+    "[defaults]\ncow_selection = random\n",
+    "[defaults]\ncow_selection = tux\n",
+    "[privilege_escalation]\nbecome_flags = -H -S -n\n",
+])
+def test_qa3_routine_allowed(body):
+    assert rule_ansible_exec_protect(_write("/r/ansible.cfg", body), EMPTY) is None, body

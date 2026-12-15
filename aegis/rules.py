@@ -18404,6 +18404,14 @@ def rule_ansible_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     the author): ``ANSIBLE_*_PATH=`` read-prefixes narrowed to search-path
     variables, so ``ANSIBLE_LOG_PATH``/``ANSIBLE_LOCAL_TEMP`` naming a
     protected path keep the ASK.
+    Round 3 (final verification, PASS with should-fixes): ``ssh_args``/
+    ``ssh_common_args`` are also passed to sftp/scp, where ``-S <prog>``/
+    ``-D <server>`` run a local program -- ``-S``/``-D`` now gated in any
+    ``*_args`` (``-o<Option>`` words no longer mis-read as flags);
+    ``-o XAuthLocation=<prog>``; ``cow_selection`` naming a cow FILE (Perl
+    cowsay executes); su/become ``-s``/``--shell``. Accepted false ASKs:
+    ``find ~/.ansible/plugins``, ``ansible-galaxy collection list -p
+    ~/.ansible/collections``.
     """
     cfg = getattr(policy, "ansible_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
