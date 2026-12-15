@@ -17472,7 +17472,10 @@ _ANSIBLE_LAUNCHERS = (("env",), ("uv", "run"), ("poetry", "run"), ("pipenv", "ru
 _ANSIBLE_QUOTED_ASSIGN_RE = re.compile(
     r"""(?:(?<=\s)|^)([A-Za-z_]\w*=)(?:"([^"'`$\\]*)"|'([^"'`$\\]*)')(?=\s|$)""")
 # `ANSIBLE_*_PATH(S)=<default dir>` prefixes are reads too.
-_ANSIBLE_PATH_ASSIGN_RE = re.compile(r"ANSIBLE_[A-Z_]*PATHS?=(.*)", re.IGNORECASE)
+# Only SEARCH-path variables (never a write location like ANSIBLE_LOG_PATH /
+# ANSIBLE_LOCAL_TEMP -- QA round 2).
+_ANSIBLE_PATH_ASSIGN_RE = re.compile(
+    r"ANSIBLE_(?:COLLECTIONS_PATHS?|ROLES_PATH|LIBRARY|MODULE_UTILS|[A-Z]+_PLUGINS)=(.*)")
 
 
 def _ansible_assign_ok(w: str) -> bool:

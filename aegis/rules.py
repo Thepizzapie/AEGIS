@@ -18399,7 +18399,11 @@ def rule_ansible_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     default ``library``/``module_utils``/``$HOME`` dirs, ``sudo -E``; the
     shell neutralizer now also covers ansible-vault/galaxy/navigator/test,
     molecule, quoted and ``export``-ed ``ANSIBLE_CONFIG``, default-dir
-    ``ANSIBLE_*_PATH=`` prefixes and ``env``/``uv run``/``poetry run``.
+    ``ANSIBLE_*_PATH=`` prefixes and ``env``/``uv run``/``poetry run``. Round 2
+    (the reviewer was stopped before testing; follow-up probes run by
+    the author): ``ANSIBLE_*_PATH=`` read-prefixes narrowed to search-path
+    variables, so ``ANSIBLE_LOG_PATH``/``ANSIBLE_LOCAL_TEMP`` naming a
+    protected path keep the ASK.
     """
     cfg = getattr(policy, "ansible_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

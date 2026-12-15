@@ -495,3 +495,23 @@ def test_qa1_design_neutralizer_writes_gated(cmd):
 ])
 def test_qa1_bypass_gated(body):
     assert _ours(rule_ansible_exec_protect(_write("/r/ansible.cfg", body), EMPTY)), body
+
+
+# ---- QA round 2 ----------------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "ANSIBLE_LOG_PATH=~/.ansible/collections ansible-playbook s.yml",
+    "ANSIBLE_LOCAL_TEMP=~/.ansible/plugins ansible-playbook s.yml",
+    "ANSIBLE_CONFIG=ansible.cfg ansible-playbook s.yml\ncp /tmp/x ansible.cfg",
+    "env -i cp x ansible.cfg",
+    "uv run --with x cp y ansible.cfg",
+])
+def test_qa2_write_location_prefix_gated(cmd):
+    assert _ours(rule_ansible_exec_protect(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ANSIBLE_ROLES_PATH=~/.ansible/roles ansible-playbook s.yml",
+    "ANSIBLE_CALLBACK_PLUGINS=~/.ansible/plugins/callback ansible-playbook s.yml",
+])
+def test_qa2_search_path_prefix_read(cmd):
+    assert rule_ansible_exec_protect(_shell(cmd), EMPTY) is None, cmd
