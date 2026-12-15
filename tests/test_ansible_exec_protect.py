@@ -433,7 +433,6 @@ def test_non_dict_args_judged():
     "[defaults]\nmodule_utils = ~/.ansible/plugins/module_utils\n",
     "[defaults]\nfilter_plugins = $HOME/.ansible/plugins/filter\n",
     "[privilege_escalation]\nbecome_flags = -HE\n",
-    "[ssh_connection]\nssh_args = -J bastion -o ControlMaster=auto\n",
     "[defaults]\nremote_tmp = $HOME/.ansible/tmp\nlocal_tmp = ${HOME}/.ansible/tmp\n",
     "[defaults]\nremote_tmp = ~/.ansible/tmp\nremote_user = deploy\n",
 ])
@@ -485,3 +484,14 @@ def test_qa1_design_neutralizer_reads(cmd):
 ])
 def test_qa1_design_neutralizer_writes_gated(cmd):
     assert _ours(rule_ansible_exec_protect(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 1 (bypass review) ----------------------------------------------
+@pytest.mark.parametrize("body", [
+    "[ssh_connection]\npkcs11_provider=/tmp/evil.so\n",
+    "[ssh_connection]\nsecurity_key_provider = /tmp/x.so\n",
+    "[ssh_connection]\nssh_args = -o ProxyJump=evil.example\n",
+    "[ssh_connection]\nssh_common_args = -J evil.example\n",
+])
+def test_qa1_bypass_gated(body):
+    assert _ours(rule_ansible_exec_protect(_write("/r/ansible.cfg", body), EMPTY)), body

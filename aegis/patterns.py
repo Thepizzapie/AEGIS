@@ -17589,10 +17589,11 @@ _ANSIBLE_PY_RE = re.compile(
 # pull in another config; plus shell syntax (become flags are spliced into a
 # shell command line).
 _ANSIBLE_ARG_BAD_RE = re.compile(
-    r"command|match|include|provider|pkcs11|identityagent|forkafterauth"
+    r"command|match|include|provider|pkcs11|identityagent|forkafterauth|proxyjump|jumphost"
     r"|[;&|$`<>()\\\n{}]", re.IGNORECASE)
-# ssh argv flags: -F config, -I pkcs11 lib, -E log file (only for ssh *_args).
-_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z]*[FIE]")
+# ssh argv flags: -F config, -I pkcs11 lib, -E log file, -J jump host (a
+# connection redirect -- QA round 1 bypass review); only for ssh *_args.
+_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z]*[FIEJ]")
 # Values Ansible splices unquoted into a shell line (`mkdir -p "`echo
 # <remote_tmp>`"`, sudo `-u <become_user>`): any shell syntax gates.
 _ANSIBLE_SHELL_SPLICED = frozenset((
@@ -17691,6 +17692,10 @@ def _ansible_entry_label(section: str, key: str, value: str) -> str:
         if all(re.fullmatch(r"(?:[\w.\-]+@)?prompt", x) for x in items):
             return ""
         return " (file executed / code loaded)"
+    # `[ssh_connection] pkcs11_provider` -> `ssh -o PKCS11Provider=<lib>`, a
+    # shared library dlopen'd by ssh (QA round 1 bypass review).
+    if ("provider" in k or "pkcs11" in k) and vs:
+        return " (shared library loaded by ssh)"
     if k in _ANSIBLE_ALWAYS or k.endswith(("password_file", "pass_file", "_command", "_cmd")):
         if k == "module_args" and not vs:
             return ""

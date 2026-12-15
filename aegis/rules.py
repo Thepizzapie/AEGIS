@@ -18383,7 +18383,23 @@ def rule_ansible_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     chmod +x), a non-default ``roles_path``/``inventory`` outside the
     project, a shell command naming a protected path with any non-read verb
     (``cp ansible.cfg /tmp``, ``ansible-galaxy collection install -p
-    ~/.ansible/collections``).
+    ~/.ansible/collections``), a project-local ``.ansible/collections``
+    cache (ansible-lint/molecule) written by name.
+
+    QA history (independent bypass and design reviews). Round 1, bypass:
+    ``[ssh_connection] pkcs11_provider`` becomes ``ssh -o
+    PKCS11Provider=<lib>`` (a dlopen'd library) -- any ``*provider*``/
+    ``*pkcs11*`` key is now gated; ``ProxyJump``/``-J`` in ssh args (a
+    connection redirect) now gated. Round 1, design (PASS with
+    should-fixes): ``remote_tmp``/``async_dir``/``become_user`` are spliced
+    unquoted into a shell line (``mkdir -p "`echo <remote_tmp>`"``, sudo
+    ``-u <user>``) -- command substitution in ANY value, and shell syntax in
+    those keys, now gated; false ASKs removed for ``private_key_file``, a
+    bare ``/tmp``, Red Hat SSO ``auth_url``, ``@prompt`` vault ids, the
+    default ``library``/``module_utils``/``$HOME`` dirs, ``sudo -E``; the
+    shell neutralizer now also covers ansible-vault/galaxy/navigator/test,
+    molecule, quoted and ``export``-ed ``ANSIBLE_CONFIG``, default-dir
+    ``ANSIBLE_*_PATH=`` prefixes and ``env``/``uv run``/``poetry run``.
     """
     cfg = getattr(policy, "ansible_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
