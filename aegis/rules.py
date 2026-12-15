@@ -13244,6 +13244,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.EDITOR_STARTUP_PATH_RE, "an editor startup/init file (vimrc/nvim/emacs.d)"),
     (patterns.MISE_PATH_RE, "a mise/asdf config (mise.toml/.tool-versions) or plugin/shim dir"),
     (patterns.BUNFIG_PATH_RE, "a Bun config file (bunfig.toml / ~/.bunfig.toml)"),
+    (patterns.ANSIBLE_PATH_RE, "an Ansible config (ansible.cfg) or default plugin/collection dir (~/.ansible/plugins)"),
     (patterns.BAZEL_WRAPPER_PATH_RE, "Bazel's tools/bazel launcher wrapper"),
     (patterns.BAZELRC_PATH_RE, "a .bazelrc file"),
     (patterns.BAZELISKRC_PATH_RE, "a .bazeliskrc file"),
@@ -18203,6 +18204,298 @@ def rule_bunfig_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "in it runs code or swaps where packages come from. "
                          "A human may append '# aegis-allow', or set "
                          "AEGIS_ALLOW_BUNFIG_EXEC=1; a spawned agent cannot."))
+    return None
+
+
+
+# ---- Ansible config / plugin-dir exec hijack: human-escapable ---------------
+def _ansible_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or len(t) > 4096:
+        return False
+    if not (_HTTP_RC_PATH_SHAPE_RE.match(t) or re.fullmatch(r"[\w.\-]+(?:[/\\][^\r\n]*)?", t)):
+        return False
+    return bool(patterns.ansible_kind(t))
+
+
+def _ansible_target(ev: Event, p: str) -> str:
+    """The Ansible config / plugin-dir path a write targets ('' if none).
+    For MCP calls the path may sit under any key, be a patch header, or be
+    a mapping key."""
+    if p and patterns.ansible_kind(p):
+        return p
+    if ev.action != ActionClass.MCP:
+        return ""
+    a = ev.args or {}
+    if p and "\n" not in p:
+        a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
+    flat = [str(x) for x in _flatten_strings(a)]
+    for s_ in flat[:5000]:
+        if _ansible_path_shaped(s_):
+            return s_.strip()
+    for s_ in flat[:5000]:
+        if patterns.ansible_patch_hit(s_):
+            return "<patch>"
+    for k_ in _http_rc_mapping_keys(a):
+        if "\n" not in k_ and patterns.ansible_kind(k_.strip()):
+            return k_
+    # A `{dir, name}`-style call: a name key that IS an ansible.cfg name.
+    for k_, v_ in a.items():
+        if (_http_rc_words(k_) & _MISE_NAME_KEY_WORDS and isinstance(v_, str)
+                and patterns.ansible_kind("/" + v_.strip()) == "cfg"):
+            return v_.strip()
+    return ""
+
+
+def _ansible_new_unsafe(ev: Event, p: str) -> list:
+    """Labels of gated Ansible entries the call would ADD (the
+    `_bunfig_new_unsafe` shape: edits replayed on the on-disk file, parsed
+    before/after sets diffed by canonical fingerprint). Any write into a
+    default plugin/collection dir counts as one entry."""
+    a = ev.args or {}
+    if _http_rc_mcp_read_only(ev) or _mise_mcp_delete_only(ev):
+        return []
+    if p == "<patch>":
+        return ["<patch touching an Ansible config / plugin dir>"]
+    if patterns.ansible_kind(p) == "plugin":
+        return ["<file in a default Ansible plugin/collection dir, loaded on every run>"]
+    if ev.action == ActionClass.MCP:
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return ["<copied/moved from another file>"]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/")):
+                    return [f"<content from another file: {v.strip()[:60]}>"]
+    edits, unreplayable = _http_rc_edit_list(a)
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return ["<edit shape not replayable against the file on disk>"]
+    before = _npmrc_read(ev, p)
+    if len(edits) > 500 or len(edits) * len(before or "") > 50_000_000:
+        return ["<too many edits to replay>"]
+    content = a.get("content", a.get("contents"))
+    if content is not None and not isinstance(content, str):
+        content = json.dumps(content, default=str)
+    if edits:
+        if before is None:
+            return ["<edit not verifiable against the file on disk>"]
+        after = _npmrc_apply_edits(before, edits)
+        if after is None:
+            return ["<edit not verifiable against the file on disk>"]
+    elif isinstance(content, str):
+        after = content
+    elif ev.action == ActionClass.MCP and _mise_mcp_item_content(a, p) is not None:
+        after = _mise_mcp_item_content(a, p)
+    elif ev.action == ActionClass.MCP:
+        after = "\n".join(x for x in _http_rc_mcp_strings(ev, a) if x.strip() and x.strip() != p)
+    else:
+        after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
+    had = [fp for _, fp in patterns.ansible_cfg_unsafe_entries(before or "")]
+    added = []
+    for label, fp in patterns.ansible_cfg_unsafe_entries(after):
+        if fp in ("<unparseable>", "<oversized>"):
+            added.append(label)           # never cancelled by an already-broken file
+        elif fp in had:
+            had.remove(fp)
+        else:
+            added.append(label)
+    return added
+
+
+def rule_ansible_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate planting an exec-bearing or source-redirecting entry in an
+    Ansible config file (project ``ansible.cfg``, ``~/.ansible.cfg``,
+    ``/etc/ansible/ansible.cfg``) and any write into Ansible's DEFAULT
+    plugin / collection dirs (``~/.ansible/{plugins,collections}``,
+    ``/usr/share/ansible/{plugins,collections}``).
+
+    PLAN / THREAT MODEL: ansible-core loads ``ansible.cfg`` from the
+    current directory with no trust prompt on every ``ansible``/
+    ``ansible-playbook``/``ansible-vault``/``ansible-galaxy`` run -- the
+    commands an ops engineer, a teammate and CI run in an infra repo. A
+    prompt-injected agent (or a cloned repo it was asked to set up) writes
+    one line and the NEXT ordinary run executes attacker code:
+    ``vault_password_file``/``become_password_file``/
+    ``connection_password_file``/``vault_identity_list`` (EXECUTED when the
+    file is executable), a ``callback_plugins``/``vars_plugins``/... dir or
+    ``library``/``module_utils`` (Python imported in-process; a callback
+    that needs no enabling runs on every playbook), ``executable``/
+    ``become_exe``/``ssh_executable``/``cowpath``/``editor``/
+    ``interpreter_python`` (programs Ansible runs locally),
+    ``ssh_args = -o ProxyCommand=...``/become flags with shell syntax,
+    ``jinja2_extensions`` (module import), ``home`` (moves every default
+    plugin dir). Or it swaps where code COMES from: ``[galaxy] server``/
+    ``[galaxy_server.*] url`` off galaxy.ansible.com, ``ignore_certs``,
+    ``disable_gpg_verify``, ``gpg_keyring``. ``~/.ansible.cfg`` and the
+    ``~/.ansible/plugins`` tree never appear in any repo diff and apply to
+    every project on the machine. No existing guard named these paths.
+
+    BUILD: the INI is parsed the way Ansible parses it
+    (``ConfigParser(inline_comment_prefixes=(';',))``, values read raw), plus
+    two looser views (no inline-comment stripping; with interpolation) whose
+    union is gated so a parser difference can never hide an entry. Gating is
+    by KEY NAME in any section, with generic suffix rules (``*_plugins``,
+    ``*_exe``/``*_executable``, ``*password_file``, ``*_command``,
+    ``*_args``/``*flags``, ``*interpreter*``) so keys Ansible adds later in
+    the same families are covered. Values are checked where a safe value
+    exists (``/usr/bin/sudo``, ``auto_silent``, ``ControlPersist=60s``,
+    ``jinja2.ext.do``, a project-relative ``roles_path``/``inventory``, the
+    default ``~/.ansible/plugins/<type>`` dirs). Before/after sets are diffed
+    by canonical fingerprint with Edit/MultiEdit/MCP edits replayed on the
+    on-disk file, so an unrelated edit beside a human-set
+    ``vault_password_file`` does not re-ask. Unparseable INI (Ansible
+    refuses it, but a later fix-up would activate it), an unreplayable edit,
+    an oversized file, copy/move/patch MCP calls fail closed. Any write
+    (not delete/read) into a default plugin/collection dir asks. Shell is
+    INVERTED: a command naming one of these paths (literal, ``\\``-escaped,
+    quote-split, ``..``, or a glob/brace word) asks unless every simple
+    command only reads/deletes, is a non-writing ``git`` subcommand, or is a
+    plain ansible run that names the config only as an ``ANSIBLE_CONFIG=``
+    prefix (``ansible-config view|dump|list -c <cfg>`` too). ``curl -o
+    ansible.cfg <url>`` is also caught by ``rule_fetch_to_file_protect``,
+    with which ``ANSIBLE_PATH_RE`` is registered.
+
+    Config (``policy.ansible_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes; matched against the normalized path
+    for file writes and against the WHOLE command, fullmatch, for shell).
+    Escapable only by a human: a trailing ``# aegis-allow`` on the shell
+    form, or ``AEGIS_ALLOW_ANSIBLE_EXEC=1`` set before launch.
+
+    Honest scope: a config under another name selected by ``ANSIBLE_CONFIG``
+    or ``ANSIBLE_*`` env vars (a shell-startup write is
+    ``rule_shell_persist_protect``'s); a config DELIVERED by ``git clone``/
+    ``pull``/archive extraction/whole-directory copy; plugin dirs ADJACENT
+    to a playbook (``./library``, ``./callback_plugins``, ``./filter_plugins``
+    beside ``site.yml`` -- project files, visible in the diff) and roles/
+    collections inside the project; inventory/group_vars variables
+    (``ansible_ssh_common_args``, ``ansible_python_interpreter``) and
+    playbook content itself (a playbook IS code); ``ansible-galaxy
+    install`` writing collections without naming a path; paths assembled
+    indirectly (``d=.ansible; cp x ~/$d/plugins``). Accepted false ASKs: a
+    project-relative ``library``/``*_plugins`` dir (code loading is gated
+    even in-repo, as with ``bunfig`` ``preload``), any
+    ``vault_password_file`` (a plain-text one looks the same until it is
+    chmod +x), a non-default ``roles_path``/``inventory`` outside the
+    project, a shell command naming a protected path with any non-read verb
+    (``cp ansible.cfg /tmp``, ``ansible-galaxy collection install -p
+    ~/.ansible/collections``), a project-local ``.ansible/collections``
+    cache (ansible-lint/molecule) written by name.
+
+    QA history (independent bypass and design reviews). Round 1, bypass:
+    ``[ssh_connection] pkcs11_provider`` becomes ``ssh -o
+    PKCS11Provider=<lib>`` (a dlopen'd library) -- any ``*provider*``/
+    ``*pkcs11*`` key is now gated; ``ProxyJump``/``-J`` in ssh args (a
+    connection redirect) now gated. Round 1, design (PASS with
+    should-fixes): ``remote_tmp``/``async_dir``/``become_user`` are spliced
+    unquoted into a shell line (``mkdir -p "`echo <remote_tmp>`"``, sudo
+    ``-u <user>``) -- command substitution in ANY value, and shell syntax in
+    those keys, now gated; false ASKs removed for ``private_key_file``, a
+    bare ``/tmp``, Red Hat SSO ``auth_url``, ``@prompt`` vault ids, the
+    default ``library``/``module_utils``/``$HOME`` dirs, ``sudo -E``; the
+    shell neutralizer now also covers ansible-vault/galaxy/navigator/test,
+    molecule, quoted and ``export``-ed ``ANSIBLE_CONFIG``, default-dir
+    ``ANSIBLE_*_PATH=`` prefixes and ``env``/``uv run``/``poetry run``. Round 2
+    (the reviewer was stopped before testing; follow-up probes run by
+    the author): ``ANSIBLE_*_PATH=`` read-prefixes narrowed to search-path
+    variables, so ``ANSIBLE_LOG_PATH``/``ANSIBLE_LOCAL_TEMP`` naming a
+    protected path keep the ASK.
+    Round 3 (final verification, PASS with should-fixes): ``ssh_args``/
+    ``ssh_common_args`` are also passed to sftp/scp, where ``-S <prog>``/
+    ``-D <server>`` run a local program -- ``-S``/``-D`` now gated in any
+    ``*_args`` (``-o<Option>`` words no longer mis-read as flags);
+    ``-o XAuthLocation=<prog>``; ``cow_selection`` naming a cow FILE (Perl
+    cowsay executes); su/become ``-s``/``--shell``. Accepted false ASKs:
+    ``find ~/.ansible/plugins``, ``ansible-galaxy collection list -p
+    ~/.ansible/collections``.
+    """
+    cfg = getattr(policy, "ansible_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "ansible-exec-protect-monitor")
+            return None
+        return would
+
+    if isinstance(ev.args, dict) and isinstance(ev.args.get("command"), (list, tuple)):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={**ev.args, "command": " ".join(str(x) for x in ev.args["command"])})
+    if not isinstance(ev.args, dict):
+        raw_args = ev.args
+        txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command": txt} if _is_shell(ev) else {"input": txt})
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            for c in dict.fromkeys((shell_cmd, shell_cmd.replace("\n", " "))):
+                sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                 args={"command": c}, cwd=ev.cwd)
+                d = rule_ansible_exec_protect(sub, policy)
+                if d is not None:
+                    return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                    "command that writes an Ansible config / plugin dir. "
+                                    + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _ansible_target(ev, _path(ev))
+        if not p:
+            return None
+        found = _ansible_new_unsafe(ev, p)
+        if not found:
+            return None
+        if os.environ.get("AEGIS_ALLOW_ANSIBLE_EXEC") or (
+                p != "<patch>" and _mise_allowed_path(cfg, p)):
+            return None
+        shown = ", ".join(found[:5]) + (", ..." if len(found) > 5 else "")
+        return _finish(Decision(action, "ansible-exec-protect",
+                         f"'{p}' is read by Ansible with no prompt on every "
+                         f"`ansible`/`ansible-playbook`/`ansible-vault` run, and "
+                         f"this write adds: {shown}. These entries run a "
+                         "program or import Python on the next run (password "
+                         "scripts, plugin dirs, executables, ssh ProxyCommand) "
+                         "or change where collections and TLS trust come from. "
+                         "Review the change, then confirm with "
+                         "AEGIS_ALLOW_ANSIBLE_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        raw = _cmd(ev)
+        if not (patterns.ansible_shell_path_hit(cmd) or patterns.ansible_shell_path_hit(raw)):
+            return None
+        ncmd = patterns.ansible_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
+        nraw = patterns.ansible_neutralize_runs(raw)
+        if not (patterns.ansible_shell_path_hit(ncmd) or patterns.ansible_shell_path_hit(nraw)):
+            return None
+        if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_ANSIBLE_EXEC")
+                or _mise_allowed_cmd(cfg, raw)):
+            return None
+        return _finish(Decision(action, "ansible-exec-protect",
+                         "An Ansible config (ansible.cfg / ~/.ansible.cfg) or a "
+                         "default Ansible plugin/collection dir (~/.ansible/"
+                         "plugins, ~/.ansible/collections) is being written "
+                         "from a shell -- Ansible reads them with no prompt on "
+                         "every run, and a password script, plugin dir, "
+                         "executable or galaxy-server entry runs code or swaps "
+                         "where collections come from. A human may append "
+                         "'# aegis-allow', or set AEGIS_ALLOW_ANSIBLE_EXEC=1; "
+                         "a spawned agent cannot."))
     return None
 
 
@@ -28956,6 +29249,10 @@ _CORE_RULES = (
     # Path+content/command ASK (exec/dynamic-code/network primitive added
     # to a JS/TS tool config); tail block so it never pre-empts a DENY.
     rule_js_config_exec_protect,
+    # Path+content/command ASK (exec/source entry in ansible.cfg, or a
+    # write into ~/.ansible/{plugins,collections}); tail block so it never
+    # pre-empts a DENY.
+    rule_ansible_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

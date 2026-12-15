@@ -589,6 +589,14 @@ class Policy:
     # Gruntfile/gulpfile, .storybook/main.*, Yarn's .pnp.cjs. See
     # rules.rule_js_config_exec_protect.
     js_config_exec: dict = field(default_factory=dict)
+    # Ansible config / plugin-dir exec protection: {mode: deny|ask|monitor|
+    # off, allow: [regex on path/command]}. Empty -> defaults (mode=ask)
+    # apply. Covers exec/source entries in ansible.cfg / ~/.ansible.cfg
+    # (vault/become password scripts, *_plugins dirs, library, executables,
+    # ssh ProxyCommand args, galaxy server/cert/signature settings) and any
+    # write into ~/.ansible/{plugins,collections}. See
+    # rules.rule_ansible_exec_protect.
+    ansible_exec: dict = field(default_factory=dict)
     # Fetch-to-file backstop: {mode: deny|ask|monitor|off, allow: [regex on
     # command]}. Empty -> defaults (mode=ask) apply. Governs ONLY the
     # human-escapable tier -- a curl/wget/PowerShell/certutil fetch writing

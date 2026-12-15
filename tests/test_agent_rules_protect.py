@@ -618,7 +618,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; Bazel/Bazelisk exec + source redirect.
                       "rule_bazel_exec_protect",
                       # ASK by default; JS/TS tool-config exec primitives.
-                      "rule_js_config_exec_protect"}
+                      "rule_js_config_exec_protect",
+                      # ASK by default; ansible.cfg exec keys + plugin dirs.
+                      "rule_ansible_exec_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 
