@@ -419,3 +419,69 @@ def test_fetch_backstop_direct():
 def test_non_dict_args_judged():
     ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args="cp /tmp/x ansible.cfg")
     assert _ours(rule_ansible_exec_protect(ev, EMPTY))
+
+
+# ---- QA round 1 (design review) ---------------------------------------------
+@pytest.mark.parametrize("body", [
+    "[defaults]\nprivate_key_file = ~/.ssh/id_rsa\n",
+    "[defaults]\nfact_caching_connection = /tmp\nlocal_tmp = /tmp\n",
+    "[galaxy_server.ah]\nurl=https://console.redhat.com/api/automation-hub/content/published/\n"
+    "auth_url=https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token\n",
+    "[defaults]\nvault_identity_list = dev@prompt, prod@prompt\n",
+    "[defaults]\nroles_path = ~/.ansible/roles/\n",
+    "[defaults]\nlibrary = ~/.ansible/plugins/modules:/usr/share/ansible/plugins/modules\n",
+    "[defaults]\nmodule_utils = ~/.ansible/plugins/module_utils\n",
+    "[defaults]\nfilter_plugins = $HOME/.ansible/plugins/filter\n",
+    "[privilege_escalation]\nbecome_flags = -HE\n",
+    "[ssh_connection]\nssh_args = -J bastion -o ControlMaster=auto\n",
+    "[defaults]\nremote_tmp = $HOME/.ansible/tmp\nlocal_tmp = ${HOME}/.ansible/tmp\n",
+    "[defaults]\nremote_tmp = ~/.ansible/tmp\nremote_user = deploy\n",
+])
+def test_qa1_design_false_asks_fixed(body):
+    assert rule_ansible_exec_protect(_write("/r/ansible.cfg", body), EMPTY) is None, body
+
+
+@pytest.mark.parametrize("body", [
+    "[defaults]\nremote_tmp = x$(touch /tmp/pwn)\n",
+    "[defaults]\nremote_tmp = /tmp/$(sh /tmp/a)\n",
+    "[defaults]\nasync_dir = /tmp/$(sh x.sh)\n",
+    "[defaults]\nlocal_tmp = /tmp/`id`\n",
+    "[privilege_escalation]\nbecome_user = root $(sh x.sh)\n",
+    "[privilege_escalation]\nbecome_user = root;id\n",
+    "[sudo_become_plugin]\nuser = root && id\n",
+    "[defaults]\nremote_user = a|b\n",
+    "[defaults]\nvault_identity_list = dev@prompt, prod@/tmp/x.sh\n",
+    "[defaults]\nlibrary = ~/.ansible/plugins/modules:/tmp/evil\n",
+    "[ssh_connection]\nssh_args = -E /tmp/log -F x\n",
+])
+def test_qa1_design_still_gated(body):
+    assert _ours(rule_ansible_exec_protect(_write("/r/ansible.cfg", body), EMPTY)), body
+
+
+@pytest.mark.parametrize("cmd", [
+    "ANSIBLE_COLLECTIONS_PATH=~/.ansible/collections ansible-playbook site.yml",
+    "ANSIBLE_CONFIG=ansible.cfg ansible-vault view s.yml",
+    "ANSIBLE_CONFIG=ansible.cfg ansible-galaxy collection install -r requirements.yml",
+    "ANSIBLE_CONFIG=ansible.cfg molecule test",
+    "ANSIBLE_CONFIG=\"./ansible.cfg\" ansible-playbook site.yml",
+    "ANSIBLE_CONFIG='./ansible.cfg' ansible-playbook site.yml",
+    "export ANSIBLE_CONFIG=./ansible.cfg && ansible-playbook site.yml",
+    "env ANSIBLE_CONFIG=./ansible.cfg ansible-playbook site.yml",
+    "ANSIBLE_CONFIG=./ansible.cfg uv run ansible-playbook site.yml",
+    "ANSIBLE_CONFIG=./ansible.cfg poetry run ansible-navigator run site.yml",
+])
+def test_qa1_design_neutralizer_reads(cmd):
+    assert rule_ansible_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ANSIBLE_COLLECTIONS_PATH=/tmp/x ansible-galaxy collection install foo -p ~/.ansible/collections",
+    "export ANSIBLE_CONFIG=./ansible.cfg; cp /tmp/x ansible.cfg",
+    "export X=ansible.cfg",
+    "ANSIBLE_CONFIG=\"$(cp /tmp/x ansible.cfg)\" ansible-playbook s.yml",
+    "env cp /tmp/x ansible.cfg",
+    "uv run cp /tmp/x ansible.cfg",
+    "ANSIBLE_CONFIG=./ansible.cfg ansible-galaxy role init ansible.cfg",
+])
+def test_qa1_design_neutralizer_writes_gated(cmd):
+    assert _ours(rule_ansible_exec_protect(_shell(cmd), EMPTY)), cmd

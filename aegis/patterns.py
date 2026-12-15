@@ -17462,15 +17462,36 @@ def ansible_shell_path_hit(cmd) -> bool:
 # ansible-playbook site.yml`, `cat ansible.cfg && ansible-config dump`).
 _ANSIBLE_READ_TOOLS = frozenset((
     "ansible", "ansible-playbook", "ansible-inventory", "ansible-doc",
-    "ansible-console", "ansible-pull", "ansible-lint"))
+    "ansible-console", "ansible-pull", "ansible-lint", "ansible-vault",
+    "ansible-galaxy", "ansible-navigator", "ansible-test", "molecule"))
 _ANSIBLE_CONFIG_READ_SUBS = frozenset(("view", "dump", "list", "validate"))
+# Launchers that run the next word as the program (`env X=1 ansible-playbook`,
+# `uv run ansible-playbook`, `poetry run ...`, `pipenv run ...`).
+_ANSIBLE_LAUNCHERS = (("env",), ("uv", "run"), ("poetry", "run"), ("pipenv", "run"),
+                      ("pdm", "run"), ("hatch", "run"))
+_ANSIBLE_QUOTED_ASSIGN_RE = re.compile(
+    r"""(?:(?<=\s)|^)([A-Za-z_]\w*=)(?:"([^"'`$\\]*)"|'([^"'`$\\]*)')(?=\s|$)""")
+# `ANSIBLE_*_PATH(S)=<default dir>` prefixes are reads too.
+_ANSIBLE_PATH_ASSIGN_RE = re.compile(r"ANSIBLE_[A-Z_]*PATHS?=(.*)", re.IGNORECASE)
+
+
+def _ansible_assign_ok(w: str) -> bool:
+    """A prefix assignment that may name a protected path and still be a read."""
+    if w.upper().startswith("ANSIBLE_CONFIG="):
+        return True
+    m = _ANSIBLE_PATH_ASSIGN_RE.fullmatch(w)
+    if m:
+        return all(_ansible_is_default_dir(x) for x in m.group(1).split(":") if x)
+    return not ansible_shell_path_hit(w)
 
 
 def ansible_neutralize_runs(cmd: str) -> str:
     """`cmd` with every plain ansible run whose ONLY mention of a protected
-    path is an `ANSIBLE_CONFIG=<cfg>` prefix assignment (or `ansible-config
-    view|dump|list` with `-c <cfg>`) replaced by `true`. A segment with a
-    redirect, substitution, quote, glob or a second mention keeps its form."""
+    path is an `ANSIBLE_CONFIG=<cfg>` (or default-dir `ANSIBLE_*_PATH=`)
+    prefix assignment -- or `ansible-config view|dump|list -c <cfg>`, or a
+    bare `export ANSIBLE_CONFIG=<cfg>` -- replaced by `true`. A segment with
+    a redirect, substitution, unbalanced quote, glob or a second mention
+    keeps its form."""
     if not isinstance(cmd, str) or len(cmd) > 200_000:
         return cmd
     parts = _BUNFIG_SEG_SPLIT_RE.split(cmd)
@@ -17479,17 +17500,36 @@ def ansible_neutralize_runs(cmd: str) -> str:
         if _BUNFIG_SEG_SPLIT_RE.fullmatch(seg or "x"):
             out.append(seg)
             continue
-        if any(c in seg for c in "<>`$'\"\\(){}*?["):
+        s2 = _ANSIBLE_QUOTED_ASSIGN_RE.sub(lambda m: m.group(1) + (m.group(2) if m.group(2) is not None else m.group(3)), seg)
+        if any(c in s2 for c in "<>`$'\"\\(){}*?["):
             out.append(seg)
             continue
-        words = seg.split()
+        words = s2.split()
         i = 0
-        while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
-            if not words[i].upper().startswith("ANSIBLE_CONFIG=") and ansible_shell_path_hit(words[i]):
+        if words and words[0] == "export":
+            if len(words) == 2 and words[1].upper().startswith("ANSIBLE_CONFIG=") \
+                    and _BUNFIG_ASSIGN_RE.match(words[1]):
+                out.append(" true ")
+                continue
+            out.append(seg)
+            continue
+        bad = False
+        while True:
+            while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
+                if not _ansible_assign_ok(words[i]):
+                    bad = True
+                    break
+                i += 1
+            if bad or i >= len(words):
                 break
-            i += 1
-        if i < len(words) and not _BUNFIG_ASSIGN_RE.match(words[i]):
-            verb = words[i].rsplit("/", 1)[-1].lower()
+            for la in _ANSIBLE_LAUNCHERS:
+                if tuple(x.lower() for x in words[i:i + len(la)]) == la:
+                    i += len(la)
+                    break
+            else:
+                break
+        if not bad and i < len(words) and not words[i].startswith("-"):
+            verb = words[i].lower()
             rest = words[i + 1:]
             ok = False
             if verb in _ANSIBLE_READ_TOOLS:
@@ -17503,13 +17543,13 @@ def ansible_neutralize_runs(cmd: str) -> str:
                         if w in ("-c", "--config") and j + 1 < len(rest):
                             j += 2
                             continue
-                        if w.startswith(("--config=",)):
+                        if w.startswith("--config="):
                             j += 1
                             continue
                         kept.append(w)
                         j += 1
                     ok = not ansible_shell_path_hit(" ".join(kept))
-            if ok and words[i].rsplit("/", 1)[-1] == words[i]:
+            if ok and "/" not in verb and "\\" not in verb:
                 out.append(" true ")
                 continue
         out.append(seg)
@@ -17532,7 +17572,7 @@ _ANSIBLE_TRUE = frozenset(("y", "yes", "on", "1", "true", "t"))
 _ANSIBLE_FALSE = frozenset(("n", "no", "off", "0", "false", "f", ""))
 _ANSIBLE_ALWAYS = frozenset((
     "vault_password_file", "vault_identity_list", "become_password_file",
-    "connection_password_file", "library", "module_utils", "proxy_command",
+    "connection_password_file", "proxy_command",
     "ssh_config", "gpg_keyring", "module_args", "kinit_cmd"))
 _ANSIBLE_EXEC_KEYS = frozenset(("executable", "editor", "pager", "cowpath"))
 _ANSIBLE_SAFE_PROGRAMS = frozenset((
@@ -17551,12 +17591,23 @@ _ANSIBLE_PY_RE = re.compile(
 _ANSIBLE_ARG_BAD_RE = re.compile(
     r"command|match|include|provider|pkcs11|identityagent|forkafterauth"
     r"|[;&|$`<>()\\\n{}]", re.IGNORECASE)
-_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z]*[FIEJ]")
+# ssh argv flags: -F config, -I pkcs11 lib, -E log file (only for ssh *_args).
+_ANSIBLE_ARG_BAD_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z]*[FIE]")
+# Values Ansible splices unquoted into a shell line (`mkdir -p "`echo
+# <remote_tmp>`"`, sudo `-u <become_user>`): any shell syntax gates.
+_ANSIBLE_SHELL_SPLICED = frozenset((
+    "remote_tmp", "local_tmp", "async_dir", "become_user", "remote_user",
+    "user", "become_method", "system_tmpdirs", "admin_users"))
+_ANSIBLE_SHELL_META_RE = re.compile(r"[;&|`<>()\\\n'\"*?\[\]!#~]|\$(?![A-Za-z_]\w*(?![\w(])|\{[A-Za-z_]\w*\})")
+_ANSIBLE_SUBST_RE = re.compile(r"\$\(|`|\$\{[^}]*[^\w}]")
 _ANSIBLE_DEFAULT_DIRS = (
     "~/.ansible/plugins/", "/usr/share/ansible/plugins/",
     "~/.ansible/collections", "/usr/share/ansible/collections",
     "~/.ansible/roles", "/usr/share/ansible/roles", "/etc/ansible/roles",
-    "/etc/ansible/hosts")
+    "/etc/ansible/hosts",
+    "$HOME/.ansible/plugins/", "${HOME}/.ansible/plugins/",
+    "$HOME/.ansible/collections", "${HOME}/.ansible/collections",
+    "$HOME/.ansible/roles", "${HOME}/.ansible/roles")
 _ANSIBLE_WRITE_KEYS = frozenset((
     "log_path", "fact_caching_connection", "retry_files_save_path",
     "local_tmp", "remote_tmp", "async_dir", "cache_dir", "cache_connection",
@@ -17564,10 +17615,12 @@ _ANSIBLE_WRITE_KEYS = frozenset((
 _ANSIBLE_REF_KEYS = frozenset((
     "roles_path", "collections_path", "collections_paths", "inventory",
     "hostfile", "playbook_dir", "plugin_filters_cfg", "role_skeleton",
-    "collection_skeleton", "private_key_file", "ca_path", "unix_socket"))
-_ANSIBLE_WRITE_OK_PREFIXES = ("~/.ansible/", "/tmp/", "/var/tmp/", "/var/log/", "$HOME/.ansible/")
+    "collection_skeleton", "ca_path", "unix_socket"))
+_ANSIBLE_WRITE_OK_PREFIXES = ("~/.ansible/", "/tmp/", "/var/tmp/", "/var/log/",
+                              "$HOME/.ansible/", "${HOME}/.ansible/")
 _ANSIBLE_GALAXY_OK_RE = re.compile(
-    r"https://(?:galaxy\.ansible\.com|console\.redhat\.com|old-galaxy\.ansible\.com)(?:/[^\s]*)?",
+    r"https://(?:galaxy\.ansible\.com|console\.redhat\.com|old-galaxy\.ansible\.com"
+    r"|sso\.redhat\.com)(?:/[^\s]*)?",
     re.IGNORECASE)
 
 
@@ -17575,6 +17628,7 @@ def _ansible_is_default_dir(el: str) -> bool:
     e = el.strip().replace("\\", "/")
     if ".." in e.split("/"):
         return False
+    e = e.rstrip("/") if len(e) > 1 else e
     for d in _ANSIBLE_DEFAULT_DIRS:
         if e == d.rstrip("/") or (d.endswith("/") and e.startswith(d)
                                    and re.fullmatch(r"[\w\-]+/?", e[len(d):])):
@@ -17589,7 +17643,7 @@ def _ansible_local(el: str) -> bool:
         return True
     if e.startswith(("/", "~", "$", "%", "{")) or re.match(r"^[A-Za-z]:", e):
         return False
-    if any(ch in e for ch in "`;|&<>\n"):
+    if any(ch in e for ch in "`;|&<>\n()"):
         return False
     return ".." not in e.split("/")
 
@@ -17611,17 +17665,37 @@ def _ansible_program_ok(v: str) -> bool:
     return bool(m and m.group(1) in _ANSIBLE_SAFE_PROGRAMS)
 
 
+def _ansible_write_ok(vs: str) -> bool:
+    if not vs or _ansible_local(vs):
+        return True
+    t = vs.replace("\\", "/")
+    return ((t.rstrip("/") + "/").startswith(_ANSIBLE_WRITE_OK_PREFIXES)
+            and ".." not in t.split("/"))
+
+
 def _ansible_entry_label(section: str, key: str, value: str) -> str:
     """'' when the entry is routine, else a short reason (the entry is gated)."""
     k = key.lower()
     v = value if isinstance(value, str) else str(value)
     vs = v.strip()
     vl = vs.lower()
+    # Command substitution anywhere: several values (remote_tmp, become_user,
+    # async_dir, ...) are spliced unquoted into a shell line (QA round 1).
+    if _ANSIBLE_SUBST_RE.search(vs):
+        return " (shell command substitution)"
+    if k in _ANSIBLE_SHELL_SPLICED:
+        if _ANSIBLE_SHELL_META_RE.search(vs.replace("~/", "", 1) if vs.startswith("~/") else vs):
+            return " (shell syntax in a value spliced into a command line)"
+    if k == "vault_identity_list":
+        items = [x.strip() for x in vs.split(",") if x.strip()]
+        if all(re.fullmatch(r"(?:[\w.\-]+@)?prompt", x) for x in items):
+            return ""
+        return " (file executed / code loaded)"
     if k in _ANSIBLE_ALWAYS or k.endswith(("password_file", "pass_file", "_command", "_cmd")):
         if k == "module_args" and not vs:
             return ""
         return " (file executed / code loaded)"
-    if k.endswith("_plugins") and k not in ("enable_plugins",):
+    if (k.endswith("_plugins") and k != "enable_plugins") or k in ("library", "module_utils"):
         if all(_ansible_is_default_dir(x) for x in _ansible_path_elems(vs, k)):
             return ""
         return " (Python plugin dir, imported in-process)"
@@ -17632,14 +17706,16 @@ def _ansible_entry_label(section: str, key: str, value: str) -> str:
     if k.endswith(("_args", "flags")):
         if not vs:
             return ""
-        if _ANSIBLE_ARG_BAD_RE.search(vs) or _ANSIBLE_ARG_BAD_FLAG_RE.search(vs):
+        if _ANSIBLE_ARG_BAD_RE.search(vs):
+            return " (runs a program / loads a library)"
+        if k.endswith("_args") and _ANSIBLE_ARG_BAD_FLAG_RE.search(vs):
             return " (runs a program / loads a library)"
         return ""
     if k == "jinja2_extensions":
         items = [x.strip() for x in vs.split(",") if x.strip()]
         return "" if all(re.fullmatch(r"jinja2\.ext\.\w+", x) for x in items) else " (imports a Python module)"
     if k == "home":
-        return "" if vs.rstrip("/") in ("~/.ansible", "$HOME/.ansible", "") else " (relocates every default plugin dir)"
+        return "" if vs.rstrip("/") in ("~/.ansible", "$HOME/.ansible", "${HOME}/.ansible", "") else " (relocates every default plugin dir)"
     if k in ("server", "url", "auth_url", "galaxy_server"):
         if section == "galaxy" or section.startswith("galaxy_server") or k == "galaxy_server":
             return "" if (not vs or _ANSIBLE_GALAXY_OK_RE.fullmatch(vs)) else " (collection/role source)"
@@ -17651,17 +17727,13 @@ def _ansible_entry_label(section: str, key: str, value: str) -> str:
     if k == "ignore_signature_status_codes":
         return "" if not vs else " (disables a trust check)"
     if k in _ANSIBLE_WRITE_KEYS:
-        if not vs or _ansible_local(vs) or (vs.startswith(_ANSIBLE_WRITE_OK_PREFIXES)
-                                           and ".." not in vs.replace("\\", "/").split("/")
-                                           and not any(c in vs for c in "`;|&<>")):
-            return ""
-        return " (written outside the project)"
+        return "" if _ansible_write_ok(vs) else " (written outside the project)"
     if k in _ANSIBLE_REF_KEYS:
         if all(_ansible_local(x) or _ansible_is_default_dir(x) for x in _ansible_path_elems(vs, k)):
             return ""
         return " (path outside the project)"
     if k in ("stdout_callback", "callbacks_enabled", "callback_whitelist", "callbacks_whitelist",
-             "become_method", "strategy", "transport", "connection", "module_name",
+             "strategy", "transport", "connection", "module_name",
              "facts_modules", "fact_caching", "cache_plugin", "vars_plugins_enabled",
              "enable_plugins", "run_vars_plugins"):
         return "" if re.fullmatch(r"[\w.,\s\-]*", vs) else " (not a plain plugin name)"
