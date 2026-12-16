@@ -29418,6 +29418,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     now resolved to ``(Section, key)`` (a non-literal key asks), a
     single-level literal item store is judged as ``key = {item: value}``,
     and ``get_config()`` is accepted only as the exact ``c = get_config()``.
+    Round 7 (FAIL; item-syntax fix held, no false ASKs): child-class
+    sections nested in a parent's section (``c.ServerApp['IdentityProvider']
+    ['token'] = ''``, JSON ``{"ServerApp": {"ContentsManager":
+    {"pre_save_hook": ...}}}``; honored by ``_find_my_config``, verified)
+    were not recognized -- a CapWords key is now recursed into as its own
+    section at any depth; an imported name rebound elsewhere in the file
+    counted as a data local (``from os import environ; e = environ; ...;
+    environ = None``) -- import-bound names are never data.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

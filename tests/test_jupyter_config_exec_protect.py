@@ -710,3 +710,29 @@ def test_round6_gated(body):
 ])
 def test_round6_routine_allowed(body):
     assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
+
+
+# ---- QA round 7 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "c.ServerApp['IdentityProvider']['token'] = ''\n",
+    "c.ServerApp['ContentsManager']['pre_save_hook'] = 'mod.fn'\n",
+    "c.ServerApp['MappingKernelManager']['kernel_manager_class'] = 'mod.K'\n",
+    "c.ServerApp['A']['B']['token'] = ''\n",
+    "from os import environ\ne = environ\ne['X'] = 'y'\nenviron = None\n",
+    "from os import environ\ne = environ if True else 0\nenviron = None\n",
+    "from os import environ\ne = [environ][0]\nenviron = None\n",
+])
+def test_round7_py_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+def test_round7_json_child_sections_gated():
+    body = ('{"ServerApp": {"IdentityProvider": {"token": ""}, '
+            '"ContentsManager": {"pre_save_hook": "os.path.basename"}}}')
+    assert _ours(RULE_FN(_write(SJSON, body), EMPTY))
+    assert _ours(RULE_FN(_write(CONFD, body), EMPTY))
+
+
+def test_round7_child_section_routine_allowed():
+    assert RULE_FN(_write(SCFG, "c.ServerApp['IdentityProvider']['token'] = 'abc'\n"), EMPTY) is None
+    assert RULE_FN(_write(SJSON, '{"ServerApp": {"FileContentsManager": {"delete_to_trash": false}}}'), EMPTY) is None

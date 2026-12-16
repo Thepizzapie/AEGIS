@@ -18188,7 +18188,8 @@ _JUPYTER_WEAKEN_KEYS = frozenset(("token", "disable_check_xsrf", "allow_remote_a
                                   "webapp_settings"))
 
 
-def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False) -> list:
+def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
+                         _depth: int = 0) -> list:
     """(label, fingerprint-parts) for every gated entry `Section.key =
     value` carries. `value` is a decoded literal, or `_JUPYTER_WILDCARD`
     when it is an expression that cannot be evaluated statically."""
@@ -18201,6 +18202,21 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False) 
     def one(why=""):
         shown = "<expression>" if nonlit else repr(value)
         out.append((f"{name} = {shown[:60]}{why}", (s, k, "<expr>" if nonlit else value)))
+
+    # A CapWords key inside a section is a CHILD class's section, which
+    # traitlets honors (`Configurable._find_my_config`): `{"ServerApp":
+    # {"IdentityProvider": {"token": ""}}}` -- QA round 7. Recurse.
+    if str(key)[:1].isupper():
+        if nonlit:
+            one(" (computed child-class section)")
+        elif isinstance(value, dict):
+            for k2, v2 in list(value.items())[:2000]:
+                if _depth < 12:
+                    out.extend(_jupyter_key_entries(str(key), str(k2), v2, _depth=_depth + 1))
+                else:
+                    one(" (nesting too deep)")
+                    break
+        return out
 
     if k == "exec_lines":
         if nonlit:
@@ -18439,7 +18455,11 @@ def _jpy_data_arg(node) -> bool:
         if id(n) in callees or id(n) in chain_parts:
             continue
         if isinstance(n, _ast.Name):
-            if n.id == "c" or n.id not in _JPY_STATE["shadow"]:
+            # A name an IMPORT bound is a module / live object even if the
+            # file rebinds it elsewhere (QA round 7: `from os import environ;
+            # e = environ; ...; environ = None`).
+            if n.id == "c" or n.id not in _JPY_STATE["shadow"] \
+                    or n.id in _JPY_STATE["imported"]:
                 return False
         elif isinstance(n, _ast.Attribute):
             dotted = _jpy_dotted(n)
@@ -18504,7 +18524,8 @@ def _jpy_pure(node, depth: int = 0) -> bool:
             # A trusted helper name the file itself rebinds is no longer the
             # helper (`join = os.system; join('id')`, `os = x`).
             parts = dotted.split(".")
-            if len(parts) == 2 and parts[0] in _JPY_STATE["shadow"] and parts[0] != "c":
+            if len(parts) == 2 and parts[0] in _JPY_STATE["shadow"] and parts[0] != "c" \
+                    and parts[0] not in _JPY_STATE["imported"]:
                 # A method on a local (`user.lower()`); never `replace`.
                 return parts[1] in _JPY_SAFE_METHODS and parts[1] != "replace"
             return dotted in _JPY_SAFE_CALLS and parts[0] not in _JPY_STATE["shadow"]
@@ -18524,7 +18545,8 @@ def _jpy_pure(node, depth: int = 0) -> bool:
         # the data invariant in `_jpy_stmt_entries`) or an allowlisted
         # call's result.
         return isinstance(recv, _ast.Call) or (
-            isinstance(recv, _ast.Name) and recv.id in _JPY_STATE["shadow"])
+            isinstance(recv, _ast.Name) and recv.id in _JPY_STATE["shadow"]
+            and recv.id not in _JPY_STATE["imported"])
     return False
 
 
