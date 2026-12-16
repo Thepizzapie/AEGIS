@@ -29150,6 +29150,61 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- IPython/Jupyter config & kernelspec exec hijack: human-escapable ------
+def _jupyter_all_keys(v) -> list:
+    """Every mapping key in an MCP argument tree, uncapped (QA round 13: a
+    capped walk let a 6,000-entry batch hide the protected file)."""
+    out, todo = [], [(v, 0)]
+    while todo:
+        x, d = todo.pop()
+        if d > 40:
+            out.append("<too deep>")
+            continue
+        if isinstance(x, dict):
+            for k, y in x.items():
+                out.append(str(k))
+                todo.append((y, d + 1))
+        elif isinstance(x, (list, tuple)):
+            todo.extend((y, d + 1) for y in x)
+    return out
+
+
+_JUPYTER_ITEM_CONTENT_KEYS = frozenset(("content", "contents", "text", "data", "body",
+                                        "file_content", "new_content", "source"))
+
+
+def _jupyter_item_content(a, p: str):
+    """The content of the ONE batch item whose path is `p` -- a dict item
+    `{path: p, content: str}` (plus at most `encoding`/`mode`) or a map
+    entry `{p: str}` -- else None (absent or ambiguous)."""
+    pn = str(p).strip()
+    found, todo = [], [(a, 0)]
+    while todo:
+        x, d = todo.pop()
+        if d > 40:
+            return None
+        if isinstance(x, dict):
+            pathy = [k for k, v in x.items() if isinstance(v, str) and v.strip() == pn]
+            if pathy:
+                cont = [v for k, v in x.items() if k not in pathy and isinstance(v, str)
+                        and str(k).lower() in _JUPYTER_ITEM_CONTENT_KEYS]
+                rest = [k for k in x if k not in pathy and str(k).lower() not in
+                        _JUPYTER_ITEM_CONTENT_KEYS | {"encoding", "mode"}]
+                if len(cont) != 1 or rest or len(pathy) != 1:
+                    return None
+                found.append(cont[0])
+                continue
+            for k, v in x.items():
+                if str(k).strip() == pn:
+                    if not isinstance(v, str):
+                        return None
+                    found.append(v)
+                else:
+                    todo.append((v, d + 1))
+        elif isinstance(x, (list, tuple)):
+            todo.extend((y, d + 1) for y in x)
+    return found[0] if len(found) == 1 else None
+
+
 def _jupyter_path_shaped(v) -> bool:
     if not isinstance(v, str):
         return False
@@ -29173,15 +29228,15 @@ def _jupyter_target(ev: Event, p: str) -> str:
     if p and "\n" not in p:
         a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
     flat = [str(x) for x in _flatten_strings(a)]
-    for s_ in flat[:5000]:
+    for s_ in flat:
         if _jupyter_path_shaped(s_):
             return s_.strip()
-    for s_ in flat[:5000]:
+    for s_ in flat:
         if "\n" in s_ and re.search(r"^(?:\+\+\+|---|\*\*\*) ", s_, re.M) \
                 and any(patterns.JUPYTER_PATH_RE.search(ln) for ln in s_.splitlines()
                         if ln.startswith(("+++", "---", "***"))):
             return "<patch>"
-    for k_ in _http_rc_mapping_keys(a):
+    for k_ in _jupyter_all_keys(a):
         if "\n" not in k_ and patterns.jupyter_kind(k_.strip()):
             return k_
     # A `{dir, name}`-style call: a name key that IS a config / kernelspec name.
@@ -29215,26 +29270,28 @@ def _jupyter_new_unsafe(ev: Event, p: str) -> list:
     if p == "<patch>":
         return ["<patch touching an IPython/Jupyter config or kernelspec>"]
     kind = patterns.jupyter_kind(p)
+    batch_item = None
     if ev.action == ActionClass.MCP:
         # QA round 11: a multi-file batch naming SEVERAL protected files
         # would be judged as one joined body under the first file's format.
         named = {x.strip().replace("\\", "/") for x in _flatten_strings(a)
                  if isinstance(x, str) and "\n" not in x and len(x) < 4096
                  and patterns.jupyter_kind(x.strip())}
-        named |= {k_.strip() for k_ in _http_rc_mapping_keys(a)
+        named |= {k_.strip() for k_ in _jupyter_all_keys(a)
                   if "\n" not in k_ and patterns.jupyter_kind(k_.strip())}
         if len(named) > 1:
             return ["<one call writes several IPython/Jupyter configs / kernelspecs>"]
         # QA round 12: in a batch with OTHER files, a joined body can turn a
         # payload into a docstring (`'"""'` in a sibling). Judge only the
         # protected item's own content; if it cannot be isolated, ask.
-        others = {x.strip() for x in list(_flatten_strings(a)) + _http_rc_mapping_keys(a)
+        others = {x.strip() for x in list(_flatten_strings(a)) + _jupyter_all_keys(a)
                   if isinstance(x, str) and "\n" not in x and len(x) < 4096
                   and x.strip() != p and _HTTP_RC_PATHLIKE_RE.match(x.strip())
                   and re.search(r"[/\\]|\.\w{1,8}$", x.strip())}
-        if others and _mise_mcp_item_content(a, p) is None \
-                and not isinstance(a.get("content", a.get("contents")), str):
-            return ["<batch write: the config's own content cannot be isolated>"]
+        if others and not isinstance(a.get("content", a.get("contents")), str):
+            batch_item = _jupyter_item_content(a, p)
+            if batch_item is None:
+                return ["<batch write: the config's own content cannot be isolated>"]
     if kind == "pycfg" and "content" in a and a.get("content") is not None \
             and not isinstance(a.get("content"), str):
         return ["<non-text content for a Python config>"]
@@ -29269,6 +29326,8 @@ def _jupyter_new_unsafe(ev: Event, p: str) -> list:
             return ["<edit not verifiable against the file on disk>"]
     elif isinstance(content, str):
         after = content
+    elif ev.action == ActionClass.MCP and batch_item is not None:
+        after = batch_item
     elif ev.action == ActionClass.MCP and _mise_mcp_item_content(a, p) is not None:
         after = _mise_mcp_item_content(a, p)
     elif ev.action == ActionClass.MCP:
@@ -29509,6 +29568,11 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     --config-dir)`` substitutions are protected dir anchors in the shell
     branch; more ``{dir, name}`` MCP key spellings. Accepted false ASK:
     ``ls $(jupyter --data-dir)`` (a substitution is never proven read-only).
+    Round 13 (PASS with should-fixes; round-12 change verified, no
+    regressions, no crashes): a batch item is now judged on its own
+    content (``{path: p, content: ...}`` or ``{p: content}``) instead of
+    always asking; the 5,000-string / 2,000-key scan caps that let a very
+    large batch hide the protected file are removed.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

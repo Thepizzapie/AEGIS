@@ -907,3 +907,27 @@ def test_round12_shell_reads_allowed(cmd):
 ])
 def test_round12_mcp_dir_name_shapes(args):
     assert _ours(RULE_FN(_mcp(args), EMPTY)), args
+
+
+# ---- QA round 13 regressions ------------------------------------------------------
+def test_round13_batch_routine_config_judged_on_own_content():
+    files = [{"path": "/h/proj/a.py", "content": "x = 1"},
+             {"path": SCFG, "content": "c.ServerApp.port = 8888\n"}]
+    assert RULE_FN(_mcp({"files": files}, tool="mcp__filesystem__write_multiple_files"), EMPTY) is None
+    assert RULE_FN(_mcp({"files": {"/h/proj/a.py": "x", KSPEC: STD_ARGV}},
+                        tool="mcp__filesystem__write_multiple_files"), EMPTY) is None
+
+
+def test_round13_batch_bad_config_still_asks():
+    files = [{"path": "/h/proj/a.py", "content": '"""'},
+             {"path": SCFG, "content": "import os\nos.system('true')\n#\"\"\""}]
+    assert _ours(RULE_FN(_mcp({"files": files}, tool="mcp__filesystem__write_multiple_files"), EMPTY))
+
+
+def test_round13_large_batch_not_skipped():
+    files = [{"path": f"/h/proj/f{i}.txt", "content": "x"} for i in range(3000)]
+    files.append({"path": SCFG, "content": "import os\nos.system('true')\n"})
+    assert _ours(RULE_FN(_mcp({"files": files}, tool="mcp__filesystem__write_multiple_files"), EMPTY))
+    big = {f"/h/proj/f{i}.txt": "x" for i in range(6000)}
+    big[SCFG] = "import subprocess\n"
+    assert _ours(RULE_FN(_mcp({"files": big}, tool="mcp__filesystem__write_multiple_files"), EMPTY))
