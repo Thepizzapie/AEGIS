@@ -29394,6 +29394,12 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     ``logging.*`` classes pass and those keys are gated;
     ``matplotlib = 'module://...'`` and ``LabApp.app_dir``/``static_dir``
     gated. Accepted false ASK: ``.replace()`` on a local string.
+    Round 4 (final verification, FAIL; round-3 fixes held, no false
+    ASKs): ``max(['id'], key=os.system)`` -- an allowlisted call handed a
+    function calls it (also ``sys.path.append``, ``os.environ.update``,
+    ``Path.touch``) -- call arguments must now be data: no ``**kw``, and
+    every name/attribute referenced is a local or a known constant
+    (``os.sep``, ``os.environ``, ``sys.prefix``).
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

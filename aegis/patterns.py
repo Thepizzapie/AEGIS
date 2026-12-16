@@ -18403,6 +18403,42 @@ def _jpy_dotted(node):
     return None
 
 
+_JPY_SAFE_ATTRS = frozenset((
+    "os.sep", "os.pathsep", "os.name", "os.curdir", "os.pardir", "os.linesep",
+    "os.environ", "sys.platform", "sys.prefix", "sys.exec_prefix", "sys.executable",
+    "sys.version", "sys.base_prefix", "os.path.sep"))
+
+
+def _jpy_data_arg(node) -> bool:
+    """True if `node`, used as a call ARGUMENT, can only be data: every
+    name / attribute reference in it (outside the callee position of a
+    nested call, which `_jpy_pure` judges) is a local or a known constant."""
+    import ast as _ast
+    callees = set()
+    for n in _ast.walk(node):
+        if isinstance(n, _ast.Call):
+            f = n.func
+            while isinstance(f, _ast.Attribute):
+                callees.add(id(f))
+                f = f.value
+            callees.add(id(f))
+    chain_parts = set()
+    for n in _ast.walk(node):
+        if isinstance(n, _ast.Attribute):
+            chain_parts.add(id(n.value))
+    for n in _ast.walk(node):
+        if id(n) in callees or id(n) in chain_parts:
+            continue
+        if isinstance(n, _ast.Name):
+            if n.id == "c" or n.id not in _JPY_STATE["shadow"]:
+                return False
+        elif isinstance(n, _ast.Attribute):
+            dotted = _jpy_dotted(n)
+            if dotted is None or dotted not in _JPY_SAFE_ATTRS:
+                return False
+    return True
+
+
 def _jpy_pure(node, depth: int = 0) -> bool:
     """True if evaluating `node` cannot run anything but a short allowlist of
     path / env / string helpers."""
@@ -18445,6 +18481,14 @@ def _jpy_pure(node, depth: int = 0) -> bool:
     if isinstance(node, _ast.Call):
         if not (all(_jpy_pure(a, d) for a in node.args)
                 and all(_jpy_pure(kw.value, d) for kw in node.keywords)):
+            return False
+        # QA round 4: `max(['id'], key=os.system)` -- an allowlisted call
+        # may still CALL a function it is handed. Arguments must be data:
+        # no `**kw`, and every name/attribute they reference is a local or
+        # a known constant, never a function or bound method.
+        if any(kw.arg is None for kw in node.keywords):
+            return False
+        if not all(_jpy_data_arg(a) for a in list(node.args) + [kw.value for kw in node.keywords]):
             return False
         dotted = _jpy_dotted(node.func)
         if dotted is not None:

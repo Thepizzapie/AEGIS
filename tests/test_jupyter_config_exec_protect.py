@@ -621,3 +621,30 @@ def test_round3_gated(body):
 ])
 def test_round3_routine_allowed(body):
     assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
+
+
+# ---- QA round 4 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "import os\nmax(['id'], key=os.system)\n",
+    "import os\nx = min(['id'], key=os.system)\n",
+    "import os\nif max(['id'], key=os.system):\n    pass\n",
+    "import os\nc.ServerApp.port = max([8888], key=os.system)\n",
+    "import os\nmax(['id'], **{'key': os.system})\n",
+    "import sys\nmax(['/tmp/x'], key=sys.path.append)\n",
+    "import os\nmax([[('A', 'b')]], key=os.environ.update)\n",
+    "from pathlib import Path\nmax([Path('M')], key=Path.touch)\n",
+    "import os\nc.ServerApp.root_dir = str(os.system)\n",
+    "from pathlib import Path\nc.ServerApp.root_dir = str(max([Path('x')], key=Path('y').touch))\n",
+])
+def test_round4_callable_args_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "import os\nbase = '/data'\nc.ServerApp.root_dir = os.path.join(base, 'nb', os.sep)\n",
+    "import os\nc.ServerApp.root_dir = os.path.join(os.environ['HOME'], 'nb')\n",
+    "import sys\nc.ServerApp.root_dir = os.path.join(sys.prefix, 'share')\n",
+    "c.ServerApp.port = max(8888, 9000)\n",
+])
+def test_round4_data_args_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
