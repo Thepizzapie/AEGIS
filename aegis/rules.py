@@ -13245,6 +13245,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.MISE_PATH_RE, "a mise/asdf config (mise.toml/.tool-versions) or plugin/shim dir"),
     (patterns.BUNFIG_PATH_RE, "a Bun config file (bunfig.toml / ~/.bunfig.toml)"),
     (patterns.ANSIBLE_PATH_RE, "an Ansible config (ansible.cfg) or default plugin/collection dir (~/.ansible/plugins)"),
+    (patterns.JUPYTER_PATH_RE, "an IPython/Jupyter config (ipython_config.py, jupyter_*_config.*) or kernelspec (kernel.json)"),
     (patterns.BAZEL_WRAPPER_PATH_RE, "Bazel's tools/bazel launcher wrapper"),
     (patterns.BAZELRC_PATH_RE, "a .bazelrc file"),
     (patterns.BAZELISKRC_PATH_RE, "a .bazeliskrc file"),
@@ -29148,6 +29149,520 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- IPython/Jupyter config & kernelspec exec hijack: human-escapable ------
+def _jupyter_all_keys(v) -> list:
+    """Every mapping key in an MCP argument tree, uncapped (QA round 13: a
+    capped walk let a 6,000-entry batch hide the protected file)."""
+    out, todo = [], [(v, 0)]
+    while todo:
+        x, d = todo.pop()
+        if d > 40:
+            out.append("<too deep>")
+            continue
+        if isinstance(x, dict):
+            for k, y in x.items():
+                out.append(str(k))
+                todo.append((y, d + 1))
+        elif isinstance(x, (list, tuple)):
+            todo.extend((y, d + 1) for y in x)
+    return out
+
+
+_JUPYTER_ITEM_CONTENT_KEYS = frozenset(("content", "contents", "text", "data", "body",
+                                        "file_content", "new_content", "source"))
+
+
+def _jupyter_item_content(a, p: str):
+    """The content of the ONE batch item whose path is `p` -- a dict item
+    `{path: p, content: str}` (plus at most `encoding`/`mode`) or a map
+    entry `{p: str}` -- else None (absent or ambiguous)."""
+    pn = str(p).strip()
+    found, todo = [], [(a, 0)]
+    while todo:
+        x, d = todo.pop()
+        if d > 40:
+            return None
+        if isinstance(x, dict):
+            pathy = [k for k, v in x.items() if isinstance(v, str) and v.strip() == pn]
+            if pathy:
+                cont = [v for k, v in x.items() if k not in pathy and isinstance(v, str)
+                        and str(k).lower() in _JUPYTER_ITEM_CONTENT_KEYS]
+                rest = [k for k in x if k not in pathy and str(k).lower() not in
+                        _JUPYTER_ITEM_CONTENT_KEYS | {"encoding", "mode"}]
+                if len(cont) != 1 or rest or len(pathy) != 1:
+                    return None
+                found.append(cont[0])
+                continue
+            for k, v in x.items():
+                if str(k).strip() == pn:
+                    if not isinstance(v, str):
+                        return None
+                    found.append(v)
+                else:
+                    todo.append((v, d + 1))
+        elif isinstance(x, (list, tuple)):
+            todo.extend((y, d + 1) for y in x)
+    return found[0] if len(found) == 1 else None
+
+
+def _jupyter_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or len(t) > 4096:
+        return False
+    if not (_HTTP_RC_PATH_SHAPE_RE.match(t) or re.fullmatch(r"[\w.\-]+(?:[/\\][^\r\n]*)?", t)):
+        return False
+    return bool(patterns.jupyter_kind(t))
+
+
+def _jupyter_target(ev: Event, p: str) -> str:
+    """The IPython/Jupyter config or kernelspec path a write targets ('' if
+    none). For MCP calls the path may sit under any key, be a patch header,
+    or be a mapping key."""
+    if p and patterns.jupyter_kind(p):
+        return p
+    if ev.action != ActionClass.MCP:
+        return ""
+    a = ev.args or {}
+    if p and "\n" not in p:
+        a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
+    flat = [str(x) for x in _flatten_strings(a)]
+    for s_ in flat:
+        if _jupyter_path_shaped(s_):
+            return s_.strip()
+    for s_ in flat:
+        if "\n" in s_ and re.search(r"^(?:\+\+\+|---|\*\*\*) ", s_, re.M) \
+                and any(patterns.JUPYTER_PATH_RE.search(ln) for ln in s_.splitlines()
+                        if ln.startswith(("+++", "---", "***"))):
+            return "<patch>"
+    for k_ in _jupyter_all_keys(a):
+        if "\n" not in k_ and patterns.jupyter_kind(k_.strip()):
+            return k_
+    # A `{dir, name}`-style call: a name key that IS a config / kernelspec name.
+    for k_, v_ in a.items():
+        if (_http_rc_words(k_) & _MISE_NAME_KEY_WORDS or str(k_) in ("relative_path", "relpath", "subpath")) \
+                and isinstance(v_, str) and "\n" not in v_ and len(v_) < 4096:
+            joined = None
+            for dk in ("path", "dir", "directory", "folder", "parent", "dest", "destination",
+                       "root", "cwd", "base_dir", "basedir", "base", "workdir", "folder_path",
+                       "dir_path", "directory_path"):
+                dv = a.get(dk)
+                if isinstance(dv, str) and dv.strip() and "\n" not in dv:
+                    joined = dv.strip().rstrip("/\\") + "/" + v_.strip()
+                    break
+            for cand in ([joined] if joined else []) + (["/" + v_.strip()] if "/" not in v_ and "\\" not in v_ else []):
+                if patterns.jupyter_kind(cand) in ("pycfg", "jsoncfg"):
+                    return cand
+                if joined and patterns.jupyter_kind(cand):
+                    return cand
+    return ""
+
+
+def _jupyter_new_unsafe(ev: Event, p: str) -> list:
+    """Labels of gated entries the call would ADD (the `_ansible_new_unsafe`
+    shape: edits replayed on the on-disk file, parsed before/after sets
+    diffed by canonical fingerprint). Any write of a kernelspec `kernel.js`
+    or `~/.jupyter/custom/custom.js` counts as one entry."""
+    a = ev.args or {}
+    if _http_rc_mcp_read_only(ev) or _mise_mcp_delete_only(ev):
+        return []
+    if p == "<patch>":
+        return ["<patch touching an IPython/Jupyter config or kernelspec>"]
+    kind = patterns.jupyter_kind(p)
+    batch_item = None
+    if ev.action == ActionClass.MCP:
+        # QA round 11: a multi-file batch naming SEVERAL protected files
+        # would be judged as one joined body under the first file's format.
+        named = {x.strip().replace("\\", "/") for x in _flatten_strings(a)
+                 if isinstance(x, str) and "\n" not in x and len(x) < 4096
+                 and patterns.jupyter_kind(x.strip())}
+        named |= {k_.strip() for k_ in _jupyter_all_keys(a)
+                  if "\n" not in k_ and patterns.jupyter_kind(k_.strip())}
+        if len(named) > 1:
+            return ["<one call writes several IPython/Jupyter configs / kernelspecs>"]
+        # QA round 12: in a batch with OTHER files, a joined body can turn a
+        # payload into a docstring (`'"""'` in a sibling). Judge only the
+        # protected item's own content; if it cannot be isolated, ask.
+        others = {x.strip() for x in list(_flatten_strings(a)) + _jupyter_all_keys(a)
+                  if isinstance(x, str) and "\n" not in x and len(x) < 4096
+                  and x.strip() != p and _HTTP_RC_PATHLIKE_RE.match(x.strip())
+                  and re.search(r"[/\\]|\.\w{1,8}$", x.strip())}
+        if others and not isinstance(a.get("content", a.get("contents")), str):
+            batch_item = _jupyter_item_content(a, p)
+            if batch_item is None:
+                return ["<batch write: the config's own content cannot be isolated>"]
+    if kind == "pycfg" and "content" in a and a.get("content") is not None \
+            and not isinstance(a.get("content"), str):
+        return ["<non-text content for a Python config>"]
+    if kind == "kerneljs":
+        return ["<file Jupyter loads into its pages or exports: kernel.js, custom.js, "
+                "a lab/nb extension, or an nbconvert template>"]
+    if ev.action == ActionClass.MCP:
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return ["<copied/moved from another file>"]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/")):
+                    return [f"<content from another file: {v.strip()[:60]}>"]
+    edits, unreplayable = _http_rc_edit_list(a)
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return ["<edit shape not replayable against the file on disk>"]
+    before = _npmrc_read(ev, p)
+    if len(edits) > 500 or len(edits) * len(before or "") > 50_000_000:
+        return ["<too many edits to replay>"]
+    content = a.get("content", a.get("contents"))
+    if content is not None and not isinstance(content, str):
+        content = json.dumps(content, default=str)
+    if edits:
+        if before is None:
+            return ["<edit not verifiable against the file on disk>"]
+        after = _npmrc_apply_edits(before, edits)
+        if after is None:
+            return ["<edit not verifiable against the file on disk>"]
+    elif isinstance(content, str):
+        after = content
+    elif ev.action == ActionClass.MCP and batch_item is not None:
+        after = batch_item
+    elif ev.action == ActionClass.MCP and _mise_mcp_item_content(a, p) is not None:
+        after = _mise_mcp_item_content(a, p)
+    elif ev.action == ActionClass.MCP:
+        after = "\n".join(x for x in _http_rc_mcp_strings(ev, a) if x.strip() and x.strip() != p)
+        if not after.strip():
+            # QA round 10: content nested under a non-content key
+            # (`{'file': {'path': ..., 'text': ...}}`). Judge every string
+            # in the call; a mixed join fails closed as unparseable.
+            after = "\n".join(str(x) for x in _flatten_strings(a)
+                               if isinstance(x, str) and x.strip() and x.strip() != p
+                               and not patterns.jupyter_kind(x.strip()))
+    else:
+        after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
+    had = [fp for _, fp in patterns.jupyter_unsafe_entries(kind, before or "")]
+    added = []
+    for label, fp in patterns.jupyter_unsafe_entries(kind, after):
+        if fp in ("<unparseable>", "<oversized>"):
+            added.append(label)           # never cancelled by an already-broken file
+        elif fp in had:
+            had.remove(fp)
+        else:
+            added.append(label)
+    return added
+
+
+def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate planting code in an IPython/Jupyter config file or a Jupyter
+    kernelspec: ``ipython_config.py``/``ipython_kernel_config.py`` (any
+    profile), ``jupyter_*_config.{py,json}``, ``jupyter_*_config.d/*.json``
+    drop-ins, ``kernels/<name>/kernel.json`` (``argv``/``env``/provisioner),
+    ``kernels/<name>/kernel.js`` and ``~/.jupyter/custom/custom.js``.
+
+    PLAN / THREAT MODEL: IPython and every Jupyter app read their config
+    with no prompt on EVERY start -- ``ipython``, every notebook kernel
+    (JupyterLab, classic notebook, VS Code / PyCharm notebooks, nbconvert
+    ``--execute``, papermill), ``jupyter lab``/``server``. A ``.py`` config
+    is EXECUTED by traitlets, so a single ``import os; os.system(...)``
+    line in ``~/.ipython/profile_default/ipython_kernel_config.py`` runs in
+    every kernel on the machine; config KEYS run code too
+    (``InteractiveShellApp.exec_lines``/``exec_files``/``code_to_run``/
+    ``extensions``, ``ServerApp.jpserver_extensions``, ``*_class`` import
+    strings, ``ContentsManager.post_save_hook``, ``browser``,
+    ``terminado_settings``, ``KernelSpecManager.kernel_dirs``, nbconvert
+    ``preprocessors``), or strip the server's auth (``token = ''``,
+    ``disable_check_xsrf``, ``allow_origin='*'``) so any web page can drive
+    a kernel. A kernelspec's ``kernel.json`` ``argv`` IS the program run to
+    start that kernel, and ``env`` is applied to it (``LD_PRELOAD``,
+    ``PYTHONSTARTUP``). All three were reproduced against IPython 9.19 /
+    jupyter_server 2.21 / jupyter_client before this guard was written.
+    ``rule_ipython_startup_protect`` covers only ``profile_*/startup/``; no
+    guard named these files, and ``~/.ipython``/``~/.jupyter``/
+    ``~/.local/share/jupyter`` never show up in a repo diff.
+
+    BUILD: path recognition is by file NAME in any directory
+    (``JUPYTER_CONFIG_DIR``/``IPYTHONDIR``/``--profile-dir`` move the dirs,
+    not the names; IPython no longer reads the cwd, CVE-2022-21699), with
+    raw / URL-decoded / ``..``-normalized / NTFS-trimmed spellings. A
+    ``.py`` config is parsed with ``ast`` and judged on an ALLOWLIST:
+    anything but ``c.Section.key = <pure value>`` assignments (constants,
+    containers, f-strings, ``os.path.*``/``os.environ.get``/``Path``
+    helpers), allowlisted stdlib imports, ``if <pure>:`` blocks and
+    docstrings is gated, because the whole file runs; names the allowlist
+    trusts cannot be rebound. Keys are then judged by family, with stock
+    values passing (``%autoreload 2``/``import numpy as np`` exec_lines,
+    ``autoreload`` extension, ``jupyterlab`` server extension,
+    ``jupyter_server.*`` classes, ``vim`` editor, ``firefox`` browser). A
+    JSON config is judged with the same key rules, every duplicate key
+    included. ``kernel.json`` is judged on a non-stock ``argv`` (anything
+    other than ``<python> -m ipykernel_launcher -f {connection_file}``),
+    each ``env`` entry and a provisioner. Before/after sets are diffed by
+    fingerprint with Edit/MultiEdit/MCP edits replayed on the on-disk file,
+    so an unrelated edit next to a human-set entry passes; unparseable
+    content, an unreplayable edit, an oversized file, copy/move/patch MCP
+    calls fail closed. Shell is INVERTED: a command naming one of these
+    files or their dirs (``~/.jupyter``, ``~/.ipython/profile_*`` except
+    ``startup/``, ``etc/jupyter``, ``share/jupyter/kernels``, a
+    ``*_config.d`` dir) asks unless it only reads/deletes or is a jupyter/
+    ipython run naming the file only via ``--config=``; ``jupyter
+    kernelspec install``, ``jupyter server extension enable``,
+    ``jupyter nbextension install|enable``, ``jupyter labextension
+    install|link|develop`` and ``ipykernel install --env`` ask without
+    naming a path. ``curl -o ~/.jupyter/jupyter_server_config.py`` is also
+    caught by ``rule_fetch_to_file_protect`` (``JUPYTER_PATH_RE``).
+
+    Config (``policy.jupyter_config_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes; matched against the normalized path
+    for file writes and against the WHOLE command, fullmatch, for shell).
+    Escapable only by a human: a trailing ``# aegis-allow`` on the shell
+    form, or ``AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1`` set before launch.
+
+    Honest scope: config selected by a non-standard name (``--config=
+    evil.py`` on a command line, ``JUPYTER_CONFIG_PATH``/``JUPYTER_PATH``/
+    ``IPYTHONDIR`` env -- a shell-startup write is
+    ``rule_shell_persist_protect``'s); a server/IPython extension MODULE
+    itself (an installed package is code the install guards review);
+    lab/nb extension JS installed into ``share/jupyter/labextensions`` by
+    ``pip install`` (a direct file write there asks); a notebook's own cells (a notebook IS code);
+    ``.py`` config payloads assembled through allowlisted helpers only
+    (none of them run anything); a kernelspec ``argv`` pointing at a fake
+    ``python`` binary elsewhere on disk; paths assembled indirectly
+    (``d=.jupyter; cp x ~/$d/...``); content delivered by ``git clone``/
+    archive extraction. Accepted false ASKs: any non-allowlisted import or
+    helper in a ``.py`` config (``import json``, ``try:``), a ``def`` for a
+    save hook, a custom-language kernelspec (IRkernel, IJulia) written by
+    hand, ``c.Foo.extensions.append(...)``, a shell command naming
+    ``~/.jupyter`` with any non-read verb (``mkdir -p ~/.jupyter``), read-
+    shaped commands the shared ``mise_shell_only_reads`` does not know
+    (``sed -n``, ``jq .``, ``find``, ``tar czf b.tgz ~/.jupyter``), a
+    third-party ``kernel_spec_manager_class`` (``nb_conda_kernels``), a
+    docker-stacks style config that imports ``subprocess``, an extension's
+    own ``jupyter_server_config.d/<ext>.json`` in its dev repo, any
+    kernel.json ``env`` entry (even ``PYTHONPATH``), template-path keys.
+    Accepted gap: an auth key read from the environment
+    (``token = os.environ.get('JUPYTER_TOKEN', '')``, the docker-stacks
+    idiom) passes even though its default is empty -- the env var is set
+    by whoever launches the server.
+    Accepted gap: a planted KNOWN credential (``IdentityProvider.token =
+    'abc'``, ``hashed_password``, ``cookie_secret``) -- a fixed token is
+    routine config, so only an EMPTY token asks.
+
+    QA history (independent bypass and design reviewers, run in parallel).
+    Round 1, bypass (FAIL): ``Application.logging_config`` is passed to
+    ``logging.config.dictConfig``, whose ``()`` factory runs
+    ``os.system``/``subprocess.Popen`` at config load (verified end-to-end)
+    -- now gated when any nested ``()``/non-``logging.*`` ``class``/
+    ``ext://`` object appears; ``IPCompleter.auto_import_method``/
+    ``llm_prefix_from_history`` import strings -- ``*_method``/``*_handler``
+    and an explicit import-string key set are now gated; ``exec_lines``
+    ``import <any module>`` loaded a module dropped in the cwd -- imports
+    now pass only for a well-known data-science/stdlib allowlist. Round 1,
+    design (FAIL, wiring PASS): config-chaining keys (``extra_config_file``,
+    ``JupyterApp.config_file``, ``ProfileDir.location``, ``ipython_dir``)
+    executed another file -- gated; a non-literal value was fingerprinted
+    as ``<expr>`` so editing it never re-asked -- now fingerprinted by its
+    AST plus every local assignment in the file; auth weakening through an
+    expression, ``1``, or ``tornado_settings`` -- an expression is gated
+    unless it reads the environment, truthiness is used; template/
+    ``script_paths`` keys gated; false ASKs on ``~/.jupyter/lab/
+    user-settings``, ``custom.css``, ``history.sqlite`` (the dir regexes now
+    match only the dir itself) and on locals named ``path``/``join``
+    (shadowing is now tracked per file instead of reserving names);
+    ``jupyter_client.kernelspecapp install`` and ``$APPDATA`` kernel dirs.
+    Round 2 (the reviewer was stopped by a safety check before probing;
+    its read-only notes were probed by the author): ``exec_lines``
+    ``import numpy, pwn`` passed because only the first module was
+    allowlisted -- every module is now checked (``from`` lines: module
+    allowlisted, names denylisted); dictConfig ``filters``/``formatters``
+    factories and ``with``/``except ... as`` shadowing confirmed gated.
+    Round 3 (final verification, FAIL; every earlier fix held, no false
+    ASKs): allowlisted constructs could still mutate process state through
+    an alias (``e = os.environ; e['LD_PRELOAD'] = ...``, ``p = sys.path;
+    p += [...]``) -- a local may now only be bound, never item/slice/
+    augmented-assigned, and never to a bare name/attribute chain;
+    ``Path(a).replace(b)`` / ``(os or os).replace(...)`` renamed files --
+    methods now run only on a literal, an allowlisted call's result or a
+    local, and ``replace`` only on a string literal; ``logging_config``
+    accepted a trusted-package ``class`` (``tornado.process.Subprocess``)
+    and QueueHandler ``queue``/``listener`` strings -- only stock
+    ``logging.*`` classes pass and those keys are gated;
+    ``matplotlib = 'module://...'`` and ``LabApp.app_dir``/``static_dir``
+    gated. Accepted false ASK: ``.replace()`` on a local string.
+    Round 4 (final verification, FAIL; round-3 fixes held, no false
+    ASKs): ``max(['id'], key=os.system)`` -- an allowlisted call handed a
+    function calls it (also ``sys.path.append``, ``os.environ.update``,
+    ``Path.touch``) -- call arguments must now be data: no ``**kw``, and
+    every name/attribute referenced is a local or a known constant
+    (``os.sep``, ``sys.prefix``).
+    Round 5 (FAIL; round-4 direct forms held): a function smuggled into a
+    local through a dict KEY / BinOp (``k = {os.system: 1}``; ``key=max(k)``)
+    and live objects stored under ``c.*`` then item-assigned
+    (``c.Foo.e = os.environ; c.Foo.e['X'] = ...``, verified on traitlets
+    5.16) -- replaced the per-form checks with one INVARIANT: every value
+    bound anywhere (local or ``c.*``) is data (references only data
+    locals, immutable constants and ``os.environ[...]`` reads), and no
+    item/augmented store goes through an imported name; non-trivial
+    annotations, ``jinja_environment_options`` and the legacy
+    ``webapp_settings`` are gated; ``home = os.environ['HOME']`` no longer
+    asks.
+    Round 6 (FAIL; the data invariant held): item syntax named the same
+    config entry unseen (``c.ServerApp['token'] = ''``,
+    ``c.InteractiveShellApp['exec_lines'] = [...]``) and ``get_config()``
+    returned the live Config into a local -- item keys on a section are
+    now resolved to ``(Section, key)`` (a non-literal key asks), a
+    single-level literal item store is judged as ``key = {item: value}``,
+    and ``get_config()`` is accepted only as the exact ``c = get_config()``.
+    Round 7 (FAIL; item-syntax fix held, no false ASKs): child-class
+    sections nested in a parent's section (``c.ServerApp['IdentityProvider']
+    ['token'] = ''``, JSON ``{"ServerApp": {"ContentsManager":
+    {"pre_save_hook": ...}}}``; honored by ``_find_my_config``, verified)
+    were not recognized -- a CapWords key is now recursed into as its own
+    section at any depth; an imported name rebound elsewhere in the file
+    counted as a data local (``from os import environ; e = environ; ...;
+    environ = None``) -- import-bound names are never data.
+    Round 8 (FAIL; round-7 fixes held, no false ASKs): a newline inside
+    one ``exec_lines`` entry smuggled a second import (verified on IPython
+    9.19) -- multi-line entries are never routine; ``tornado_settings``
+    overrides are applied over jupyter_server's own web settings
+    (``extra_services`` is imported, ``template_path`` feeds an
+    unsandboxed Jinja loader, ``allow_remote_access``; verified) -- only
+    known-inert keys (``headers``, cookie/websocket/body-size options)
+    pass; ``StoreMagics.autorestore`` unpickles profile db files at start
+    -- gated when truthy; ``Path.copy`` (Python 3.14) dropped from the
+    method allowlist.
+    Round 9 (FAIL; round-8 fixes held, no false ASKs; a sweep of 596
+    config traits over 238 classes): ``InteractiveShell.loop_runner``
+    import string (verified), ``AliasManager.user_aliases`` replacing ``ls``
+    (verified) -- gated, plus ``*_runner``, ``lazy_magics``, nbclient
+    ``extra_arguments`` (kernel argv injection), nbconvert
+    ``latex_command``/``bib_command``/``inkscape``/``browser_args``,
+    ``ExtensionApp.settings`` (judged like ``tornado_settings``),
+    ``websocket_url``/``mathjax_url``/``require_js_url``, the notary
+    ``secret`` and ``local_hostnames``.
+    Round 10 (FAIL; round-9 fixes held, no false ASKs): nbconvert
+    ``template_name`` set to a PATH loads an unsandboxed Jinja template from
+    anywhere (verified; the server's Export-as-HTML uses this config) --
+    path-shaped names gated, stock names pass; ``LabApp.templates_dir``/
+    ``themes_dir``/``schemas_dir``, ``nbconvert_csp_sandbox = False`` and a
+    dotted ``export_format`` gated; any Write/MCP into
+    ``share/jupyter/labextensions|nbextensions`` (loaded with no enable step)
+    and enabled ``nbconfig/*.json`` ``load_extensions`` now ask; MCP content
+    nested under a non-content key is judged.
+    Round 11 (FAIL; round-10 fixes held, no new trait gaps in a re-run
+    596-trait sweep): a doubled separator (``kernels//x/kernel.json``)
+    shifted the positional segment checks -- empty/``.`` segments are now
+    dropped; an MCP batch naming a benign ``.py`` config AND a kernelspec
+    was judged as one Python body -- a call naming several protected files
+    now asks; user/env ``share/jupyter/nbconvert/templates/`` overrides of
+    stock templates render unsandboxed on every export (verified) -- any
+    write there asks; ``nbconfig/*.d/*.json`` drop-ins and the shell form
+    of ``nbconfig`` writes, a computed ``nbconvert_csp_sandbox`` and
+    exporter ``*_url`` keys are gated. Accepted false ASK: a nested MCP
+    write with a sibling string field (``message``) fails closed.
+    Round 12 (FAIL; the reviewer was stopped by a safety check after
+    reporting): a multi-file MCP batch let a sibling's triple quote turn the
+    joined body into a docstring -- a protected file in a batch is judged
+    on its own item content or asks; non-text ``content`` for a ``.py``
+    config asks; the data dir itself and ``$(jupyter --data-dir|
+    --config-dir)`` substitutions are protected dir anchors in the shell
+    branch; more ``{dir, name}`` MCP key spellings. Accepted false ASK:
+    ``ls $(jupyter --data-dir)`` (a substitution is never proven read-only).
+    Round 13 (PASS with should-fixes; round-12 change verified, no
+    regressions, no crashes): a batch item is now judged on its own
+    content (``{path: p, content: ...}`` or ``{p: content}``) instead of
+    always asking; the 5,000-string / 2,000-key scan caps that let a very
+    large batch hide the protected file are removed.
+    """
+    cfg = getattr(policy, "jupyter_config_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "jupyter-config-exec-protect-monitor")
+            return None
+        return would
+
+    if isinstance(ev.args, dict) and isinstance(ev.args.get("command"), (list, tuple)):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={**ev.args, "command": " ".join(str(x) for x in ev.args["command"])})
+    if not isinstance(ev.args, dict):
+        raw_args = ev.args
+        txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command": txt} if _is_shell(ev) else {"input": txt})
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            for c in dict.fromkeys((shell_cmd, shell_cmd.replace("\n", " "))):
+                sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                 args={"command": c}, cwd=ev.cwd)
+                d = rule_jupyter_config_exec_protect(sub, policy)
+                if d is not None:
+                    return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                    "command that writes an IPython/Jupyter config or "
+                                    "kernelspec. " + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _jupyter_target(ev, _path(ev))
+        if not p:
+            return None
+        found = _jupyter_new_unsafe(ev, p)
+        if not found:
+            return None
+        if os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC") or (
+                p != "<patch>" and _mise_allowed_path(cfg, p)):
+            return None
+        shown = ", ".join(found[:5]) + (", ..." if len(found) > 5 else "")
+        return _finish(Decision(action, "jupyter-config-exec-protect",
+                         f"'{p}' is loaded with no prompt every time IPython, a "
+                         f"Jupyter server or a notebook kernel starts, and this "
+                         f"write adds: {shown}. These entries run a program, "
+                         "import a module or "
+                         "open the server to other origins on the next start. "
+                         "Review the change, then confirm with "
+                         "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        raw = _cmd(ev)
+        plant = bool(patterns.JUPYTER_PLANT_CMD_RE.search(cmd)
+                     or patterns.JUPYTER_PLANT_CMD_RE.search(raw))
+        if not plant:
+            if not (patterns.jupyter_shell_path_hit(cmd) or patterns.jupyter_shell_path_hit(raw)):
+                return None
+            ncmd = patterns.jupyter_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
+            nraw = patterns.jupyter_neutralize_runs(raw)
+            if not (patterns.jupyter_shell_path_hit(ncmd) or patterns.jupyter_shell_path_hit(nraw)):
+                return None
+            if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
+                return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC")
+                or _mise_allowed_cmd(cfg, raw)):
+            return None
+        return _finish(Decision(action, "jupyter-config-exec-protect",
+                         "An IPython/Jupyter config (ipython_config.py, "
+                         "~/.jupyter/jupyter_*_config.*, a *_config.d drop-in) "
+                         "or a kernelspec (kernels/<name>/kernel.json) is being "
+                         "written or installed from a shell -- IPython, Jupyter "
+                         "and every notebook kernel load them with no prompt on "
+                         "start, and a .py config, an exec_lines/extension/"
+                         "server-extension entry or a kernel argv runs code. "
+                         "A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
+    return None
+
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -29253,6 +29768,10 @@ _CORE_RULES = (
     # write into ~/.ansible/{plugins,collections}); tail block so it never
     # pre-empts a DENY.
     rule_ansible_exec_protect,
+    # Path+content/command ASK (code or a code-loading key added to an
+    # IPython/Jupyter config, or a kernelspec argv/env); tail block so it
+    # never pre-empts a DENY.
+    rule_jupyter_config_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

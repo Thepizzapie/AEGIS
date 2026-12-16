@@ -17820,3 +17820,1196 @@ def ansible_cfg_unsafe_entries(content) -> list:
             seen.add(fp)
             out.append((f"[{s}] {k}{lab}"[:80], fp))
     return out
+
+
+# ---- IPython/Jupyter config & kernelspec exec hijack ------------------------
+# (`rules.rule_jupyter_config_exec_protect`)
+# IPython and every Jupyter app load their config with no prompt on EVERY
+# start: `ipython_config.py`/`ipython_kernel_config.py` from the active
+# profile dir (`~/.ipython/profile_*/`, plus `<sys.prefix>/etc/ipython`,
+# `/usr/local/etc/ipython`, `/etc/ipython`), and `jupyter_<app>_config.py`
+# (`.json` too) from `~/.jupyter`, `<sys.prefix>/etc/jupyter`,
+# `/usr/local/etc/jupyter`, `/etc/jupyter`. A `.py` config file is
+# EXECUTED top to bottom by traitlets (`exec(compile(...))`), so any
+# statement in it is code. Traitlets keys run code too:
+# `InteractiveShellApp.exec_lines`/`exec_files`/`code_to_run`/`extensions`,
+# `ServerApp.jpserver_extensions` (module import), `*_class` (import
+# string), `ContentsManager.pre_save_hook`/`post_save_hook`, `browser`,
+# `terminado_settings.shell_command`, `KernelSpecManager.kernel_dirs`. The
+# `jupyter_server_config.d/*.json` drop-ins enable server extensions. A
+# kernelspec's `kernels/<name>/kernel.json` `argv` IS the command Jupyter,
+# VS Code and nbconvert run to start a kernel, and its `env` is applied to
+# that process; `kernel.js` beside it is loaded into the classic notebook
+# page. All verified against IPython 9.19 / jupyter_server 2.21 /
+# jupyter_client (profile config, ~/.jupyter config and a user kernelspec
+# argv each ran a planted payload on the next normal start). IPython no
+# longer reads config from the current directory (CVE-2022-21699).
+_JUPYTER_CFG_STEM = (r"(?:ip(?:ython(?:_kernel|_qtconsole|_notebook)?|controller|engine|cluster)"
+                     r"|jupyter(?:_[a-z0-9][a-z0-9_\-]*)?)_config")
+_JUPYTER_STEM_RE = re.compile(_JUPYTER_CFG_STEM, re.IGNORECASE)
+JUPYTER_CFG_PATH_RE = re.compile(
+    _HTTP_RC_B + _JUPYTER_CFG_STEM + r"\.(?:py|json)" + _BUNFIG_END, re.IGNORECASE)
+JUPYTER_CONFD_PATH_RE = re.compile(
+    _HTTP_RC_B + _JUPYTER_CFG_STEM + r"\.d" + _WIN_TRIM + r"[/\\]+[^/\\\s'\"]*\.json"
+    + _BUNFIG_END, re.IGNORECASE)
+JUPYTER_KERNEL_PATH_RE = re.compile(
+    r"(?:^|[^\w.\-])kernels" + _WIN_TRIM + _SEP + r"[\w.\-]+" + _WIN_TRIM + _SEP
+    + r"kernel\.js(?:on)?" + _BUNFIG_END, re.IGNORECASE)
+# Classic notebook / nbclassic load `~/.jupyter/custom/custom.js` into every page.
+JUPYTER_CUSTOM_JS_RE = re.compile(
+    r"(?:^|[^\w.\-])\.jupyter" + _WIN_TRIM + _SEP + r"custom" + _WIN_TRIM + _SEP
+    + r"custom\.js" + _BUNFIG_END, re.IGNORECASE)
+# What `rule_fetch_to_file_protect` registers (file targets only).
+JUPYTER_PATH_RE = re.compile(
+    r"(?:" + JUPYTER_CFG_PATH_RE.pattern + r")|(?:" + JUPYTER_CONFD_PATH_RE.pattern
+    + r")|(?:" + JUPYTER_KERNEL_PATH_RE.pattern + r")|(?:" + JUPYTER_CUSTOM_JS_RE.pattern
+    + r")", re.IGNORECASE)
+# Shell-only: the DIRECTORIES those files live in, so `cp -r evil/
+# ~/.jupyter` or `cp x.json ~/.jupyter/jupyter_server_config.d/` (a dir
+# target, no file name) still counts. `.ipython/profile_*/startup/` is
+# `rule_ipython_startup_protect`'s (content-gated) and excluded here.
+_JUPYTER_DIR_END = _WIN_TRIM + r"(?=[/\\;&|)(<>`}:,]|\s|['\"]|$)"
+# The dir ITSELF (optionally with a trailing slash), not a file below it:
+# `~/.jupyter/lab/user-settings/...`, `custom.css`, `history.sqlite` are not
+# config (QA round 1); config files below are matched by name instead.
+_JUPYTER_DIR_ONLY_END = (_WIN_TRIM + r"(?:[/\\]+(?:\.[/\\]*)*)?"
+                         + r"(?=[;&|)(<>`}:,]|\s|['\"]|$)")
+JUPYTER_DIR_RE = re.compile(
+    r"(?:^|[^\w.\-])\.jupyter" + _JUPYTER_DIR_ONLY_END
+    + r"|(?:^|[^\w.\-])\.ipython" + _WIN_TRIM + _SEP + r"profile_[\w.\-]*"
+    + _JUPYTER_DIR_ONLY_END
+    + r"|(?:^|[^\w.\-])etc" + _WIN_TRIM + _SEP + r"(?:jupyter|ipython)" + _JUPYTER_DIR_ONLY_END
+    + r"|(?:^|[^\w.\-%$])(?:share|Library|Roaming|APPDATA%?|\$\{?APPDATA\}?)"
+    + _WIN_TRIM + _SEP + r"jupyter"
+    + _WIN_TRIM + _SEP + r"(?:kernels|nbextensions|labextensions|nbconvert)" + _JUPYTER_DIR_END
+    + r"|(?:^|[^\w.\-])(?:\.jupyter|etc" + _WIN_TRIM + _SEP + r"jupyter)" + _WIN_TRIM + _SEP
+    + r"nbconfig" + _JUPYTER_DIR_END
+    # QA round 12: the data dir ITSELF (`cp -r stage/kernels ~/.local/share/
+    # jupyter/`) and `$(jupyter --data-dir)` / `--config-dir` substitutions.
+    + r"|(?:^|[^\w.\-%$])(?:share|Library|Roaming|APPDATA%?|\$\{?APPDATA\}?)" + _WIN_TRIM + _SEP
+    + r"jupyter" + _JUPYTER_DIR_ONLY_END
+    + r"|jupyter(?:\s+|-)?\s*--(?:data|config|runtime)-dir\b"
+    + r"|\bjupyter_(?:data|config)_dir\b"
+    + r"|" + _HTTP_RC_B + _JUPYTER_CFG_STEM + r"\.d" + _JUPYTER_DIR_END,
+    re.IGNORECASE)
+
+_JUPYTER_TRIM_RE = re.compile(r"[ .]*(?::[^\s/\\]*)?$")
+
+
+def jupyter_kind(path) -> str:
+    """'pycfg' (an IPython/Jupyter `.py` config file), 'jsoncfg' (a `.json`
+    config file or a `*_config.d/*.json` drop-in), 'kernel' (a kernelspec
+    `kernels/<name>/kernel.json`), 'kerneljs' (`kernels/<name>/kernel.js`),
+    else ''. Raw, URL-decoded and `..`-normalized spellings are all tried;
+    NTFS ` .`/`::$DATA` trims are tolerated."""
+    if not isinstance(path, str) or not path or "\n" in path or len(path) > 4096:
+        return ""
+    for c in _ansible_path_cands(path):
+        segs = [s for s in c.replace("\\", "/").split("/")]
+        if segs and segs[-1] == "":
+            return ""                          # a directory, not a file
+        # `kernels//x/kernel.json`, `a/./b`: an empty or `.` segment is not
+        # a directory level (QA round 11: it shifted parent/grand).
+        segs = [x for x in segs if x not in ("", ".")]
+        segs = [_JUPYTER_TRIM_RE.sub("", s) if i == len(segs) - 1 else s.rstrip(" .") or s
+                for i, s in enumerate(segs)]
+        if not segs:
+            continue
+        base = segs[-1].lower()
+        parent = segs[-2].lower() if len(segs) > 1 else ""
+        grand = segs[-3].lower() if len(segs) > 2 else ""
+        stem, dot, ext = base.rpartition(".")
+        if dot and _JUPYTER_STEM_RE.fullmatch(stem):
+            if ext == "py":
+                return "pycfg"
+            if ext == "json":
+                return "jsoncfg"
+        if ext == "json" and parent.endswith(".d") and _JUPYTER_STEM_RE.fullmatch(parent[:-2]):
+            return "jsoncfg"
+        if base == "custom.js" and parent == "custom" and grand == ".jupyter":
+            return "kerneljs"                  # classic notebook loads it on every page
+        low = [x.lower() for x in segs]
+        # Prebuilt JupyterLab / classic extensions are loaded into the page
+        # with no enable step (QA round 10); any file below these dirs.
+        for i in range(len(low) - 2):
+            if low[i] == "jupyter" and low[i + 1] in ("labextensions", "nbextensions"):
+                return "kerneljs"
+            # User/env nbconvert templates override the stock ones and run
+            # as unsandboxed Jinja on every export (QA round 11, verified).
+            if low[i] == "jupyter" and low[i + 1] == "nbconvert" and i + 2 < len(low) - 1 \
+                    and low[i + 2] == "templates":
+                return "kerneljs"
+        if ext == "json" and (parent == "nbconfig" or (parent.endswith(".d") and grand == "nbconfig")):
+            return "jsoncfg"                   # `load_extensions` (classic notebook / drop-ins)
+        if grand == "kernels" and re.fullmatch(r"[\w.\-]+", parent or "-"):
+            if base == "kernel.json":
+                return "kernel"
+            if base == "kernel.js":
+                return "kerneljs"
+    return ""
+
+
+# Representative names a glob/brace word is tested against, and decoys that
+# mark a glob as too generic to count (`*.py`, `*.json`, `*config*.py`...).
+_JUPYTER_GLOB_NAMES = (
+    "ipython_config.py", "ipython_kernel_config.py", "ipython_config.json",
+    "ipython_kernel_config.json", "jupyter_config.py", "jupyter_config.json",
+    "jupyter_server_config.py", "jupyter_server_config.json",
+    "jupyter_notebook_config.py", "jupyter_notebook_config.json",
+    "jupyter_lab_config.py", "jupyter_nbconvert_config.py", "kernel.json",
+    "jupyter_server_config.d", "jupyter_notebook_config.d", ".jupyter")
+_JUPYTER_GLOB_DECOYS = ("zzzz.py", "zzzz.json", "app_config.py", "app_config.json",
+                        "config.py", "config.json", "settings.json", "package.json",
+                        "tsconfig.json", "zzzz", ".zzzz", "zzzz.d")
+
+
+def _jupyter_any_re(s: str) -> bool:
+    return bool(JUPYTER_PATH_RE.search(s) or JUPYTER_DIR_RE.search(s))
+
+
+def jupyter_shell_path_hit(cmd) -> bool:
+    """True if a shell command names an IPython/Jupyter config file, a
+    `*_config.d` drop-in dir, a kernelspec file, or one of their parent
+    dirs (`~/.jupyter`, `~/.ipython/profile_*`, `etc/jupyter`,
+    `share/jupyter/kernels`) -- literally, through backslash escapes, quote
+    splitting, `..` segments, or a glob/brace word bash would expand to one."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    if _jupyter_any_re(cmd):
+        return True
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd and _jupyter_any_re(unesc):
+        return True
+    for q in ("'", '"'):
+        if q in unesc and _jupyter_any_re(unesc.replace(q, "")):
+            return True
+    norm = _ed_dotdot_normalize(unesc.replace("'", "").replace('"', ""))
+    if norm != unesc and _jupyter_any_re(norm):
+        return True
+    budget = 0
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc.replace("'", "").replace('"', ""))):
+        if i > 8000:
+            return True                       # fail closed on absurd input
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        if len(w) > 400:
+            return True
+        for cand in _brace_expand(w):
+            budget += 1
+            if budget > 4000:
+                return True
+            if _jupyter_any_re("/" + cand):
+                return True
+            for seg in [s for s in cand.replace("\\", "/").split("/") if s]:
+                lc = seg.lower()
+                if not any(c in lc for c in "*?["):
+                    continue
+                if any(fnmatch.fnmatchcase(d, lc) for d in _JUPYTER_GLOB_DECOYS):
+                    continue                  # too generic (`*.py`, `*`)
+                if any(fnmatch.fnmatchcase(n, lc) for n in _JUPYTER_GLOB_NAMES):
+                    return True
+                if fnmatch.fnmatchcase(".ipython", lc) or fnmatch.fnmatchcase("kernels", lc):
+                    return True
+    return False
+
+
+# Commands that install/enable code Jupyter later loads without naming a
+# protected path: `jupyter kernelspec install <dir>` (copies a kernel.json
+# whose argv is arbitrary), `ipykernel install --env K V` (adds env to the
+# kernelspec), server/nb/lab extension enable/install/link/develop.
+JUPYTER_PLANT_CMD_RE = re.compile(
+    r"(?:^|[\s;&|(`/\\])jupyter(?:[\s\-]+)(?:"
+    r"kernelspec\s+install"
+    r"|server\s+extension\s+enable|serverextension\s+enable"
+    r"|nbextension\s+(?:install|enable)"
+    r"|labextension\s+(?:install|link|develop))(?![\w\-])"
+    r"|(?:^|[\s;&|(`/\\])jupyter_client\.kernelspecapp\s+install\b"
+    r"|(?:^|[\s;&|(`/\\])ipykernel(?:\.kernelspec)?\s+install\b[^;&|\n]*?\s--env(?:[\s=]|$)",
+    re.IGNORECASE)
+
+_JUPYTER_RUN_TOOLS = frozenset((
+    "jupyter", "jupyter-lab", "jupyter-notebook", "jupyter-server", "jupyter-nbconvert",
+    "jupyter-console", "jupyter-qtconsole", "jupyter-execute", "jupyter-nbclassic",
+    "ipython", "ipython3", "voila"))
+_JUPYTER_READ_FLAG_RE = re.compile(
+    r"^--(?:config|profile-dir|ipython-dir|config-dir)(?:=.*)?$", re.IGNORECASE)
+
+
+def jupyter_neutralize_runs(cmd: str) -> str:
+    """`cmd` with every plain jupyter/ipython run whose ONLY mention of a
+    protected path is a `--config=<file>` (or `--profile-dir`/`--ipython-dir`)
+    argument replaced by `true`. A segment with a redirect, substitution,
+    quote, glob, a plant subcommand, or a second mention keeps its form."""
+    if not isinstance(cmd, str) or len(cmd) > 200_000:
+        return cmd
+    out = []
+    for seg in _BUNFIG_SEG_SPLIT_RE.split(cmd):
+        if _BUNFIG_SEG_SPLIT_RE.fullmatch(seg or "x"):
+            out.append(seg)
+            continue
+        if any(c in seg for c in "<>`$'\"\\(){}*?[") or JUPYTER_PLANT_CMD_RE.search(seg):
+            out.append(seg)
+            continue
+        words = seg.split()
+        i = 0
+        while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]) \
+                and not jupyter_shell_path_hit(words[i]):
+            i += 1
+        for la in _ANSIBLE_LAUNCHERS + (("python", "-m"), ("python3", "-m")):
+            if tuple(x.lower() for x in words[i:i + len(la)]) == la:
+                i += len(la)
+                break
+        if i < len(words) and words[i].lower() in _JUPYTER_RUN_TOOLS:
+            rest, kept, j = words[i + 1:], [], 0
+            while j < len(rest):
+                w = rest[j]
+                if w.lower() in ("--data-dir", "--config-dir", "--runtime-dir", "--paths", "--json"):
+                    j += 1                     # flags that only PRINT a dir
+                    continue
+                if _JUPYTER_READ_FLAG_RE.match(w):
+                    j += 1 if "=" in w else 2
+                    continue
+                kept.append(w)
+                j += 1
+            if not jupyter_shell_path_hit(" ".join(kept)):
+                out.append(" true ")
+                continue
+        out.append(seg)
+    return "".join(out)
+
+
+# ---- content check ------------------------------------------------------------
+# Modules whose import strings / extension names are the stock Jupyter /
+# IPython stack (a `*_class` value, a server extension, an nbconvert
+# preprocessor). Anything else names code the reviewer has not seen.
+_JUPYTER_TRUSTED_PKGS = frozenset((
+    "jupyter_server", "jupyter_client", "jupyter_core", "jupyterlab", "jupyterlab_server",
+    "notebook", "notebook_shim", "nbclassic", "ipykernel", "IPython", "traitlets",
+    "nbconvert", "nbformat", "nbclient", "jupyter_server_terminals", "jupyter_lsp",
+    "jupyter_server_fileid", "jupyter_server_ydoc", "jupyter_collaboration",
+    "jupyterlab_git", "jupyter_resource_usage", "jupytext", "nbdime", "voila",
+    "jupyterhub", "jupyter_events", "tornado", "ipywidgets", "widgetsnbextension",
+    "jupyter_server_mathjax"))
+_JUPYTER_SAFE_SHELL_EXTS = frozenset((
+    "autoreload", "storemagic", "line_profiler", "memory_profiler", "rpy2.ipython",
+    "sql", "ipython_autotime", "jupyter_black", "nb_black", "lab_black"))
+# Each exec_lines entry that is only one of these is routine.
+_JUPYTER_SAFE_EXEC_LINE_RE = re.compile(
+    r"\s*(?:"
+    r"%autoreload(?:\s+(?:\d|all|off|now|explicit|complete))?"
+    r"|%load_ext\s+(?:autoreload|storemagic|line_profiler|memory_profiler|ipython_autotime)"
+    r"|%matplotlib(?:\s+[\w-]+)?"
+    r"|%precision(?:\s+[\w%.]+)?"
+    r"|%config\s+InlineBackend\.[\w]+\s*=\s*(?:'[\w\s.,-]*'|\"[\w\s.,-]*\"|\{[\w\s'\",:.-]*\}|[\w.]+)"
+    r"|import\s+[A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*"
+    r"|from\s+[A-Za-z_][\w.]*\s+import\s+[\w\s,*]+"
+    r")\s*;?\s*")
+# Modules an exec_lines `import` must not name (they are the payload).
+_JUPYTER_EXEC_IMPORT_BAD = frozenset((
+    "os", "subprocess", "pty", "ctypes", "socket", "urllib", "http", "requests",
+    "shutil", "builtins", "importlib", "runpy", "code", "codecs", "base64", "pickle",
+    "marshal", "sys", "posix", "nt", "multiprocessing", "asyncio", "webbrowser",
+    "ftplib", "smtplib", "telnetlib", "zipimport", "pydoc", "platform", "commands",
+    "httpx", "aiohttp", "paramiko", "pexpect", "sh", "plumbum", "cffi"))
+# Modules an exec_lines `import` may name (QA round 1: any other top-level
+# module -- one the agent dropped into the project -- runs at kernel start).
+_JUPYTER_EXEC_IMPORT_OK = frozenset((
+    "numpy", "pandas", "polars", "scipy", "sklearn", "matplotlib", "seaborn", "plotly",
+    "bokeh", "altair", "statsmodels", "sympy", "torch", "tensorflow", "keras", "jax",
+    "xarray", "dask", "pyarrow", "networkx", "IPython", "ipywidgets", "tqdm", "math",
+    "json", "re", "datetime", "collections", "itertools", "functools", "pathlib",
+    "typing", "dataclasses", "random", "statistics", "time", "pprint", "decimal",
+    "fractions", "string", "textwrap", "warnings", "logging", "csv", "glob", "copy"))
+_JUPYTER_ALWAYS_KEYS = frozenset((
+    "exec_files", "code_to_run", "file_to_run", "module_to_run", "kernel_cmd",
+    "browser", "shell_command", "editor", "terminado_settings", "kernel_dirs",
+    "extra_labextensions_path", "labextensions_path", "extra_nbextensions_path",
+    "nbextensions_path", "extra_static_paths", "static_paths", "extra_services",
+    "startup_command", "command", "cmd", "argv", "kernel_provisioner",
+    "default_provisioner_name", "load_subconfig",
+    # Chain another config file / relocate the profile (QA round 1).
+    "extra_config_file", "config_file", "config_file_name", "config_dir", "ipython_dir",
+    # Jinja templates run unsandboxed; %%script interpreters.
+    "extra_template_paths", "template_paths", "extra_template_basedirs", "template_file",
+    "script_paths",
+    # JupyterLab serves the page's JS from these (QA round 3 note).
+    "app_dir", "static_dir",
+    # Jinja `extensions` are import strings; `finalize` etc. are callables.
+    "jinja_environment_options", "jinja_template_vars",
+    # QA round 9 trait sweep: IPython aliases (`ls` -> any command), lazily
+    # loaded magic modules, kernel argv injection via nbclient, programs
+    # nbconvert runs, URLs the page loads scripts / connects sockets from,
+    # the notebook-trust signing secret.
+    "user_aliases", "default_aliases", "lazy_magics", "extra_arguments",
+    "latex_command", "bib_command", "inkscape", "browser_args", "websocket_url",
+    "mathjax_url", "require_js_url", "secret", "secret_file", "local_hostnames",
+    # JupyterLab dirs its page is rendered / themed from (QA round 10).
+    "templates_dir", "themes_dir", "schemas_dir"))
+_JUPYTER_EXT_KEYS = frozenset(("extensions", "extra_extensions", "extra_extension",
+                               "default_extensions"))
+_JUPYTER_SERVER_EXT_KEYS = frozenset(("jpserver_extensions", "nbserver_extensions",
+                                      "server_extensions", "load_extensions"))
+_JUPYTER_WILDCARD = object()      # sentinel: a value that is not a literal
+# Traits that take an import string (`DottedObjectName`/`Type`/`Callable`) without
+# a `_class` suffix (QA round 1: `IPCompleter.auto_import_method`,
+# `TerminalInteractiveShell.llm_prefix_from_history`).
+_JUPYTER_IMPORT_STRING_KEYS = frozenset((
+    "filters", "exporters", "writer", "packer", "unpacker", "kernel_spec_manager",
+    "auto_import_method", "llm_prefix_from_history", "loop_runner", "print_method", "websocket_handler",
+    "client_factory", "kernel_manager", "notary", "identity_provider", "authorizer"))
+_JUPYTER_NESTED_CMD_KEYS = frozenset(("command", "cmd", "argv", "shell_command"))
+# Stock values for keys that name a program (`TerminalInteractiveShell.editor`,
+# `ServerApp.browser`): a bare editor / browser name, nothing else.
+_JUPYTER_SAFE_EDITOR_RE = re.compile(
+    r"(?:n?vim?|nano|emacs(?:\s+-nw)?|code(?:\s+(?:--wait|-w))?|subl(?:\s+-w)?|micro|gedit"
+    r"|kate|notepad(?:\+\+)?|mate(?:\s+-w)?|hx|helix|kak|joe|pico|ed)")
+_JUPYTER_SAFE_BROWSER_RE = re.compile(
+    r"(?:firefox|google-chrome(?:-stable)?|chromium(?:-browser)?|chrome|safari|brave(?:-browser)?"
+    r"|microsoft-edge|opera|epiphany|lynx|w3m|xdg-open|open(?:\s+-a\s+[A-Za-z][\w ]{0,40}?)?)"
+    r"(?:\s+%s)?")
+
+
+_JUPYTER_LOG_SAFE_CLASS_RE = re.compile(
+    r"logging\.(?:StreamHandler|FileHandler|NullHandler|Formatter|Filter"
+    r"|handlers\.(?:RotatingFileHandler|TimedRotatingFileHandler|WatchedFileHandler"
+    r"|SysLogHandler|QueueHandler|MemoryHandler))")
+
+
+def _jupyter_logging_unsafe(v, depth: int = 0) -> bool:
+    """True if a dictConfig mapping names a factory (`()`), a non-stock
+    `class`, or an `ext://` object other than sys.stdout/stderr."""
+    if depth > 30:
+        return True
+    if isinstance(v, dict):
+        for kk, vv in v.items():
+            ks = str(kk).strip()
+            if ks == "()" or ks == "." or "(" in ks:
+                return True
+            # QueueHandler `queue`/`listener` strings are resolved (imported
+            # and called) by dictConfig (QA round 3).
+            if ks.lower() in ("queue", "listener", "handler_class") and not _jupyter_empty(vv):
+                return True
+            if ks.lower() in ("class", "klass") and not (
+                    isinstance(vv, str) and _JUPYTER_LOG_SAFE_CLASS_RE.fullmatch(vv.strip())):
+                return True
+            if _jupyter_logging_unsafe(vv, depth + 1):
+                return True
+        return False
+    if isinstance(v, (list, tuple, set)):
+        return any(_jupyter_logging_unsafe(x, depth + 1) for x in v)
+    if isinstance(v, str):
+        t = v.strip().lower()
+        return t.startswith("ext://") and t not in ("ext://sys.stdout", "ext://sys.stderr")
+    return False
+
+
+def _jupyter_trusted_import(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    s = v.strip()
+    if not re.fullmatch(r"[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*(?::[A-Za-z_]\w*)?", s):
+        return False
+    return s.split(".")[0].split(":")[0] in _JUPYTER_TRUSTED_PKGS
+
+
+def _jupyter_empty(v) -> bool:
+    return v is None or v is False or (isinstance(v, (str, bytes, list, tuple, dict, set))
+                                         and len(v) == 0)
+
+
+_JUPYTER_TORNADO_SAFE_KEYS = frozenset((
+    "headers", "xsrf_cookies", "cookie_options", "compress_response",
+    "websocket_ping_interval", "websocket_ping_timeout", "websocket_max_message_size",
+    "max_body_size", "max_buffer_size", "static_hash_cache", "serve_traceback",
+    "xsrf_cookie_kwargs", "cookie_secret", "login_url"))
+_JUPYTER_WEAKEN_KEYS = frozenset(("token", "disable_check_xsrf", "allow_remote_access",
+                                  "allow_unauthenticated_access", "allow_origin",
+                                  "allow_origin_pat", "tornado_settings",
+                                  "webapp_settings", "settings"))
+
+
+def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
+                         _depth: int = 0) -> list:
+    """(label, fingerprint-parts) for every gated entry `Section.key =
+    value` carries. `value` is a decoded literal, or `_JUPYTER_WILDCARD`
+    when it is an expression that cannot be evaluated statically."""
+    k = str(key).strip().lower()
+    s = str(section).strip().lower()
+    name = f"{section}.{key}" if section else str(key)
+    nonlit = value is _JUPYTER_WILDCARD
+    out = []
+
+    def one(why=""):
+        shown = "<expression>" if nonlit else repr(value)
+        out.append((f"{name} = {shown[:60]}{why}", (s, k, "<expr>" if nonlit else value)))
+
+    # A CapWords key inside a section is a CHILD class's section, which
+    # traitlets honors (`Configurable._find_my_config`): `{"ServerApp":
+    # {"IdentityProvider": {"token": ""}}}` -- QA round 7. Recurse.
+    if str(key)[:1].isupper():
+        if nonlit:
+            one(" (computed child-class section)")
+        elif isinstance(value, dict):
+            for k2, v2 in list(value.items())[:2000]:
+                if _depth < 12:
+                    out.extend(_jupyter_key_entries(str(key), str(k2), v2, _depth=_depth + 1))
+                else:
+                    one(" (nesting too deep)")
+                    break
+        return out
+
+    if k == "exec_lines":
+        if nonlit:
+            one()
+            return out
+        items = [value] if isinstance(value, str) else (value if isinstance(value, (list, tuple)) else [value])
+        for ln in items:
+            if not isinstance(ln, str):
+                out.append((f"{name} item {ln!r}"[:80], (s, k, repr(ln))))
+                continue
+            # QA round 8: a newline inside one entry is a second statement
+            # (`'from math import pi\nimport pwn'`); never routine.
+            m = None if ("\n" in ln or "\r" in ln) else _JUPYTER_SAFE_EXEC_LINE_RE.fullmatch(ln)
+            if m and not ln.lstrip().startswith(("import", "from")):
+                continue
+            if m:
+                st = ln.strip().rstrip(";").strip()
+                if st.startswith("from"):
+                    mods = [st.split()[1]]
+                    names = [x.strip().split()[0] for x in
+                             st.split(" import ", 1)[1].split(",") if x.strip()]
+                else:
+                    mods = [x.strip().split()[0] for x in st[len("import"):].split(",") if x.strip()]
+                    names = []
+                # Every imported MODULE must be well known (QA round 2:
+                # `import numpy, pwn`); a `from` line's names must not be
+                # a process/exec primitive.
+                if mods and all(x.split(".")[0] in _JUPYTER_EXEC_IMPORT_OK for x in mods) \
+                        and not any(x.split(".")[0] in _JUPYTER_EXEC_IMPORT_BAD for x in mods + names) \
+                        and "__" not in ln:
+                    continue
+            out.append((f"{name} line {ln!r}"[:80], (s, k, ln)))
+        return out
+    if k in _JUPYTER_EXT_KEYS:
+        if nonlit:
+            one()
+            return out
+        items = [value] if isinstance(value, str) else (value if isinstance(value, (list, tuple, set)) else [value])
+        for e in items:
+            if isinstance(e, str) and (e.strip() in _JUPYTER_SAFE_SHELL_EXTS
+                                       or e.strip().startswith("IPython.extensions.")
+                                       or _jupyter_trusted_import(e)):
+                continue
+            if _jupyter_empty(e):
+                continue
+            out.append((f"{name} loads {e!r}"[:80], (s, k, repr(e))))
+        return out
+    if k in _JUPYTER_SERVER_EXT_KEYS:
+        if nonlit:
+            one()
+            return out
+        if isinstance(value, dict):
+            pairs = list(value.items())
+        elif isinstance(value, (list, tuple, set)):
+            pairs = [(x, True) for x in value]
+        elif isinstance(value, str):
+            pairs = [(value, True)]
+        else:
+            pairs = [(repr(value), True)]
+        for mod, on in pairs:
+            if on is False or on == 0:
+                continue
+            if _jupyter_trusted_import(mod):
+                continue
+            out.append((f"{name} enables {str(mod)[:40]!r}", (s, k, str(mod), repr(on))))
+        return out
+    if (k.endswith("_class") or k.endswith("_classes") or "preprocessor" in k
+            or "postprocessor" in k or k in _JUPYTER_IMPORT_STRING_KEYS
+            or k.endswith("_factory") or k.endswith("_handler") or k.endswith("_method")
+            or k.endswith("_runner")):
+        if nonlit:
+            one()
+            return out
+        vals = []
+        if isinstance(value, dict):
+            vals = list(value.values())
+        elif isinstance(value, (list, tuple, set)):
+            vals = list(value)
+        else:
+            vals = [value]
+        for v in vals:
+            if _jupyter_empty(v) or _jupyter_trusted_import(v):
+                continue
+            if k in ("packer", "unpacker") and v in ("json", "msgpack"):
+                continue
+            out.append((f"{name} imports {v!r}"[:80], (s, k, repr(v))))
+        return out
+    if k == "logging_config":
+        # traitlets feeds it to `logging.config.dictConfig`, whose `()`
+        # factory / `class` / `ext://` values import and CALL anything
+        # (`{'()': 'os.system', 'command': ...}` runs at config load --
+        # QA round 1, verified on traitlets 5.16).
+        if nonlit:
+            one()
+        elif _jupyter_logging_unsafe(value):
+            one(" (logging.config.dictConfig factory/class)")
+        return out
+    if k == "editor" and isinstance(value, str) and _JUPYTER_SAFE_EDITOR_RE.fullmatch(value.strip()):
+        return out
+    if k == "browser" and isinstance(value, str) and _JUPYTER_SAFE_BROWSER_RE.fullmatch(value.strip()):
+        return out
+    if k in _JUPYTER_ALWAYS_KEYS or k.endswith("_hook") or k.endswith("_hooks"):
+        if nonlit or not _jupyter_empty(value):
+            one()
+        return out
+    if k in ("matplotlib", "pylab", "gui") and isinstance(value, str) \
+            and value.strip().lower().startswith("module://"):
+        one(" (imports a backend module)")
+        return out
+    if k == "template_name" and (nonlit or (isinstance(value, str) and (
+            re.search(r"[/\\]|\.\.|\.tpl$|^~|^[A-Za-z]:", value.strip())))):
+        # An absolute / relative PATH replaces the template base dir, so an
+        # unsandboxed Jinja template loads from anywhere (QA round 10,
+        # verified); stock names (`lab`, `classic`, `reveal`) pass.
+        one(" (template loaded from a path)")
+        return out
+    if k == "export_format" and isinstance(value, str) and "." in value.strip():
+        one(" (exporter import string)")
+        return out
+    if k == "nbconvert_csp_sandbox" and (nonlit or not value):
+        one(" (export pages run JS in the server origin)")
+        return out
+    if k.endswith("_url") and s.endswith("exporter") and (nonlit or not _jupyter_empty(value)):
+        one(" (export page loads a script from it)")
+        return out
+    if k == "autorestore" and (nonlit or bool(value)):
+        one(" (unpickles profile db files on every start)")
+        return out
+    if s == "profiledir" and k == "location":
+        if nonlit or not _jupyter_empty(value):
+            one(" (relocates the profile)")
+        return out
+    if s == "gatewayclient" and k in ("url", "ws_url", "gateway_url"):
+        if nonlit or not _jupyter_empty(value):
+            one(" (kernels run on a remote gateway)")
+        return out
+    # Weakening the server's own auth / origin checks. An expression is
+    # gated unless it reads the environment (`os.environ.get('TOKEN', '')`,
+    # the docker-stacks idiom) -- QA round 1: `t = ''; token = t`.
+    if nonlit and (k in _JUPYTER_WEAKEN_KEYS or (s == "session" and k == "key")):
+        if not env_read:
+            one(" (computed auth setting)")
+        return out
+    if nonlit:
+        return out
+    if k == "token" and value == "":
+        one(" (no auth token)")
+    elif k == "key" and s == "session" and value in ("", b""):
+        one(" (unsigned kernel messages)")
+    elif k in ("disable_check_xsrf", "allow_remote_access", "allow_unauthenticated_access") \
+            and bool(value):
+        one()
+    elif (k in ("tornado_settings", "webapp_settings") or (k == "settings" and s.endswith("app"))) \
+            and isinstance(value, dict):
+        # jupyter_server applies these straight onto the web app settings,
+        # over its own (`extra_services` is imported, `template_path` feeds
+        # an unsandboxed Jinja loader, `allow_remote_access`, `debug`
+        # autoreload) -- QA round 8. Only known-inert keys pass.
+        if value.get("disable_check_xsrf") or ("xsrf_cookies" in value and not value["xsrf_cookies"]):
+            one(" (disables XSRF checks)")
+        else:
+            odd = [str(x) for x in value if str(x) not in _JUPYTER_TORNADO_SAFE_KEYS]
+            if odd:
+                one(f" (overrides web app setting {odd[0]!r})")
+    elif k in ("allow_origin", "allow_origin_pat") and isinstance(value, str) and value.strip():
+        one(" (cross-origin access)")
+    # Nested dicts: a `command`/`argv`/`cmd` anywhere (jupyter-server-proxy
+    # `ServerProxy.servers = {'x': {'command': [...]}}`).
+    if isinstance(value, dict):
+        for kk, vv in list(value.items())[:500]:
+            if isinstance(kk, str) and kk.lower() in _JUPYTER_NESTED_CMD_KEYS:
+                out.extend(_jupyter_key_entries(name, kk, vv))
+            if isinstance(vv, dict):
+                for k2, v2 in list(vv.items())[:500]:
+                    if isinstance(k2, str) and k2.lower() in _JUPYTER_NESTED_CMD_KEYS:
+                        out.extend(_jupyter_key_entries(f"{name}.{kk}", k2, v2))
+    return out
+
+
+# ---- .py config: the file is executed, so every statement is judged ---------
+_JPY_SAFE_CALLS = frozenset((
+    "os.path.join", "os.path.expanduser", "os.path.expandvars", "os.path.abspath",
+    "os.path.dirname", "os.path.basename", "os.path.realpath", "os.path.normpath",
+    "os.path.exists", "os.path.isdir", "os.path.isfile", "os.environ.get", "os.getenv",
+    "os.getcwd", "os.cpu_count", "os.getuid", "pathlib.Path", "pathlib.Path.home",
+    "pathlib.Path.cwd", "Path", "Path.home", "Path.cwd", "str", "int", "float", "bool",
+    "list", "dict", "tuple", "set", "len", "min", "max", "print",
+    "getpass.getuser", "socket.gethostname", "platform.system", "platform.node",
+    "passwd", "join", "expanduser", "expandvars", "abspath", "dirname", "basename",
+    "realpath", "normpath", "getenv", "environ.get", "path.join", "path.expanduser",
+    "path.expandvars", "path.abspath", "path.dirname", "path.basename", "path.exists",
+    "path.realpath", "path.isdir", "path.isfile", "sys.platform.startswith",
+    "os.environ.copy"))
+# Methods on an already-pure receiver that is NOT a bare name chain
+# (`"x".join(...)`, `Path(p).expanduser()`, `f"{h}".lower()`).
+_JPY_SAFE_METHODS = frozenset((
+    "join", "joinpath", "expanduser", "resolve", "absolute", "as_posix", "format",
+    "lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "replace",
+    "startswith", "endswith", "exists", "is_dir", "is_file", "get"))
+_JPY_SAFE_IMPORTS = frozenset(("os", "os.path", "sys", "pathlib", "getpass", "socket",
+                               "platform"))
+_JPY_SAFE_FROM = {
+    "os": frozenset(("path", "environ", "getenv", "getcwd", "sep", "pathsep")),
+    "os.path": frozenset(("join", "expanduser", "expandvars", "abspath", "dirname",
+                          "basename", "realpath", "normpath", "exists", "isdir", "isfile")),
+    "pathlib": frozenset(("Path", "PurePath", "PosixPath", "WindowsPath")),
+    "traitlets.config": frozenset(("get_config",)),
+    "jupyter_server.auth": frozenset(("passwd",)),
+    "jupyter_server.auth.security": frozenset(("passwd",)),
+    "notebook.auth": frozenset(("passwd",)),
+    "notebook.auth.security": frozenset(("passwd",)),
+}
+_JPY_RESERVED_NAMES = (_JPY_SAFE_CALLS | _JPY_SAFE_IMPORTS
+                       | frozenset(n for v in _JPY_SAFE_FROM.values() for n in v)
+                       | frozenset(("c", "os", "Path", "__builtins__", "__import__",
+                                    "getattr", "setattr", "exec", "eval", "open",
+                                    "compile", "globals", "locals", "vars")))
+
+
+# Per-file parse state (the hook process judges one file at a time).
+_JPY_STATE = {"shadow": frozenset(), "locals": "", "imported": frozenset()}
+
+
+def _jpy_dotted(node):
+    import ast as _ast
+    parts = []
+    while isinstance(node, _ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, _ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+_JPY_SAFE_ATTRS = frozenset((
+    "os.sep", "os.pathsep", "os.name", "os.curdir", "os.pardir", "os.linesep",
+    "sys.platform", "sys.prefix", "sys.exec_prefix", "sys.executable",
+    "sys.version", "sys.base_prefix", "os.path.sep"))
+
+
+def _jpy_data_arg(node) -> bool:
+    """True if `node`, used as a call ARGUMENT, can only be data: every
+    name / attribute reference in it (outside the callee position of a
+    nested call, which `_jpy_pure` judges) is a local or a known constant."""
+    import ast as _ast
+    callees = set()
+    for n in _ast.walk(node):
+        if isinstance(n, _ast.Call):
+            f = n.func
+            while isinstance(f, _ast.Attribute):
+                callees.add(id(f))
+                f = f.value
+            callees.add(id(f))
+    chain_parts = set()
+    for n in _ast.walk(node):
+        if isinstance(n, _ast.Attribute):
+            chain_parts.add(id(n.value))
+        # `os.environ['HOME']` reads a str; `os.environ` itself is live
+        # state and never data (QA round 5).
+        if isinstance(n, _ast.Subscript) and _jpy_dotted(n.value) in ("os.environ", "environ"):
+            chain_parts.add(id(n.value))
+            for x in _ast.walk(n.value):
+                chain_parts.add(id(x))
+    for n in _ast.walk(node):
+        if id(n) in callees or id(n) in chain_parts:
+            continue
+        if isinstance(n, _ast.Name):
+            # A name an IMPORT bound is a module / live object even if the
+            # file rebinds it elsewhere (QA round 7: `from os import environ;
+            # e = environ; ...; environ = None`).
+            if n.id == "c" or n.id not in _JPY_STATE["shadow"] \
+                    or n.id in _JPY_STATE["imported"]:
+                return False
+        elif isinstance(n, _ast.Attribute):
+            dotted = _jpy_dotted(n)
+            if dotted is None or dotted not in _JPY_SAFE_ATTRS:
+                return False
+    return True
+
+
+def _jpy_pure(node, depth: int = 0) -> bool:
+    """True if evaluating `node` cannot run anything but a short allowlist of
+    path / env / string helpers."""
+    import ast as _ast
+    if depth > 60:
+        return False
+    d = depth + 1
+    if isinstance(node, _ast.Constant):
+        return True
+    if isinstance(node, _ast.Name):
+        return not node.id.startswith("__")
+    if isinstance(node, _ast.Attribute):
+        return not node.attr.startswith("__") and _jpy_pure(node.value, d)
+    if isinstance(node, (_ast.List, _ast.Tuple, _ast.Set)):
+        return all(_jpy_pure(e, d) for e in node.elts)
+    if isinstance(node, _ast.Dict):
+        return all((k is None or _jpy_pure(k, d)) and _jpy_pure(v, d)
+                   for k, v in zip(node.keys, node.values))
+    if isinstance(node, _ast.Starred):
+        return _jpy_pure(node.value, d)
+    if isinstance(node, _ast.BinOp):
+        return _jpy_pure(node.left, d) and _jpy_pure(node.right, d)
+    if isinstance(node, _ast.UnaryOp):
+        return _jpy_pure(node.operand, d)
+    if isinstance(node, _ast.BoolOp):
+        return all(_jpy_pure(v, d) for v in node.values)
+    if isinstance(node, _ast.Compare):
+        return _jpy_pure(node.left, d) and all(_jpy_pure(x, d) for x in node.comparators)
+    if isinstance(node, _ast.IfExp):
+        return all(_jpy_pure(x, d) for x in (node.test, node.body, node.orelse))
+    if isinstance(node, _ast.JoinedStr):
+        return all(_jpy_pure(v, d) for v in node.values)
+    if isinstance(node, _ast.FormattedValue):
+        return _jpy_pure(node.value, d) and (node.format_spec is None
+                                             or _jpy_pure(node.format_spec, d))
+    if isinstance(node, _ast.Subscript):
+        return _jpy_pure(node.value, d) and _jpy_pure(node.slice, d)
+    if isinstance(node, _ast.Slice):
+        return all(x is None or _jpy_pure(x, d) for x in (node.lower, node.upper, node.step))
+    if isinstance(node, _ast.Call):
+        if not (all(_jpy_pure(a, d) for a in node.args)
+                and all(_jpy_pure(kw.value, d) for kw in node.keywords)):
+            return False
+        # QA round 4: `max(['id'], key=os.system)` -- an allowlisted call
+        # may still CALL a function it is handed. Arguments must be data:
+        # no `**kw`, and every name/attribute they reference is a local or
+        # a known constant, never a function or bound method.
+        if any(kw.arg is None for kw in node.keywords):
+            return False
+        if not all(_jpy_data_arg(a) for a in list(node.args) + [kw.value for kw in node.keywords]):
+            return False
+        dotted = _jpy_dotted(node.func)
+        if dotted is not None:
+            # A trusted helper name the file itself rebinds is no longer the
+            # helper (`join = os.system; join('id')`, `os = x`).
+            parts = dotted.split(".")
+            if len(parts) == 2 and parts[0] in _JPY_STATE["shadow"] and parts[0] != "c" \
+                    and parts[0] not in _JPY_STATE["imported"]:
+                # A method on a local (`user.lower()`); never `replace`.
+                return parts[1] in _JPY_SAFE_METHODS and parts[1] != "replace"
+            return dotted in _JPY_SAFE_CALLS and parts[0] not in _JPY_STATE["shadow"]
+        f = node.func
+        if not (isinstance(f, _ast.Attribute) and f.attr in _JPY_SAFE_METHODS
+                and _jpy_pure(f.value, d)):
+            return False
+        recv = f.value
+        # QA round 3: `Path(a).replace(b)` / `(os or os).replace(a, b)`
+        # rename files. A method runs only on a string literal/f-string, or
+        # (non-`replace`) on the result of an allowlisted call.
+        if isinstance(recv, (_ast.Constant, _ast.JoinedStr)):
+            return True
+        if f.attr == "replace":
+            return False
+        # A local (which can no longer alias live state, see
+        # the data invariant in `_jpy_stmt_entries`) or an allowlisted
+        # call's result.
+        return isinstance(recv, _ast.Call) or (
+            isinstance(recv, _ast.Name) and recv.id in _JPY_STATE["shadow"]
+            and recv.id not in _JPY_STATE["imported"])
+    return False
+
+
+def _jpy_target_key(t):
+    """(section, key, subscripted) for an assignment target rooted at `c`:
+    `c.A.B`, `c.A.B[...]`, and the item forms `c.A['B']`, `c['A']['B']`
+    (QA round 6: `c.ServerApp['token'] = ''` is the same config entry).
+    A non-literal item key, or a target that names no key, is None."""
+    import ast as _ast
+    slices = []
+    while isinstance(t, _ast.Subscript):
+        slices.append(t.slice)
+        t = t.value
+    slices.reverse()                           # innermost (closest to `c`) first
+    if isinstance(t, _ast.Name):
+        if t.id != "c":
+            return ("", t.id, bool(slices))
+        parts = []
+    elif isinstance(t, _ast.Attribute):
+        dotted = _jpy_dotted(t)
+        if not dotted or dotted.split(".")[0] != "c":
+            return None
+        parts = dotted.split(".")[1:]
+    else:
+        return None
+    path = list(parts)
+    extra, item = 0, None
+    for sl in slices:
+        if len(path) >= 2:
+            extra += 1                          # an item INSIDE the key's value
+            if extra == 1 and isinstance(sl, _ast.Constant) and isinstance(sl.value, str):
+                item = sl.value
+            continue
+        if isinstance(sl, _ast.Constant) and isinstance(sl.value, str):
+            path.append(sl.value)
+        else:
+            return None
+    if len(path) != 2:
+        return None
+    # `sub`: False, or the literal item key of a single-level item store
+    # (`c.S.tornado_settings['headers'] = {...}`), or True (anything else).
+    return (path[0], path[1], False if extra == 0 else (item if extra == 1 and item else True))
+
+
+def _jpy_literal(node):
+    import ast as _ast
+    try:
+        return _ast.literal_eval(node)
+    except Exception:
+        return _JUPYTER_WILDCARD
+
+
+def _jpy_stmt_entries(stmt, out: list, depth: int = 0) -> None:
+    import ast as _ast
+    try:
+        src = _ast.unparse(stmt)
+    except Exception:
+        src = type(stmt).__name__
+    line = getattr(stmt, "lineno", "?")
+    label = f"line {line}: {src.splitlines()[0] if src else ''}"[:80]
+    fp_stmt = ("pystmt", _ast.dump(stmt))
+
+    def bad():
+        out.append((label, fp_stmt))
+
+    if depth > 20:
+        bad()
+        return
+    if isinstance(stmt, _ast.Expr) and isinstance(stmt.value, _ast.Constant):
+        return                                 # docstring / bare literal
+    if isinstance(stmt, _ast.Pass):
+        return
+    if isinstance(stmt, _ast.Import):
+        if all(a.name in _JPY_SAFE_IMPORTS and a.asname is None for a in stmt.names):
+            return
+        bad()
+        return
+    if isinstance(stmt, _ast.ImportFrom):
+        ok = _JPY_SAFE_FROM.get(stmt.module or "")
+        if stmt.level == 0 and ok and all(a.name in ok and a.asname is None for a in stmt.names):
+            return
+        bad()
+        return
+    if isinstance(stmt, _ast.If):
+        if not _jpy_pure(stmt.test):
+            bad()
+            return
+        for s2 in stmt.body + stmt.orelse:
+            _jpy_stmt_entries(s2, out, depth + 1)
+        return
+    if isinstance(stmt, _ast.Expr) and _jpy_pure(stmt.value):
+        return                                 # `print(...)`, a no-op helper call
+    if isinstance(stmt, _ast.Assign) and len(stmt.targets) == 1 \
+            and isinstance(stmt.targets[0], _ast.Name) and stmt.targets[0].id == "c" \
+            and isinstance(stmt.value, _ast.Call) and _jpy_dotted(stmt.value.func) == "get_config" \
+            and not stmt.value.args and not stmt.value.keywords:
+        return                                 # the stock `c = get_config()`
+    if isinstance(stmt, (_ast.Assign, _ast.AnnAssign, _ast.AugAssign)):
+        targets = stmt.targets if isinstance(stmt, _ast.Assign) else [stmt.target]
+        value = stmt.value
+        if value is None:
+            if isinstance(stmt.annotation, (_ast.Constant, _ast.Name)):
+                return                         # bare annotation
+            bad()
+            return
+        if not _jpy_pure(value):
+            bad()
+            return
+        # INVARIANT (QA rounds 3-5): every value bound anywhere -- a local
+        # or a `c.*` entry -- is DATA: it references only locals (data by
+        # induction), immutable constants (`os.sep`, `sys.prefix`) and
+        # `os.environ[...]` reads, plus allowlisted calls. No function and
+        # no live object (`os.environ`, `sys.path`, `sys.modules`) can
+        # enter the namespace, so nothing later can call or mutate one.
+        if not _jpy_data_arg(value) or (
+                isinstance(stmt, _ast.AnnAssign)
+                and not isinstance(stmt.annotation, (_ast.Constant, _ast.Name))):
+            bad()
+            return
+        keys = []
+        for t in targets:
+            if isinstance(t, (_ast.Tuple, _ast.List, _ast.Starred)):
+                bad()
+                return
+            root = t
+            while isinstance(root, _ast.Subscript):
+                root = root.value
+            if isinstance(root, _ast.Name):
+                # A local variable. `c = get_config()` is the stock first
+                # line; otherwise it may not shadow a name the allowlist
+                # trusts (`join = os.system`, `c = os`).
+                if root.id == "c" and isinstance(value, _ast.Call) \
+                        and _jpy_dotted(value.func) == "get_config" \
+                        and not value.args and not value.keywords and root is t:
+                    continue
+                if root.id == "c":
+                    bad()
+                    return
+                # An item/slice store or `+=` through a name an IMPORT bound
+                # (`from os import environ; environ['X'] = ...`) mutates a
+                # live object; only data locals may be stored into.
+                if (root is not t or isinstance(stmt, _ast.AugAssign)) \
+                        and root.id in _JPY_STATE["imported"]:
+                    bad()
+                    return
+                continue
+            tk = _jpy_target_key(t)
+            if tk is None:
+                bad()
+                return
+            keys.append(tk)
+        lit = _jpy_literal(value)
+        env_read = (isinstance(value, _ast.Call)
+                    and _jpy_dotted(value.func) in ("os.environ.get", "os.getenv",
+                                                    "environ.get", "getenv")) or (
+            isinstance(value, _ast.Subscript) and _jpy_dotted(value.value) in ("os.environ", "environ"))
+        # A non-literal value is fingerprinted by its expression AND every
+        # local assignment in the file, so editing either re-asks (QA round 1:
+        # `base + ['%autoreload 2']` -> `base + ['<payload>']`).
+        expr_fp = (_ast.dump(value), _JPY_STATE["locals"]) if lit is _JUPYTER_WILDCARD else ()
+        for sec, key, sub in keys:
+            if isinstance(sub, str) and lit is not _JUPYTER_WILDCARD:
+                # `c.S.key['item'] = <literal>`: judged as `key = {item: value}`
+                for lab, fp in _jupyter_key_entries(sec, key, {sub: lit}):
+                    out.append((f"line {line}: {lab}"[:80], ("pyitem", sec, key, sub, repr(lit))))
+                continue
+            if sub:
+                # `c.A.jpserver_extensions[x] = True` / `c.A.exec_lines[0] = ...`
+                probe = _jupyter_key_entries(sec, key, _JUPYTER_WILDCARD)
+                if probe:
+                    out.append((label, fp_stmt))
+                continue
+            for lab, fp in _jupyter_key_entries(sec, key, lit, env_read=env_read):
+                out.append((f"line {line}: {lab}"[:80], ("pykey",) + tuple(
+                    x if isinstance(x, (str, int, float, bool, type(None))) else repr(x)
+                    for x in fp) + expr_fp))
+        return
+    bad()
+
+
+def jupyter_py_unsafe_entries(content) -> list:
+    """(label, fingerprint) for every gated statement in an IPython/Jupyter
+    `.py` config file. The file is EXECUTED at app start, so anything other
+    than `c.Section.key = <pure value>` assignments, allowlisted imports,
+    `if <pure>:` blocks and docstrings is gated, plus traitlets keys that
+    run or import code (`exec_lines`, `extensions`, `*_class`,
+    `jpserver_extensions`, `*_hook`, `browser`, ...) and auth-weakening
+    values (`token = ''`, `disable_check_xsrf = True`, `allow_origin`)."""
+    import ast as _ast
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    txt = content.lstrip("﻿")
+    try:
+        tree = _ast.parse(txt)
+    except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError):
+        return [("<unparseable Python config>", "<unparseable>")]
+    raw = []
+    try:
+        shadow, local_dumps = set(), []
+        for node in _ast.walk(tree):
+            tgts = []
+            if isinstance(node, _ast.Assign):
+                tgts = node.targets
+            elif isinstance(node, (_ast.AnnAssign, _ast.AugAssign, _ast.NamedExpr)):
+                tgts = [node.target]
+            elif isinstance(node, (_ast.For, _ast.AsyncFor, _ast.comprehension)):
+                tgts = [node.target]
+            elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                shadow.add(node.name)
+            elif isinstance(node, (_ast.Import, _ast.ImportFrom)):
+                for a in node.names:
+                    if a.asname:
+                        shadow.add(a.asname)
+            elif isinstance(node, _ast.Global):
+                shadow.update(node.names)
+            for t in tgts:
+                for n in _ast.walk(t):
+                    if isinstance(n, _ast.Name):
+                        shadow.add(n.id)
+                root = t
+                while isinstance(root, (_ast.Subscript, _ast.Attribute)) and not (
+                        isinstance(root, _ast.Attribute) and _jpy_dotted(root)
+                        and _jpy_dotted(root).split(".")[0] == "c"):
+                    root = root.value
+                if isinstance(root, _ast.Name) and root.id != "c":
+                    local_dumps.append(_ast.dump(node))
+        shadow.discard("c")
+        imported = set()
+        for node in _ast.walk(tree):
+            if isinstance(node, (_ast.Import, _ast.ImportFrom)):
+                for a in node.names:
+                    imported.add((a.asname or a.name).split(".")[0])
+        _JPY_STATE["imported"] = frozenset(imported)
+        _JPY_STATE["shadow"] = frozenset(shadow)
+        _JPY_STATE["locals"] = _mise_fp("jpy-locals", *local_dumps)
+        for stmt in tree.body:
+            _jpy_stmt_entries(stmt, raw)
+    except RecursionError:
+        return [("<unparseable Python config>", "<unparseable>")]
+    finally:
+        _JPY_STATE["shadow"] = frozenset()
+        _JPY_STATE["locals"] = ""
+        _JPY_STATE["imported"] = frozenset()
+    out, seen = [], set()
+    for lab, parts in raw:
+        fp = _mise_fp("jupyter-py", *parts) if isinstance(parts, tuple) else parts
+        if fp in seen:
+            continue
+        seen.add(fp)
+        out.append((lab, fp))
+    return out
+
+
+class _JupyterPairs(list):
+    """JSON object decoded with EVERY key/value pair kept (duplicates too)."""
+
+
+def _jupyter_json_load(content):
+    import json as _json
+    return _json.loads(content, object_pairs_hook=_JupyterPairs)
+
+
+def _jupyter_plain(v):
+    if isinstance(v, _JupyterPairs):
+        return {str(k): _jupyter_plain(x) for k, x in v}
+    if isinstance(v, list):
+        return [_jupyter_plain(x) for x in v]
+    return v
+
+
+def jupyter_json_unsafe_entries(content) -> list:
+    """(label, fingerprint) for every gated `Section.key` in a Jupyter/IPython
+    JSON config or `*_config.d/*.json` drop-in (same key rules as `.py`).
+    Duplicate keys are all judged (the last one wins at load time, but a
+    union is never weaker)."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    try:
+        doc = _jupyter_json_load(content.lstrip("﻿"))
+    except (ValueError, RecursionError):
+        return [("<unparseable JSON config>", "<unparseable>")]
+    out, seen = [], set()
+
+    def add(items):
+        for lab, parts in items:
+            fp = _mise_fp("jupyter-json", *[x if isinstance(x, (str, int, float, bool, type(None)))
+                                            else repr(x) for x in parts])
+            if fp not in seen:
+                seen.add(fp)
+                out.append((lab, fp))
+
+    if not isinstance(doc, _JupyterPairs):
+        if _jupyter_empty(doc):
+            return []
+        return [("<config is not a JSON object>", _mise_fp("jupyter-json-top", repr(doc)))]
+    for sec, body in doc:
+        # Only a CapWords top-level key is a section; a lowercase one is a
+        # plain key (nbconfig `load_extensions`) -- QA round 10.
+        if isinstance(body, _JupyterPairs) and str(sec)[:1].isupper():
+            for k, v in body:
+                add(_jupyter_key_entries(str(sec), str(k), _jupyter_plain(v)))
+        else:
+            add(_jupyter_key_entries("", str(sec), _jupyter_plain(body)))
+    return out
+
+
+_JUPYTER_PY_ARGV0_RE = re.compile(
+    r"(?:python(?:\d+(?:\.\d+)*)?(?:\.exe)?"
+    r"|(?:[A-Za-z]:)?[\w.\-~/\\ ]*[/\\]python(?:\d+(?:\.\d+)*)?(?:w)?(?:\.exe)?)",
+    re.IGNORECASE)
+
+
+def _jupyter_std_argv(argv) -> bool:
+    """The stock ipykernel launch line `<python> [-Xfrozen_modules=off] -m
+    ipykernel_launcher -f {connection_file}` (optionally `--profile=<name>`
+    / `--matplotlib=<backend>`), as `ipykernel install` writes it."""
+    if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv) or len(argv) > 12:
+        return False
+    if not argv or not _JUPYTER_PY_ARGV0_RE.fullmatch(argv[0]) or ".." in argv[0]:
+        return False
+    i = 1
+    while i < len(argv) and argv[i] in ("-Xfrozen_modules=off",):
+        i += 1
+    if argv[i:i + 2] not in (["-m", "ipykernel_launcher"], ["-m", "ipykernel"]):
+        return False
+    rest = argv[i + 2:]
+    if "{connection_file}" not in rest:
+        return False
+    j = 0
+    while j < len(rest):
+        w = rest[j]
+        if w in ("-f", "{connection_file}"):
+            j += 1
+        elif re.fullmatch(r"--profile=[\w.\-]+|--matplotlib=[\w]+", w):
+            j += 1
+        elif w == "--profile" and j + 1 < len(rest) and re.fullmatch(r"[\w.\-]+", rest[j + 1]):
+            j += 2
+        else:
+            return False
+    return True
+
+
+def jupyter_kernel_unsafe_entries(content) -> list:
+    """(label, fingerprint) for the parts of a kernelspec `kernel.json` that
+    choose what runs: a non-stock `argv`, every `env` entry, and a
+    `metadata.kernel_provisioner`."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    try:
+        doc = _jupyter_json_load(content.lstrip("﻿"))
+    except (ValueError, RecursionError):
+        return [("<unparseable kernel.json>", "<unparseable>")]
+    if not isinstance(doc, _JupyterPairs):
+        return [("<kernel.json is not a JSON object>", _mise_fp("jk-top", repr(doc)))]
+    out, seen = [], set()
+
+    def add(lab, *parts):
+        fp = _mise_fp("jupyter-kernel", *[repr(p) for p in parts])
+        if fp not in seen:
+            seen.add(fp)
+            out.append((lab[:80], fp))
+
+    for k, v in doc:
+        kl = str(k).lower()
+        pv = _jupyter_plain(v)
+        if kl == "argv":
+            if not _jupyter_std_argv(pv):
+                add(f"argv = {pv!r}", "argv", pv)
+        elif kl == "env":
+            if isinstance(pv, dict):
+                for ek, evv in pv.items():
+                    add(f"env {ek}={evv!r}", "env", ek, evv)
+            elif not _jupyter_empty(pv):
+                add(f"env = {pv!r}", "env", pv)
+        elif kl == "metadata" and isinstance(pv, dict):
+            for mk, mv in pv.items():
+                if "provisioner" in str(mk).lower():
+                    add(f"metadata.{mk} = {mv!r}", "meta", mk, mv)
+    return out
+
+
+def jupyter_unsafe_entries(kind: str, content) -> list:
+    if kind == "pycfg":
+        return jupyter_py_unsafe_entries(content)
+    if kind == "jsoncfg":
+        return jupyter_json_unsafe_entries(content)
+    if kind == "kernel":
+        return jupyter_kernel_unsafe_entries(content)
+    return []

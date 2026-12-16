@@ -597,6 +597,14 @@ class Policy:
     # write into ~/.ansible/{plugins,collections}. See
     # rules.rule_ansible_exec_protect.
     ansible_exec: dict = field(default_factory=dict)
+    # IPython/Jupyter config & kernelspec exec protection: {mode: deny|ask|
+    # monitor|off, allow: [regex on path/command]}. Empty -> defaults
+    # (mode=ask) apply. Covers code / code-loading keys added to
+    # ipython_config.py, ipython_kernel_config.py, jupyter_*_config.{py,json},
+    # jupyter_*_config.d/*.json, a kernelspec kernel.json argv/env, kernel.js
+    # and ~/.jupyter/custom/custom.js. See
+    # rules.rule_jupyter_config_exec_protect.
+    jupyter_config_exec: dict = field(default_factory=dict)
     # Fetch-to-file backstop: {mode: deny|ask|monitor|off, allow: [regex on
     # command]}. Empty -> defaults (mode=ask) apply. Governs ONLY the
     # human-escapable tier -- a curl/wget/PowerShell/certutil fetch writing
