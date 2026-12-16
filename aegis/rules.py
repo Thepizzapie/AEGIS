@@ -29186,15 +29186,17 @@ def _jupyter_target(ev: Event, p: str) -> str:
             return k_
     # A `{dir, name}`-style call: a name key that IS a config / kernelspec name.
     for k_, v_ in a.items():
-        if _http_rc_words(k_) & _MISE_NAME_KEY_WORDS and isinstance(v_, str) \
-                and "/" not in v_ and "\\" not in v_:
+        if (_http_rc_words(k_) & _MISE_NAME_KEY_WORDS or str(k_) in ("relative_path", "relpath", "subpath")) \
+                and isinstance(v_, str) and "\n" not in v_ and len(v_) < 4096:
             joined = None
-            for dk in ("path", "dir", "directory", "folder", "parent", "dest", "destination"):
+            for dk in ("path", "dir", "directory", "folder", "parent", "dest", "destination",
+                       "root", "cwd", "base_dir", "basedir", "base", "workdir", "folder_path",
+                       "dir_path", "directory_path"):
                 dv = a.get(dk)
                 if isinstance(dv, str) and dv.strip() and "\n" not in dv:
                     joined = dv.strip().rstrip("/\\") + "/" + v_.strip()
                     break
-            for cand in ([joined] if joined else []) + ["/" + v_.strip()]:
+            for cand in ([joined] if joined else []) + (["/" + v_.strip()] if "/" not in v_ and "\\" not in v_ else []):
                 if patterns.jupyter_kind(cand) in ("pycfg", "jsoncfg"):
                     return cand
                 if joined and patterns.jupyter_kind(cand):
@@ -29223,6 +29225,19 @@ def _jupyter_new_unsafe(ev: Event, p: str) -> list:
                   if "\n" not in k_ and patterns.jupyter_kind(k_.strip())}
         if len(named) > 1:
             return ["<one call writes several IPython/Jupyter configs / kernelspecs>"]
+        # QA round 12: in a batch with OTHER files, a joined body can turn a
+        # payload into a docstring (`'"""'` in a sibling). Judge only the
+        # protected item's own content; if it cannot be isolated, ask.
+        others = {x.strip() for x in list(_flatten_strings(a)) + _http_rc_mapping_keys(a)
+                  if isinstance(x, str) and "\n" not in x and len(x) < 4096
+                  and x.strip() != p and _HTTP_RC_PATHLIKE_RE.match(x.strip())
+                  and re.search(r"[/\\]|\.\w{1,8}$", x.strip())}
+        if others and _mise_mcp_item_content(a, p) is None \
+                and not isinstance(a.get("content", a.get("contents")), str):
+            return ["<batch write: the config's own content cannot be isolated>"]
+    if kind == "pycfg" and "content" in a and a.get("content") is not None \
+            and not isinstance(a.get("content"), str):
+        return ["<non-text content for a Python config>"]
     if kind == "kerneljs":
         return ["<file Jupyter loads into its pages or exports: kernel.js, custom.js, "
                 "a lab/nb extension, or an nbconvert template>"]
@@ -29486,6 +29501,14 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     of ``nbconfig`` writes, a computed ``nbconvert_csp_sandbox`` and
     exporter ``*_url`` keys are gated. Accepted false ASK: a nested MCP
     write with a sibling string field (``message``) fails closed.
+    Round 12 (FAIL; the reviewer was stopped by a safety check after
+    reporting): a multi-file MCP batch let a sibling's triple quote turn the
+    joined body into a docstring -- a protected file in a batch is judged
+    on its own item content or asks; non-text ``content`` for a ``.py``
+    config asks; the data dir itself and ``$(jupyter --data-dir|
+    --config-dir)`` substitutions are protected dir anchors in the shell
+    branch; more ``{dir, name}`` MCP key spellings. Accepted false ASK:
+    ``ls $(jupyter --data-dir)`` (a substitution is never proven read-only).
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

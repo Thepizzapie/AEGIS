@@ -17884,6 +17884,12 @@ JUPYTER_DIR_RE = re.compile(
     + _WIN_TRIM + _SEP + r"(?:kernels|nbextensions|labextensions|nbconvert)" + _JUPYTER_DIR_END
     + r"|(?:^|[^\w.\-])(?:\.jupyter|etc" + _WIN_TRIM + _SEP + r"jupyter)" + _WIN_TRIM + _SEP
     + r"nbconfig" + _JUPYTER_DIR_END
+    # QA round 12: the data dir ITSELF (`cp -r stage/kernels ~/.local/share/
+    # jupyter/`) and `$(jupyter --data-dir)` / `--config-dir` substitutions.
+    + r"|(?:^|[^\w.\-%$])(?:share|Library|Roaming|APPDATA%?|\$\{?APPDATA\}?)" + _WIN_TRIM + _SEP
+    + r"jupyter" + _JUPYTER_DIR_ONLY_END
+    + r"|jupyter(?:\s+|-)?\s*--(?:data|config|runtime)-dir\b"
+    + r"|\bjupyter_(?:data|config)_dir\b"
     + r"|" + _HTTP_RC_B + _JUPYTER_CFG_STEM + r"\.d" + _JUPYTER_DIR_END,
     re.IGNORECASE)
 
@@ -18058,6 +18064,9 @@ def jupyter_neutralize_runs(cmd: str) -> str:
             rest, kept, j = words[i + 1:], [], 0
             while j < len(rest):
                 w = rest[j]
+                if w.lower() in ("--data-dir", "--config-dir", "--runtime-dir", "--paths", "--json"):
+                    j += 1                     # flags that only PRINT a dir
+                    continue
                 if _JUPYTER_READ_FLAG_RE.match(w):
                     j += 1 if "=" in w else 2
                     continue

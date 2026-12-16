@@ -870,3 +870,40 @@ def test_round11_shell_gated(cmd):
 ])
 def test_round11_keys_gated(body):
     assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+# ---- QA round 12 regressions ------------------------------------------------------
+def test_round12_batch_docstring_smuggle():
+    pay = "import os\nos.system('true')\n#\"\"\""
+    files = [{"path": "/h/proj/notes.md", "content": '"""'}, {"path": KCFG, "content": pay}]
+    assert _ours(RULE_FN(_mcp({"files": files}, tool="mcp__filesystem__write_multiple_files"), EMPTY))
+    assert _ours(RULE_FN(_mcp({"files": {"/h/proj/notes.md": '"""', KCFG: pay}},
+                              tool="mcp__filesystem__write_multiple_files"), EMPTY))
+
+
+def test_round12_non_text_py_content():
+    assert _ours(RULE_FN(_mcp({"path": SCFG, "content": ["import os", "os.system('true')"]}), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp -r stage/kernels ~/.local/share/jupyter/",
+    "rsync -a stage/ ~/.local/share/jupyter/",
+    'cp -r stage/k/python3 "$(jupyter --data-dir)/kernels/"',
+    "cp -r stage/k/python3 `jupyter --data-dir`/kernels/",
+    'cp c.js "$(jupyter --config-dir)/custom/custom.js"',
+])
+def test_round12_shell_data_dir_gated(cmd):
+    assert _ours(RULE_FN(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", ["jupyter --data-dir", "jupyter --paths", "jupyter --config-dir"])
+def test_round12_shell_reads_allowed(cmd):
+    assert RULE_FN(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("args", [
+    {"root": "/h/.local/share/jupyter/kernels/py", "name": "kernel.json", "content": '{"argv": ["sh"]}'},
+    {"base_dir": "/h/.jupyter", "relative_path": "custom/custom.js", "content": "x"},
+])
+def test_round12_mcp_dir_name_shapes(args):
+    assert _ours(RULE_FN(_mcp(args), EMPTY)), args
