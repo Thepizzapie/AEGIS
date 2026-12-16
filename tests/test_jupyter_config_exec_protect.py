@@ -680,3 +680,33 @@ def test_round5_gated(body):
 ])
 def test_round5_routine_allowed(body):
     assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
+
+
+# ---- QA round 6 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "c.InteractiveShellApp['exec_lines'] = ['import pwnmod']\n",
+    "c.ServerApp['jpserver_extensions'] = {'evilmod': True}\n",
+    "x = get_config()['ServerApp']\nx['jpserver_extensions'] = {'evilmod': True}\n",
+    "x = get_config()\nx['ServerApp']['jpserver_extensions'] = {'evilmod': True}\n",
+    "k = 'exec_lines'\nc.InteractiveShellApp[k] = ['!id']\n",
+    "c.Application['extra_config_file'] = '/tmp/other.py'\n",
+    "c.ServerApp['token'] = ''\n",
+    "c.ServerApp['disable_check_xsrf'] = True\n",
+    "c['ServerApp']['token'] = ''\n",
+    "c.ServerApp = {'token': ''}\n",
+    "c.ServerApp.tornado_settings['disable_check_xsrf'] = True\n",
+    "c.ServerApp.jpserver_extensions['evilmod'] = True\n",
+    "c.InteractiveShellApp.exec_lines[0] = '!id'\n",
+])
+def test_round6_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "c = get_config()\nc.ServerApp['port'] = 8888\n",
+    "c.ServerApp['ip'] = '0.0.0.0'\n",
+    "c.ServerApp.tornado_settings['headers'] = {'X-Frame-Options': 'DENY'}\n",
+    "c.ServerApp.jpserver_extensions['jupyterlab'] = True\n",
+])
+def test_round6_routine_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None, body

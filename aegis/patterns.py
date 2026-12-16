@@ -18357,7 +18357,7 @@ _JPY_SAFE_CALLS = frozenset((
     "os.path.exists", "os.path.isdir", "os.path.isfile", "os.environ.get", "os.getenv",
     "os.getcwd", "os.cpu_count", "os.getuid", "pathlib.Path", "pathlib.Path.home",
     "pathlib.Path.cwd", "Path", "Path.home", "Path.cwd", "str", "int", "float", "bool",
-    "list", "dict", "tuple", "set", "len", "min", "max", "print", "get_config",
+    "list", "dict", "tuple", "set", "len", "min", "max", "print",
     "getpass.getuser", "socket.gethostname", "platform.system", "platform.node",
     "passwd", "join", "expanduser", "expandvars", "abspath", "dirname", "basename",
     "realpath", "normpath", "getenv", "environ.get", "path.join", "path.expanduser",
@@ -18529,24 +18529,44 @@ def _jpy_pure(node, depth: int = 0) -> bool:
 
 
 def _jpy_target_key(t):
-    """(section, key, subscripted) for an assignment target rooted at `c`
-    (`c.A.B`, `c.A.B[...]`), ('', name, False) for a bare name, else None."""
+    """(section, key, subscripted) for an assignment target rooted at `c`:
+    `c.A.B`, `c.A.B[...]`, and the item forms `c.A['B']`, `c['A']['B']`
+    (QA round 6: `c.ServerApp['token'] = ''` is the same config entry).
+    A non-literal item key, or a target that names no key, is None."""
     import ast as _ast
-    sub = False
+    slices = []
     while isinstance(t, _ast.Subscript):
-        sub = True
+        slices.append(t.slice)
         t = t.value
+    slices.reverse()                           # innermost (closest to `c`) first
     if isinstance(t, _ast.Name):
-        return ("", t.id, sub)
-    if isinstance(t, _ast.Attribute):
+        if t.id != "c":
+            return ("", t.id, bool(slices))
+        parts = []
+    elif isinstance(t, _ast.Attribute):
         dotted = _jpy_dotted(t)
-        if dotted and dotted.split(".")[0] == "c":
-            parts = dotted.split(".")
-            if len(parts) == 3:
-                return (parts[1], parts[2], sub)
-            if len(parts) == 2:
-                return ("", parts[1], sub)
-    return None
+        if not dotted or dotted.split(".")[0] != "c":
+            return None
+        parts = dotted.split(".")[1:]
+    else:
+        return None
+    path = list(parts)
+    extra, item = 0, None
+    for sl in slices:
+        if len(path) >= 2:
+            extra += 1                          # an item INSIDE the key's value
+            if extra == 1 and isinstance(sl, _ast.Constant) and isinstance(sl.value, str):
+                item = sl.value
+            continue
+        if isinstance(sl, _ast.Constant) and isinstance(sl.value, str):
+            path.append(sl.value)
+        else:
+            return None
+    if len(path) != 2:
+        return None
+    # `sub`: False, or the literal item key of a single-level item store
+    # (`c.S.tornado_settings['headers'] = {...}`), or True (anything else).
+    return (path[0], path[1], False if extra == 0 else (item if extra == 1 and item else True))
 
 
 def _jpy_literal(node):
@@ -18597,6 +18617,11 @@ def _jpy_stmt_entries(stmt, out: list, depth: int = 0) -> None:
         return
     if isinstance(stmt, _ast.Expr) and _jpy_pure(stmt.value):
         return                                 # `print(...)`, a no-op helper call
+    if isinstance(stmt, _ast.Assign) and len(stmt.targets) == 1 \
+            and isinstance(stmt.targets[0], _ast.Name) and stmt.targets[0].id == "c" \
+            and isinstance(stmt.value, _ast.Call) and _jpy_dotted(stmt.value.func) == "get_config" \
+            and not stmt.value.args and not stmt.value.keywords:
+        return                                 # the stock `c = get_config()`
     if isinstance(stmt, (_ast.Assign, _ast.AnnAssign, _ast.AugAssign)):
         targets = stmt.targets if isinstance(stmt, _ast.Assign) else [stmt.target]
         value = stmt.value
@@ -18661,8 +18686,13 @@ def _jpy_stmt_entries(stmt, out: list, depth: int = 0) -> None:
         # `base + ['%autoreload 2']` -> `base + ['<payload>']`).
         expr_fp = (_ast.dump(value), _JPY_STATE["locals"]) if lit is _JUPYTER_WILDCARD else ()
         for sec, key, sub in keys:
+            if isinstance(sub, str) and lit is not _JUPYTER_WILDCARD:
+                # `c.S.key['item'] = <literal>`: judged as `key = {item: value}`
+                for lab, fp in _jupyter_key_entries(sec, key, {sub: lit}):
+                    out.append((f"line {line}: {lab}"[:80], ("pyitem", sec, key, sub, repr(lit))))
+                continue
             if sub:
-                # `c.A.jpserver_extensions['m'] = True` / `c.A.exec_lines[0] = ...`
+                # `c.A.jpserver_extensions[x] = True` / `c.A.exec_lines[0] = ...`
                 probe = _jupyter_key_entries(sec, key, _JUPYTER_WILDCARD)
                 if probe:
                     out.append((label, fp_stmt))

@@ -29411,6 +29411,13 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     annotations, ``jinja_environment_options`` and the legacy
     ``webapp_settings`` are gated; ``home = os.environ['HOME']`` no longer
     asks.
+    Round 6 (FAIL; the data invariant held): item syntax named the same
+    config entry unseen (``c.ServerApp['token'] = ''``,
+    ``c.InteractiveShellApp['exec_lines'] = [...]``) and ``get_config()``
+    returned the live Config into a local -- item keys on a section are
+    now resolved to ``(Section, key)`` (a non-literal key asks), a
+    single-level literal item store is judged as ``key = {item: value}``,
+    and ``get_config()`` is accepted only as the exact ``c = get_config()``.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
