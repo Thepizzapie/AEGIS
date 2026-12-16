@@ -18182,6 +18182,11 @@ def _jupyter_empty(v) -> bool:
                                          and len(v) == 0)
 
 
+_JUPYTER_TORNADO_SAFE_KEYS = frozenset((
+    "headers", "xsrf_cookies", "cookie_options", "compress_response",
+    "websocket_ping_interval", "websocket_ping_timeout", "websocket_max_message_size",
+    "max_body_size", "max_buffer_size", "static_hash_cache", "serve_traceback",
+    "xsrf_cookie_kwargs", "cookie_secret", "login_url"))
 _JUPYTER_WEAKEN_KEYS = frozenset(("token", "disable_check_xsrf", "allow_remote_access",
                                   "allow_unauthenticated_access", "allow_origin",
                                   "allow_origin_pat", "tornado_settings",
@@ -18227,7 +18232,9 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
             if not isinstance(ln, str):
                 out.append((f"{name} item {ln!r}"[:80], (s, k, repr(ln))))
                 continue
-            m = _JUPYTER_SAFE_EXEC_LINE_RE.fullmatch(ln)
+            # QA round 8: a newline inside one entry is a second statement
+            # (`'from math import pi\nimport pwn'`); never routine.
+            m = None if ("\n" in ln or "\r" in ln) else _JUPYTER_SAFE_EXEC_LINE_RE.fullmatch(ln)
             if m and not ln.lstrip().startswith(("import", "from")):
                 continue
             if m:
@@ -18323,6 +18330,9 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
             and value.strip().lower().startswith("module://"):
         one(" (imports a backend module)")
         return out
+    if k == "autorestore" and (nonlit or bool(value)):
+        one(" (unpickles profile db files on every start)")
+        return out
     if s == "profiledir" and k == "location":
         if nonlit or not _jupyter_empty(value):
             one(" (relocates the profile)")
@@ -18347,10 +18357,17 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
     elif k in ("disable_check_xsrf", "allow_remote_access", "allow_unauthenticated_access") \
             and bool(value):
         one()
-    elif k in ("tornado_settings", "webapp_settings") and isinstance(value, dict) and (
-            value.get("disable_check_xsrf")
-            or ("xsrf_cookies" in value and not value["xsrf_cookies"])):
-        one(" (disables XSRF checks)")
+    elif k in ("tornado_settings", "webapp_settings") and isinstance(value, dict):
+        # jupyter_server applies these straight onto the web app settings,
+        # over its own (`extra_services` is imported, `template_path` feeds
+        # an unsandboxed Jinja loader, `allow_remote_access`, `debug`
+        # autoreload) -- QA round 8. Only known-inert keys pass.
+        if value.get("disable_check_xsrf") or ("xsrf_cookies" in value and not value["xsrf_cookies"]):
+            one(" (disables XSRF checks)")
+        else:
+            odd = [str(x) for x in value if str(x) not in _JUPYTER_TORNADO_SAFE_KEYS]
+            if odd:
+                one(f" (overrides web app setting {odd[0]!r})")
     elif k in ("allow_origin", "allow_origin_pat") and isinstance(value, str) and value.strip():
         one(" (cross-origin access)")
     # Nested dicts: a `command`/`argv`/`cmd` anywhere (jupyter-server-proxy
@@ -18385,7 +18402,7 @@ _JPY_SAFE_CALLS = frozenset((
 _JPY_SAFE_METHODS = frozenset((
     "join", "joinpath", "expanduser", "resolve", "absolute", "as_posix", "format",
     "lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "replace",
-    "startswith", "endswith", "exists", "is_dir", "is_file", "get", "copy"))
+    "startswith", "endswith", "exists", "is_dir", "is_file", "get"))
 _JPY_SAFE_IMPORTS = frozenset(("os", "os.path", "sys", "pathlib", "getpass", "socket",
                                "platform"))
 _JPY_SAFE_FROM = {

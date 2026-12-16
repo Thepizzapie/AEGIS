@@ -736,3 +736,32 @@ def test_round7_json_child_sections_gated():
 def test_round7_child_section_routine_allowed():
     assert RULE_FN(_write(SCFG, "c.ServerApp['IdentityProvider']['token'] = 'abc'\n"), EMPTY) is None
     assert RULE_FN(_write(SJSON, '{"ServerApp": {"FileContentsManager": {"delete_to_trash": false}}}'), EMPTY) is None
+
+
+# ---- QA round 8 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "c.InteractiveShellApp.exec_lines = ['from math import pi\\nimport placeholder_mod']\n",
+    "c.InteractiveShellApp.exec_lines = ['from math import pi\\nfrom placeholder_mod import x']\n",
+    "c.ServerApp.tornado_settings = {'extra_services': ['placeholder_mod']}\n",
+    "c.ServerApp.tornado_settings = {'template_path': '/tmp/tpl'}\n",
+    "c.ServerApp.tornado_settings = {'allow_remote_access': True}\n",
+    "c.ServerApp.tornado_settings['extra_services'] = ['placeholder_mod']\n",
+    "c.StoreMagics.autorestore = True\n",
+    "from pathlib import Path\nPath('/tmp/a').copy('/h/.bashrc')\n",
+])
+def test_round8_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+def test_round8_json_gated():
+    assert _ours(RULE_FN(_write(SJSON, '{"InteractiveShellApp": {"exec_lines": ["from math import pi\\nimport pwn"]}}'), EMPTY))
+    assert _ours(RULE_FN(_write(CONFD, '{"ServerApp": {"tornado_settings": {"extra_services": ["x"]}}}'), EMPTY))
+
+
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.tornado_settings = {'headers': {'Content-Security-Policy': \"frame-ancestors 'self'\"}}\n",
+    "c.StoreMagics.autorestore = False\n",
+    "c.InteractiveShellApp.exec_lines = ['from math import pi, tau']\n",
+])
+def test_round8_routine_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None, body

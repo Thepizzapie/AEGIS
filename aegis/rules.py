@@ -29426,6 +29426,16 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     section at any depth; an imported name rebound elsewhere in the file
     counted as a data local (``from os import environ; e = environ; ...;
     environ = None``) -- import-bound names are never data.
+    Round 8 (FAIL; round-7 fixes held, no false ASKs): a newline inside
+    one ``exec_lines`` entry smuggled a second import (verified on IPython
+    9.19) -- multi-line entries are never routine; ``tornado_settings``
+    overrides are applied over jupyter_server's own web settings
+    (``extra_services`` is imported, ``template_path`` feeds an
+    unsandboxed Jinja loader, ``allow_remote_access``; verified) -- only
+    known-inert keys (``headers``, cookie/websocket/body-size options)
+    pass; ``StoreMagics.autorestore`` unpickles profile db files at start
+    -- gated when truthy; ``Path.copy`` (Python 3.14) dropped from the
+    method allowlist.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
