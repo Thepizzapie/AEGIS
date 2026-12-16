@@ -574,3 +574,19 @@ def test_round1_shell_false_asks_fixed(cmd):
 ])
 def test_round1_shell_gaps_gated(cmd):
     assert _ours(RULE_FN(_shell(cmd), EMPTY)), cmd
+
+
+# ---- QA round 2 regressions ------------------------------------------------------
+def test_exec_lines_every_module_checked():
+    assert _ours(RULE_FN(_write(SCFG, "c.InteractiveShellApp.exec_lines = ['import numpy, pwn']\n"), EMPTY))
+    assert _ours(RULE_FN(_write(SCFG, "c.InteractiveShellApp.exec_lines = ['from json import os']\n"), EMPTY))
+
+
+def test_exec_lines_from_import_allowed():
+    assert RULE_FN(_write(SCFG, "c.InteractiveShellApp.exec_lines = ['from numpy import array, zeros']\n"), EMPTY) is None
+
+
+def test_logging_filters_formatters_factory_gated():
+    for body in ("c.Application.logging_config = {'filters': {'f': {'()': 'os.system'}}}\n",
+                 "c.Application.logging_config = {'formatters': {'f': {'class': 'evil.F'}}}\n"):
+        assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body

@@ -29348,6 +29348,10 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     docker-stacks style config that imports ``subprocess``, an extension's
     own ``jupyter_server_config.d/<ext>.json`` in its dev repo, any
     kernel.json ``env`` entry (even ``PYTHONPATH``), template-path keys.
+    Accepted gap: an auth key read from the environment
+    (``token = os.environ.get('JUPYTER_TOKEN', '')``, the docker-stacks
+    idiom) passes even though its default is empty -- the env var is set
+    by whoever launches the server.
 
     QA history (independent bypass and design reviewers, run in parallel).
     Round 1, bypass (FAIL): ``Application.logging_config`` is passed to
@@ -29371,6 +29375,12 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     match only the dir itself) and on locals named ``path``/``join``
     (shadowing is now tracked per file instead of reserving names);
     ``jupyter_client.kernelspecapp install`` and ``$APPDATA`` kernel dirs.
+    Round 2 (the reviewer was stopped by a safety check before probing;
+    its read-only notes were probed by the author): ``exec_lines``
+    ``import numpy, pwn`` passed because only the first module was
+    allowlisted -- every module is now checked (``from`` lines: module
+    allowlisted, names denylisted); dictConfig ``filters``/``formatters``
+    factories and ``with``/``except ... as`` shadowing confirmed gated.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

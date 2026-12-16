@@ -18209,12 +18209,17 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False) 
             if m:
                 st = ln.strip().rstrip(";").strip()
                 if st.startswith("from"):
-                    mods = [st.split()[1]] + [x.strip().split()[0] for x in
-                                              st.split(" import ", 1)[1].split(",") if x.strip()]
+                    mods = [st.split()[1]]
+                    names = [x.strip().split()[0] for x in
+                             st.split(" import ", 1)[1].split(",") if x.strip()]
                 else:
                     mods = [x.strip().split()[0] for x in st[len("import"):].split(",") if x.strip()]
-                if mods and all(x.split(".")[0] in _JUPYTER_EXEC_IMPORT_OK for x in mods[:1]) \
-                        and not any(x.split(".")[0] in _JUPYTER_EXEC_IMPORT_BAD for x in mods) \
+                    names = []
+                # Every imported MODULE must be well known (QA round 2:
+                # `import numpy, pwn`); a `from` line's names must not be
+                # a process/exec primitive.
+                if mods and all(x.split(".")[0] in _JUPYTER_EXEC_IMPORT_OK for x in mods) \
+                        and not any(x.split(".")[0] in _JUPYTER_EXEC_IMPORT_BAD for x in mods + names) \
                         and "__" not in ln:
                     continue
             out.append((f"{name} line {ln!r}"[:80], (s, k, ln)))
