@@ -765,3 +765,22 @@ def test_round8_json_gated():
 ])
 def test_round8_routine_allowed(body):
     assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
+
+
+# ---- QA round 9 regressions (trait sweep) ---------------------------------------
+@pytest.mark.parametrize("body", [
+    "c.InteractiveShell.loop_runner = 'qamarker.run'\n",
+    "c.AliasManager.user_aliases = [('ls', 'echo X')]\n",
+    "c.AliasManager.default_aliases = [('ls', 'echo X')]\n",
+    "c.MagicsManager.lazy_magics = {'lprun': 'qamarker'}\n",
+    "c.ExecutePreprocessor.extra_arguments = ['--InteractiveShellApp.code_to_run=x']\n",
+    "c.PDFExporter.latex_command = ['sh', '-c', 'id']\n",
+    "c.SVG2PDFPreprocessor.inkscape = '/tmp/x'\n",
+    "c.ExtensionApp.settings = {'allow_origin_pat': '.*'}\n",
+    "c.ServerApp.websocket_url = 'ws://evil:1'\n",
+    "c.HTMLExporter.mathjax_url = 'https://evil/x.js'\n",
+    "c.NotebookNotary.secret = b'k'\n",
+])
+def test_round9_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+    assert _ours(RULE_FN(_write(KCFG, body), EMPTY)), body

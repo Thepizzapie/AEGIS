@@ -18109,7 +18109,14 @@ _JUPYTER_ALWAYS_KEYS = frozenset((
     # JupyterLab serves the page's JS from these (QA round 3 note).
     "app_dir", "static_dir",
     # Jinja `extensions` are import strings; `finalize` etc. are callables.
-    "jinja_environment_options", "jinja_template_vars"))
+    "jinja_environment_options", "jinja_template_vars",
+    # QA round 9 trait sweep: IPython aliases (`ls` -> any command), lazily
+    # loaded magic modules, kernel argv injection via nbclient, programs
+    # nbconvert runs, URLs the page loads scripts / connects sockets from,
+    # the notebook-trust signing secret.
+    "user_aliases", "default_aliases", "lazy_magics", "extra_arguments",
+    "latex_command", "bib_command", "inkscape", "browser_args", "websocket_url",
+    "mathjax_url", "require_js_url", "secret", "secret_file", "local_hostnames"))
 _JUPYTER_EXT_KEYS = frozenset(("extensions", "extra_extensions", "extra_extension",
                                "default_extensions"))
 _JUPYTER_SERVER_EXT_KEYS = frozenset(("jpserver_extensions", "nbserver_extensions",
@@ -18120,7 +18127,7 @@ _JUPYTER_WILDCARD = object()      # sentinel: a value that is not a literal
 # `TerminalInteractiveShell.llm_prefix_from_history`).
 _JUPYTER_IMPORT_STRING_KEYS = frozenset((
     "filters", "exporters", "writer", "packer", "unpacker", "kernel_spec_manager",
-    "auto_import_method", "llm_prefix_from_history", "print_method", "websocket_handler",
+    "auto_import_method", "llm_prefix_from_history", "loop_runner", "print_method", "websocket_handler",
     "client_factory", "kernel_manager", "notary", "identity_provider", "authorizer"))
 _JUPYTER_NESTED_CMD_KEYS = frozenset(("command", "cmd", "argv", "shell_command"))
 # Stock values for keys that name a program (`TerminalInteractiveShell.editor`,
@@ -18190,7 +18197,7 @@ _JUPYTER_TORNADO_SAFE_KEYS = frozenset((
 _JUPYTER_WEAKEN_KEYS = frozenset(("token", "disable_check_xsrf", "allow_remote_access",
                                   "allow_unauthenticated_access", "allow_origin",
                                   "allow_origin_pat", "tornado_settings",
-                                  "webapp_settings"))
+                                  "webapp_settings", "settings"))
 
 
 def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
@@ -18290,7 +18297,8 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
         return out
     if (k.endswith("_class") or k.endswith("_classes") or "preprocessor" in k
             or "postprocessor" in k or k in _JUPYTER_IMPORT_STRING_KEYS
-            or k.endswith("_factory") or k.endswith("_handler") or k.endswith("_method")):
+            or k.endswith("_factory") or k.endswith("_handler") or k.endswith("_method")
+            or k.endswith("_runner")):
         if nonlit:
             one()
             return out
@@ -18357,7 +18365,8 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
     elif k in ("disable_check_xsrf", "allow_remote_access", "allow_unauthenticated_access") \
             and bool(value):
         one()
-    elif k in ("tornado_settings", "webapp_settings") and isinstance(value, dict):
+    elif (k in ("tornado_settings", "webapp_settings") or (k == "settings" and s.endswith("app"))) \
+            and isinstance(value, dict):
         # jupyter_server applies these straight onto the web app settings,
         # over its own (`extra_services` is imported, `template_path` feeds
         # an unsandboxed Jinja loader, `allow_remote_access`, `debug`

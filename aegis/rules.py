@@ -29352,6 +29352,9 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     (``token = os.environ.get('JUPYTER_TOKEN', '')``, the docker-stacks
     idiom) passes even though its default is empty -- the env var is set
     by whoever launches the server.
+    Accepted gap: a planted KNOWN credential (``IdentityProvider.token =
+    'abc'``, ``hashed_password``, ``cookie_secret``) -- a fixed token is
+    routine config, so only an EMPTY token asks.
 
     QA history (independent bypass and design reviewers, run in parallel).
     Round 1, bypass (FAIL): ``Application.logging_config`` is passed to
@@ -29436,6 +29439,15 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     pass; ``StoreMagics.autorestore`` unpickles profile db files at start
     -- gated when truthy; ``Path.copy`` (Python 3.14) dropped from the
     method allowlist.
+    Round 9 (FAIL; round-8 fixes held, no false ASKs; a sweep of 596
+    config traits over 238 classes): ``InteractiveShell.loop_runner``
+    import string (verified), ``AliasManager.user_aliases`` replacing ``ls``
+    (verified) -- gated, plus ``*_runner``, ``lazy_magics``, nbclient
+    ``extra_arguments`` (kernel argv injection), nbconvert
+    ``latex_command``/``bib_command``/``inkscape``/``browser_args``,
+    ``ExtensionApp.settings`` (judged like ``tornado_settings``),
+    ``websocket_url``/``mathjax_url``/``require_js_url``, the notary
+    ``secret`` and ``local_hostnames``.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
