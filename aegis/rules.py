@@ -29399,7 +29399,18 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     function calls it (also ``sys.path.append``, ``os.environ.update``,
     ``Path.touch``) -- call arguments must now be data: no ``**kw``, and
     every name/attribute referenced is a local or a known constant
-    (``os.sep``, ``os.environ``, ``sys.prefix``).
+    (``os.sep``, ``sys.prefix``).
+    Round 5 (FAIL; round-4 direct forms held): a function smuggled into a
+    local through a dict KEY / BinOp (``k = {os.system: 1}``; ``key=max(k)``)
+    and live objects stored under ``c.*`` then item-assigned
+    (``c.Foo.e = os.environ; c.Foo.e['X'] = ...``, verified on traitlets
+    5.16) -- replaced the per-form checks with one INVARIANT: every value
+    bound anywhere (local or ``c.*``) is data (references only data
+    locals, immutable constants and ``os.environ[...]`` reads), and no
+    item/augmented store goes through an imported name; non-trivial
+    annotations, ``jinja_environment_options`` and the legacy
+    ``webapp_settings`` are gated; ``home = os.environ['HOME']`` no longer
+    asks.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

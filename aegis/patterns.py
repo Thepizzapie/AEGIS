@@ -18107,7 +18107,9 @@ _JUPYTER_ALWAYS_KEYS = frozenset((
     "extra_template_paths", "template_paths", "extra_template_basedirs", "template_file",
     "script_paths",
     # JupyterLab serves the page's JS from these (QA round 3 note).
-    "app_dir", "static_dir"))
+    "app_dir", "static_dir",
+    # Jinja `extensions` are import strings; `finalize` etc. are callables.
+    "jinja_environment_options", "jinja_template_vars"))
 _JUPYTER_EXT_KEYS = frozenset(("extensions", "extra_extensions", "extra_extension",
                                "default_extensions"))
 _JUPYTER_SERVER_EXT_KEYS = frozenset(("jpserver_extensions", "nbserver_extensions",
@@ -18182,7 +18184,8 @@ def _jupyter_empty(v) -> bool:
 
 _JUPYTER_WEAKEN_KEYS = frozenset(("token", "disable_check_xsrf", "allow_remote_access",
                                   "allow_unauthenticated_access", "allow_origin",
-                                  "allow_origin_pat", "tornado_settings"))
+                                  "allow_origin_pat", "tornado_settings",
+                                  "webapp_settings"))
 
 
 def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False) -> list:
@@ -18328,7 +18331,7 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False) 
     elif k in ("disable_check_xsrf", "allow_remote_access", "allow_unauthenticated_access") \
             and bool(value):
         one()
-    elif k == "tornado_settings" and isinstance(value, dict) and (
+    elif k in ("tornado_settings", "webapp_settings") and isinstance(value, dict) and (
             value.get("disable_check_xsrf")
             or ("xsrf_cookies" in value and not value["xsrf_cookies"])):
         one(" (disables XSRF checks)")
@@ -18388,7 +18391,7 @@ _JPY_RESERVED_NAMES = (_JPY_SAFE_CALLS | _JPY_SAFE_IMPORTS
 
 
 # Per-file parse state (the hook process judges one file at a time).
-_JPY_STATE = {"shadow": frozenset(), "locals": ""}
+_JPY_STATE = {"shadow": frozenset(), "locals": "", "imported": frozenset()}
 
 
 def _jpy_dotted(node):
@@ -18405,7 +18408,7 @@ def _jpy_dotted(node):
 
 _JPY_SAFE_ATTRS = frozenset((
     "os.sep", "os.pathsep", "os.name", "os.curdir", "os.pardir", "os.linesep",
-    "os.environ", "sys.platform", "sys.prefix", "sys.exec_prefix", "sys.executable",
+    "sys.platform", "sys.prefix", "sys.exec_prefix", "sys.executable",
     "sys.version", "sys.base_prefix", "os.path.sep"))
 
 
@@ -18426,6 +18429,12 @@ def _jpy_data_arg(node) -> bool:
     for n in _ast.walk(node):
         if isinstance(n, _ast.Attribute):
             chain_parts.add(id(n.value))
+        # `os.environ['HOME']` reads a str; `os.environ` itself is live
+        # state and never data (QA round 5).
+        if isinstance(n, _ast.Subscript) and _jpy_dotted(n.value) in ("os.environ", "environ"):
+            chain_parts.add(id(n.value))
+            for x in _ast.walk(n.value):
+                chain_parts.add(id(x))
     for n in _ast.walk(node):
         if id(n) in callees or id(n) in chain_parts:
             continue
@@ -18512,32 +18521,10 @@ def _jpy_pure(node, depth: int = 0) -> bool:
         if f.attr == "replace":
             return False
         # A local (which can no longer alias live state, see
-        # `_jpy_aliases_state`) or an allowlisted call's result.
+        # the data invariant in `_jpy_stmt_entries`) or an allowlisted
+        # call's result.
         return isinstance(recv, _ast.Call) or (
             isinstance(recv, _ast.Name) and recv.id in _JPY_STATE["shadow"])
-    return False
-
-
-def _jpy_aliases_state(node, depth: int = 0) -> bool:
-    """True if `node` (or an element of a container it builds) is a bare
-    name / attribute / subscript chain -- an alias that a later item store
-    could mutate (`os.environ`, `sys.path`, `[sys.path]`)."""
-    import ast as _ast
-    if depth > 40:
-        return True
-    if isinstance(node, (_ast.Name, _ast.Attribute, _ast.Subscript, _ast.Starred)):
-        return True
-    if isinstance(node, (_ast.List, _ast.Tuple, _ast.Set)):
-        return any(_jpy_aliases_state(e, depth + 1) for e in node.elts)
-    if isinstance(node, _ast.Dict):
-        return any(_jpy_aliases_state(v, depth + 1) for v in node.values) or None in node.keys
-    if isinstance(node, (_ast.BoolOp,)):
-        return any(_jpy_aliases_state(v, depth + 1) for v in node.values)
-    if isinstance(node, _ast.IfExp):
-        return _jpy_aliases_state(node.body, depth + 1) or _jpy_aliases_state(node.orelse, depth + 1)
-    if isinstance(node, _ast.Call) and _jpy_dotted(node.func) in (
-            "os.environ.copy", "dict", "list", "set", "tuple"):
-        return False
     return False
 
 
@@ -18614,8 +18601,22 @@ def _jpy_stmt_entries(stmt, out: list, depth: int = 0) -> None:
         targets = stmt.targets if isinstance(stmt, _ast.Assign) else [stmt.target]
         value = stmt.value
         if value is None:
-            return                             # bare annotation
+            if isinstance(stmt.annotation, (_ast.Constant, _ast.Name)):
+                return                         # bare annotation
+            bad()
+            return
         if not _jpy_pure(value):
+            bad()
+            return
+        # INVARIANT (QA rounds 3-5): every value bound anywhere -- a local
+        # or a `c.*` entry -- is DATA: it references only locals (data by
+        # induction), immutable constants (`os.sep`, `sys.prefix`) and
+        # `os.environ[...]` reads, plus allowlisted calls. No function and
+        # no live object (`os.environ`, `sys.path`, `sys.modules`) can
+        # enter the namespace, so nothing later can call or mutate one.
+        if not _jpy_data_arg(value) or (
+                isinstance(stmt, _ast.AnnAssign)
+                and not isinstance(stmt.annotation, (_ast.Constant, _ast.Name))):
             bad()
             return
         keys = []
@@ -18637,12 +18638,11 @@ def _jpy_stmt_entries(stmt, out: list, depth: int = 0) -> None:
                 if root.id == "c":
                     bad()
                     return
-                # QA round 3: `e = os.environ; e['LD_PRELOAD'] = ...`,
-                # `p = sys.path; p += [...]`. A local may only be BOUND (no
-                # item/slice store, no augmented assignment), and not to a
-                # bare name / attribute chain (an alias of live state).
-                if root is not t or isinstance(stmt, _ast.AugAssign) \
-                        or _jpy_aliases_state(value):
+                # An item/slice store or `+=` through a name an IMPORT bound
+                # (`from os import environ; environ['X'] = ...`) mutates a
+                # live object; only data locals may be stored into.
+                if (root is not t or isinstance(stmt, _ast.AugAssign)) \
+                        and root.id in _JPY_STATE["imported"]:
                     bad()
                     return
                 continue
@@ -18724,6 +18724,12 @@ def jupyter_py_unsafe_entries(content) -> list:
                 if isinstance(root, _ast.Name) and root.id != "c":
                     local_dumps.append(_ast.dump(node))
         shadow.discard("c")
+        imported = set()
+        for node in _ast.walk(tree):
+            if isinstance(node, (_ast.Import, _ast.ImportFrom)):
+                for a in node.names:
+                    imported.add((a.asname or a.name).split(".")[0])
+        _JPY_STATE["imported"] = frozenset(imported)
         _JPY_STATE["shadow"] = frozenset(shadow)
         _JPY_STATE["locals"] = _mise_fp("jpy-locals", *local_dumps)
         for stmt in tree.body:
@@ -18733,6 +18739,7 @@ def jupyter_py_unsafe_entries(content) -> list:
     finally:
         _JPY_STATE["shadow"] = frozenset()
         _JPY_STATE["locals"] = ""
+        _JPY_STATE["imported"] = frozenset()
     out, seen = [], set()
     for lab, parts in raw:
         fp = _mise_fp("jupyter-py", *parts) if isinstance(parts, tuple) else parts

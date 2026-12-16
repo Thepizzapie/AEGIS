@@ -648,3 +648,35 @@ def test_round4_callable_args_gated(body):
 ])
 def test_round4_data_args_allowed(body):
     assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
+
+
+# ---- QA round 5 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "import os\nk = {os.system: 1}\nc.ServerApp.ip = max(['id'], key=max(k))\n",
+    "import os\nk = [os.system] + []\nc.ServerApp.ip = max(['id'], key=k[0])\n",
+    "import os\nk = {'a': 0} | {'a': os.system}\nc.ServerApp.ip = max(['id'], key=k['a'])\n",
+    "import os\nk = (os.system,) * 1\n",
+    "import os\nc.Foo.e = os.environ\nc.Foo.e['X'] = 'x'\n",
+    "import sys\nc.Foo.p = sys.path\nc.Foo.p[0:0] = ['/tmp/P']\n",
+    "import sys\nc.Foo.m = sys.modules\n",
+    "import os\nc.TerminalInteractiveShell.handle_return = os.system\n",
+    "c.ServerApp.root_dir = exec\n",
+    "x: os.system('id') = 1\n",
+    "x: os.system('id')\n",
+    "c.ServerApp.jinja_environment_options = {'extensions': ['evilmod.Ext']}\n",
+    "c.NotebookApp.webapp_settings = {'disable_check_xsrf': True}\n",
+])
+def test_round5_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "import os\nhome = os.environ['HOME']\nc.ServerApp.root_dir = os.path.join(home, 'nb')\n",
+    "n = 1\nn += 1\nc.ServerApp.port = 8888 + n\n",
+    "d = {'a': 1}\nd['b'] = 2\nc.Foo.bar = d\n",
+    "x: int = 3\nc.ServerApp.port = x\n",
+    "import sys\nif sys.platform == 'darwin':\n    c.ServerApp.browser = 'open -a Safari %s'\n",
+    "import os\nc.ServerApp.port = int(os.environ.get('PORT', '8888'))\n",
+])
+def test_round5_routine_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
