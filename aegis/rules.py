@@ -29381,6 +29381,19 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     allowlisted -- every module is now checked (``from`` lines: module
     allowlisted, names denylisted); dictConfig ``filters``/``formatters``
     factories and ``with``/``except ... as`` shadowing confirmed gated.
+    Round 3 (final verification, FAIL; every earlier fix held, no false
+    ASKs): allowlisted constructs could still mutate process state through
+    an alias (``e = os.environ; e['LD_PRELOAD'] = ...``, ``p = sys.path;
+    p += [...]``) -- a local may now only be bound, never item/slice/
+    augmented-assigned, and never to a bare name/attribute chain;
+    ``Path(a).replace(b)`` / ``(os or os).replace(...)`` renamed files --
+    methods now run only on a literal, an allowlisted call's result or a
+    local, and ``replace`` only on a string literal; ``logging_config``
+    accepted a trusted-package ``class`` (``tornado.process.Subprocess``)
+    and QueueHandler ``queue``/``listener`` strings -- only stock
+    ``logging.*`` classes pass and those keys are gated;
+    ``matplotlib = 'module://...'`` and ``LabApp.app_dir``/``static_dir``
+    gated. Accepted false ASK: ``.replace()`` on a local string.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

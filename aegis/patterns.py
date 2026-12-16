@@ -18105,7 +18105,9 @@ _JUPYTER_ALWAYS_KEYS = frozenset((
     "extra_config_file", "config_file", "config_file_name", "config_dir", "ipython_dir",
     # Jinja templates run unsandboxed; %%script interpreters.
     "extra_template_paths", "template_paths", "extra_template_basedirs", "template_file",
-    "script_paths"))
+    "script_paths",
+    # JupyterLab serves the page's JS from these (QA round 3 note).
+    "app_dir", "static_dir"))
 _JUPYTER_EXT_KEYS = frozenset(("extensions", "extra_extensions", "extra_extension",
                                "default_extensions"))
 _JUPYTER_SERVER_EXT_KEYS = frozenset(("jpserver_extensions", "nbserver_extensions",
@@ -18146,9 +18148,12 @@ def _jupyter_logging_unsafe(v, depth: int = 0) -> bool:
             ks = str(kk).strip()
             if ks == "()" or ks == "." or "(" in ks:
                 return True
+            # QueueHandler `queue`/`listener` strings are resolved (imported
+            # and called) by dictConfig (QA round 3).
+            if ks.lower() in ("queue", "listener", "handler_class") and not _jupyter_empty(vv):
+                return True
             if ks.lower() in ("class", "klass") and not (
-                    isinstance(vv, str) and (_JUPYTER_LOG_SAFE_CLASS_RE.fullmatch(vv.strip())
-                                             or _jupyter_trusted_import(vv))):
+                    isinstance(vv, str) and _JUPYTER_LOG_SAFE_CLASS_RE.fullmatch(vv.strip())):
                 return True
             if _jupyter_logging_unsafe(vv, depth + 1):
                 return True
@@ -18294,6 +18299,10 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False) 
     if k in _JUPYTER_ALWAYS_KEYS or k.endswith("_hook") or k.endswith("_hooks"):
         if nonlit or not _jupyter_empty(value):
             one()
+        return out
+    if k in ("matplotlib", "pylab", "gui") and isinstance(value, str) \
+            and value.strip().lower().startswith("module://"):
+        one(" (imports a backend module)")
         return out
     if s == "profiledir" and k == "location":
         if nonlit or not _jupyter_empty(value):
@@ -18441,10 +18450,50 @@ def _jpy_pure(node, depth: int = 0) -> bool:
         if dotted is not None:
             # A trusted helper name the file itself rebinds is no longer the
             # helper (`join = os.system; join('id')`, `os = x`).
-            return dotted in _JPY_SAFE_CALLS and dotted.split(".")[0] not in _JPY_STATE["shadow"]
+            parts = dotted.split(".")
+            if len(parts) == 2 and parts[0] in _JPY_STATE["shadow"] and parts[0] != "c":
+                # A method on a local (`user.lower()`); never `replace`.
+                return parts[1] in _JPY_SAFE_METHODS and parts[1] != "replace"
+            return dotted in _JPY_SAFE_CALLS and parts[0] not in _JPY_STATE["shadow"]
         f = node.func
-        return (isinstance(f, _ast.Attribute) and f.attr in _JPY_SAFE_METHODS
-                and _jpy_pure(f.value, d))
+        if not (isinstance(f, _ast.Attribute) and f.attr in _JPY_SAFE_METHODS
+                and _jpy_pure(f.value, d)):
+            return False
+        recv = f.value
+        # QA round 3: `Path(a).replace(b)` / `(os or os).replace(a, b)`
+        # rename files. A method runs only on a string literal/f-string, or
+        # (non-`replace`) on the result of an allowlisted call.
+        if isinstance(recv, (_ast.Constant, _ast.JoinedStr)):
+            return True
+        if f.attr == "replace":
+            return False
+        # A local (which can no longer alias live state, see
+        # `_jpy_aliases_state`) or an allowlisted call's result.
+        return isinstance(recv, _ast.Call) or (
+            isinstance(recv, _ast.Name) and recv.id in _JPY_STATE["shadow"])
+    return False
+
+
+def _jpy_aliases_state(node, depth: int = 0) -> bool:
+    """True if `node` (or an element of a container it builds) is a bare
+    name / attribute / subscript chain -- an alias that a later item store
+    could mutate (`os.environ`, `sys.path`, `[sys.path]`)."""
+    import ast as _ast
+    if depth > 40:
+        return True
+    if isinstance(node, (_ast.Name, _ast.Attribute, _ast.Subscript, _ast.Starred)):
+        return True
+    if isinstance(node, (_ast.List, _ast.Tuple, _ast.Set)):
+        return any(_jpy_aliases_state(e, depth + 1) for e in node.elts)
+    if isinstance(node, _ast.Dict):
+        return any(_jpy_aliases_state(v, depth + 1) for v in node.values) or None in node.keys
+    if isinstance(node, (_ast.BoolOp,)):
+        return any(_jpy_aliases_state(v, depth + 1) for v in node.values)
+    if isinstance(node, _ast.IfExp):
+        return _jpy_aliases_state(node.body, depth + 1) or _jpy_aliases_state(node.orelse, depth + 1)
+    if isinstance(node, _ast.Call) and _jpy_dotted(node.func) in (
+            "os.environ.copy", "dict", "list", "set", "tuple"):
+        return False
     return False
 
 
@@ -18542,6 +18591,14 @@ def _jpy_stmt_entries(stmt, out: list, depth: int = 0) -> None:
                         and not value.args and not value.keywords and root is t:
                     continue
                 if root.id == "c":
+                    bad()
+                    return
+                # QA round 3: `e = os.environ; e['LD_PRELOAD'] = ...`,
+                # `p = sys.path; p += [...]`. A local may only be BOUND (no
+                # item/slice store, no augmented assignment), and not to a
+                # bare name / attribute chain (an alias of live state).
+                if root is not t or isinstance(stmt, _ast.AugAssign) \
+                        or _jpy_aliases_state(value):
                     bad()
                     return
                 continue

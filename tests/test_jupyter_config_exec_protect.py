@@ -590,3 +590,34 @@ def test_logging_filters_formatters_factory_gated():
     for body in ("c.Application.logging_config = {'filters': {'f': {'()': 'os.system'}}}\n",
                  "c.Application.logging_config = {'formatters': {'f': {'class': 'evil.F'}}}\n"):
         assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+# ---- QA round 3 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "from os import environ\nenviron['LD_PRELOAD'] = '/tmp/x.so'\n",
+    "import os\ne = os.environ\ne['BROWSER'] = 'touch MARKER %s'\n",
+    "import sys\np = sys.path\np += ['/tmp/plant']\n",
+    "import sys\np = sys.path\np[0:0] = ['/tmp/plant']\n",
+    "import sys\nl = [sys.path]\n",
+    "from pathlib import Path\nPath('/tmp/a.py').replace('/h/.ipython/profile_default/startup/00.py')\n",
+    "import os\n(os or os).replace('/tmp/a.py', '/h/x.py')\n",
+    "import os\n[os][0].replace('/tmp/a.py', '/h/x.py')\n",
+    "c.Application.logging_config = {'handlers': {'h': {'class': 'tornado.process.Subprocess', 'args': ['touch', 'M']}}}\n",
+    "c.Application.logging_config = {'handlers': {'h': {'class': 'logging.handlers.QueueHandler', 'queue': 'evilmod.make'}}}\n",
+    "c.Application.logging_config = {'handlers': {'h': {'class': 'logging.handlers.QueueHandler', 'listener': 'evilmod.L'}}}\n",
+    "c.InteractiveShellApp.matplotlib = 'module://evilmod'\n",
+    "c.LabApp.app_dir = '/tmp/lab'\n",
+])
+def test_round3_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "user = 'Ann'\nc.ServerApp.root_dir = '/nb/' + user.lower()\n",
+    "c.ServerApp.root_dir = '/a/b'.replace('/a', '/x')\n",
+    "n = 4\nn = n + 1\nc.ServerApp.max_body_size = n\n",
+    "c.InteractiveShellApp.matplotlib = 'inline'\n",
+    "from pathlib import Path\nc.ServerApp.root_dir = str(Path.home().joinpath('nb'))\n",
+])
+def test_round3_routine_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
