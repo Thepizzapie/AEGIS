@@ -151,6 +151,14 @@ def test_paths_not_recognized(p):
     "c = os\n",
     "c.A.B.C = 1\n",
     "this is not python(\n",
+    # QA round 1 (bypass review)
+    "c.Application.logging_config = {'version': 1, 'handlers': {'h': {'()': 'os.system', 'command': 'id'}}, 'root': {'handlers': ['h']}}\n",
+    "c.ServerApp.logging_config = {'handlers': {'h': {'class': 'evil.Handler'}}}\n",
+    "c.ServerApp.logging_config = {'handlers': {'h': {'class': 'logging.StreamHandler', 'stream': 'ext://os.system'}}}\n",
+    "c.IPCompleter.auto_import_method = 'evil.mod.func'\n",
+    "c.TerminalInteractiveShell.llm_prefix_from_history = 'evil.mod.x'\n",
+    "c.InteractiveShellApp.exec_lines = ['import evilmod']\n",
+    "c.InteractiveShellApp.exec_lines = ['from pip._internal import main']\n",
 ])
 def test_py_gated(body):
     assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
@@ -181,6 +189,8 @@ def test_py_gated(body):
     "c.ServerApp.root_dir = f\"/home/{os.environ['USER']}/nb\"\n",
     "print('loaded')\n",
     "",
+    "c.ServerApp.logging_config = {'handlers': {'f': {'class': 'logging.FileHandler', 'filename': '/tmp/j.log'}}, 'loggers': {'ServerApp': {'handlers': ['f']}}}\n",
+    "c.ServerApp.logging_config = {'handlers': {'c': {'class': 'logging.StreamHandler', 'stream': 'ext://sys.stderr'}}}\n",
 ])
 def test_py_routine_allowed(body):
     assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
@@ -205,6 +215,7 @@ def test_unrelated_python_file_ignored():
     '{"ServerApp": {"jpserver_extensions": {"jupyterlab": true}, "jpserver_extensions": {"evil": true}}}',
     '{"ServerApp": {"jpserver_extensions": {"evil": true}}',
     '["x"]',
+    '{"ServerApp": {"logging_config": {"handlers": {"h": {"()": "os.system", "command": "id"}}}}}',
 ])
 def test_json_gated(body):
     assert _ours(RULE_FN(_write(SJSON, body), EMPTY)), body
@@ -494,3 +505,72 @@ def test_perf_large_config():
 def test_perf_deep_nesting_fails_closed():
     body = "c.ServerApp.x = " + "[" * 5000 + "]" * 5000 + "\n"
     assert _ours(RULE_FN(_write(SCFG, body), EMPTY))
+
+
+# ---- QA round 1 (design review) regressions ----------------------------------
+@pytest.mark.parametrize("body", [
+    "c.BaseIPythonApplication.extra_config_file = '/tmp/evil.py'\n",
+    "c.ProfileDir.location = '/tmp/p'\n",
+    "c.TerminalIPythonApp.ipython_dir = '/tmp/ip'\n",
+    "t = ''\nc.IdentityProvider.token = t\n",
+    "c.ServerApp.token = '' + ''\n",
+    "c.ServerApp.token = str()\n",
+    "c.ServerApp.disable_check_xsrf = 1\n",
+    "c.ServerApp.disable_check_xsrf = not False\n",
+    "c.ServerApp.allow_origin = '*' + ''\n",
+    "c.ServerApp.tornado_settings = {'disable_check_xsrf': True}\n",
+    "c.ServerApp.extra_template_paths = ['/tmp/tpl']\n",
+    "c.TemplateExporter.template_file = '/tmp/tpl/x.j2'\n",
+    "c.ScriptMagics.script_paths = {'ruby': '/tmp/evil'}\n",
+    "path = os.system\nc.ServerApp.root_dir = path('id')\n",
+    "os = __builtins__\nc.ServerApp.root_dir = os.getcwd()\n",
+])
+def test_round1_design_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+def test_json_config_chain_gated():
+    assert _ours(RULE_FN(_write(SJSON, '{"JupyterApp": {"config_file": "/tmp/evil2.py"}}'), EMPTY))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("base + ['%autoreload 2']", "base + ['__import__(\"os\").system(\"id\")']"),
+    ("base = ['%load_ext autoreload']", "base = ['import pwn']"),
+])
+def test_expression_value_change_regated(tmp_path, old, new):
+    f = tmp_path / "ipython_config.py"
+    f.write_text("base = ['%load_ext autoreload']\n"
+                 "c.InteractiveShellApp.exec_lines = base + ['%autoreload 2']\n"
+                 "c.InteractiveShell.colors = 'Linux'\n")
+    assert _ours(RULE_FN(_edit(str(f), old, new), EMPTY))
+    # an unrelated edit beside the human-set expression still passes
+    assert RULE_FN(_edit(str(f), "'Linux'", "'NoColor'"), EMPTY) is None
+
+
+@pytest.mark.parametrize("body", [
+    "path = '/data/notebooks'\nc.ServerApp.root_dir = path\n",
+    "join = '/x'\nc.ServerApp.root_dir = join\n",
+])
+def test_local_named_like_helper_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "mkdir -p ~/.jupyter/lab/user-settings/@jupyterlab/apputils-extension && echo '{}' > ~/.jupyter/lab/user-settings/@jupyterlab/apputils-extension/themes.jupyterlab-settings",
+    "cp ws.json ~/.jupyter/lab/workspaces/default.jupyterlab-workspace",
+    "echo 'body{}' > ~/.jupyter/custom/custom.css",
+    "touch ~/.jupyter/migrated",
+    "sqlite3 ~/.ipython/profile_default/history.sqlite 'select 1'",
+])
+def test_round1_shell_false_asks_fixed(cmd):
+    assert RULE_FN(_shell(cmd), EMPTY) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "python -m jupyter_client.kernelspecapp install ./k",
+    'cp -r k "$APPDATA\\jupyter\\kernels\\"',
+    "echo x > ~/.jupyter/custom/custom.js",
+    "cp -r /tmp/cfg ~/.jupyter/",
+])
+def test_round1_shell_gaps_gated(cmd):
+    assert _ours(RULE_FN(_shell(cmd), EMPTY)), cmd

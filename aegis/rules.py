@@ -29341,7 +29341,36 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     helper in a ``.py`` config (``import json``, ``try:``), a ``def`` for a
     save hook, a custom-language kernelspec (IRkernel, IJulia) written by
     hand, ``c.Foo.extensions.append(...)``, a shell command naming
-    ``~/.jupyter`` with any non-read verb (``mkdir -p ~/.jupyter``).
+    ``~/.jupyter`` with any non-read verb (``mkdir -p ~/.jupyter``), read-
+    shaped commands the shared ``mise_shell_only_reads`` does not know
+    (``sed -n``, ``jq .``, ``find``, ``tar czf b.tgz ~/.jupyter``), a
+    third-party ``kernel_spec_manager_class`` (``nb_conda_kernels``), a
+    docker-stacks style config that imports ``subprocess``, an extension's
+    own ``jupyter_server_config.d/<ext>.json`` in its dev repo, any
+    kernel.json ``env`` entry (even ``PYTHONPATH``), template-path keys.
+
+    QA history (independent bypass and design reviewers, run in parallel).
+    Round 1, bypass (FAIL): ``Application.logging_config`` is passed to
+    ``logging.config.dictConfig``, whose ``()`` factory runs
+    ``os.system``/``subprocess.Popen`` at config load (verified end-to-end)
+    -- now gated when any nested ``()``/non-``logging.*`` ``class``/
+    ``ext://`` object appears; ``IPCompleter.auto_import_method``/
+    ``llm_prefix_from_history`` import strings -- ``*_method``/``*_handler``
+    and an explicit import-string key set are now gated; ``exec_lines``
+    ``import <any module>`` loaded a module dropped in the cwd -- imports
+    now pass only for a well-known data-science/stdlib allowlist. Round 1,
+    design (FAIL, wiring PASS): config-chaining keys (``extra_config_file``,
+    ``JupyterApp.config_file``, ``ProfileDir.location``, ``ipython_dir``)
+    executed another file -- gated; a non-literal value was fingerprinted
+    as ``<expr>`` so editing it never re-asked -- now fingerprinted by its
+    AST plus every local assignment in the file; auth weakening through an
+    expression, ``1``, or ``tornado_settings`` -- an expression is gated
+    unless it reads the environment, truthiness is used; template/
+    ``script_paths`` keys gated; false ASKs on ``~/.jupyter/lab/
+    user-settings``, ``custom.css``, ``history.sqlite`` (the dir regexes now
+    match only the dir itself) and on locals named ``path``/``join``
+    (shadowing is now tracked per file instead of reserving names);
+    ``jupyter_client.kernelspecapp install`` and ``$APPDATA`` kernel dirs.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -29395,8 +29424,8 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
         return _finish(Decision(action, "jupyter-config-exec-protect",
                          f"'{p}' is loaded with no prompt every time IPython, a "
                          f"Jupyter server or a notebook kernel starts, and this "
-                         f"write adds: {shown}. A .py config is executed as "
-                         "code; these entries run a program, import a module or "
+                         f"write adds: {shown}. These entries run a program, "
+                         "import a module or "
                          "open the server to other origins on the next start. "
                          "Review the change, then confirm with "
                          "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
