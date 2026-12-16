@@ -236,6 +236,19 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/repo/ansible\.cfg$']
 
+# IPython / Jupyter config & kernelspec exec hijack (optional tuning). Built in
+# and ON by default (mode: ask): adding code to ipython_config.py /
+# ipython_kernel_config.py / jupyter_*_config.py (the file is executed on
+# every start), or a code-loading key (exec_lines, extensions,
+# jpserver_extensions, *_class, *_hook, browser, kernel_dirs) or auth
+# weakening (token = '', disable_check_xsrf) to any of them or their .json /
+# *_config.d forms; a non-stock argv, env entry or provisioner in a kernelspec
+# kernel.json; kernel.js / ~/.jupyter/custom/custom.js. Diff-aware. Human
+# escapes: AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1 or a trailing '# aegis-allow'.
+#   jupyter_config_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/repo/docker/jupyter_server_config\.py$']
+
 default_action: allow
 on_error: allow
 

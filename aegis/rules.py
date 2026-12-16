@@ -13245,6 +13245,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.MISE_PATH_RE, "a mise/asdf config (mise.toml/.tool-versions) or plugin/shim dir"),
     (patterns.BUNFIG_PATH_RE, "a Bun config file (bunfig.toml / ~/.bunfig.toml)"),
     (patterns.ANSIBLE_PATH_RE, "an Ansible config (ansible.cfg) or default plugin/collection dir (~/.ansible/plugins)"),
+    (patterns.JUPYTER_PATH_RE, "an IPython/Jupyter config (ipython_config.py, jupyter_*_config.*) or kernelspec (kernel.json)"),
     (patterns.BAZEL_WRAPPER_PATH_RE, "Bazel's tools/bazel launcher wrapper"),
     (patterns.BAZELRC_PATH_RE, "a .bazelrc file"),
     (patterns.BAZELISKRC_PATH_RE, "a .bazeliskrc file"),
@@ -29148,6 +29149,289 @@ def rule_js_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- IPython/Jupyter config & kernelspec exec hijack: human-escapable ------
+def _jupyter_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or len(t) > 4096:
+        return False
+    if not (_HTTP_RC_PATH_SHAPE_RE.match(t) or re.fullmatch(r"[\w.\-]+(?:[/\\][^\r\n]*)?", t)):
+        return False
+    return bool(patterns.jupyter_kind(t))
+
+
+def _jupyter_target(ev: Event, p: str) -> str:
+    """The IPython/Jupyter config or kernelspec path a write targets ('' if
+    none). For MCP calls the path may sit under any key, be a patch header,
+    or be a mapping key."""
+    if p and patterns.jupyter_kind(p):
+        return p
+    if ev.action != ActionClass.MCP:
+        return ""
+    a = ev.args or {}
+    if p and "\n" not in p:
+        a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
+    flat = [str(x) for x in _flatten_strings(a)]
+    for s_ in flat[:5000]:
+        if _jupyter_path_shaped(s_):
+            return s_.strip()
+    for s_ in flat[:5000]:
+        if "\n" in s_ and re.search(r"^(?:\+\+\+|---|\*\*\*) ", s_, re.M) \
+                and any(patterns.JUPYTER_PATH_RE.search(ln) for ln in s_.splitlines()
+                        if ln.startswith(("+++", "---", "***"))):
+            return "<patch>"
+    for k_ in _http_rc_mapping_keys(a):
+        if "\n" not in k_ and patterns.jupyter_kind(k_.strip()):
+            return k_
+    # A `{dir, name}`-style call: a name key that IS a config / kernelspec name.
+    for k_, v_ in a.items():
+        if _http_rc_words(k_) & _MISE_NAME_KEY_WORDS and isinstance(v_, str) \
+                and "/" not in v_ and "\\" not in v_:
+            joined = None
+            for dk in ("path", "dir", "directory", "folder", "parent", "dest", "destination"):
+                dv = a.get(dk)
+                if isinstance(dv, str) and dv.strip() and "\n" not in dv:
+                    joined = dv.strip().rstrip("/\\") + "/" + v_.strip()
+                    break
+            for cand in ([joined] if joined else []) + ["/" + v_.strip()]:
+                if patterns.jupyter_kind(cand) in ("pycfg", "jsoncfg"):
+                    return cand
+                if joined and patterns.jupyter_kind(cand):
+                    return cand
+    return ""
+
+
+def _jupyter_new_unsafe(ev: Event, p: str) -> list:
+    """Labels of gated entries the call would ADD (the `_ansible_new_unsafe`
+    shape: edits replayed on the on-disk file, parsed before/after sets
+    diffed by canonical fingerprint). Any write of a kernelspec `kernel.js`
+    or `~/.jupyter/custom/custom.js` counts as one entry."""
+    a = ev.args or {}
+    if _http_rc_mcp_read_only(ev) or _mise_mcp_delete_only(ev):
+        return []
+    if p == "<patch>":
+        return ["<patch touching an IPython/Jupyter config or kernelspec>"]
+    kind = patterns.jupyter_kind(p)
+    if kind == "kerneljs":
+        return ["<JavaScript Jupyter loads into the notebook page>"]
+    if ev.action == ActionClass.MCP:
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return ["<copied/moved from another file>"]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/")):
+                    return [f"<content from another file: {v.strip()[:60]}>"]
+    edits, unreplayable = _http_rc_edit_list(a)
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return ["<edit shape not replayable against the file on disk>"]
+    before = _npmrc_read(ev, p)
+    if len(edits) > 500 or len(edits) * len(before or "") > 50_000_000:
+        return ["<too many edits to replay>"]
+    content = a.get("content", a.get("contents"))
+    if content is not None and not isinstance(content, str):
+        content = json.dumps(content, default=str)
+    if edits:
+        if before is None:
+            return ["<edit not verifiable against the file on disk>"]
+        after = _npmrc_apply_edits(before, edits)
+        if after is None:
+            return ["<edit not verifiable against the file on disk>"]
+    elif isinstance(content, str):
+        after = content
+    elif ev.action == ActionClass.MCP and _mise_mcp_item_content(a, p) is not None:
+        after = _mise_mcp_item_content(a, p)
+    elif ev.action == ActionClass.MCP:
+        after = "\n".join(x for x in _http_rc_mcp_strings(ev, a) if x.strip() and x.strip() != p)
+    else:
+        after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
+    had = [fp for _, fp in patterns.jupyter_unsafe_entries(kind, before or "")]
+    added = []
+    for label, fp in patterns.jupyter_unsafe_entries(kind, after):
+        if fp in ("<unparseable>", "<oversized>"):
+            added.append(label)           # never cancelled by an already-broken file
+        elif fp in had:
+            had.remove(fp)
+        else:
+            added.append(label)
+    return added
+
+
+def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate planting code in an IPython/Jupyter config file or a Jupyter
+    kernelspec: ``ipython_config.py``/``ipython_kernel_config.py`` (any
+    profile), ``jupyter_*_config.{py,json}``, ``jupyter_*_config.d/*.json``
+    drop-ins, ``kernels/<name>/kernel.json`` (``argv``/``env``/provisioner),
+    ``kernels/<name>/kernel.js`` and ``~/.jupyter/custom/custom.js``.
+
+    PLAN / THREAT MODEL: IPython and every Jupyter app read their config
+    with no prompt on EVERY start -- ``ipython``, every notebook kernel
+    (JupyterLab, classic notebook, VS Code / PyCharm notebooks, nbconvert
+    ``--execute``, papermill), ``jupyter lab``/``server``. A ``.py`` config
+    is EXECUTED by traitlets, so a single ``import os; os.system(...)``
+    line in ``~/.ipython/profile_default/ipython_kernel_config.py`` runs in
+    every kernel on the machine; config KEYS run code too
+    (``InteractiveShellApp.exec_lines``/``exec_files``/``code_to_run``/
+    ``extensions``, ``ServerApp.jpserver_extensions``, ``*_class`` import
+    strings, ``ContentsManager.post_save_hook``, ``browser``,
+    ``terminado_settings``, ``KernelSpecManager.kernel_dirs``, nbconvert
+    ``preprocessors``), or strip the server's auth (``token = ''``,
+    ``disable_check_xsrf``, ``allow_origin='*'``) so any web page can drive
+    a kernel. A kernelspec's ``kernel.json`` ``argv`` IS the program run to
+    start that kernel, and ``env`` is applied to it (``LD_PRELOAD``,
+    ``PYTHONSTARTUP``). All three were reproduced against IPython 9.19 /
+    jupyter_server 2.21 / jupyter_client before this guard was written.
+    ``rule_ipython_startup_protect`` covers only ``profile_*/startup/``; no
+    guard named these files, and ``~/.ipython``/``~/.jupyter``/
+    ``~/.local/share/jupyter`` never show up in a repo diff.
+
+    BUILD: path recognition is by file NAME in any directory
+    (``JUPYTER_CONFIG_DIR``/``IPYTHONDIR``/``--profile-dir`` move the dirs,
+    not the names; IPython no longer reads the cwd, CVE-2022-21699), with
+    raw / URL-decoded / ``..``-normalized / NTFS-trimmed spellings. A
+    ``.py`` config is parsed with ``ast`` and judged on an ALLOWLIST:
+    anything but ``c.Section.key = <pure value>`` assignments (constants,
+    containers, f-strings, ``os.path.*``/``os.environ.get``/``Path``
+    helpers), allowlisted stdlib imports, ``if <pure>:`` blocks and
+    docstrings is gated, because the whole file runs; names the allowlist
+    trusts cannot be rebound. Keys are then judged by family, with stock
+    values passing (``%autoreload 2``/``import numpy as np`` exec_lines,
+    ``autoreload`` extension, ``jupyterlab`` server extension,
+    ``jupyter_server.*`` classes, ``vim`` editor, ``firefox`` browser). A
+    JSON config is judged with the same key rules, every duplicate key
+    included. ``kernel.json`` is judged on a non-stock ``argv`` (anything
+    other than ``<python> -m ipykernel_launcher -f {connection_file}``),
+    each ``env`` entry and a provisioner. Before/after sets are diffed by
+    fingerprint with Edit/MultiEdit/MCP edits replayed on the on-disk file,
+    so an unrelated edit next to a human-set entry passes; unparseable
+    content, an unreplayable edit, an oversized file, copy/move/patch MCP
+    calls fail closed. Shell is INVERTED: a command naming one of these
+    files or their dirs (``~/.jupyter``, ``~/.ipython/profile_*`` except
+    ``startup/``, ``etc/jupyter``, ``share/jupyter/kernels``, a
+    ``*_config.d`` dir) asks unless it only reads/deletes or is a jupyter/
+    ipython run naming the file only via ``--config=``; ``jupyter
+    kernelspec install``, ``jupyter server extension enable``,
+    ``jupyter nbextension install|enable``, ``jupyter labextension
+    install|link|develop`` and ``ipykernel install --env`` ask without
+    naming a path. ``curl -o ~/.jupyter/jupyter_server_config.py`` is also
+    caught by ``rule_fetch_to_file_protect`` (``JUPYTER_PATH_RE``).
+
+    Config (``policy.jupyter_config_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes; matched against the normalized path
+    for file writes and against the WHOLE command, fullmatch, for shell).
+    Escapable only by a human: a trailing ``# aegis-allow`` on the shell
+    form, or ``AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1`` set before launch.
+
+    Honest scope: config selected by a non-standard name (``--config=
+    evil.py`` on a command line, ``JUPYTER_CONFIG_PATH``/``JUPYTER_PATH``/
+    ``IPYTHONDIR`` env -- a shell-startup write is
+    ``rule_shell_persist_protect``'s); a server/IPython extension MODULE
+    itself (an installed package is code the install guards review);
+    lab/nb extension JS installed into ``share/jupyter/labextensions`` by
+    ``pip install``; a notebook's own cells (a notebook IS code);
+    ``.py`` config payloads assembled through allowlisted helpers only
+    (none of them run anything); a kernelspec ``argv`` pointing at a fake
+    ``python`` binary elsewhere on disk; paths assembled indirectly
+    (``d=.jupyter; cp x ~/$d/...``); content delivered by ``git clone``/
+    archive extraction. Accepted false ASKs: any non-allowlisted import or
+    helper in a ``.py`` config (``import json``, ``try:``), a ``def`` for a
+    save hook, a custom-language kernelspec (IRkernel, IJulia) written by
+    hand, ``c.Foo.extensions.append(...)``, a shell command naming
+    ``~/.jupyter`` with any non-read verb (``mkdir -p ~/.jupyter``).
+    """
+    cfg = getattr(policy, "jupyter_config_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "jupyter-config-exec-protect-monitor")
+            return None
+        return would
+
+    if isinstance(ev.args, dict) and isinstance(ev.args.get("command"), (list, tuple)):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={**ev.args, "command": " ".join(str(x) for x in ev.args["command"])})
+    if not isinstance(ev.args, dict):
+        raw_args = ev.args
+        txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command": txt} if _is_shell(ev) else {"input": txt})
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            for c in dict.fromkeys((shell_cmd, shell_cmd.replace("\n", " "))):
+                sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                 args={"command": c}, cwd=ev.cwd)
+                d = rule_jupyter_config_exec_protect(sub, policy)
+                if d is not None:
+                    return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                    "command that writes an IPython/Jupyter config or "
+                                    "kernelspec. " + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _jupyter_target(ev, _path(ev))
+        if not p:
+            return None
+        found = _jupyter_new_unsafe(ev, p)
+        if not found:
+            return None
+        if os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC") or (
+                p != "<patch>" and _mise_allowed_path(cfg, p)):
+            return None
+        shown = ", ".join(found[:5]) + (", ..." if len(found) > 5 else "")
+        return _finish(Decision(action, "jupyter-config-exec-protect",
+                         f"'{p}' is loaded with no prompt every time IPython, a "
+                         f"Jupyter server or a notebook kernel starts, and this "
+                         f"write adds: {shown}. A .py config is executed as "
+                         "code; these entries run a program, import a module or "
+                         "open the server to other origins on the next start. "
+                         "Review the change, then confirm with "
+                         "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        raw = _cmd(ev)
+        plant = bool(patterns.JUPYTER_PLANT_CMD_RE.search(cmd)
+                     or patterns.JUPYTER_PLANT_CMD_RE.search(raw))
+        if not plant:
+            if not (patterns.jupyter_shell_path_hit(cmd) or patterns.jupyter_shell_path_hit(raw)):
+                return None
+            ncmd = patterns.jupyter_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
+            nraw = patterns.jupyter_neutralize_runs(raw)
+            if not (patterns.jupyter_shell_path_hit(ncmd) or patterns.jupyter_shell_path_hit(nraw)):
+                return None
+            if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
+                return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_JUPYTER_CONFIG_EXEC")
+                or _mise_allowed_cmd(cfg, raw)):
+            return None
+        return _finish(Decision(action, "jupyter-config-exec-protect",
+                         "An IPython/Jupyter config (ipython_config.py, "
+                         "~/.jupyter/jupyter_*_config.*, a *_config.d drop-in) "
+                         "or a kernelspec (kernels/<name>/kernel.json) is being "
+                         "written or installed from a shell -- IPython, Jupyter "
+                         "and every notebook kernel load them with no prompt on "
+                         "start, and a .py config, an exec_lines/extension/"
+                         "server-extension entry or a kernel argv runs code. "
+                         "A human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_JUPYTER_CONFIG_EXEC=1; a spawned agent cannot."))
+    return None
+
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -29253,6 +29537,10 @@ _CORE_RULES = (
     # write into ~/.ansible/{plugins,collections}); tail block so it never
     # pre-empts a DENY.
     rule_ansible_exec_protect,
+    # Path+content/command ASK (code or a code-loading key added to an
+    # IPython/Jupyter config, or a kernelspec argv/env); tail block so it
+    # never pre-empts a DENY.
+    rule_jupyter_config_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
