@@ -29213,8 +29213,19 @@ def _jupyter_new_unsafe(ev: Event, p: str) -> list:
     if p == "<patch>":
         return ["<patch touching an IPython/Jupyter config or kernelspec>"]
     kind = patterns.jupyter_kind(p)
+    if ev.action == ActionClass.MCP:
+        # QA round 11: a multi-file batch naming SEVERAL protected files
+        # would be judged as one joined body under the first file's format.
+        named = {x.strip().replace("\\", "/") for x in _flatten_strings(a)
+                 if isinstance(x, str) and "\n" not in x and len(x) < 4096
+                 and patterns.jupyter_kind(x.strip())}
+        named |= {k_.strip() for k_ in _http_rc_mapping_keys(a)
+                  if "\n" not in k_ and patterns.jupyter_kind(k_.strip())}
+        if len(named) > 1:
+            return ["<one call writes several IPython/Jupyter configs / kernelspecs>"]
     if kind == "kerneljs":
-        return ["<JavaScript Jupyter loads into the notebook page>"]
+        return ["<file Jupyter loads into its pages or exports: kernel.js, custom.js, "
+                "a lab/nb extension, or an nbconvert template>"]
     if ev.action == ActionClass.MCP:
         if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
             return ["<copied/moved from another file>"]
@@ -29464,6 +29475,17 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     ``share/jupyter/labextensions|nbextensions`` (loaded with no enable step)
     and enabled ``nbconfig/*.json`` ``load_extensions`` now ask; MCP content
     nested under a non-content key is judged.
+    Round 11 (FAIL; round-10 fixes held, no new trait gaps in a re-run
+    596-trait sweep): a doubled separator (``kernels//x/kernel.json``)
+    shifted the positional segment checks -- empty/``.`` segments are now
+    dropped; an MCP batch naming a benign ``.py`` config AND a kernelspec
+    was judged as one Python body -- a call naming several protected files
+    now asks; user/env ``share/jupyter/nbconvert/templates/`` overrides of
+    stock templates render unsandboxed on every export (verified) -- any
+    write there asks; ``nbconfig/*.d/*.json`` drop-ins and the shell form
+    of ``nbconfig`` writes, a computed ``nbconvert_csp_sandbox`` and
+    exporter ``*_url`` keys are gated. Accepted false ASK: a nested MCP
+    write with a sibling string field (``message``) fails closed.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

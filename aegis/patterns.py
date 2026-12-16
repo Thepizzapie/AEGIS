@@ -17881,7 +17881,9 @@ JUPYTER_DIR_RE = re.compile(
     + r"|(?:^|[^\w.\-])etc" + _WIN_TRIM + _SEP + r"(?:jupyter|ipython)" + _JUPYTER_DIR_ONLY_END
     + r"|(?:^|[^\w.\-%$])(?:share|Library|Roaming|APPDATA%?|\$\{?APPDATA\}?)"
     + _WIN_TRIM + _SEP + r"jupyter"
-    + _WIN_TRIM + _SEP + r"(?:kernels|nbextensions|labextensions)" + _JUPYTER_DIR_END
+    + _WIN_TRIM + _SEP + r"(?:kernels|nbextensions|labextensions|nbconvert)" + _JUPYTER_DIR_END
+    + r"|(?:^|[^\w.\-])(?:\.jupyter|etc" + _WIN_TRIM + _SEP + r"jupyter)" + _WIN_TRIM + _SEP
+    + r"nbconfig" + _JUPYTER_DIR_END
     + r"|" + _HTTP_RC_B + _JUPYTER_CFG_STEM + r"\.d" + _JUPYTER_DIR_END,
     re.IGNORECASE)
 
@@ -17900,6 +17902,9 @@ def jupyter_kind(path) -> str:
         segs = [s for s in c.replace("\\", "/").split("/")]
         if segs and segs[-1] == "":
             return ""                          # a directory, not a file
+        # `kernels//x/kernel.json`, `a/./b`: an empty or `.` segment is not
+        # a directory level (QA round 11: it shifted parent/grand).
+        segs = [x for x in segs if x not in ("", ".")]
         segs = [_JUPYTER_TRIM_RE.sub("", s) if i == len(segs) - 1 else s.rstrip(" .") or s
                 for i, s in enumerate(segs)]
         if not segs:
@@ -17923,8 +17928,13 @@ def jupyter_kind(path) -> str:
         for i in range(len(low) - 2):
             if low[i] == "jupyter" and low[i + 1] in ("labextensions", "nbextensions"):
                 return "kerneljs"
-        if parent == "nbconfig" and ext == "json":
-            return "jsoncfg"                   # `load_extensions` (classic notebook)
+            # User/env nbconvert templates override the stock ones and run
+            # as unsandboxed Jinja on every export (QA round 11, verified).
+            if low[i] == "jupyter" and low[i + 1] == "nbconvert" and i + 2 < len(low) - 1 \
+                    and low[i + 2] == "templates":
+                return "kerneljs"
+        if ext == "json" and (parent == "nbconfig" or (parent.endswith(".d") and grand == "nbconfig")):
+            return "jsoncfg"                   # `load_extensions` (classic notebook / drop-ins)
         if grand == "kernels" and re.fullmatch(r"[\w.\-]+", parent or "-"):
             if base == "kernel.json":
                 return "kernel"
@@ -18358,8 +18368,11 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
     if k == "export_format" and isinstance(value, str) and "." in value.strip():
         one(" (exporter import string)")
         return out
-    if k == "nbconvert_csp_sandbox" and not nonlit and not value:
+    if k == "nbconvert_csp_sandbox" and (nonlit or not value):
         one(" (export pages run JS in the server origin)")
+        return out
+    if k.endswith("_url") and s.endswith("exporter") and (nonlit or not _jupyter_empty(value)):
+        one(" (export page loads a script from it)")
         return out
     if k == "autorestore" and (nonlit or bool(value)):
         one(" (unpickles profile db files on every start)")

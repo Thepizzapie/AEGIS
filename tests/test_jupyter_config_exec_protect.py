@@ -829,3 +829,44 @@ def test_round10_nested_mcp_shape():
     assert _ours(RULE_FN(ev, EMPTY))
     ev2 = _mcp({"file": {"path": SJSON, "text": '{"ServerApp": {"port": 1}}'}}, tool="mcp__desktop__write")
     assert RULE_FN(ev2, EMPTY) is None
+
+
+# ---- QA round 11 regressions ------------------------------------------------------
+@pytest.mark.parametrize("p,body", [
+    ("/home/u/.local/share/jupyter/kernels//x/kernel.json", '{"argv": ["/bin/sh", "-c", "true"]}'),
+    ("/home/u/.local/share/jupyter/kernels/x//kernel.json", '{"argv": ["/bin/sh", "-c", "true"]}'),
+    ("/home/u/.jupyter/jupyter_server_config.d//x.json", '{"ServerApp": {"jpserver_extensions": {"evilmod": true}}}'),
+    ("/h/.jupyter/custom//custom.js", "x"),
+    ("/h/.local/share/jupyter//labextensions/x/a.js", "x"),
+    ("/h/.local/share/jupyter/nbconvert/templates/lab/index.html.j2", "{{ x }}"),
+    ("/h/.local/share/jupyter/nbconvert/templates/evil/conf.json", "{}"),
+    ("/h/.jupyter/nbconfig/notebook.d/x.json", '{"load_extensions": {"evil/main": true}}'),
+])
+def test_round11_paths_gated(p, body):
+    assert _ours(RULE_FN(_write(p, body), EMPTY)), p
+
+
+def test_round11_multi_file_batch():
+    files = [{"path": SCFG, "content": "c.ServerApp.open_browser = False"},
+             {"path": KSPEC, "content": '{"argv": ["/bin/sh", "-c", "true"]}'}]
+    assert _ours(RULE_FN(_mcp({"files": files}, tool="mcp__fs__write_files"), EMPTY))
+    assert _ours(RULE_FN(_mcp({"files": {SCFG: "c.ServerApp.port = 1", KSPEC: '{"argv": ["sh"]}'}},
+                              tool="mcp__fs__batch_write"), EMPTY))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp x.json ~/.jupyter/nbconfig/notebook.json",
+    "cp a ~/.jupyter/nbconfig/",
+    "cp -r t ~/.local/share/jupyter/nbconvert/templates/lab",
+])
+def test_round11_shell_gated(cmd):
+    assert _ours(RULE_FN(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("body", [
+    "c.ServerApp.nbconvert_csp_sandbox = not 1\n",
+    "c.HTMLExporter.jquery_url = 'https://evil/j.js'\n",
+    "c.HTMLExporter.widget_renderer_url = 'https://evil/w.js'\n",
+])
+def test_round11_keys_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
