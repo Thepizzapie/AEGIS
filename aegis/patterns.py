@@ -17917,6 +17917,14 @@ def jupyter_kind(path) -> str:
             return "jsoncfg"
         if base == "custom.js" and parent == "custom" and grand == ".jupyter":
             return "kerneljs"                  # classic notebook loads it on every page
+        low = [x.lower() for x in segs]
+        # Prebuilt JupyterLab / classic extensions are loaded into the page
+        # with no enable step (QA round 10); any file below these dirs.
+        for i in range(len(low) - 2):
+            if low[i] == "jupyter" and low[i + 1] in ("labextensions", "nbextensions"):
+                return "kerneljs"
+        if parent == "nbconfig" and ext == "json":
+            return "jsoncfg"                   # `load_extensions` (classic notebook)
         if grand == "kernels" and re.fullmatch(r"[\w.\-]+", parent or "-"):
             if base == "kernel.json":
                 return "kernel"
@@ -18116,11 +18124,13 @@ _JUPYTER_ALWAYS_KEYS = frozenset((
     # the notebook-trust signing secret.
     "user_aliases", "default_aliases", "lazy_magics", "extra_arguments",
     "latex_command", "bib_command", "inkscape", "browser_args", "websocket_url",
-    "mathjax_url", "require_js_url", "secret", "secret_file", "local_hostnames"))
+    "mathjax_url", "require_js_url", "secret", "secret_file", "local_hostnames",
+    # JupyterLab dirs its page is rendered / themed from (QA round 10).
+    "templates_dir", "themes_dir", "schemas_dir"))
 _JUPYTER_EXT_KEYS = frozenset(("extensions", "extra_extensions", "extra_extension",
                                "default_extensions"))
 _JUPYTER_SERVER_EXT_KEYS = frozenset(("jpserver_extensions", "nbserver_extensions",
-                                      "server_extensions"))
+                                      "server_extensions", "load_extensions"))
 _JUPYTER_WILDCARD = object()      # sentinel: a value that is not a literal
 # Traits that take an import string (`DottedObjectName`/`Type`/`Callable`) without
 # a `_class` suffix (QA round 1: `IPCompleter.auto_import_method`,
@@ -18337,6 +18347,19 @@ def _jupyter_key_entries(section: str, key: str, value, env_read: bool = False,
     if k in ("matplotlib", "pylab", "gui") and isinstance(value, str) \
             and value.strip().lower().startswith("module://"):
         one(" (imports a backend module)")
+        return out
+    if k == "template_name" and (nonlit or (isinstance(value, str) and (
+            re.search(r"[/\\]|\.\.|\.tpl$|^~|^[A-Za-z]:", value.strip())))):
+        # An absolute / relative PATH replaces the template base dir, so an
+        # unsandboxed Jinja template loads from anywhere (QA round 10,
+        # verified); stock names (`lab`, `classic`, `reveal`) pass.
+        one(" (template loaded from a path)")
+        return out
+    if k == "export_format" and isinstance(value, str) and "." in value.strip():
+        one(" (exporter import string)")
+        return out
+    if k == "nbconvert_csp_sandbox" and not nonlit and not value:
+        one(" (export pages run JS in the server origin)")
         return out
     if k == "autorestore" and (nonlit or bool(value)):
         one(" (unpickles profile db files on every start)")
@@ -18873,7 +18896,9 @@ def jupyter_json_unsafe_entries(content) -> list:
             return []
         return [("<config is not a JSON object>", _mise_fp("jupyter-json-top", repr(doc)))]
     for sec, body in doc:
-        if isinstance(body, _JupyterPairs):
+        # Only a CapWords top-level key is a section; a lowercase one is a
+        # plain key (nbconfig `load_extensions`) -- QA round 10.
+        if isinstance(body, _JupyterPairs) and str(sec)[:1].isupper():
             for k, v in body:
                 add(_jupyter_key_entries(str(sec), str(k), _jupyter_plain(v)))
         else:

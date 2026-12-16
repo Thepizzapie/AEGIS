@@ -29247,6 +29247,13 @@ def _jupyter_new_unsafe(ev: Event, p: str) -> list:
         after = _mise_mcp_item_content(a, p)
     elif ev.action == ActionClass.MCP:
         after = "\n".join(x for x in _http_rc_mcp_strings(ev, a) if x.strip() and x.strip() != p)
+        if not after.strip():
+            # QA round 10: content nested under a non-content key
+            # (`{'file': {'path': ..., 'text': ...}}`). Judge every string
+            # in the call; a mixed join fails closed as unparseable.
+            after = "\n".join(str(x) for x in _flatten_strings(a)
+                               if isinstance(x, str) and x.strip() and x.strip() != p
+                               and not patterns.jupyter_kind(x.strip()))
     else:
         after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
     had = [fp for _, fp in patterns.jupyter_unsafe_entries(kind, before or "")]
@@ -29332,7 +29339,7 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     ``rule_shell_persist_protect``'s); a server/IPython extension MODULE
     itself (an installed package is code the install guards review);
     lab/nb extension JS installed into ``share/jupyter/labextensions`` by
-    ``pip install``; a notebook's own cells (a notebook IS code);
+    ``pip install`` (a direct file write there asks); a notebook's own cells (a notebook IS code);
     ``.py`` config payloads assembled through allowlisted helpers only
     (none of them run anything); a kernelspec ``argv`` pointing at a fake
     ``python`` binary elsewhere on disk; paths assembled indirectly
@@ -29448,6 +29455,15 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
     ``ExtensionApp.settings`` (judged like ``tornado_settings``),
     ``websocket_url``/``mathjax_url``/``require_js_url``, the notary
     ``secret`` and ``local_hostnames``.
+    Round 10 (FAIL; round-9 fixes held, no false ASKs): nbconvert
+    ``template_name`` set to a PATH loads an unsandboxed Jinja template from
+    anywhere (verified; the server's Export-as-HTML uses this config) --
+    path-shaped names gated, stock names pass; ``LabApp.templates_dir``/
+    ``themes_dir``/``schemas_dir``, ``nbconvert_csp_sandbox = False`` and a
+    dotted ``export_format`` gated; any Write/MCP into
+    ``share/jupyter/labextensions|nbextensions`` (loaded with no enable step)
+    and enabled ``nbconfig/*.json`` ``load_extensions`` now ask; MCP content
+    nested under a non-content key is judged.
     """
     cfg = getattr(policy, "jupyter_config_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

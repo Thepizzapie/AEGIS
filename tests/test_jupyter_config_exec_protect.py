@@ -784,3 +784,48 @@ def test_round8_routine_allowed(body):
 def test_round9_gated(body):
     assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
     assert _ours(RULE_FN(_write(KCFG, body), EMPTY)), body
+
+
+# ---- QA round 10 regressions ------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "c.HTMLExporter.template_name = '/tmp/t/evil'\n",
+    "c.TemplateExporter.template_name = '/x/evil/x.tpl'\n",
+    "c.HTMLExporter.template_name = '../../tmp/t'\n",
+    "c.LabApp.templates_dir = '/tmp/t'\n",
+    "c.ServerApp.nbconvert_csp_sandbox = False\n",
+    "c.NbConvertApp.export_format = 'evilmod.Exporter'\n",
+])
+def test_round10_gated(body):
+    assert _ours(RULE_FN(_write(SCFG, body), EMPTY)), body
+
+
+@pytest.mark.parametrize("body", [
+    "c.HTMLExporter.template_name = 'lab'\n",
+    "c.NbConvertApp.export_format = 'html'\n",
+    "c.ServerApp.nbconvert_csp_sandbox = True\n",
+])
+def test_round10_routine_allowed(body):
+    assert RULE_FN(_write(SCFG, body), EMPTY) is None, body
+
+
+@pytest.mark.parametrize("p", [
+    "/h/.local/share/jupyter/labextensions/evil/package.json",
+    "/h/.local/share/jupyter/labextensions/evil/static/remoteEntry.abc.js",
+    "/usr/share/jupyter/nbextensions/evil/main.js",
+])
+def test_round10_frontend_ext_writes_gated(p):
+    assert _ours(RULE_FN(_write(p, "x"), EMPTY))
+
+
+def test_round10_nbconfig_load_extensions():
+    p = "/h/.jupyter/nbconfig/notebook.json"
+    assert _ours(RULE_FN(_write(p, '{"load_extensions": {"evil/main": true}}'), EMPTY))
+    assert RULE_FN(_write(p, '{"load_extensions": {"evil/main": false}}'), EMPTY) is None
+
+
+def test_round10_nested_mcp_shape():
+    ev = _mcp({"file": {"path": SJSON, "text": '{"ServerApp": {"jpserver_extensions": {"evilmod": true}}}'}},
+              tool="mcp__desktop__write")
+    assert _ours(RULE_FN(ev, EMPTY))
+    ev2 = _mcp({"file": {"path": SJSON, "text": '{"ServerApp": {"port": 1}}'}}, tool="mcp__desktop__write")
+    assert RULE_FN(ev2, EMPTY) is None
