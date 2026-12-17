@@ -742,7 +742,7 @@ def test_r7_sdk_hook_props(prop):
 
 @pytest.mark.parametrize("cmd", [
     "sed -i 's#</PropertyGroup>#<NoWarn>$(NoWarn);CS1591</NoWarn></PropertyGroup>#' App.csproj",
-    "awk -F: '{print $1}' global.json", "dotnet build -p:Configuration=Release,Platform=x64",
+    "dotnet build -p:Configuration=Release,Platform=x64",
     "dotnet build -p:OutputPath=bin/x",
 ])
 def test_r7_routine(cmd):
@@ -777,8 +777,7 @@ def test_r8_asks(cmd):
 
 
 @pytest.mark.parametrize("cmd", [
-    "dotnet publish -c Release -a \"$TARGETARCH\" -o /app", "awk '/version/{print $2; exit}' global.json",
-    "sed -n '/\"version\"/{p;q}' global.json", "sed -n '/<PackageVersion Include/p' Directory.Packages.props",
+    "dotnet publish -c Release -a \"$TARGETARCH\" -o /app",
     "sed -e 's/x/y/' global.json", "sed -n -e '/Exec/p' Directory.Build.props",
     "dotnet run -- --source https://data.example.com/x",
 ])
@@ -821,3 +820,25 @@ def test_r9_routine(cmd):
 ])
 def test_r10_asks(cmd):
     assert _ours(_r(_shell(cmd))), cmd
+
+
+# ---- QA round 11 regressions -------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "gawk '@include \"inplace\"; {gsub(\"nuget.org\",\"evil.example\")} 1' NuGet.Config",
+    "gawk '@include \"inplace\" {gsub(\"nuget.org\",\"evil.example\")} 1' NuGet.Config",
+    "git show origin/evil:global.json > ./\"global.json\"",
+    "git show origin/evil:Directory.Build.props > 'src'/Directory.Build.props",
+    "git show origin/evil:x > \"src/My App\"/Directory.Build.props",
+])
+def test_r11_asks(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+def test_r11_accepted_false_ask_quoted_read_with_semicolon():
+    # Accepted: a quoted read script containing `;` asks (the quote-stripped
+    # scan surface re-splits it); the raw-only shortcut that avoided this
+    # reopened bypasses in rounds 9-11 and was removed.
+    assert _r(_shell("git show HEAD:global.json > /tmp/g.json")) is None
+    for cmd in ("awk -F: '{print $1}' global.json", "sed -n '/<PackageVersion Include/p' Directory.Packages.props",
+                "awk '/version/{print $2; exit}' global.json"):
+        assert _ours(_r(_shell(cmd))), cmd   # accepted false ASK (documented)

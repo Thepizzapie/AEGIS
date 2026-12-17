@@ -19672,7 +19672,8 @@ def _dn_read_tool_seg(seg: str) -> bool:
             break
         if prog is None:
             return False
-        return not re.search(r"system|getline|[>|]|print\s*>|fflush|close|ENVIRON", prog)
+        return not re.search(r"system|getline|[>|]|print\s*>|fflush|close|ENVIRON|@\s*(?:include|load|namespace)|"
+                             r"inplace|PROCINFO", prog, re.I)
     return False
 
 
@@ -19697,7 +19698,13 @@ def dotnet_neutralize_runs(cmd: str) -> str:
                       seg, re.S)
         if gm and not any(c in seg for c in "`$(){}*?[<"):
             tgts = [x.group(1) or x.group(2) or x.group(3) for x in _DN_REDIR_TARGET_RE.finditer(seg)]
-            if not any(dotnet_shell_path_hit(t) or _dn_is_proj(t) for t in tgts) and not (
+            # Judge EVERYTHING after a redirect operator, quotes removed (QA
+            # round 11: `> ./"global.json"`, `> "src/My App"/x.props`).
+            after = seg[seg.find(">"):].replace("'", "").replace('"', "") if ">" in seg else ""
+            if after and (dotnet_shell_path_hit(after) or re.search(
+                    r"\.(?:\w*proj|props|targets|slnx)(?:\.user)?\b", after, re.I)):
+                tgts.append(after)
+            if not any(dotnet_shell_path_hit(t) or _dn_is_proj(t) or t is after for t in tgts) and not (
                     gm.group(1) == "checkout" and re.search(r"\s-[bB]\b|--orphan", gm.group(2))) \
                     and not re.search(r"--output|\s-o\b|--ext-diff|--textconv", gm.group(2)):
                 out.append(" true ")

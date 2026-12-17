@@ -29963,6 +29963,15 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     inside ``${x:- #}`` is not a comment -- the comment-aware split is now
     only an ADDITIONAL detection view (union with the plain split), never
     used to decide something is safe; ``dotnet test -a $VAR`` asks again.
+    Round 10 (regression check, FAIL): the raw-only "all segments neutral"
+    shortcut (a false-ASK reducer from round 7) let ``gawk '@include
+    "inplace"; ...' NuGet.Config`` and ``git show x > ./"global.json"``
+    through -- the shortcut is removed (accepted false ASK: a quoted
+    ``sed -n``/``awk`` read script of a dedicated file containing ``;``,
+    ``$`` or ``<``; ``grep``/``cat``/``head``/``jq`` reads are unaffected), awk programs using
+    ``@include``/``@load``/``inplace`` are not reads, and a git segment
+    whose redirect remainder (quotes removed) names a protected file is
+    never neutralized.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -30050,12 +30059,6 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
                 return None
             ncmd = patterns.dotnet_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
             nraw = patterns.dotnet_neutralize_runs(raw)
-            if (patterns.dotnet_all_neutral(nraw) and "\\" not in raw and "$'" not in raw
-                    and "#" not in raw and "\n" not in raw):
-                # Every simple command of the RAW form is a plain read/build
-                # run; the quote-stripped scan surface would only re-split
-                # quoted read scripts (`awk '{print $2; exit}' global.json`).
-                ncmd = nraw
             path_hit = patterns.dotnet_shell_path_hit(ncmd) or patterns.dotnet_shell_path_hit(nraw)
             proj = (patterns.dotnet_shell_proj_hit(ncmd) or patterns.dotnet_shell_proj_hit(nraw)
                     or patterns.dotnet_shell_proj_write_hit(ncmd) or patterns.dotnet_shell_proj_write_hit(nraw))
