@@ -10,6 +10,7 @@ destructive git/delete are escapable with an explicit '# aegis-allow'.
 """
 from __future__ import annotations
 
+import collections
 import fnmatch
 import glob
 import itertools
@@ -29761,13 +29762,13 @@ def _dotnet_new_unsafe(ev: Event, p: str) -> list:
         after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
     if a.get("append") is True or str(a.get("mode", "")).lower() in ("a", "append"):
         after = (before or "") + after
-    had = [fp for _, fp in patterns.dotnet_unsafe_entries(kind, before or "")]
+    had = collections.Counter(fp for _, fp in patterns.dotnet_unsafe_entries(kind, before or ""))
     added = []
     for label, fp in patterns.dotnet_unsafe_entries(kind, after):
         if fp in ("<unparseable>", "<oversized>"):
             added.append(label)
-        elif fp in had:
-            had.remove(fp)
+        elif had.get(fp, 0) > 0:
+            had[fp] -= 1
         else:
             added.append(label)
     return added
@@ -29875,7 +29876,26 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     Runtime`` property functions, ``RunArguments``, the SpaProxy hosting
     startup and ``DebugRoslynComponent`` templates, ``nuget push --source``
     and NuGet credential keys no longer ask; deep JSON fails closed instead
-    of crashing; the nuget.config scan is linear.
+    of crashing; the nuget.config scan is linear. Round 2 (fresh reviewer,
+    FAIL): ``WriteLinesToFile``/``Copy`` staging an MSBuild file into
+    ``obj/`` (auto-imported ``<proj>.*.targets``) or writing MSBuild XML;
+    ``RestoreSources`` entries other than a self-reference; combined curl
+    flags (``-sSLo``, ``-O``), ``wget -P``/remote-name; ``sed -i`` with
+    ``r``/``w``/``e`` commands or command substitution; ``cp -t``, copies
+    into a directory, quoted destinations with spaces, ``sponge``,
+    ``find -exec``/``xargs`` tails, interpreter heredocs, ``ruby -i``,
+    ``Copy-Item``; ``dotnet ... -s <url>``, ``nuget install -Source``;
+    ``~/.nuget/config/*.config``; relative feeds inside
+    ``packageSources``; analyzer ``ProjectReference``s; BOM'd JSON;
+    ``./``-padded climbs; ``_``-prefixed and nested property references,
+    item metadata and ``CreateProperty`` values folded into fingerprints;
+    uncommenting a reviewed element; full-text (hashed) fingerprints -- all
+    closed. False ASKs removed: reversed ``GetDirectoryNameOfFileAbove``
+    args, ``dotnet-install.sh --jsonfile``, BOM'd ``global.json``,
+    ``$(SolutionDir)`` references, ``defaultPushSource``. Diff is now a
+    ``Counter`` (linear). Still disclosed: a property redefined in another
+    file; ``git apply``/``patch <`` of a project diff (asked by
+    ``rule_js_config_exec_protect``).
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
