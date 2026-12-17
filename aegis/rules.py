@@ -29914,12 +29914,14 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
         proj = False
         if not plant:
             if not (patterns.dotnet_shell_path_hit(cmd) or patterns.dotnet_shell_path_hit(raw)
-                    or patterns.dotnet_shell_proj_hit(cmd) or patterns.dotnet_shell_proj_hit(raw)):
+                    or patterns.dotnet_shell_proj_hit(cmd) or patterns.dotnet_shell_proj_hit(raw)
+                    or patterns.dotnet_shell_proj_write_hit(cmd) or patterns.dotnet_shell_proj_write_hit(raw)):
                 return None
             ncmd = patterns.dotnet_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
             nraw = patterns.dotnet_neutralize_runs(raw)
             path_hit = patterns.dotnet_shell_path_hit(ncmd) or patterns.dotnet_shell_path_hit(nraw)
-            proj = patterns.dotnet_shell_proj_hit(ncmd) or patterns.dotnet_shell_proj_hit(nraw)
+            proj = (patterns.dotnet_shell_proj_hit(ncmd) or patterns.dotnet_shell_proj_hit(nraw)
+                    or patterns.dotnet_shell_proj_write_hit(ncmd) or patterns.dotnet_shell_proj_write_hit(nraw))
             if not (path_hit or proj):
                 return None
             if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
@@ -29929,7 +29931,8 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
             return None
         what = ("adds a NuGet package source / config / trusted signer" if plant else
                 "writes an MSBuild project file with an exec construct (Exec, "
-                "UsingTask, build event, tool path, import)" if proj and not
+                "UsingTask, build event, tool path, import) or with content the "
+                "command does not show (copy, download, decode, interpreter)" if proj and not
                 (patterns.dotnet_shell_path_hit(cmd) or patterns.dotnet_shell_path_hit(raw)) else
                 "writes a .NET build config (Directory.Build.props/.targets/.rsp, "
                 "nuget.config, global.json, launchSettings.json, runtimeconfig, an "
