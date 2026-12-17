@@ -29959,7 +29959,10 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     segment -- the splitter now treats a word-initial ``#`` as a comment,
     and the raw-form substitution is refused for any command containing
     ``#`` or a newline; the ``--`` argument cut now applies only to
-    ``dotnet [watch] run``.
+    ``dotnet [watch] run``. Round 9 (regression check, FAIL): a ``#``
+    inside ``${x:- #}`` is not a comment -- the comment-aware split is now
+    only an ADDITIONAL detection view (union with the plain split), never
+    used to decide something is safe; ``dotnet test -a $VAR`` asks again.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

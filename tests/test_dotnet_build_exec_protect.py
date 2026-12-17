@@ -809,3 +809,15 @@ def test_r9_asks(cmd):
 @pytest.mark.parametrize("cmd", ["jq . global.json # check version", "dotnet watch run -- --source https://x.example/y"])
 def test_r9_routine(cmd):
     assert _r(_shell(cmd)) is None, cmd
+
+
+# ---- QA round 10 regressions -------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "echo ${x:- #}; cp /tmp/evil.props Directory.Build.props", "echo ${x:- #}; cp /tmp/e nuget.config",
+    "echo ${x// #/}; cp /tmp/e.targets Directory.Build.targets",
+    "dotnet restore ${x:- #} --configfile /tmp/evil.config",
+    "dotnet build ${x:- #}; dotnet build -p:CustomBeforeMicrosoftCommonTargets=/tmp/x.targets",
+    "dotnet test -a $TMPDIR/adapters", "dotnet test -a \"$HOME/.cache/x\"",
+])
+def test_r10_asks(cmd):
+    assert _ours(_r(_shell(cmd))), cmd

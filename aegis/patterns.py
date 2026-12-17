@@ -19210,8 +19210,12 @@ _DN_FETCH_OUT_FLAGS = frozenset(("-o", "-O", "--output", "--output-document", "-
                                  "--out", "-d", "--dir"))
 
 
-def _dn_split_simple(cmd: str) -> list:
-    """Split on `&&`/`||`/`;`/`&`/`|`/newline OUTSIDE quotes."""
+def _dn_split_simple(cmd: str, comments: bool = False) -> list:
+    """Split on `&&`/`||`/`;`/`&`/`|`/newline OUTSIDE quotes. With
+    `comments`, a word-initial `#` drops the rest of the line. That view is
+    only ever used IN ADDITION to the plain one for detection (a phantom
+    quote opened by `# don't` vs. a `#` inside `${x:- #}` -- QA rounds 9 and
+    10), never to decide that something is safe."""
     out, cur, q, i, n = [], [], "", 0, len(cmd)
     while i < n:
         c = cmd[i]
@@ -19222,7 +19226,7 @@ def _dn_split_simple(cmd: str) -> list:
             elif c == "\\" and q == '"' and i + 1 < n:
                 cur.append(cmd[i + 1])
                 i += 1
-        elif c == "#" and (not cur or cur[-1] in " \t") :
+        elif comments and c == "#" and (not cur or cur[-1] in " \t"):
             # A comment runs to end of line; an apostrophe in it must not
             # open a quote (QA round 9: `jq . f # don't\ncp x nuget.config`).
             j = cmd.find("\n", i)
@@ -19249,7 +19253,7 @@ def _dn_split_simple(cmd: str) -> list:
 def _dn_iter_segments(flat: str):
     """Simple commands, with `find -exec ...` / `xargs ...` tails also
     yielded as their own commands."""
-    for seg in _dn_split_simple(flat):
+    for seg in dict.fromkeys(_dn_split_simple(flat) + _dn_split_simple(flat, comments=True)):
         yield seg
         m = re.search(r"(?:-exec(?:dir)?|-ok|\bxargs(?:\s+-\S+)*)\s+(.*)$", seg)
         if m:
@@ -19542,7 +19546,7 @@ def _dn_cli_seg_hit(seg: str) -> bool:
                      seg, re.I):
             return True
         if re.search(r"\s(?:test|vstest)\b", seg, re.I) and re.search(
-                r"\s-a(?:\s+|=)['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\)", seg):
+                r"\s-a(?:\s+|=)['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\|\$)", seg):
             return True
     if tool == "dotnet":
         rm = re.search(r"\s(?:reference|sln)\b(.*)$", seg, re.I)
@@ -19570,7 +19574,7 @@ def dotnet_plant_hit(cmd) -> bool:
     naming a non-nuget.org feed."""
     if not isinstance(cmd, str):
         return False
-    for seg in _dn_split_simple(cmd[:400_000]):
+    for seg in dict.fromkeys(_dn_split_simple(cmd[:400_000]) + _dn_split_simple(cmd[:400_000], comments=True)):
         if re.search(r"\bdotnet(?:\.exe)?['\"]?\s+(?:watch\s+)?run\b", seg, re.I):
             seg = re.split(r"\s--(?=\s|$)", seg, maxsplit=1)[0]   # `dotnet run -- <app args>` only
         if _dn_cli_seg_hit(seg) or ("\\" in seg and _dn_cli_seg_hit(seg.replace("\\", ""))):
