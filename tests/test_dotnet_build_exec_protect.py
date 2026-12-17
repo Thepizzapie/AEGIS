@@ -269,7 +269,8 @@ def test_runtimeconfig():
 # ---- shell ---------------------------------------------------------------------
 @pytest.mark.parametrize("cmd", [
     "echo '<Project><Target Name=x><Exec Command=y/></Target></Project>' > Directory.Build.props",
-    "cat > Directory.Build.targets <<'EOF'\n<Project/>\nEOF",
+    "cat > Directory.Build.targets <<'EOF'\n<Project><Target Name=\"x\"><Exec Command=\"id\"/></Target></Project>\nEOF",
+    "cat > Directory.Build.targets <<EOF\n<Project/>\nEOF",
     "echo -logger:/tmp/x.dll > Directory.Build.rsp",
     "cp /tmp/x nuget.config",
     "tee ~/.nuget/NuGet/NuGet.Config < /tmp/x",
@@ -646,3 +647,47 @@ def test_r4_oversized_command_fast():
     t = time.time()
     assert _ours(_r(_shell("echo $(" * 1000000 + " > App.csproj")))
     assert time.time() - t < 2.0
+
+
+# ---- QA round 5 regressions --------------------------------------------------------
+@pytest.mark.parametrize("el", [
+    "RestoreSources>https://evil/v3</RestoreSources", "RestoreConfigFile>/tmp/n</RestoreConfigFile",
+    "NuGetPackageRoot>/tmp</NuGetPackageRoot", "BaseIntermediateOutputPath>/tmp/o</BaseIntermediateOutputPath",
+    "MSBuildExtensionsPath>/tmp</MSBuildExtensionsPath", "DOTNET_HOST_PATH>/tmp/d</DOTNET_HOST_PATH",
+])
+def test_r5_sed_property_markers(el):
+    assert _ours(_r(_shell("sed -i 's|<PropertyGroup>|<PropertyGroup><" + el + ">|' src/App/App.csproj")))
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i 's|<ItemGroup>|<ItemGroup><ProjectReference Include=\"/tmp/e/e.csproj\"/>|' App.csproj",
+    "sed -i 's|Microsoft.NET.Sdk|Evil.Sdk/1.0.0|' src/App/App.csproj",
+    "find . -name '*.csproj' -exec sed -i 's|Microsoft.NET.Sdk|Evil.Sdk/1.0.0|' {} +",
+    "dotnet build -logger:/tmp/x.dll", "dotnet build -dl:/tmp/x.dll", "dotnet build @/tmp/x.rsp",
+    "dotnet build -p:DirectoryBuildPropsPath=/tmp/x.props", "dotnet build -p:RestoreTaskAssemblyFile=/tmp/x.dll",
+    "dotnet test --test-adapter-path /tmp/a", "sed -n 'w Directory.Build.props' /tmp/evil",
+    "cat > Directory.Build.rsp <<'EOF'\n-m\nEOF",
+    "cat > nuget.config <<'EOF'\n<configuration><packageSources><add key=\"e\" value=\"https://evil/v3\"/>"
+    "</packageSources></configuration>\nEOF",
+])
+def test_r5_shell_asks(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -n '1,40p' Directory.Build.props", "sed -n 1,40p nuget.config", "jq . global.json",
+    "awk '/Exec/' Directory.Build.props",
+    "cat > Directory.Build.props <<'EOF'\n<Project>\n<PropertyGroup><Nullable>enable</Nullable></PropertyGroup>\n</Project>\nEOF",
+    "cat > global.json <<'EOF'\n{\"sdk\":{\"version\":\"8.0.404\"}}\nEOF", "bash dotnet-install.sh --jsonfile global.json",
+    "sed -i 's|<TargetFramework>net7.0</TargetFramework>|<TargetFramework>net8.0</TargetFramework>|' App.csproj",
+    "dotnet test --logger trx", "dotnet test --logger:\"console;verbosity=detailed\"",
+])
+def test_r5_shell_routine(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+def test_r5_task_assembly_and_empty_env():
+    assert _ours(_r(_write("/r/Directory.Build.props", "<Project><PropertyGroup><RestoreTaskAssemblyFile>/tmp/x.dll"
+                                                       "</RestoreTaskAssemblyFile></PropertyGroup></Project>")))
+    assert _r(_write("/r/P/Properties/launchSettings.json", '{"profiles":{"a":{"commandName":"Project",'
+                     '"environmentVariables":{"DOTNET_STARTUP_HOOKS":""}}}}')) is None

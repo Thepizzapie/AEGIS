@@ -29908,7 +29908,21 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     judged like a Write). Oversized (>400 KB) commands naming a .NET
     surface fail closed. Accepted false ASK: an in-repo source-generator
     ``ProjectReference OutputItemType="Analyzer"``, a newly added legacy
-    ``$(VSToolsPath)`` import.
+    ``$(VSToolsPath)`` import. Round 4 (fresh reviewer, FAIL on one high):
+    ``sed -i`` adding a ``RestoreSources``/tool-path property or swapping
+    the SDK passed because the shell marker list was narrower than the
+    Write path -- shell markers now classify every ``<Name`` with the
+    Write path's own element/property sets, plus third-party ``*.Sdk``
+    names and out-of-tree ``ProjectReference``s; ``*AssemblyFile``
+    (``RestoreTaskAssemblyFile``) properties; one-shot ``-logger:<dll>``,
+    ``-dl:``, ``@<rsp>``, ``-p:*PropsPath=``, ``--test-adapter-path``.
+    False ASKs removed: ``sed -n``/``jq``/``awk`` reads (unless the script
+    itself writes a protected path), clean quoted heredocs into dedicated
+    files (body judged like a Write), ``bash dotnet-install.sh``, an empty
+    loader env var. Still disclosed: ``.sln`` project lines (the out-of-
+    tree project itself is gated when written), ``cp -r``/``rsync`` of a
+    whole directory tree (like archive extraction), a value-only ``sed``
+    swap of an existing source URL in a csproj.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -30001,6 +30015,8 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
                     or patterns.dotnet_shell_proj_write_hit(ncmd) or patterns.dotnet_shell_proj_write_hit(nraw))
             if not (path_hit or proj):
                 return None
+            if patterns.dotnet_benign_heredoc(raw):
+                return None                   # content visible and judged clean
             if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
                 return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_DOTNET_BUILD_EXEC")

@@ -19254,7 +19254,16 @@ def _dn_benign_heredoc(flat: str) -> bool:
     """`cat > App.csproj <<'EOF' ... EOF` (quoted delimiter, nothing else
     in the command) whose body has no gated MSBuild construct."""
     hm = re.fullmatch(r"\s*cat\s*>\s*(\S+)\s*<<-?\s*(['\"])(\w+)\2[ \t]*\n(.*?)\n[ \t]*\3\s*", flat, re.S)
-    return bool(hm) and _dn_is_proj(hm.group(1)) and not msbuild_unsafe_entries(hm.group(4))
+    if not hm:
+        return False
+    kind = dotnet_kind(hm.group(1).strip("'\""))
+    if kind not in ("msbuild", "nuget", "globaljson", "launch", "runtimeconfig"):
+        return False
+    return not dotnet_unsafe_entries(kind, hm.group(4))
+
+
+def dotnet_benign_heredoc(cmd) -> bool:
+    return isinstance(cmd, str) and len(cmd) < 200_000 and _dn_benign_heredoc(cmd.replace("\\\n", " "))
 
 
 def _dn_is_proj(w: str) -> bool:
@@ -19378,6 +19387,31 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
     return False
 
 
+_DN_LT_FORMS_RE = re.compile(r"&lt;|&#0*60;|&#x0*3c;|\\x3c|%3c|\\0?74|\\o0?74|\\d0?60|\\u003c", re.I)
+_DN_MARKER_EXTRA = frozenset(("import", "sdk", "usingtask", "xmlpoke", "xsltransformation", "writelinestofile",
+                              "runtimehostconfigurationoption", "output", "createproperty", "msbuild"))
+
+
+def _dn_name_marker(text: str) -> bool:
+    """Any `<Name` whose (last dotted segment) name the Write path gates --
+    the same property/element sets, so `sed -i` sees what Edit sees (QA
+    round 5: `<RestoreSources>` via sed); a third-party `*.Sdk`; or a
+    `ProjectReference` to an out-of-tree path."""
+    t = _DN_LT_FORMS_RE.sub("<", text)
+    for m in re.finditer(r"<\s*/?\s*(?:[\w.\-]+:)?([A-Za-z_][\w.\-]*)", t):
+        nm = m.group(1).rsplit(".", 1)[-1]
+        nl = nm.lower()
+        if nl in _DN_ALWAYS_ELEMS or nl in _DN_MARKER_EXTRA or _DN_PROP_NAME_RE.fullmatch(nm):
+            return True
+        if nl == "projectreference" and re.search(r"Include\s*=\s*['\"]?\s*(?:/|~|\$\(|[A-Za-z]:|\\\\)",
+                                                   t[m.end():m.end() + 300]):
+            return True
+    for m in re.finditer(r"(?<![\w.])([A-Za-z][\w]*(?:\.[\w]+)*\.Sdk)(?![\w])", t):
+        if not _DN_SAFE_SDK_RE.match(m.group(1)) and m.group(1).lower() != "microsoft.net.sdk":
+            return True
+    return False
+
+
 def dotnet_shell_proj_hit(cmd) -> bool:
     if not isinstance(cmd, str) or not cmd:
         return False
@@ -19389,7 +19423,8 @@ def dotnet_shell_proj_hit(cmd) -> bool:
     if not (DOTNET_PROJ_FILE_RE.search(cmd) or DOTNET_PROJ_FILE_RE.search(flat)
             or re.search(r"\*\.(?:\w*proj|props|targets)\b", flat, re.I)):
         return False
-    return bool(DOTNET_SHELL_MARKER_RE.search(cmd) or DOTNET_SHELL_MARKER_RE.search(flat))
+    return bool(DOTNET_SHELL_MARKER_RE.search(cmd) or DOTNET_SHELL_MARKER_RE.search(flat)
+                or _dn_name_marker(cmd) or _dn_name_marker(flat))
 
 
 # `dotnet nuget add source <url>`, `nuget sources add -Source <url>`,
@@ -19425,6 +19460,13 @@ def dotnet_plant_hit(cmd) -> bool:
         vals = [v for v in re.split(r"[;,]", m.group(2)) if v]
         if not vals or not all(_DN_NUGET_ORG_RE.match(v) for v in vals):
             return True
+    # One-shot loggers / response files / property-path overrides / test
+    # adapters naming a path (QA round 5).
+    if re.search(r"\b(?:dotnet|msbuild)(?:\.exe)?\b[^;&|\n]*?(?:\s[-/](?:logger|l|distributedlogger|dl|"
+                 r"distributedFileLogger|dfl):\S*(?:[/\\]|\.dll)|\s@\S+|\s--test-adapter-path\s|\s-a\s+\S*[/\\]|"
+                 r"\s[-/](?:p|property):\s*['\"]?(?:\w*(?:PropsPath|TargetsPath|AssemblyFile|ToolPath|ToolExe|"
+                 r"TasksAssembly|ExtensionsPath)|DOTNET_HOST_PATH|MSBuildProjectExtensionsPath)\s*=)", cmd, re.I):
+        return True
     # `dotnet add reference /tmp/x/x.csproj`, `dotnet sln add /tmp/...`.
     for m in re.finditer(r"\bdotnet(?:\.exe)?\s+(?:[^;&|\n]*\s)?(?:reference|sln)\b([^;&|\n]*)", cmd, re.I):
         if any(_dn_is_proj(w) and _dn_outside_src(w) for w in m.group(1).split()):
@@ -19462,6 +19504,39 @@ _DN_READ_SUBS = frozenset(("build", "restore", "test", "pack", "publish", "run",
                            "--list-runtimes", "sln", "list", "vstest", "watch"))
 
 
+def _dn_read_tool_seg(seg: str) -> bool:
+    """`sed -n '1,40p' f`, `jq . f`, `awk '/x/' f`, `bash dotnet-install.sh
+    --jsonfile global.json` -- reads, even with quoted scripts (QA round 5).
+    A protected path inside the script itself (sed `w file`, awk `print >
+    "file"`) keeps the segment."""
+    if any(c in seg for c in "`<>") or "$(" in seg:
+        return False
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        return False
+    if not words:
+        return False
+    v = words[0].rsplit("/", 1)[-1].lower()
+    rest = words[1:]
+    if v in ("bash", "sh", "pwsh") and rest and re.fullmatch(r"(?:.*/)?dotnet-install\.(?:sh|ps1)", rest[0]):
+        return True
+    if v in ("sed", "gsed"):
+        if any(w.startswith(("-i", "--in-place")) or re.fullmatch(r"-[a-zA-Z]*i\S*", w) for w in rest):
+            return False
+        scripts = [rest[i + 1] for i, w in enumerate(rest[:-1]) if w in ("-e", "--expression")]
+        ops = [w for w in rest if not w.startswith("-")]
+        if not scripts and ops:
+            scripts = [ops[0]]
+        return not any(re.search(r"(?:^|[;\s}])[wWe]\b|\bw\s", sc) or dotnet_shell_path_hit(sc) for sc in scripts)
+    if v in ("jq", "yq", "xmllint", "xq"):
+        return not any(w in ("-i", "--inplace", "--in-place") for w in rest)
+    if v in ("awk", "gawk", "mawk", "nawk"):
+        prog = next((w for w in rest if not w.startswith("-")), "")
+        return not ("inplace" in " ".join(rest) or ">" in prog or "system" in prog or "|" in prog)
+    return False
+
+
 def dotnet_neutralize_runs(cmd: str) -> str:
     """`cmd` with every plain `dotnet <build verb>` / `msbuild` / `nuget
     restore` segment (no redirect, substitution or quote) replaced by `true`."""
@@ -19485,6 +19560,9 @@ def dotnet_neutralize_runs(cmd: str) -> str:
                     gm.group(1) == "checkout" and re.search(r"\s-[bB]\b|--orphan", gm.group(2))):
                 out.append(" true ")
                 continue
+        if _dn_read_tool_seg(seg):
+            out.append(" true ")
+            continue
         if re.match(r"\s*touch(?:\s+-[acm]+)*(?:\s+[^\s<>`$;&|]+)+\s*$", seg):
             out.append(" true ")              # creates/updates an EMPTY file
             continue
@@ -19566,7 +19644,8 @@ _DN_PROP_NAME_RE = re.compile(
     r"Restore(?:Sources|AdditionalProjectSources|PackagesPath|FallbackFolders|ConfigFile|RepositoryPath)|"
     r"NuGetPackageRoot|NuGetPackageFolders|NuGetFallbackFolder|PackageSources?|RoslynCompilerType|"
     r"RestoreAdditionalProjectFallbackFolders|SpaProxyLaunchCommand|VSTestTestAdapterPath|"
-    r"VSTestTestAdapterPaths|TestAdapterPath|RunSettingsFilePath|VSTestSetting)", re.IGNORECASE)
+    r"VSTestTestAdapterPaths|TestAdapterPath|RunSettingsFilePath|VSTestSetting|\w*AssemblyFile|\w*TasksAssembly\w*)",
+    re.IGNORECASE)
 # `*ToolPath`-family values that are only gated when they leave the project
 # (`BaseIntermediateOutputPath=obj/` is routine).
 _DN_OUTSIDE_ONLY = frozenset(("baseintermediateoutputpath", "msbuildprojectextensionspath",
@@ -20044,6 +20123,8 @@ def launch_unsafe_entries(text) -> list:
             for ek, evv in (_dn_pairs(v) or []):
                 if _DN_LOADER_ENV_RE.match(str(ek).strip()):
                     pe = _dn_plain(evv)
+                    if pe in (None, ""):
+                        continue
                     if "hostingstartup" in str(ek).lower() and isinstance(pe, str) and all(
                             x.strip() in ("Microsoft.AspNetCore.SpaProxy", "") for x in pe.split(";")):
                         continue              # stock React/Angular template value
