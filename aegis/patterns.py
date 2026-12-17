@@ -19574,7 +19574,9 @@ def dotnet_plant_hit(cmd) -> bool:
     naming a non-nuget.org feed."""
     if not isinstance(cmd, str):
         return False
-    for seg in dict.fromkeys(_dn_split_simple(cmd[:400_000]) + _dn_split_simple(cmd[:400_000], comments=True)):
+    has_tool = re.search(r"dotnet|msbuild|nuget", cmd.replace("\\", ""), re.I) is not None
+    for seg in (dict.fromkeys(_dn_split_simple(cmd[:400_000]) + _dn_split_simple(cmd[:400_000], comments=True))
+                if has_tool else ()):
         if re.search(r"\bdotnet(?:\.exe)?['\"]?\s+(?:watch\s+)?run\b", seg, re.I):
             seg = re.split(r"\s--(?=\s|$)", seg, maxsplit=1)[0]   # `dotnet run -- <app args>` only
         if _dn_cli_seg_hit(seg) or ("\\" in seg and _dn_cli_seg_hit(seg.replace("\\", ""))):
