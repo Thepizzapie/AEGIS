@@ -249,6 +249,21 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/repo/docker/jupyter_server_config\.py$']
 
+# .NET / MSBuild / NuGet build exec hijack (optional tuning). Built in and ON
+# by default (mode: ask): adding an <Exec>/<UsingTask>/Pre-/PostBuildEvent,
+# a *ToolPath/*ToolExe or CustomBefore/After* property, an <Analyzer>, an
+# <Import> from outside the project, a third-party SDK or a STARTUP_HOOKS
+# option to any MSBuild file (Directory.Build.props/.targets, *.csproj,
+# *.props, *.targets); any write to Directory.Build.rsp or an MSBuild
+# ImportBefore/ImportAfter dir; a non-nuget.org package source /
+# globalPackagesFolder / proxy in nuget.config; global.json msbuild-sdks /
+# sdk.paths; launchSettings.json executables / loader env vars;
+# runtimeconfig STARTUP_HOOKS / additionalProbingPaths. Diff-aware. Human
+# escapes: AEGIS_ALLOW_DOTNET_BUILD_EXEC=1 or a trailing '# aegis-allow'.
+#   dotnet_build_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/repo/nuget\.config$']
+
 default_action: allow
 on_error: allow
 

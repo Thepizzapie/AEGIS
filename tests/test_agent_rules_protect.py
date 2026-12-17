@@ -622,7 +622,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; ansible.cfg exec keys + plugin dirs.
                       "rule_ansible_exec_protect",
                       # ASK by default; IPython/Jupyter config + kernelspecs.
-                      "rule_jupyter_config_exec_protect"}
+                      "rule_jupyter_config_exec_protect",
+                      # ASK by default; MSBuild/NuGet/global.json build configs.
+                      "rule_dotnet_build_exec_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

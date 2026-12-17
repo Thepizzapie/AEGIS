@@ -605,6 +605,15 @@ class Policy:
     # and ~/.jupyter/custom/custom.js. See
     # rules.rule_jupyter_config_exec_protect.
     jupyter_config_exec: dict = field(default_factory=dict)
+    # .NET / MSBuild / NuGet build exec protection: {mode: deny|ask|monitor|
+    # off, allow: [regex on path/command]}. Empty -> defaults (mode=ask)
+    # apply. Covers exec constructs (Exec, UsingTask, build events, tool
+    # paths, analyzers, imports, SDKs, STARTUP_HOOKS) added to MSBuild files
+    # (Directory.Build.*, *.csproj, *.props, *.targets), any write to
+    # Directory.Build.rsp / MSBuild ImportBefore|After dirs, and source
+    # redirects in nuget.config / global.json / launchSettings.json /
+    # runtimeconfig.template.json. See rules.rule_dotnet_build_exec_protect.
+    dotnet_build_exec: dict = field(default_factory=dict)
     # Fetch-to-file backstop: {mode: deny|ask|monitor|off, allow: [regex on
     # command]}. Empty -> defaults (mode=ask) apply. Governs ONLY the
     # human-escapable tier -- a curl/wget/PowerShell/certutil fetch writing
