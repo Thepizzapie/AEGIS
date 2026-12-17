@@ -29922,7 +29922,16 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     loader env var. Still disclosed: ``.sln`` project lines (the out-of-
     tree project itself is gated when written), ``cp -r``/``rsync`` of a
     whole directory tree (like archive extraction), a value-only ``sed``
-    swap of an existing source URL in a csproj.
+    swap of an existing source URL in a csproj. Round 5 (fresh reviewer,
+    FAIL on two round-4 regressions): a clean heredoc followed by more
+    commands (bash ends a heredoc at the FIRST delimiter line) and
+    ``xmllint --output`` treated as a read -- a body containing its own
+    delimiter is no longer "clean", and output-flag tools are judged as
+    writers; ``yq`` combined ``-i`` flags, ``sed``/``awk -f`` script files,
+    ``sed`` ``w`` into a project file, ``--logger:``/``--property:``
+    double-dash spellings, ``--configfile`` outside the repo,
+    ``-p:*AdapterPath`` -- closed. False ASKs removed: ``-l:"trx;
+    LogFileName=dir/x.trx"``, in-repo ``@x.rsp`` / ``-a ./adapters``.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

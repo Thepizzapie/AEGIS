@@ -19256,6 +19256,10 @@ def _dn_benign_heredoc(flat: str) -> bool:
     hm = re.fullmatch(r"\s*cat\s*>\s*(\S+)\s*<<-?\s*(['\"])(\w+)\2[ \t]*\n(.*?)\n[ \t]*\3\s*", flat, re.S)
     if not hm:
         return False
+    # Bash ends the heredoc at the FIRST delimiter line: a body that
+    # contains one means more commands follow (QA round 6).
+    if any(ln.strip() == hm.group(3) for ln in hm.group(4).split("\n")):
+        return False
     kind = dotnet_kind(hm.group(1).strip("'\""))
     if kind not in ("msbuild", "nuget", "globaljson", "launch", "runtimeconfig"):
         return False
@@ -19340,7 +19344,8 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
             # any project/props/targets file named by a downloader asks.
             if any(_dn_is_proj(w) or _dn_is_proj(w.rsplit("/", 1)[-1].split("?")[0]) for w in rest):
                 return True
-        elif vl in ("openssl", "base64", "xxd", "certutil", "bitsadmin", "dd", "gzip", "gunzip", "uudecode"):
+        elif vl in ("openssl", "base64", "xxd", "certutil", "bitsadmin", "dd", "gzip", "gunzip", "uudecode",
+                    "xmllint", "xsltproc", "xmlstarlet", "yq", "jq", "iconv", "sort", "uniq", "envsubst"):
             for i, w in enumerate(rest):
                 lw = w.split("=", 1)
                 if lw[0] in _DN_FETCH_OUT_FLAGS and len(lw) == 2 and _dn_is_proj(lw[1]):
@@ -19355,6 +19360,10 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
             if any(_dn_is_proj(w) for w in rest):
                 return True
         elif vl in ("sed", "gsed"):
+            if any(re.search(r"(?:^|[;\s}\d$/gpIM])[wW]\s*(\S+)", w) and _dn_is_proj(
+                    re.search(r"[wW]\s*(\S+)\s*$", w).group(1) if re.search(r"[wW]\s*(\S+)\s*$", w) else "")
+                   for w in rest) or ("-f" in rest or "--file" in rest) and any(_dn_is_proj(w) for w in ops):
+                return True                   # sed `w App.csproj` / script file (QA round 6)
             if any(w.startswith("-i") or w.startswith("--in-place") for w in rest) and any(_dn_is_proj(w) for w in ops):
                 script = " ".join(w for w in rest if not _dn_is_proj(w))
                 if re.search(r"(?:^|[\s;}/{])[rRwWe]\s+\S|\$\(|`", script) or "$(" in seg or "`" in seg:
@@ -19454,7 +19463,7 @@ def dotnet_plant_hit(cmd) -> bool:
     if not isinstance(cmd, str):
         return False
     # One-shot `-p:RestoreSources=<url>` (QA round 4), consistent with `-s`.
-    for m in re.finditer(r"(?:^|\s)[-/](?:p|property|restoreProperty|rp):\s*['\"]?(Restore(?:Sources|AdditionalProjectSources|"
+    for m in re.finditer(r"(?:^|\s)(?:--?|/)(?:p|property|restoreProperty|rp):\s*['\"]?(Restore(?:Sources|AdditionalProjectSources|"
                          r"ConfigFile|PackagesPath|FallbackFolders)|NuGetPackageRoot|CscToolPath|CscToolExe|"
                          r"Custom(?:Before|After)\w*)\s*=\s*['\"]?([^\s;'\"]*)", cmd, re.I):
         vals = [v for v in re.split(r"[;,]", m.group(2)) if v]
@@ -19462,10 +19471,14 @@ def dotnet_plant_hit(cmd) -> bool:
             return True
     # One-shot loggers / response files / property-path overrides / test
     # adapters naming a path (QA round 5).
-    if re.search(r"\b(?:dotnet|msbuild)(?:\.exe)?\b[^;&|\n]*?(?:\s[-/](?:logger|l|distributedlogger|dl|"
-                 r"distributedFileLogger|dfl):\S*(?:[/\\]|\.dll)|\s@\S+|\s--test-adapter-path\s|\s-a\s+\S*[/\\]|"
-                 r"\s[-/](?:p|property):\s*['\"]?(?:\w*(?:PropsPath|TargetsPath|AssemblyFile|ToolPath|ToolExe|"
-                 r"TasksAssembly|ExtensionsPath)|DOTNET_HOST_PATH|MSBuildProjectExtensionsPath)\s*=)", cmd, re.I):
+    _out = r"['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\|\$)"
+    if re.search(r"\b(?:dotnet|msbuild)(?:\.exe)?\b[^;&|\n]*?(?:\s(?:--?|/)(?:logger|l|distributedlogger|dl|"
+                 r"distributedFileLogger|dfl):[^\s]*?(?:\.dll\b|[:,]\s*" + _out + r")"
+                 r"|\s(?:--?|/)(?:logger|l|distributedlogger|dl):" + _out
+                 + r"|\s@" + _out + r"|\s(?:--test-adapter-path|-a|--configfile)(?:\s+|=)" + _out
+                 + r"|\s(?:--?|/)(?:p|property|restoreProperty|rp):\s*['\"]?(?:\w*(?:PropsPath|TargetsPath|AssemblyFile|"
+                 r"ToolPath|ToolExe|TasksAssembly|ExtensionsPath|AdapterPath|AdapterPaths)|Custom(?:Before|After)\w*|"
+                 r"DOTNET_HOST_PATH|MSBuildProjectExtensionsPath|RestoreConfigFile)\s*=)", cmd, re.I):
         return True
     # `dotnet add reference /tmp/x/x.csproj`, `dotnet sln add /tmp/...`.
     for m in re.finditer(r"\bdotnet(?:\.exe)?\s+(?:[^;&|\n]*\s)?(?:reference|sln)\b([^;&|\n]*)", cmd, re.I):
@@ -19524,14 +19537,23 @@ def _dn_read_tool_seg(seg: str) -> bool:
     if v in ("sed", "gsed"):
         if any(w.startswith(("-i", "--in-place")) or re.fullmatch(r"-[a-zA-Z]*i\S*", w) for w in rest):
             return False
+        if any(w in ("-f", "--file") or w.startswith(("--file=", "-f")) for w in rest):
+            return False                      # script file not visible (QA round 6)
         scripts = [rest[i + 1] for i, w in enumerate(rest[:-1]) if w in ("-e", "--expression")]
         ops = [w for w in rest if not w.startswith("-")]
         if not scripts and ops:
             scripts = [ops[0]]
-        return not any(re.search(r"(?:^|[;\s}])[wWe]\b|\bw\s", sc) or dotnet_shell_path_hit(sc) for sc in scripts)
-    if v in ("jq", "yq", "xmllint", "xq"):
-        return not any(w in ("-i", "--inplace", "--in-place") for w in rest)
+        return not any(re.search(r"[wWe]\s*\S|[wW]$", sc) and re.search(r"(?:^|[;\s}\d$/gpIM])[wWe](?:\s|$)", sc)
+                       or dotnet_shell_path_hit(sc) or _dn_is_proj(sc.split()[-1] if sc.split() else "")
+                       for sc in scripts)
+    if v == "jq":
+        return True                           # jq cannot write files
+    if v == "yq":
+        return not any(w.startswith(("--inplace", "--in-place")) or re.fullmatch(r"-[a-zA-Z]*i[a-zA-Z]*", w)
+                       for w in rest)
     if v in ("awk", "gawk", "mawk", "nawk"):
+        if any(w in ("-f", "--file") or w.startswith(("--file=", "-f")) for w in rest):
+            return False
         prog = next((w for w in rest if not w.startswith("-")), "")
         return not ("inplace" in " ".join(rest) or ">" in prog or "system" in prog or "|" in prog)
     return False

