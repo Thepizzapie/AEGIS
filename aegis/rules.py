@@ -29944,7 +29944,16 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     keys are classified with the Write path's own property sets; the CLI
     scan is per simple command (was quadratic); ``Before/After
     MicrosoftNET*Targets`` and ``_Directory*File`` props gated;
-    single-quoted ``$(NoWarn)`` in ``sed`` no longer asks.
+    single-quoted ``$(NoWarn)`` in ``sed`` no longer asks. Round 7
+    (fresh reviewer, PASS-WITH-SHOULD-FIXES): the CLI tool-word match now
+    accepts ``(``/``$(``/backtick/``;``/``|`` prefixes (a round-6
+    regression) and runs on backslash-stripped text too; ``git show|log
+    --output=``; ``-p X=``/``--property=`` spellings; ``$VAR``/``${VAR}``
+    in a double-quoted ``sed -i`` script; quote-state-aware single-quote
+    stripping; the shell marker regex no longer has nested quantifiers
+    (ReDoS on dotted words). False ASKs removed: ``publish -a
+    "$TARGETARCH"``, quoted ``sed -n``/``awk`` reads containing ``;`` or
+    ``<``, ``sed -e`` reads, ``dotnet run -- <app args>``.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -30032,6 +30041,11 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
                 return None
             ncmd = patterns.dotnet_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
             nraw = patterns.dotnet_neutralize_runs(raw)
+            if patterns.dotnet_all_neutral(nraw) and "\\" not in raw and "$'" not in raw:
+                # Every simple command of the RAW form is a plain read/build
+                # run; the quote-stripped scan surface would only re-split
+                # quoted read scripts (`awk '{print $2; exit}' global.json`).
+                ncmd = nraw
             path_hit = patterns.dotnet_shell_path_hit(ncmd) or patterns.dotnet_shell_path_hit(nraw)
             proj = (patterns.dotnet_shell_proj_hit(ncmd) or patterns.dotnet_shell_proj_hit(nraw)
                     or patterns.dotnet_shell_proj_write_hit(ncmd) or patterns.dotnet_shell_proj_write_hit(nraw))

@@ -19181,11 +19181,11 @@ def dotnet_shell_path_hit(cmd) -> bool:
 # Project/props/targets file named by a shell command that also carries an
 # exec marker (`sed -i 's#</Project>#<Target><Exec Command=...#' x.csproj`).
 DOTNET_SHELL_MARKER_RE = re.compile(
-    r"(?:<|&lt;|&#0*60;|&#x0*3c;|\\x3c|%3c|\\0?74|\\o0?74|\\d0?60|\\u003c)\s*(?:[\w.\-]+:)?(?:[\w]+\.)*(?:Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|"
-    r"CustomBuildStep|CustomBuild|DownloadFile|Analyzer|Import|Sdk|RuntimeHostConfigurationOption|"
-    r"RunCommand|StartProgram|[\w.]*(?:ToolPath|ToolExe|TasksAssembly|TaskAssembly|CompilerPath)|"
-    r"Custom(?:Before|After)\w*|XmlPoke|WriteLinesToFile|SpaProxyLaunchCommand|VSTestTestAdapterPath)\b"
-    r"|\bTaskFactory\b|\bSTARTUP_HOOKS\b|\bProject\s+Sdk\s*=\s*(?!['\"]?(?:Microsoft\.|MSTest\.Sdk|Aspire\.))|\$\(\s*\[\s*System\.",
+    # Element/property NAMES are classified by `_dn_name_marker` (which
+    # also normalizes escaped `<` forms); this keeps only non-name markers
+    # and has no nested quantifiers (QA round 8: ReDoS on dotted words).
+    r"\bTaskFactory\b|\bSTARTUP_HOOKS\b|\bProject\s+Sdk\s*=\s*(?!['\"]?(?:Microsoft\.|MSTest\.Sdk|Aspire\.))|"
+    r"\$\(\s*\[\s*System\.",
     re.IGNORECASE)
 
 
@@ -19266,8 +19266,46 @@ def _dn_benign_heredoc(flat: str) -> bool:
     return not dotnet_unsafe_entries(kind, hm.group(4))
 
 
+def dotnet_all_neutral(ncmd) -> bool:
+    """Every simple command was neutralized to `true` (or is empty)."""
+    return isinstance(ncmd, str) and all(not x.strip() or x.strip() == "true" for x in _dn_split_simple(ncmd))
+
+
 def dotnet_benign_heredoc(cmd) -> bool:
     return isinstance(cmd, str) and len(cmd) < 200_000 and _dn_benign_heredoc(cmd)
+
+
+def _dn_drop_single_quoted(seg: str) -> str:
+    """`seg` with the contents of single-quoted spans removed -- quote
+    state tracked properly, so an apostrophe inside double quotes does not
+    open a span (QA round 8)."""
+    out, q, i = [], "", 0
+    while i < len(seg):
+        c = seg[i]
+        if q == "'":
+            if c == "'":
+                q = ""
+            i += 1
+            continue
+        if q == '"':
+            if c == "\\" and i + 1 < len(seg):
+                out.append(seg[i:i + 2])
+                i += 2
+                continue
+            if c == '"':
+                q = ""
+            out.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < len(seg):
+            out.append(seg[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            q = c
+        out.append(c) if c != "'" else None
+        i += 1
+    return "".join(out)
 
 
 def _dn_is_proj(w: str) -> bool:
@@ -19366,8 +19404,9 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
                 return True                   # sed `w App.csproj` / script file (QA round 6)
             if any(w.startswith("-i") or w.startswith("--in-place") for w in rest) and any(_dn_is_proj(w) for w in ops):
                 script = " ".join(w for w in rest if not _dn_is_proj(w))
-                unq = re.sub(r"'[^']*'", "''", seg)  # `$(NoWarn)` in single quotes is literal
-                if re.search(r"(?:^|[\s;}/{])[rRwWe]\s+\S", script) or "$(" in unq or "`" in unq:
+                unq = _dn_drop_single_quoted(seg)  # `$(NoWarn)` in single quotes is literal
+                if re.search(r"(?:^|[\s;}/{])[rRwWe]\s+\S", script) or "`" in unq or re.search(
+                        r"\$[({A-Za-z_]", unq):      # `$(...)`, `$VAR`, `${VAR}` expand (QA round 8)
                     return True
         elif _DN_INTERP_VERBS.match(vl) or vl in ("awk", "gawk", "mawk", "nawk"):
             low = [w.lower() for w in rest]
@@ -19408,7 +19447,7 @@ def _dn_name_marker(text: str) -> bool:
     round 5: `<RestoreSources>` via sed); a third-party `*.Sdk`; or a
     `ProjectReference` to an out-of-tree path."""
     t = _DN_LT_FORMS_RE.sub("<", text)
-    for m in re.finditer(r"<\s*/?\s*(?:[\w.\-]+:)?([A-Za-z_][\w.\-]*)", t):
+    for m in re.finditer(r"<\s{0,20}/?\s{0,20}(?:[\w.\-]{1,100}:)?([A-Za-z_][\w.\-]{0,200})", t):
         nm = m.group(1).rsplit(".", 1)[-1]
         nl = nm.lower()
         if nl in _DN_ALWAYS_ELEMS or nl in _DN_MARKER_EXTRA or _DN_PROP_NAME_RE.fullmatch(nm):
@@ -19456,9 +19495,10 @@ _DN_SRC_FLAG_RE = re.compile(
     re.IGNORECASE)
 
 
-_DN_TOOL_WORD_RE = re.compile(r"(?:^|[\s/\\'\"])(dotnet|msbuild|nuget)(?:\.exe)?['\"]?(?=\s|$)", re.I)
+_DN_TOOL_WORD_RE = re.compile(r"(?:^|[\s/\\'\"(`;&|{=])(dotnet|msbuild|nuget)(?:\.exe)?['\"]?(?=[\s)'\"`;&|]|$)", re.I)
 _DN_OUT_VAL = r"['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\|\$)"
-_DN_PSWITCH_RE = re.compile(r"(?:^|\s)['\"]?(?:--?|/)(?:p|property|restoreProperty|rp):(\"[^\"]*\"|'[^']*'|\S+)", re.I)
+_DN_PSWITCH_RE = re.compile(r"(?:^|\s)['\"]?(?:--?|/)(?:p|property|restoreProperty|rp)(?::|=|\s+)(\"[^\"]*\"|'[^']*'|\S+)",
+                            re.I)
 _DN_CLI_KEY_RE = re.compile(
     r"\w*(?:PropsPath|TargetsPath|AssemblyFile|ToolPath|ToolExe|TasksAssembly|ExtensionsPath|AdapterPaths?)|"
     r"Custom(?:Before|After)\w*|DOTNET_HOST_PATH|MSBuildProjectExtensionsPath|RestoreConfigFile|"
@@ -19492,8 +19532,11 @@ def _dn_cli_seg_hit(seg: str) -> bool:
         if re.search(r"\s(?:--?|/)(?:logger|l|distributedlogger|dl|distributedFileLogger|dfl):[^\s]*?"
                      r"(?:\.dll\b|[:,]\s*" + _DN_OUT_VAL + r")"
                      r"|\s(?:--?|/)(?:logger|l|distributedlogger|dl):" + _DN_OUT_VAL
-                     + r"|\s@" + _DN_OUT_VAL + r"|\s(?:--test-adapter-path|-a|--configfile)(?:\s+|=)" + _DN_OUT_VAL,
+                     + r"|\s@" + _DN_OUT_VAL + r"|\s(?:--test-adapter-path|--configfile)(?:\s+|=)" + _DN_OUT_VAL,
                      seg, re.I):
+            return True
+        if re.search(r"\s(?:test|vstest)\b", seg, re.I) and re.search(
+                r"\s-a(?:\s+|=)['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\)", seg):
             return True
     if tool == "dotnet":
         rm = re.search(r"\s(?:reference|sln)\b(.*)$", seg, re.I)
@@ -19522,7 +19565,8 @@ def dotnet_plant_hit(cmd) -> bool:
     if not isinstance(cmd, str):
         return False
     for seg in _dn_split_simple(cmd[:400_000]):
-        if _dn_cli_seg_hit(seg):
+        seg = re.split(r"\s--(?=\s|$)", seg, maxsplit=1)[0]   # `dotnet run -- <app args>`
+        if _dn_cli_seg_hit(seg) or ("\\" in seg and _dn_cli_seg_hit(seg.replace("\\", ""))):
             return True
     if not DOTNET_PLANT_CMD_RE.search(cmd):
         return False
@@ -19556,7 +19600,8 @@ def _dn_read_tool_seg(seg: str) -> bool:
     any option or script shape not positively known to be read-only makes
     this False (QA rounds 6-7: `awk -v`, `sed --expression=`, `sed -l N`,
     `-f` script files, `w`/`e` commands)."""
-    if any(c in seg for c in "`<>") or "$(" in seg or "\\\n" in seg:
+    unq = _dn_drop_single_quoted(seg)        # `'/<PackageVersion/p'` is a literal script
+    if any(c in unq for c in "`<>") or "$" in unq or "\\\n" in seg:
         return False
     try:
         words = shlex.split(seg)
@@ -19569,16 +19614,31 @@ def _dn_read_tool_seg(seg: str) -> bool:
     if v in ("bash", "sh", "pwsh") and rest and re.fullmatch(r"(?:.*/)?dotnet-install\.(?:sh|ps1)", rest[0]):
         return True
     if v in ("sed", "gsed"):
-        opts = [w for w in rest if w.startswith("-")]
-        if any(w not in _DN_SED_READ_OPTS for w in opts):
-            return False
-        ops = [w for w in rest if not w.startswith("-")]
-        if not ops:
-            return False
-        sc = ops[0]
-        if re.search(r"[ewW]", re.sub(r"/(?:[^/\\]|\\.)*/", "//", sc)):
-            return False                      # an e/w/W command or s///e|w flag may be present
-        return not (dotnet_shell_path_hit(sc) or any(_dn_is_proj(x) for x in sc.split()))
+        scripts, ops, i = [], [], 0
+        while i < len(rest):
+            w = rest[i]
+            if w in ("-e", "--expression") and i + 1 < len(rest):
+                scripts.append(rest[i + 1])
+                i += 2
+                continue
+            if w.startswith("--expression="):
+                scripts.append(w.split("=", 1)[1])
+            elif w.startswith("-"):
+                if w not in _DN_SED_READ_OPTS:
+                    return False
+            else:
+                ops.append(w)
+            i += 1
+        if not scripts:
+            if not ops:
+                return False
+            scripts = [ops[0]]
+        for sc in scripts:
+            if re.search(r"[ewW]", re.sub(r"/(?:[^/\\]|\\.)*/", "//", sc)):
+                return False                  # an e/w/W command or s///e|w flag may be present
+            if dotnet_shell_path_hit(sc) or any(_dn_is_proj(x) for x in sc.split()):
+                return False
+        return True
     if v == "jq":
         return True                           # jq cannot write files or run programs
     if v == "yq":
@@ -19610,11 +19670,13 @@ def dotnet_neutralize_runs(cmd: str) -> str:
     restore` segment (no redirect, substitution or quote) replaced by `true`."""
     if not isinstance(cmd, str) or len(cmd) > 200_000:
         return cmd
-    parts = _BUNFIG_SEG_SPLIT_RE.split(cmd)
+    parts = []
+    for seg_ in _dn_split_simple(cmd):
+        parts.extend([seg_, ";"])
     out = []
     for seg in parts:
-        if _BUNFIG_SEG_SPLIT_RE.fullmatch(seg or "x"):
-            out.append(seg)
+        if seg == ";":
+            out.append(" ; ")
             continue
         # git restoring tracked content (QA round 4: `git restore --staged
         # nuget.config`, `git checkout -- global.json`, `git show
@@ -19625,7 +19687,8 @@ def dotnet_neutralize_runs(cmd: str) -> str:
         if gm and not any(c in seg for c in "`$(){}*?[<"):
             tgts = [x.group(1) or x.group(2) or x.group(3) for x in _DN_REDIR_TARGET_RE.finditer(seg)]
             if not any(dotnet_shell_path_hit(t) or _dn_is_proj(t) for t in tgts) and not (
-                    gm.group(1) == "checkout" and re.search(r"\s-[bB]\b|--orphan", gm.group(2))):
+                    gm.group(1) == "checkout" and re.search(r"\s-[bB]\b|--orphan", gm.group(2))) \
+                    and not re.search(r"--output|\s-o\b|--ext-diff|--textconv", gm.group(2)):
                 out.append(" true ")
                 continue
         if _dn_read_tool_seg(seg):
