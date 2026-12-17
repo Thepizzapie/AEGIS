@@ -19222,6 +19222,12 @@ def _dn_split_simple(cmd: str) -> list:
             elif c == "\\" and q == '"' and i + 1 < n:
                 cur.append(cmd[i + 1])
                 i += 1
+        elif c == "#" and (not cur or cur[-1] in " \t") :
+            # A comment runs to end of line; an apostrophe in it must not
+            # open a quote (QA round 9: `jq . f # don't\ncp x nuget.config`).
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+            continue
         elif c in "'\"":
             q = c
             cur.append(c)
@@ -19565,7 +19571,8 @@ def dotnet_plant_hit(cmd) -> bool:
     if not isinstance(cmd, str):
         return False
     for seg in _dn_split_simple(cmd[:400_000]):
-        seg = re.split(r"\s--(?=\s|$)", seg, maxsplit=1)[0]   # `dotnet run -- <app args>`
+        if re.search(r"\bdotnet(?:\.exe)?['\"]?\s+(?:watch\s+)?run\b", seg, re.I):
+            seg = re.split(r"\s--(?=\s|$)", seg, maxsplit=1)[0]   # `dotnet run -- <app args>` only
         if _dn_cli_seg_hit(seg) or ("\\" in seg and _dn_cli_seg_hit(seg.replace("\\", ""))):
             return True
     if not DOTNET_PLANT_CMD_RE.search(cmd):

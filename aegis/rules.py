@@ -29953,7 +29953,13 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     stripping; the shell marker regex no longer has nested quantifiers
     (ReDoS on dotted words). False ASKs removed: ``publish -a
     "$TARGETARCH"``, quoted ``sed -n``/``awk`` reads containing ``;`` or
-    ``<``, ``sed -e`` reads, ``dotnet run -- <app args>``.
+    ``<``, ``sed -e`` reads, ``dotnet run -- <app args>``. Round 8
+    (regression check on that diff, FAIL): a ``# don't`` comment opened a
+    phantom quote in the splitter, merging a later ``cp`` into a "read"
+    segment -- the splitter now treats a word-initial ``#`` as a comment,
+    and the raw-form substitution is refused for any command containing
+    ``#`` or a newline; the ``--`` argument cut now applies only to
+    ``dotnet [watch] run``.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -30041,7 +30047,8 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
                 return None
             ncmd = patterns.dotnet_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
             nraw = patterns.dotnet_neutralize_runs(raw)
-            if patterns.dotnet_all_neutral(nraw) and "\\" not in raw and "$'" not in raw:
+            if (patterns.dotnet_all_neutral(nraw) and "\\" not in raw and "$'" not in raw
+                    and "#" not in raw and "\n" not in raw):
                 # Every simple command of the RAW form is a plain read/build
                 # run; the quote-stripped scan surface would only re-split
                 # quoted read scripts (`awk '{print $2; exit}' global.json`).
