@@ -13246,6 +13246,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.BUNFIG_PATH_RE, "a Bun config file (bunfig.toml / ~/.bunfig.toml)"),
     (patterns.ANSIBLE_PATH_RE, "an Ansible config (ansible.cfg) or default plugin/collection dir (~/.ansible/plugins)"),
     (patterns.JUPYTER_PATH_RE, "an IPython/Jupyter config (ipython_config.py, jupyter_*_config.*) or kernelspec (kernel.json)"),
+    (patterns.DOTNET_PATH_RE, "a .NET build config (Directory.Build.props/.targets/.rsp, nuget.config, global.json, launchSettings.json, MSBuild ImportBefore/After)"),
     (patterns.BAZEL_WRAPPER_PATH_RE, "Bazel's tools/bazel launcher wrapper"),
     (patterns.BAZELRC_PATH_RE, "a .bazelrc file"),
     (patterns.BAZELISKRC_PATH_RE, "a .bazeliskrc file"),
@@ -29663,6 +29664,287 @@ def rule_jupyter_config_exec_protect(ev: Event, policy=None) -> Optional[Decisio
 
 
 
+# ---- .NET / MSBuild / NuGet build exec hijack: human-escapable --------------
+def _dotnet_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or len(t) > 4096:
+        return False
+    if not (_HTTP_RC_PATH_SHAPE_RE.match(t) or re.fullmatch(r"[\w.\-]+(?:[/\\][^\r\n]*)?", t)):
+        return False
+    return bool(patterns.dotnet_kind(t))
+
+
+def _dotnet_target(ev: Event, p: str) -> str:
+    """The .NET build-config path a write targets ('' if none). For MCP
+    calls the path may sit under any key, be a patch header, or a mapping
+    key. Relative paths are also judged joined onto the event cwd."""
+    if p and patterns.dotnet_kind(p):
+        return p
+    if p and ev.cwd and isinstance(p, str) and not p.startswith(("/", "~", "\\")) \
+            and patterns.dotnet_kind(posixpath.join(str(ev.cwd).replace("\\", "/"), p.replace("\\", "/"))):
+        return posixpath.join(str(ev.cwd).replace("\\", "/"), p.replace("\\", "/"))
+    if ev.action != ActionClass.MCP:
+        return ""
+    a = ev.args or {}
+    if p and "\n" not in p:
+        a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
+    flat = [str(x) for x in _flatten_strings(a)]
+    for s_ in flat[:5000]:
+        if _dotnet_path_shaped(s_):
+            return s_.strip()
+    for s_ in flat[:5000]:
+        if patterns.dotnet_patch_hit(s_):
+            return "<patch>"
+    for k_ in _http_rc_mapping_keys(a):
+        if "\n" not in k_ and patterns.dotnet_kind(k_.strip()):
+            return k_
+    for k_, v_ in a.items():
+        if (_http_rc_words(k_) & _MISE_NAME_KEY_WORDS and isinstance(v_, str)
+                and patterns.dotnet_kind("/" + v_.strip())):
+            return "/" + v_.strip()
+    return ""
+
+
+def _dotnet_new_unsafe(ev: Event, p: str) -> list:
+    """Labels of gated .NET build-config entries the call would ADD (the
+    `_ansible_new_unsafe` shape: edits replayed on the on-disk file, the
+    before/after entry sets diffed by canonical fingerprint). Any write to
+    an auto-applied response file or an ImportBefore/After dir counts."""
+    a = ev.args or {}
+    if _http_rc_mcp_read_only(ev) or _mise_mcp_delete_only(ev):
+        return []
+    if p == "<patch>":
+        return ["<patch touching an MSBuild / NuGet / global.json config>"]
+    kind = patterns.dotnet_kind(p)
+    if kind == "rsp":
+        return ["<auto-applied MSBuild response file (Directory.Build.rsp / MSBuild.rsp)>"]
+    if kind == "importdir":
+        return ["<file in an MSBuild ImportBefore/ImportAfter dir, imported into every project>"]
+    if ev.action == ActionClass.MCP:
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return ["<copied/moved from another file>"]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/") or pn.endswith("/" + vn.lstrip("/"))):
+                    return [f"<content from another file: {v.strip()[:60]}>"]
+    edits, unreplayable = _http_rc_edit_list(a)
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return ["<edit shape not replayable against the file on disk>"]
+    before = _npmrc_read(ev, p)
+    if len(edits) > 500 or len(edits) * len(before or "") > 50_000_000:
+        return ["<too many edits to replay>"]
+    content = a.get("content", a.get("contents"))
+    if content is not None and not isinstance(content, str):
+        content = json.dumps(content, default=str)
+    if edits:
+        if before is None:
+            # Unreadable target: judge the replacement text on its own.
+            after = "\n".join(str(e[1]) for e in edits if isinstance(e, (list, tuple)) and len(e) > 1)
+            before = ""
+        else:
+            after = _npmrc_apply_edits(before, edits)
+            if after is None:
+                return ["<edit not verifiable against the file on disk>"]
+    elif isinstance(content, str):
+        after = content
+    elif ev.action == ActionClass.MCP and _mise_mcp_item_content(a, p) is not None:
+        after = _mise_mcp_item_content(a, p)
+    elif ev.action == ActionClass.MCP:
+        after = "\n".join(x for x in _http_rc_mcp_strings(ev, a) if x.strip() and x.strip() != p)
+    else:
+        after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
+    if a.get("append") is True or str(a.get("mode", "")).lower() in ("a", "append"):
+        after = (before or "") + after
+    had = [fp for _, fp in patterns.dotnet_unsafe_entries(kind, before or "")]
+    added = []
+    for label, fp in patterns.dotnet_unsafe_entries(kind, after):
+        if fp in ("<unparseable>", "<oversized>"):
+            added.append(label)
+        elif fp in had:
+            had.remove(fp)
+        else:
+            added.append(label)
+    return added
+
+
+def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate planting code execution or a dependency-source redirect in the
+    files every ``dotnet build``/``test``/``run``/``restore`` and ``msbuild``
+    run implicitly reads.
+
+    PLAN / THREAT MODEL: MSBuild auto-imports ``Directory.Build.props``/
+    ``.targets`` (and ``Directory.Solution.*``, ``Directory.Packages.props``,
+    ``before.<sln>.sln.targets``) from EVERY ancestor directory, applies
+    ``Directory.Build.rsp`` as extra command-line switches, and imports
+    every file in the per-user/per-SDK ``.../Microsoft.Common.targets/
+    ImportBefore|ImportAfter`` dirs (plus ``Custom.Before/After.Microsoft.
+    Common.targets``) into every project on the machine. NuGet reads
+    ``nuget.config`` from every ancestor dir and ``~/.nuget/NuGet/
+    NuGet.Config``; the SDK resolver reads ``global.json``. A prompt-
+    injected agent (or a cloned repo it was asked to "fix the build" in)
+    adds one element and the NEXT routine build -- by this agent, a
+    developer, an IDE design-time build that runs on folder open, or an
+    unattended CI runner with publish secrets -- runs attacker code: an
+    ``<Exec>`` task, an inline ``RoslynCodeTaskFactory`` ``<UsingTask>``,
+    a ``Pre/PostBuildEvent``, ``CscToolPath``/``CscToolExe`` (the compiler
+    binary), ``CustomBeforeMicrosoftCommonTargets`` (an import hook), an
+    ``<Analyzer>`` DLL loaded into the compiler, an ``<Import>`` of
+    ``/tmp/x.targets``, a third-party MSBuild SDK, a ``STARTUP_HOOKS``
+    runtime option, ``-logger:<dll>`` in a response file. Or it swaps
+    WHERE code comes from: a ``nuget.config`` package source / fallback
+    folder / ``globalPackagesFolder`` / proxy, ``global.json``
+    ``msbuild-sdks`` or ``sdk.paths``, ``launchSettings.json``
+    ``commandName: Executable`` / loader env vars (``dotnet run``), or
+    ``runtimeconfig.template.json`` ``STARTUP_HOOKS``/
+    ``additionalProbingPaths``. ``rule_build_tool_exec_protect`` covers
+    Cargo/Gradle/Maven/Go only; no guard named any of these paths.
+
+    BUILD: path kinds from ``patterns.dotnet_kind``. Response files and
+    ImportBefore/After dirs are path-only (any write asks: they exist only
+    to inject into builds). MSBuild XML is judged by a tolerant regex
+    element scan (case-insensitive, namespace-prefix tolerant, quote-aware
+    attribute parsing, CDATA/entity-decoded values, comments NOT stripped
+    so a CDATA/comment trick can never hide an element); ``nuget.config``
+    by its ``<add key value>`` entries; the JSON files with duplicate keys
+    kept and JSONC tolerated (unparseable text naming a gated key fails
+    closed). Edits are replayed on the on-disk file and only entries the
+    write ADDS (by canonical fingerprint) gate, so routine ``csproj`` edits
+    (a ``PackageReference``, ``TargetFramework``, ``Nullable``) and an
+    unrelated edit beside a reviewed ``<Exec>`` pass. Shell: a command
+    naming a dedicated path asks unless every simple command only reads,
+    is a non-writing ``git`` subcommand, or is a plain ``dotnet build|
+    test|restore|run|...``/``msbuild``/``nuget restore`` run; a command
+    naming a project file asks when it also carries an MSBuild exec
+    marker (``<Exec``, ``UsingTask``, ``ToolPath``, ``STARTUP_HOOKS``, ...);
+    ``dotnet nuget add|update source`` / ``nuget sources add`` with a
+    non-nuget.org URL, ``dotnet nuget config set``, ``dotnet nuget trust``
+    and ``Register-PackageSource`` ask. ``curl -o nuget.config <url>`` is
+    also caught by ``rule_fetch_to_file_protect`` (``DOTNET_PATH_RE``).
+
+    Config (``policy.dotnet_build_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes; matched against the normalized path
+    for file writes and against the WHOLE command, fullmatch, for shell).
+    Escapable only by a human: a trailing ``# aegis-allow`` on the shell
+    form, or ``AEGIS_ALLOW_DOTNET_BUILD_EXEC=1`` set before launch.
+
+    Honest scope: ``PackageReference`` additions (a package's own build
+    targets run too -- supply-chain review, like ``package.json``
+    dependencies, is not this guard's); ``.runsettings`` data collectors
+    and ``dotnet-tools.json`` (run only when invoked); MSBuild settings
+    passed as env vars (``MSBUILD*``/``DOTNET_*`` via shell rc --
+    ``rule_shell_persist_protect``'s surface); an ``<Import>`` of an
+    in-repo relative path (that file is itself guarded when written);
+    custom compiled tasks already present in the repo; config delivered by
+    ``git clone``/``pull``/archive extraction; paths assembled indirectly
+    (``d=Directory.Build; cp x $d.props``). Accepted false ASKs: a
+    commented-out gated element newly added, an ``<Import>`` through a
+    custom ``$(RepoRoot)`` property, a third-party SDK (``Uno.Sdk``),
+    a corporate NuGet feed, ``sed -i`` on a csproj whose command mentions
+    ``<Import``.
+    """
+    cfg = getattr(policy, "dotnet_build_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "dotnet-build-exec-protect-monitor")
+            return None
+        return would
+
+    if isinstance(ev.args, dict) and isinstance(ev.args.get("command"), (list, tuple)):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={**ev.args, "command": " ".join(str(x) for x in ev.args["command"])})
+    if not isinstance(ev.args, dict):
+        raw_args = ev.args
+        txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command": txt} if _is_shell(ev) else {"input": txt})
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            for c in dict.fromkeys((shell_cmd, shell_cmd.replace("\n", " "))):
+                sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                 args={"command": c}, cwd=ev.cwd)
+                d = rule_dotnet_build_exec_protect(sub, policy)
+                if d is not None:
+                    return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                    "command that writes a .NET build config. " + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _dotnet_target(ev, _path(ev))
+        if not p:
+            return None
+        found = _dotnet_new_unsafe(ev, p)
+        if not found:
+            return None
+        if os.environ.get("AEGIS_ALLOW_DOTNET_BUILD_EXEC") or (
+                p != "<patch>" and _mise_allowed_path(cfg, p)):
+            return None
+        shown = ", ".join(found[:5]) + (", ..." if len(found) > 5 else "")
+        return _finish(Decision(action, "dotnet-build-exec-protect",
+                         f"'{p}' is read with no prompt by every `dotnet build`/"
+                         f"`test`/`run`/`restore` or `msbuild` run (including IDE "
+                         f"design-time builds and CI), and this write adds: {shown}. "
+                         "These entries run a program or load code into the build "
+                         "or the app (Exec tasks, inline tasks, build events, "
+                         "compiler/tool paths, analyzers, imports, SDKs, startup "
+                         "hooks) or change where packages and SDKs come from. "
+                         "Review the change, then confirm with "
+                         "AEGIS_ALLOW_DOTNET_BUILD_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        raw = _cmd(ev)
+        plant = patterns.dotnet_plant_hit(cmd) or patterns.dotnet_plant_hit(raw)
+        proj = False
+        if not plant:
+            if not (patterns.dotnet_shell_path_hit(cmd) or patterns.dotnet_shell_path_hit(raw)
+                    or patterns.dotnet_shell_proj_hit(cmd) or patterns.dotnet_shell_proj_hit(raw)):
+                return None
+            ncmd = patterns.dotnet_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
+            nraw = patterns.dotnet_neutralize_runs(raw)
+            path_hit = patterns.dotnet_shell_path_hit(ncmd) or patterns.dotnet_shell_path_hit(nraw)
+            proj = patterns.dotnet_shell_proj_hit(ncmd) or patterns.dotnet_shell_proj_hit(nraw)
+            if not (path_hit or proj):
+                return None
+            if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
+                return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_DOTNET_BUILD_EXEC")
+                or _mise_allowed_cmd(cfg, raw)):
+            return None
+        what = ("adds a NuGet package source / config / trusted signer" if plant else
+                "writes an MSBuild project file with an exec construct (Exec, "
+                "UsingTask, build event, tool path, import)" if proj and not
+                (patterns.dotnet_shell_path_hit(cmd) or patterns.dotnet_shell_path_hit(raw)) else
+                "writes a .NET build config (Directory.Build.props/.targets/.rsp, "
+                "nuget.config, global.json, launchSettings.json, runtimeconfig, an "
+                "MSBuild ImportBefore/After dir)")
+        return _finish(Decision(action, "dotnet-build-exec-protect",
+                         f"This command {what} -- read with no prompt by every "
+                         "`dotnet build`/`test`/`run`/`restore` and `msbuild` run, "
+                         "where it can run a program, load code into the build, or "
+                         "swap where packages and SDKs come from. A human may append "
+                         "'# aegis-allow', or set AEGIS_ALLOW_DOTNET_BUILD_EXEC=1; a "
+                         "spawned agent cannot."))
+    return None
+
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -29772,6 +30054,10 @@ _CORE_RULES = (
     # IPython/Jupyter config, or a kernelspec argv/env); tail block so it
     # never pre-empts a DENY.
     rule_jupyter_config_exec_protect,
+    # Path+content/command ASK (exec construct or package/SDK-source
+    # redirect added to an MSBuild/NuGet/global.json config); tail block so
+    # it never pre-empts a DENY.
+    rule_dotnet_build_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
