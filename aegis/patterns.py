@@ -19043,7 +19043,7 @@ def jupyter_unsafe_entries(kind: str, content) -> list:
 #   * `Properties/launchSettings.json` (`dotnet run` profile command /
 #     executable / loader env vars) and `runtimeconfig.template.json`
 #     (`STARTUP_HOOKS`, `additionalProbingPaths`: code loaded into the app).
-_DN_PROJ_EXT = (r"(?:cs|fs|vb|vcx|sql|es|sh|nu|wix|dc|jsproj|njs|py|cx)?proj|props|targets|projitems")
+_DN_PROJ_EXT = (r"(?:cs|fs|vb|vcx|sql|es|sh|nu|wix|dc|jsproj|njs|py|cx)?proj|props|targets|projitems|slnx")
 _DN_SEG_END = _WIN_TRIM + r"(?::[^\s/\\]*)?(?=$|[\s'\"/\\;&|)(<>`},:])"
 DOTNET_IMPORT_FILE_RE = re.compile(
     _HTTP_RC_B + r"(?:Directory\.(?:Build|Solution)\.(?:props|targets)"
@@ -19181,11 +19181,11 @@ def dotnet_shell_path_hit(cmd) -> bool:
 # Project/props/targets file named by a shell command that also carries an
 # exec marker (`sed -i 's#</Project>#<Target><Exec Command=...#' x.csproj`).
 DOTNET_SHELL_MARKER_RE = re.compile(
-    r"(?:<|&lt;|&#0*60;|&#x0*3c;|\\x3c|%3c|\\0?74|\\o0?74|\\d0?60|\\u003c)\s*(?:[\w.\-]+:)?(?:Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|"
+    r"(?:<|&lt;|&#0*60;|&#x0*3c;|\\x3c|%3c|\\0?74|\\o0?74|\\d0?60|\\u003c)\s*(?:[\w.\-]+:)?(?:[\w]+\.)*(?:Exec|UsingTask|PreBuildEvent|PostBuildEvent|PreLinkEvent|"
     r"CustomBuildStep|CustomBuild|DownloadFile|Analyzer|Import|Sdk|RuntimeHostConfigurationOption|"
     r"RunCommand|StartProgram|[\w.]*(?:ToolPath|ToolExe|TasksAssembly|TaskAssembly|CompilerPath)|"
-    r"Custom(?:Before|After)\w*)\b"
-    r"|\bTaskFactory\b|\bSTARTUP_HOOKS\b|\bProject\s+Sdk\s*=|\$\(\s*\[\s*System\.",
+    r"Custom(?:Before|After)\w*|XmlPoke|WriteLinesToFile|SpaProxyLaunchCommand|VSTestTestAdapterPath)\b"
+    r"|\bTaskFactory\b|\bSTARTUP_HOOKS\b|\bProject\s+Sdk\s*=\s*(?!['\"]?(?:Microsoft\.|MSTest\.Sdk|Aspire\.))|\$\(\s*\[\s*System\.",
     re.IGNORECASE)
 
 
@@ -19250,6 +19250,13 @@ def _dn_iter_segments(flat: str):
             yield m.group(1)
 
 
+def _dn_benign_heredoc(flat: str) -> bool:
+    """`cat > App.csproj <<'EOF' ... EOF` (quoted delimiter, nothing else
+    in the command) whose body has no gated MSBuild construct."""
+    hm = re.fullmatch(r"\s*cat\s*>\s*(\S+)\s*<<-?\s*(['\"])(\w+)\2[ \t]*\n(.*?)\n[ \t]*\3\s*", flat, re.S)
+    return bool(hm) and _dn_is_proj(hm.group(1)) and not msbuild_unsafe_entries(hm.group(4))
+
+
 def _dn_is_proj(w: str) -> bool:
     w = (w or "").strip("'\"")
     return bool(w) and bool(DOTNET_PROJ_FILE_RE.search("/" + w) or re.search(r"\*\.(?:\w*proj|props|targets)$", w, re.I))
@@ -19269,6 +19276,10 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
     flat = cmd.replace("\\\n", " ")
     if len(flat) > 200_000:
         return True                           # fail closed (QA round 3)
+    # `cat > App.csproj <<'EOF' ... EOF` alone: the content IS visible --
+    # judge it like a Write (QA round 4).
+    if _dn_benign_heredoc(flat):
+        return False
     # Interpreter fed a heredoc / stdin script that writes a project file.
     if re.search(r"(?:^|[\s;&|(])(?:python[\d.]*|py|perl|ruby|node|deno|bun|php|pwsh|powershell)(?:\.exe)?\b[^\n]*<<", flat, re.I) \
             and re.search(r"\.(?:\w*proj|props|targets)(?:\.user)?\b", flat, re.I) \
@@ -19370,6 +19381,8 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
 def dotnet_shell_proj_hit(cmd) -> bool:
     if not isinstance(cmd, str) or not cmd:
         return False
+    if _dn_benign_heredoc(cmd):
+        return False
     if not re.search(r"proj|props|targets", cmd.replace("\\", "").replace("'", "").replace('"', ""), re.I):
         return False
     flat = cmd.replace("\\", "").replace("'", "").replace('"', "")
@@ -19405,6 +19418,17 @@ def dotnet_plant_hit(cmd) -> bool:
     naming a non-nuget.org feed."""
     if not isinstance(cmd, str):
         return False
+    # One-shot `-p:RestoreSources=<url>` (QA round 4), consistent with `-s`.
+    for m in re.finditer(r"(?:^|\s)[-/](?:p|property|restoreProperty|rp):\s*['\"]?(Restore(?:Sources|AdditionalProjectSources|"
+                         r"ConfigFile|PackagesPath|FallbackFolders)|NuGetPackageRoot|CscToolPath|CscToolExe|"
+                         r"Custom(?:Before|After)\w*)\s*=\s*['\"]?([^\s;'\"]*)", cmd, re.I):
+        vals = [v for v in re.split(r"[;,]", m.group(2)) if v]
+        if not vals or not all(_DN_NUGET_ORG_RE.match(v) for v in vals):
+            return True
+    # `dotnet add reference /tmp/x/x.csproj`, `dotnet sln add /tmp/...`.
+    for m in re.finditer(r"\bdotnet(?:\.exe)?\s+(?:[^;&|\n]*\s)?(?:reference|sln)\b([^;&|\n]*)", cmd, re.I):
+        if any(_dn_is_proj(w) and _dn_outside_src(w) for w in m.group(1).split()):
+            return True
     for m in _DN_SRC_FLAG_RE.finditer(cmd):
         if re.search(r"\bnuget\s+(?:-\S+\s+)*(?:push|delete|locals)\b", m.group(0), re.I):
             continue                          # publish destination, not a source
@@ -19448,6 +19472,21 @@ def dotnet_neutralize_runs(cmd: str) -> str:
     for seg in parts:
         if _BUNFIG_SEG_SPLIT_RE.fullmatch(seg or "x"):
             out.append(seg)
+            continue
+        # git restoring tracked content (QA round 4: `git restore --staged
+        # nuget.config`, `git checkout -- global.json`, `git show
+        # HEAD:global.json > /tmp/g.json`); config from git history is out of
+        # scope. A redirect INTO a protected file keeps the segment.
+        gm = re.match(r"\s*git\s+(?:-[Cc]\s+\S+\s+)?(checkout|restore|show|diff|log|blame|stash\s+show)\b(.*)$",
+                      seg, re.S)
+        if gm and not any(c in seg for c in "`$(){}*?[<"):
+            tgts = [x.group(1) or x.group(2) or x.group(3) for x in _DN_REDIR_TARGET_RE.finditer(seg)]
+            if not any(dotnet_shell_path_hit(t) or _dn_is_proj(t) for t in tgts) and not (
+                    gm.group(1) == "checkout" and re.search(r"\s-[bB]\b|--orphan", gm.group(2))):
+                out.append(" true ")
+                continue
+        if re.match(r"\s*touch(?:\s+-[acm]+)*(?:\s+[^\s<>`$;&|]+)+\s*$", seg):
+            out.append(" true ")              # creates/updates an EMPTY file
             continue
         if any(c in seg for c in "<>`$'\"\\(){}*?["):
             out.append(seg)
@@ -19525,13 +19564,16 @@ _DN_PROP_NAME_RE = re.compile(
     r"MSBuildAllProjects|ProjectAssetsFile|AnalyzerPath|CodeAnalysisRuleSetDirectories|"
     r"ILLink\w*Assembly|StartupHook\w*|"
     r"Restore(?:Sources|AdditionalProjectSources|PackagesPath|FallbackFolders|ConfigFile|RepositoryPath)|"
-    r"NuGetPackageRoot|NuGetPackageFolders|NuGetFallbackFolder|PackageSources?|RoslynCompilerType)", re.IGNORECASE)
+    r"NuGetPackageRoot|NuGetPackageFolders|NuGetFallbackFolder|PackageSources?|RoslynCompilerType|"
+    r"RestoreAdditionalProjectFallbackFolders|SpaProxyLaunchCommand|VSTestTestAdapterPath|"
+    r"VSTestTestAdapterPaths|TestAdapterPath|RunSettingsFilePath|VSTestSetting)", re.IGNORECASE)
 # `*ToolPath`-family values that are only gated when they leave the project
 # (`BaseIntermediateOutputPath=obj/` is routine).
 _DN_OUTSIDE_ONLY = frozenset(("baseintermediateoutputpath", "msbuildprojectextensionspath",
                               "projectassetsfile", "msbuildallprojects", "restorepackagespath",
                               "restorerepositorypath", "nugetpackageroot", "nugetpackagefolders",
-                              "restorefallbackfolders", "nugetfallbackfolder"))
+                              "restorefallbackfolders", "nugetfallbackfolder",
+                              "restoreadditionalprojectfallbackfolders", "runsettingsfilepath"))
 # Package-source lists: gated unless every entry is nuget.org (or a
 # self-reference such as `$(RestoreSources)`).
 _DN_SOURCE_PROPS = frozenset(("restoresources", "restoreadditionalprojectsources", "packagesources",
@@ -19576,9 +19618,10 @@ _DN_PROPFN_RE = re.compile(
     r"IO\.(?:File|Directory|FileInfo|DirectoryInfo)\s*\]\s*::\s*(?:Write|Append|Copy|Move|Create|Replace|"
     r"Delete|SetAttributes|Encrypt|Open))", re.IGNORECASE)
 _DN_WRITE_TASKS = frozenset(("copy", "move", "writelinestofile", "touch", "makedir", "unzip",
-                             "zipdirectory", "writecodefragment"))
+                             "zipdirectory", "writecodefragment", "xmlpoke", "xsltransformation"))
 _DN_DEST_ATTRS = frozenset(("destinationfolder", "destinationfiles", "file", "files",
-                            "directories", "outputdirectory", "destinationfile", "outputfile"))
+                            "directories", "outputdirectory", "destinationfile", "outputfile",
+                            "xmlinputpath", "outputpaths"))
 
 
 def _dn_h(s: str) -> str:
@@ -19635,10 +19678,13 @@ def msbuild_unsafe_entries(text) -> list:
     # 100k unclosed `<CscToolPath>` was quadratic).
     closes = {}
     for cm in re.finditer(r"<\s*/\s*(?:[A-Za-z_][\w.\-]*:)?([A-Za-z_][\w.\-]*)\s*>", text):
-        closes.setdefault(cm.group(1).lower(), []).append((cm.start(), cm.end()))
+        closes.setdefault(cm.group(1).lower().rsplit(".", 1)[-1], []).append((cm.start(), cm.end()))
     budget = 0
     for m in _DN_OPEN_RE.finditer(text):
-        name = m.group(1)
+        # `<Microsoft.Build.Tasks.Exec>` runs the Exec task (QA round 4):
+        # MSBuild property/item names cannot contain dots, so the last
+        # dotted segment is the task name.
+        name = m.group(1).rsplit(".", 1)[-1] or m.group(1)
         nl = name.lower()
         # Opening tag body: attributes up to the closing `>` (quotes honored).
         j = m.end()
@@ -19798,6 +19844,9 @@ def msbuild_unsafe_entries(text) -> list:
                     if s_ and not _DN_SAFE_SDK_RE.match(s_):
                         out.append((f"SDK '{s_[:60]}' (third-party MSBuild SDK imported into the build)",
                                     "sdk|" + s_.lower() + "|" + _dn_norm(attrs.get("version", ""))))
+            if nl == "project" and attrs.get("path") and not _dn_import_ok(attrs["path"]):
+                out.append((f"<Project Path={attrs['path'][:80]!r}> (.slnx project outside the repo)",
+                            "slnx|" + _dn_norm(attrs["path"])))
             if nl == "import":
                 pj = attrs.get("project", "")
                 if not _dn_import_ok(pj):
@@ -19819,6 +19868,8 @@ def msbuild_unsafe_entries(text) -> list:
                         # files are picked up.
                         or re.search(r"\.(?:\w*proj|props|targets|rsp)(?:\.user)?\s*['\"]?\s*$|"
                                      r"ProjectExtensionsPath|IntermediateOutputPath|MSBuildProjectFile|"
+                                     r"MSBuildProjectFullPath|MSBuildThisFile|nuget\.config|global\.json|"
+                                     r"launchSettings|runtimeconfig|"
                                      r"Import(?:Before|After)|Directory\.(?:Build|Solution|Packages)", dv, re.I)):
                     out.append((f"<{name} {an}={av[:60]!r}> (writes an MSBuild-imported or outside file)",
                                 "wr|" + nl + "|" + _dn_h(attrs_txt + inner)))

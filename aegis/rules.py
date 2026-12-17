@@ -29895,7 +29895,20 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     ``$(SolutionDir)`` references, ``defaultPushSource``. Diff is now a
     ``Counter`` (linear). Still disclosed: a property redefined in another
     file; ``git apply``/``patch <`` of a project diff (asked by
-    ``rule_js_config_exec_protect``).
+    ``rule_js_config_exec_protect``). Round 3 (fresh reviewer, FAIL on one
+    must-fix): namespace-qualified task names (``<Microsoft.Build.Tasks.
+    Exec>``, ``<Tasks.Copy>``) bypassed every task gate -- the last dotted
+    segment is now the element name; ``XmlPoke``/``XslTransformation``
+    writes; ``SpaProxyLaunchCommand``, test-adapter/runsettings paths,
+    ``RestoreAdditionalProjectFallbackFolders``; ``.slnx`` out-of-tree
+    ``<Project Path>``; one-shot ``-p:RestoreSources=``, ``dotnet add
+    reference``/``sln add`` of an out-of-tree project -- closed. False
+    ASKs removed: ``git restore``/``checkout``/``show`` of tracked files,
+    ``touch``, a benign quoted heredoc creating a csproj (its body is
+    judged like a Write). Oversized (>400 KB) commands naming a .NET
+    surface fail closed. Accepted false ASK: an in-repo source-generator
+    ``ProjectReference OutputItemType="Analyzer"``, a newly added legacy
+    ``$(VSToolsPath)`` import.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -29957,8 +29970,23 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
                          "AEGIS_ALLOW_DOTNET_BUILD_EXEC=1; a spawned agent cannot."))
 
     if _is_shell(ev):
-        cmd = _shell_scan(ev)
         raw = _cmd(ev)
+        if len(raw) > 400_000:
+            # Fail closed on oversized commands that name any .NET surface
+            # (the per-word scans are linear but slow at this size).
+            low = raw.lower()
+            if not any(k in low for k in ("proj", "props", "targets", "nuget", "global.json",
+                                          ".rsp", "launchsettings", "runtimeconfig", "importbefore",
+                                          "importafter", "dotnet")):
+                return None
+            if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_DOTNET_BUILD_EXEC")
+                    or _mise_allowed_cmd(cfg, raw)):
+                return None
+            return _finish(Decision(action, "dotnet-build-exec-protect",
+                             "An oversized command names a .NET build config surface and "
+                             "was not judged in full. A human may append '# aegis-allow', "
+                             "or set AEGIS_ALLOW_DOTNET_BUILD_EXEC=1; a spawned agent cannot."))
+        cmd = _shell_scan(ev)
         plant = patterns.dotnet_plant_hit(cmd) or patterns.dotnet_plant_hit(raw)
         proj = False
         if not plant:
