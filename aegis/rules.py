@@ -29846,7 +29846,36 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
     commented-out gated element newly added, an ``<Import>`` through a
     custom ``$(RepoRoot)`` property, a third-party SDK (``Uno.Sdk``),
     a corporate NuGet feed, ``sed -i`` on a csproj whose command mentions
-    ``<Import``.
+    ``<Import``, ``cp``/``mv`` of a project file from outside the repo,
+    ``find -exec grep`` / an editor command naming a dedicated path. Also
+    out of scope: retargeting a reviewed ``<Target>`` (its
+    ``BeforeTargets``/``AfterTargets`` are not fingerprinted); a
+    ``Microsoft.*``-named SDK served by an attacker feed (the feed itself is
+    gated); a property feeding a reviewed ``<Exec>`` redefined in ANOTHER
+    file (same-file redefinitions are fingerprinted).
+
+    QA history (independent bypass and design reviews, parallel). Round 1,
+    bypass (FAIL): ``*.csproj.user`` (auto-imported) unrecognized;
+    ``RestoreSources``/``RestorePackagesPath``/``RestoreConfigFile``/
+    ``NuGetPackageRoot`` in MSBuild files redirect sources; opaque shell
+    writes of project files (``cp``, ``curl -o``, ``base64 -d >``,
+    interpreters, octal/``\\o`` escapes); a property feeding a reviewed
+    ``<Exec>`` swapped; ``CreateProperty``/``Output PropertyName``,
+    ``MSBuild Properties=``, ``EnvironmentVariables=`` task forms; out-of-
+    tree ``MSBuild Projects``/``ProjectReference`` and deep ``../`` climbs;
+    ``~/.nuget/NuGet/config/*.config``; ``dotnet nuget enable source`` and
+    one-shot ``--add-source`` -- all closed; a quadratic close-tag scan on
+    unclosed tags replaced by an index plus a fail-closed budget. Round 1,
+    design (FAIL): shell write detection now per simple command (quote-
+    aware) and destination-only, removing false ASKs on ``| tee build.log``,
+    project renames, ``cp App.csproj /tmp``, ``awk``, script args and
+    ``npm install``; CDATA-wrapped build events gated; well-known
+    properties (``Version``, ``TargetFramework``) not fingerprinted into
+    ``<Exec>``; safe-property imports with a leading separator, ``System.
+    Runtime`` property functions, ``RunArguments``, the SpaProxy hosting
+    startup and ``DebugRoslynComponent`` templates, ``nuget push --source``
+    and NuGet credential keys no longer ask; deep JSON fails closed instead
+    of crashing; the nuget.config scan is linear.
     """
     cfg = getattr(policy, "dotnet_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
