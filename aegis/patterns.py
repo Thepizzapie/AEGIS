@@ -19267,7 +19267,7 @@ def _dn_benign_heredoc(flat: str) -> bool:
 
 
 def dotnet_benign_heredoc(cmd) -> bool:
-    return isinstance(cmd, str) and len(cmd) < 200_000 and _dn_benign_heredoc(cmd.replace("\\\n", " "))
+    return isinstance(cmd, str) and len(cmd) < 200_000 and _dn_benign_heredoc(cmd)
 
 
 def _dn_is_proj(w: str) -> bool:
@@ -19291,7 +19291,7 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
         return True                           # fail closed (QA round 3)
     # `cat > App.csproj <<'EOF' ... EOF` alone: the content IS visible --
     # judge it like a Write (QA round 4).
-    if _dn_benign_heredoc(flat):
+    if _dn_benign_heredoc(cmd):
         return False
     # Interpreter fed a heredoc / stdin script that writes a project file.
     if re.search(r"(?:^|[\s;&|(])(?:python[\d.]*|py|perl|ruby|node|deno|bun|php|pwsh|powershell)(?:\.exe)?\b[^\n]*<<", flat, re.I) \
@@ -19366,7 +19366,8 @@ def dotnet_shell_proj_write_hit(cmd) -> bool:
                 return True                   # sed `w App.csproj` / script file (QA round 6)
             if any(w.startswith("-i") or w.startswith("--in-place") for w in rest) and any(_dn_is_proj(w) for w in ops):
                 script = " ".join(w for w in rest if not _dn_is_proj(w))
-                if re.search(r"(?:^|[\s;}/{])[rRwWe]\s+\S|\$\(|`", script) or "$(" in seg or "`" in seg:
+                unq = re.sub(r"'[^']*'", "''", seg)  # `$(NoWarn)` in single quotes is literal
+                if re.search(r"(?:^|[\s;}/{])[rRwWe]\s+\S", script) or "$(" in unq or "`" in unq:
                     return True
         elif _DN_INTERP_VERBS.match(vl) or vl in ("awk", "gawk", "mawk", "nawk"):
             low = [w.lower() for w in rest]
@@ -19455,6 +19456,64 @@ _DN_SRC_FLAG_RE = re.compile(
     re.IGNORECASE)
 
 
+_DN_TOOL_WORD_RE = re.compile(r"(?:^|[\s/\\'\"])(dotnet|msbuild|nuget)(?:\.exe)?['\"]?(?=\s|$)", re.I)
+_DN_OUT_VAL = r"['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\|\$)"
+_DN_PSWITCH_RE = re.compile(r"(?:^|\s)['\"]?(?:--?|/)(?:p|property|restoreProperty|rp):(\"[^\"]*\"|'[^']*'|\S+)", re.I)
+_DN_CLI_KEY_RE = re.compile(
+    r"\w*(?:PropsPath|TargetsPath|AssemblyFile|ToolPath|ToolExe|TasksAssembly|ExtensionsPath|AdapterPaths?)|"
+    r"Custom(?:Before|After)\w*|DOTNET_HOST_PATH|MSBuildProjectExtensionsPath|RestoreConfigFile|"
+    r"AlternateCommonProps|LanguageTargets|(?:Before|After)MicrosoftNET\w*|_Directory\w*", re.I)
+
+
+def _dn_cli_seg_hit(seg: str) -> bool:
+    """One-shot command-line hooks in ONE simple command (linear: no
+    lazy scan from every `dotnet` occurrence -- QA round 7)."""
+    tm = _DN_TOOL_WORD_RE.search(seg)
+    if not tm:
+        return False
+    tool = tm.group(1).lower()
+    if tool in ("dotnet", "msbuild"):
+        # -p:/--property: -- every k=v pair, `,`/`;` separated (QA round 7).
+        for m in _DN_PSWITCH_RE.finditer(seg):
+            val = m.group(1).strip("'\"")
+            for pair in re.split(r"[;,](?=\s*[\w.$()]+\s*=)", val):
+                if "=" not in pair:
+                    continue
+                k, v = pair.split("=", 1)
+                k, v = k.strip(), v.strip()
+                kl = k.lower()
+                if kl in _DN_SOURCE_PROPS or kl == "restoreadditionalprojectsources":
+                    vals = [x for x in re.split(r"[;,]", v) if x.strip()]
+                    if not vals or not all(_DN_NUGET_ORG_RE.match(x.strip()) for x in vals):
+                        return True
+                elif _DN_CLI_KEY_RE.fullmatch(k) or (_DN_PROP_NAME_RE.fullmatch(k) and (
+                        kl not in _DN_OUTSIDE_ONLY or _DN_OUTSIDE_RE.search(v))):
+                    return True
+        if re.search(r"\s(?:--?|/)(?:logger|l|distributedlogger|dl|distributedFileLogger|dfl):[^\s]*?"
+                     r"(?:\.dll\b|[:,]\s*" + _DN_OUT_VAL + r")"
+                     r"|\s(?:--?|/)(?:logger|l|distributedlogger|dl):" + _DN_OUT_VAL
+                     + r"|\s@" + _DN_OUT_VAL + r"|\s(?:--test-adapter-path|-a|--configfile)(?:\s+|=)" + _DN_OUT_VAL,
+                     seg, re.I):
+            return True
+    if tool == "dotnet":
+        rm = re.search(r"\s(?:reference|sln)\b(.*)$", seg, re.I)
+        if rm and any(_dn_is_proj(w) and _dn_outside_src(w) for w in rm.group(1).split()):
+            return True
+        if not re.search(r"\snuget\s+(?:-\S+\s+)*(?:push|delete|locals)\b", seg, re.I):
+            for m in re.finditer(r"(\s-s|--add-source|--nuget-source|--source|--package-source)(?:\s+|[=:])['\"]?([^\s;&|'\"]+)",
+                                 seg, re.I):
+                v_ = m.group(2)
+                if m.group(1).strip() == "-s" and not re.search(r"://|^[/~.\\]|^[A-Za-z]:", v_):
+                    continue                  # `dotnet test -s x.runsettings`
+                if not _DN_NUGET_ORG_RE.match(v_):
+                    return True
+    if tool == "nuget" and not re.search(r"(?:^|[\s/\\])nuget(?:\.exe)?['\"]?\s+(?:push|delete|locals|sources?)\b", seg, re.I):
+        for m in re.finditer(r"\s[-/](?:Source|FallbackSource)(?:\s+|[=:])['\"]?([^\s;&|'\"]+)", seg, re.I):
+            if not _DN_NUGET_ORG_RE.match(m.group(1)):
+                return True
+    return False
+
+
 def dotnet_plant_hit(cmd) -> bool:
     """A NuGet source/config/trust plant command, unless the only source it
     adds is nuget.org itself; or a one-shot `dotnet ... --add-source <url>`
@@ -19462,39 +19521,8 @@ def dotnet_plant_hit(cmd) -> bool:
     naming a non-nuget.org feed."""
     if not isinstance(cmd, str):
         return False
-    # One-shot `-p:RestoreSources=<url>` (QA round 4), consistent with `-s`.
-    for m in re.finditer(r"(?:^|\s)(?:--?|/)(?:p|property|restoreProperty|rp):\s*['\"]?(Restore(?:Sources|AdditionalProjectSources|"
-                         r"ConfigFile|PackagesPath|FallbackFolders)|NuGetPackageRoot|CscToolPath|CscToolExe|"
-                         r"Custom(?:Before|After)\w*)\s*=\s*['\"]?([^\s;'\"]*)", cmd, re.I):
-        vals = [v for v in re.split(r"[;,]", m.group(2)) if v]
-        if not vals or not all(_DN_NUGET_ORG_RE.match(v) for v in vals):
-            return True
-    # One-shot loggers / response files / property-path overrides / test
-    # adapters naming a path (QA round 5).
-    _out = r"['\"]?(?:/|~|\.\.|[A-Za-z]:[/\\]|\\\\|\$)"
-    if re.search(r"\b(?:dotnet|msbuild)(?:\.exe)?\b[^;&|\n]*?(?:\s(?:--?|/)(?:logger|l|distributedlogger|dl|"
-                 r"distributedFileLogger|dfl):[^\s]*?(?:\.dll\b|[:,]\s*" + _out + r")"
-                 r"|\s(?:--?|/)(?:logger|l|distributedlogger|dl):" + _out
-                 + r"|\s@" + _out + r"|\s(?:--test-adapter-path|-a|--configfile)(?:\s+|=)" + _out
-                 + r"|\s(?:--?|/)(?:p|property|restoreProperty|rp):\s*['\"]?(?:\w*(?:PropsPath|TargetsPath|AssemblyFile|"
-                 r"ToolPath|ToolExe|TasksAssembly|ExtensionsPath|AdapterPath|AdapterPaths)|Custom(?:Before|After)\w*|"
-                 r"DOTNET_HOST_PATH|MSBuildProjectExtensionsPath|RestoreConfigFile)\s*=)", cmd, re.I):
-        return True
-    # `dotnet add reference /tmp/x/x.csproj`, `dotnet sln add /tmp/...`.
-    for m in re.finditer(r"\bdotnet(?:\.exe)?\s+(?:[^;&|\n]*\s)?(?:reference|sln)\b([^;&|\n]*)", cmd, re.I):
-        if any(_dn_is_proj(w) and _dn_outside_src(w) for w in m.group(1).split()):
-            return True
-    for m in _DN_SRC_FLAG_RE.finditer(cmd):
-        if re.search(r"\bnuget\s+(?:-\S+\s+)*(?:push|delete|locals)\b", m.group(0), re.I):
-            continue                          # publish destination, not a source
-        if re.search(r"\bnuget(?:\.exe)?\b\s+(?:-\S+\s+)*(?:push|delete|locals|sources|source)\b", m.group(0), re.I) \
-                and not re.search(r"\bdotnet\b", m.group(0), re.I):
-            continue                          # nuget.exe push/delete destination
-        v_ = m.group(1) or m.group(2) or ""
-        if re.search(r"\s-s$", m.group(0)[:m.start(1) - m.start(0)].rstrip(" =:'\"") if m.group(1) else "") \
-                and not re.search(r"://|^[/~.\\]|^[A-Za-z]:", v_):
-            continue                          # `dotnet test -s x.runsettings`
-        if not _DN_NUGET_ORG_RE.match(v_):
+    for seg in _dn_split_simple(cmd[:400_000]):
+        if _dn_cli_seg_hit(seg):
             return True
     if not DOTNET_PLANT_CMD_RE.search(cmd):
         return False
@@ -19517,12 +19545,18 @@ _DN_READ_SUBS = frozenset(("build", "restore", "test", "pack", "publish", "run",
                            "--list-runtimes", "sln", "list", "vstest", "watch"))
 
 
+_DN_SED_READ_OPTS = frozenset(("-n", "-E", "-r", "--quiet", "--silent", "-s", "-u", "-z", "--posix",
+                               "--regexp-extended", "--null-data", "--separate", "--unbuffered", "-nE", "-En",
+                               "-nr", "-rn"))
+
+
 def _dn_read_tool_seg(seg: str) -> bool:
     """`sed -n '1,40p' f`, `jq . f`, `awk '/x/' f`, `bash dotnet-install.sh
-    --jsonfile global.json` -- reads, even with quoted scripts (QA round 5).
-    A protected path inside the script itself (sed `w file`, awk `print >
-    "file"`) keeps the segment."""
-    if any(c in seg for c in "`<>") or "$(" in seg:
+    --jsonfile global.json` -- reads, even with quoted scripts. STRICT:
+    any option or script shape not positively known to be read-only makes
+    this False (QA rounds 6-7: `awk -v`, `sed --expression=`, `sed -l N`,
+    `-f` script files, `w`/`e` commands)."""
+    if any(c in seg for c in "`<>") or "$(" in seg or "\\\n" in seg:
         return False
     try:
         words = shlex.split(seg)
@@ -19535,27 +19569,39 @@ def _dn_read_tool_seg(seg: str) -> bool:
     if v in ("bash", "sh", "pwsh") and rest and re.fullmatch(r"(?:.*/)?dotnet-install\.(?:sh|ps1)", rest[0]):
         return True
     if v in ("sed", "gsed"):
-        if any(w.startswith(("-i", "--in-place")) or re.fullmatch(r"-[a-zA-Z]*i\S*", w) for w in rest):
+        opts = [w for w in rest if w.startswith("-")]
+        if any(w not in _DN_SED_READ_OPTS for w in opts):
             return False
-        if any(w in ("-f", "--file") or w.startswith(("--file=", "-f")) for w in rest):
-            return False                      # script file not visible (QA round 6)
-        scripts = [rest[i + 1] for i, w in enumerate(rest[:-1]) if w in ("-e", "--expression")]
         ops = [w for w in rest if not w.startswith("-")]
-        if not scripts and ops:
-            scripts = [ops[0]]
-        return not any(re.search(r"[wWe]\s*\S|[wW]$", sc) and re.search(r"(?:^|[;\s}\d$/gpIM])[wWe](?:\s|$)", sc)
-                       or dotnet_shell_path_hit(sc) or _dn_is_proj(sc.split()[-1] if sc.split() else "")
-                       for sc in scripts)
-    if v == "jq":
-        return True                           # jq cannot write files
-    if v == "yq":
-        return not any(w.startswith(("--inplace", "--in-place")) or re.fullmatch(r"-[a-zA-Z]*i[a-zA-Z]*", w)
-                       for w in rest)
-    if v in ("awk", "gawk", "mawk", "nawk"):
-        if any(w in ("-f", "--file") or w.startswith(("--file=", "-f")) for w in rest):
+        if not ops:
             return False
-        prog = next((w for w in rest if not w.startswith("-")), "")
-        return not ("inplace" in " ".join(rest) or ">" in prog or "system" in prog or "|" in prog)
+        sc = ops[0]
+        if re.search(r"[ewW]", re.sub(r"/(?:[^/\\]|\\.)*/", "//", sc)):
+            return False                      # an e/w/W command or s///e|w flag may be present
+        return not (dotnet_shell_path_hit(sc) or any(_dn_is_proj(x) for x in sc.split()))
+    if v == "jq":
+        return True                           # jq cannot write files or run programs
+    if v == "yq":
+        return not any(w.startswith("-") and w not in ("-r", "-o", "-P", "-C", "-M", "-e", "-oy", "-oj", "-ojson",
+                                                       "-oyaml", "--output-format", "-p", "--prettyPrint")
+                       or w.startswith(("--inplace", "--in-place")) for w in rest)
+    if v in ("awk", "gawk", "mawk", "nawk"):
+        i, prog = 0, None
+        while i < len(rest):
+            w = rest[i]
+            if w == "-F" and i + 1 < len(rest):
+                i += 2
+                continue
+            if w.startswith("-F") and len(w) > 2:
+                i += 1
+                continue
+            if w.startswith("-"):
+                return False                  # -v / -f / -E / --... : not positively a read
+            prog = w
+            break
+        if prog is None:
+            return False
+        return not re.search(r"system|getline|[>|]|print\s*>|fflush|close|ENVIRON", prog)
     return False
 
 
@@ -19574,7 +19620,7 @@ def dotnet_neutralize_runs(cmd: str) -> str:
         # nuget.config`, `git checkout -- global.json`, `git show
         # HEAD:global.json > /tmp/g.json`); config from git history is out of
         # scope. A redirect INTO a protected file keeps the segment.
-        gm = re.match(r"\s*git\s+(?:-[Cc]\s+\S+\s+)?(checkout|restore|show|diff|log|blame|stash\s+show)\b(.*)$",
+        gm = re.match(r"\s*git\s+(?:-[Cc]\s+\S+\s+)?(checkout|restore|show|diff|log|blame|stash\s+show|commit|add|status|rm\s+--cached)\b(.*)$",
                       seg, re.S)
         if gm and not any(c in seg for c in "`$(){}*?[<"):
             tgts = [x.group(1) or x.group(2) or x.group(3) for x in _DN_REDIR_TARGET_RE.finditer(seg)]
@@ -19666,7 +19712,8 @@ _DN_PROP_NAME_RE = re.compile(
     r"Restore(?:Sources|AdditionalProjectSources|PackagesPath|FallbackFolders|ConfigFile|RepositoryPath)|"
     r"NuGetPackageRoot|NuGetPackageFolders|NuGetFallbackFolder|PackageSources?|RoslynCompilerType|"
     r"RestoreAdditionalProjectFallbackFolders|SpaProxyLaunchCommand|VSTestTestAdapterPath|"
-    r"VSTestTestAdapterPaths|TestAdapterPath|RunSettingsFilePath|VSTestSetting|\w*AssemblyFile|\w*TasksAssembly\w*)",
+    r"VSTestTestAdapterPaths|TestAdapterPath|RunSettingsFilePath|VSTestSetting|\w*AssemblyFile|\w*TasksAssembly\w*|"
+    r"(?:Before|After)MicrosoftNET\w*Targets|_Directory\w*(?:File|Path)|_\w*ImportedProps\w*)",
     re.IGNORECASE)
 # `*ToolPath`-family values that are only gated when they leave the project
 # (`BaseIntermediateOutputPath=obj/` is routine).
