@@ -2341,6 +2341,9 @@ _PATH_HIJACK_CMD_NAMES = (
     r"|aegis"
     r"|java|javac|mvn|gradle"
     r"|gpg|gpg2"
+    # tools py-build-exec-protect's exact heredoc / sed replay trusts to be
+    # the system binaries (QA round 17 of that guard)
+    r"|cat|tee|sed"
 )
 _PATH_HIJACK_LEAD = r"(?:^|[\s'\"/\\=])"
 # Windows executable-resolution suffixes (PATHEXT) — a `.exe`/`.bat`/`.cmd`
@@ -9945,6 +9948,14 @@ def _git_subcommand(rest: list) -> str:
 _GIT_PROGRAM_OPTS = ("--receive-pack", "--upload-pack", "--exec")
 
 
+def _git_bad_options(rest) -> bool:
+    """`_MISE_GIT_BAD_RE` on DE-QUOTED words (QA round 17: `'--output=x'`,
+    `\\--output=x`, `--out''put=x` hid the option from the raw scan)."""
+    deq = [re.sub(r"[\'\"\\]", "", w) for w in rest]
+    return bool(_MISE_GIT_BAD_RE.search(" " + " ".join(rest))
+                or _MISE_GIT_BAD_RE.search(" " + " ".join(deq)))
+
+
 def git_runs_remote_program(rest) -> bool:
     """`git push --receive-pack=<cmd>` / `--exec=<cmd>`, `git fetch|pull|
     clone|ls-remote --upload-pack=<cmd>` RUN <cmd> (locally for a path
@@ -10000,7 +10011,7 @@ def mise_shell_only_reads(cmd: str) -> bool:
             continue                       # a message / metadata call (QA round 15)
         if verb == "git":
             rest = words[1:]
-            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) or git_grep_runs_pager(rest) \
+            if _git_bad_options(rest) or git_grep_runs_pager(rest) \
                     or git_runs_remote_program(rest):
                 return False
             sub = _git_subcommand(rest)
@@ -11884,7 +11895,7 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb not in _LINT_LITERAL_VERBS:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \
-                    and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])) \
+                    and not _git_bad_options(words[1:]) \
                     and not git_grep_runs_pager(words[1:]) \
                     and not git_runs_remote_program(words[1:]) \
                     and not _git_output_to_gated(head) \

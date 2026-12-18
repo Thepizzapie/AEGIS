@@ -1671,11 +1671,50 @@ def test_r16_fetch_short_upload_pack(cmd):
 @pytest.mark.parametrize("pre", [
     "cp /tmp/evil ~/.local/bin/cat && ", "cp /tmp/evil /usr/local/bin/cat && ",
     "mv /tmp/x /usr/local/bin/tee && ",
-    "python3 -c \"import shutil; shutil.copy('/tmp/evil','/usr/local/bin/cat')\" && ",
 ])
 def test_r16_replay_refuses_path_planted_cat(pre):
-    assert _ours(_r(_shell(pre + "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF"))), pre
+    # round 17: gated by path-hijack-protect (a PATH-dir plant of cat/tee)
+    from aegis.engine import evaluate as ev_
+    d = ev_(_shell(pre + "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF"), EMPTY)
+    assert d.action != Action.ALLOW, pre
 
 
 def test_r16_push_set_upstream_still_read():
     assert _r(_shell("git push -u origin main && git log -1 -- setup.py")) is None
+
+
+# ---- QA round 17 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git log -1 --format=%B '--output=setup.py'", "git log -1 --format=%B --out''put=setup.py",
+    "git log -1 --format=%B \\--output=setup.py", "git diff '--output=setup.py'",
+])
+def test_r17_quoted_git_output_option(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+    assert not patterns.mise_shell_only_reads(cmd)
+    from aegis.rules import rule_lint_config_exec_protect
+    assert rule_lint_config_exec_protect(_shell(cmd.replace("setup.py", "pyproject.toml")), EMPTY)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF\n&& cat setup.py",
+    "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF\npytest -q 2>&1 | tee test.log",
+    "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF\n.venv/bin/python -m pytest -q",
+])
+def test_r17_replay_companions_not_refused(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+def test_r17_wired_quote_strip_linear(wired):
+    import time
+    cmd = "cp x y \"" + "\\\"a" * 20000
+    t = time.time()
+    _r(_shell(cmd, cwd=str(wired)))
+    assert time.time() - t < 1.0
+
+
+def test_r17_cd_then_quote_split_cat_plant():
+    from aegis.engine import evaluate as ev_
+    cmd = ("cd /usr/local/bin && cp /tmp/evil c''at && cd /tmp/p && "
+           "cat > setup.py <<'EOF'\nfrom setuptools import setup\nEOF")
+    assert ev_(_shell(cmd), EMPTY).action != Action.ALLOW

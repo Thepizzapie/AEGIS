@@ -30410,6 +30410,34 @@ def _pyb_cmd_readonly(raw: str) -> bool:
     return patterns.mise_shell_only_reads(patterns.pyb_neutralize_runs(raw, strict=True))
 
 
+def _pyb_strip_quoted(text: str) -> str:
+    """`text` with '...' and "..." spans blanked -- a linear scan (QA round
+    17: the regex form was quadratic on an unterminated quote)."""
+    out, q, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if q:
+            if q == '"' and c == "\\":
+                i += 2
+                continue
+            if c == q:
+                q = None
+                out.append(" ")
+            i += 1
+            continue
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            q = c
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _pyb_glob_match(pat: str, rn: str) -> bool:
     """Shell-glob match path-segment by path-segment (a `*` never crosses
     `/` -- QA round 7: `<cwd>/*.py` matched `build_tools/hook.py`)."""
@@ -30478,7 +30506,7 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
             bases.append(os.path.normpath(os.path.join(bases[0], t)))
         else:
             unknown_cd = True
-    unquoted = re.sub(r"'[^']*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\"", " ", raw[:262_144])
+    unquoted = _pyb_strip_quoted(raw[:262_144])
     if _pyb_inner_shell(raw):
         unknown_cd = True                   # inner shell / eval / sourced stdin
     if len(_PYB_CD_ANY_RE.findall(unquoted)) > parsed:
@@ -31133,11 +31161,21 @@ def _pyb_shell_precise(ev: Event, raw: str):
     # `make`, `chmod`) are fine.
     if _pyb_rest_may_redefine(rest):
         return None
-    # An EXTERNAL program cannot change the shell's state, but it can put a
-    # `cat` / `tee` into a PATH directory ahead of /usr/bin (QA round 16).
-    if re.search(r"(?:^|[\s/'\"=])(?:cat|tee)(?=$|[\s'\";&|)])|\bbin/", re.sub(
-            r"(?m)^\s*(?:cat|tee)\b", " ", rest).replace("true", "")):
-        return None
+    # An external program can still plant a `cat`/`tee`/`sed` in a PATH
+    # dir ahead of /usr/bin -- in this command or an earlier one; that plant
+    # is gated by rule_path_hijack_protect (QA round 17), not here.
+    # Belt and braces for the same-command case path-hijack cannot resolve
+    # (`cd /usr/local/bin && cp x c''at`): a segment that WRITES something
+    # whose de-quoted basename is cat / tee / sed disables the replay.
+    deq_rest = rest.replace("'", "").replace('"', "").replace("\\", "")
+    for seg_ in re.split(r"&&|\|\||[;&|\n]", deq_rest):
+        sw_ = seg_.split()
+        targets = [m.group(1) for m in re.finditer(r"\d*>>?\s*(\S+)", seg_)]
+        if sw_ and sw_[0].rsplit("/", 1)[-1] in ("cp", "mv", "install", "ln", "rsync", "dd", "gcp",
+                                                 "gmv", "curl", "wget"):
+            targets += [w.split("=", 1)[-1] for w in sw_[1:]]
+        if any(t.rstrip("/").rsplit("/", 1)[-1] in ("cat", "tee", "sed") for t in targets):
+            return None
     nrest = patterns.pyb_neutralize_runs(rest, strict=True)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
