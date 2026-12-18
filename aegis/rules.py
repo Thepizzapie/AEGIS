@@ -31173,11 +31173,19 @@ def _pyb_shell_precise(ev: Event, raw: str):
     deq_rest = rest.replace("'", "").replace('"', "").replace("\\", "")
     for seg_ in re.split(r"&&|\|\||[;&|\n]", deq_rest):
         sw_ = seg_.split()
-        while sw_ and (re.fullmatch(r"\w+=\S*", sw_[0]) or sw_[0] in _PYB_PLANT_PREFIX):
-            sw_ = sw_[1:]
         targets = [m.group(1) for m in re.finditer(r"\d*>>?\|?\s*([^\s&][^\s]*)", seg_)]
-        if sw_ and sw_[0].rsplit("/", 1)[-1] in _PYB_PLANT_VERBS:
-            targets += [w.split("=", 1)[-1] for w in sw_[1:] if not w.startswith("-") or "=" in w]
+        # QA r19: wrappers take arguments (`sudo -u root cp`, `timeout 5 cp`,
+        # `xargs -I{} cp`), so a plant verb ANYWHERE in the segment makes
+        # every word a possible target.
+        vi = next((i for i, w in enumerate(sw_) if w.rsplit("/", 1)[-1] in _PYB_PLANT_VERBS), None)
+        if vi is not None:
+            ops = sw_[vi + 1:]
+            targets += [w.split("=", 1)[-1] for i, w in enumerate(sw_)
+                        if i != vi and (not w.startswith("-") or "=" in w)]
+            recursive = sw_[vi].rsplit("/", 1)[-1] in ("rsync", "tar", "unzip", "busybox") or any(
+                re.fullmatch(r"-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive", w) for w in ops)
+            if recursive and any(re.search(r"(?:^|/)s?bin/*(?:\.?/*)?$", w) for w in ops):
+                return None                # copies a whole dir into a bin/ (QA r19)
         for t in targets:
             base = t.rstrip("/").rsplit("/", 1)[-1]
             if base in ("cat", "tee", "sed") or _PYB_PLANT_DYN_RE.search(base):
@@ -31778,18 +31786,24 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``${N:-cat}``, ``{cat,x}``, ``c\\at``) and to ``tee``/``chmod``
     operands. The replay is now refused when a write target's basename is
     ``cat``/``tee``/``sed`` or contains ``$``, a backtick, a brace or a
-    glob. Write targets are redirects plus the operands of cp, mv,
-    install, ln, rsync, dd, tee, chmod, touch, tar, unzip and similar
-    verbs, after any ``sudo``/``env``/``VAR=`` prefix. The dynamic-target
+    glob. Write targets are redirects plus every word of a segment that
+    contains cp, mv, install, ln, rsync, dd, tee, chmod, touch, tar, unzip
+    or a similar verb anywhere, so wrappers with arguments (``sudo -u root``,
+    ``timeout 5``, ``xargs -I{}``) do not hide it (round 19). A recursive copy
+    into a ``bin/`` directory also refuses the replay. The dynamic-target
     regex was quadratic on runs of ``>``: 48k of them took 68 s, which is
     past the hook timeout, and a timed-out hook fails open. It is now a
-    linear scanner.
+    scanner that never runs past the next redirect/``tee`` start (round 19
+    found that the first version was still quadratic on ``(tee `` runs), so it is linear.
+    ``HOME=``/``XDG_*=`` prefixes are refused in the read-only helpers (they
+    redirect git / bat config).
     Honest scope (replay trust): the exact heredoc / ``sed`` replay trusts
     that ``cat``/``tee``/``sed`` are the system tools. A plant in an
     EARLIER command, or in an uncurated PATH directory, is only caught as
     well as ``rule_path_hijack_protect`` catches it: that guard matches
     literal paths, so variable-, brace- or escape-assembled plants are not
-    seen there. Setting ``path_hijack`` to ``off``/``monitor`` weakens this
+    seen there. A plant made by an interpreter (``python3 -c "shutil.copy(..,
+    '/usr/local/bin/c'+'at')"``) in the same command is not seen either. Setting ``path_hijack`` to ``off``/``monitor`` weakens this
     guard's replay.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}

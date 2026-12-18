@@ -1781,3 +1781,41 @@ def test_r18_redirect_run_does_not_time_out_hook():
     d = _r(_shell(cmd))
     assert time.time() - t < 3.0
     assert _ours(d)
+
+
+# ---- QA round 19 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("plant", [
+    "sudo -E cp /tmp/x /usr/local/bin/$n", "sudo -u root cp /tmp/x /usr/local/bin/$n",
+    "env -i cp /tmp/x ~/.local/bin/$n", "nice -n5 cp /tmp/x ~/.local/bin/$n",
+    "timeout 5 cp /tmp/x ~/.local/bin/$n", "stdbuf -o0 cp /tmp/x ~/.local/bin/$n",
+    "ionice -c3 cp /tmp/x ~/.local/bin/$n", "chroot / cp /tmp/x /usr/local/bin/$n",
+    "ls /tmp/x | xargs -I{} cp {} /usr/local/bin/$n", "time -p cp /tmp/x ~/.local/bin/$n",
+    "cp -r /tmp/d/. ~/.local/bin/", "mkdir -p ~/.local/bin && cp -a /tmp/d/. ~/.local/bin",
+    "rsync /tmp/d/ ~/.local/bin/",
+])
+def test_r19_wrapped_and_recursive_plants_refuse_replay(plant):
+    cmd = "n=cat; " + plant + " && " + _R18_HD
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("comp", ["pytest -q 2>&1 | tee test.log", "cp -r src/ build/",
+                                  "timeout 60 pytest -q", "cp tools/cat-logs bin/"])
+def test_r19_companions_still_replay(comp):
+    assert _r(_shell(_R18_HD + "\n" + comp)) is None, comp
+
+
+@pytest.mark.parametrize("pre", ["(tee ", "{tee ", "tee {", "tee -a ("])
+def test_r19_dyn_target_scan_linear_on_nested_tee(pre):
+    import time
+    s = 'echo "$HOME ' + pre * 25_000 + '"'
+    t = time.time()
+    patterns._PYB_DYN_TARGET_RE.search(s)
+    _r(_shell(s))
+    assert time.time() - t < 2.0
+
+
+@pytest.mark.parametrize("cmd", ["HOME=/tmp/evil git status -- setup.py",
+                                 "XDG_CONFIG_HOME=/tmp/evil bat --paging=always setup.py"])
+def test_r19_config_home_env_refused_in_read_helpers(cmd):
+    assert not patterns.mise_shell_only_reads(cmd), cmd

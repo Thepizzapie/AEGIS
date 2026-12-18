@@ -7660,7 +7660,7 @@ def _shell_segments_slow(cmd: str):
 _READ_ENV_BAD_RE = re.compile(
     r"^(?:LESSOPEN|LESSCLOSE|LESSKEY\w*|\w*PAGER|EDITOR|VISUAL|BAT_\w+|RIPGREP_CONFIG_PATH"
     r"|GREP_OPTIONS|GIT_\w+|LD_\w+|DYLD_\w+|PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PYTHON\w*"
-    r"|PS4|PROMPT_COMMAND|IFS|CDPATH|SHELL|TMPDIR)=", re.IGNORECASE)
+    r"|PS4|PROMPT_COMMAND|IFS|CDPATH|SHELL|TMPDIR|HOME|XDG_\w+)=", re.IGNORECASE)
 
 
 def http_client_rc_shell_only_reads(cmd: str) -> bool:
@@ -22108,8 +22108,11 @@ class _PybDynTarget:
     def search(cls, text):
         if not isinstance(text, str) or ("$" not in text and "`" not in text):
             return None
-        n = len(text)
-        for m in cls._START.finditer(text):
+        starts = list(cls._START.finditer(text))
+        for k, m in enumerate(starts):
+            # a scan never runs past the next start (QA r19: `(tee ` x N was
+            # quadratic), so every character is visited at most once
+            n = starts[k + 1].start() if k + 1 < len(starts) else len(text)
             i, depth, q, base = m.end(), 0, None, []
             while i < n:
                 c = text[i]
