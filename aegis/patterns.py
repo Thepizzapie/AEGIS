@@ -21117,7 +21117,7 @@ _PYB_EXEC_KEYS = frozenset((
 _PYB_PDM_HOOK_RE = re.compile(
     r"^(?:pre|post)_(?:install|lock|build|init|run|script|publish|use)$")
 _PYB_DIRECT_REF_RE = re.compile(
-    r"^\s*-e\s|@\s*(?:[a-z][\w+.\-]*://|file:|[./~\\]|[A-Za-z]:[/\\])|^\s*(?:[a-z][\w+.\-]*://|git\+|file:"
+    r"^\s*-e\s|@\s*\{|@\s*(?:[a-z][\w+.\-]*://|file:|[./~\\]|[A-Za-z]:[/\\])|^\s*(?:[a-z][\w+.\-]*://|git\+|file:"
     r"|\.{0,2}[/\\])", re.IGNORECASE)
 
 
@@ -21162,9 +21162,6 @@ def _pyb_dep_value(where: str, v, out: list) -> None:
             _pyb_dep_value(where, x, out)
     elif isinstance(v, dict):
         loc = {k: v[k] for k in ("git", "path", "url", "file") if k in v}
-        if set(loc) == {"path"} and isinstance(loc["path"], str) and not re.match(
-                r"^\s*(?:[/\\~]|[A-Za-z]:|\$|[a-z][\w+.\-]*:)", loc["path"]):
-            return                                 # relative local path dep (QA round 5)
         if loc:
             loc.update({k: v[k] for k in ("rev", "tag", "branch", "subdirectory") if k in v})
             if not v.get("workspace"):

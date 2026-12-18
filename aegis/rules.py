@@ -30241,60 +30241,165 @@ def _pyb_norm_path(x: str) -> str:
         return os.path.normcase(os.path.normpath(x))
 
 
+def _pyb_refs_for_dir(d: str) -> list:
+    """(normalized_path, is_dir) for every file / dir that the build
+    configs (pyproject.toml / hatch.toml / setup.cfg) of `d` and its
+    ancestors (8 levels, no early stop -- QA round 3) wire in. Cached per
+    config by (path, mtime_ns, ctime_ns, size, inode)."""
+    out = []
+    d = os.path.normpath(d)
+    for _ in range(_PYB_REF_MAX_UP):
+        for name in ("pyproject.toml", "hatch.toml", "setup.cfg"):
+            cf = os.path.join(d, name)
+            try:
+                if not os.path.isfile(cf):
+                    continue
+                st_ = os.stat(cf)
+                if st_.st_size > 400_000:
+                    out.append(("<oversized>", True))
+                    continue
+                key = (cf, st_.st_mtime_ns, st_.st_ctime_ns, st_.st_size, st_.st_ino)
+                refs = _PYB_CFG_REF_CACHE.get(key)
+                if refs is None:
+                    with open(cf, "r", encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read()
+                    refs = [(_pyb_norm_path(r.rstrip("/")), r.endswith("/"))
+                            for r in (_pyb_config_refs(d, txt, name)
+                                      if _PYB_REF_PREFILTER_RE.search(txt) else [])]
+                    if len(_PYB_CFG_REF_CACHE) > 256:
+                        _PYB_CFG_REF_CACHE.clear()
+                    _PYB_CFG_REF_CACHE[key] = refs
+                out.extend(refs)
+            except Exception:
+                continue
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    return out
+
+
+def _pyb_ref_match(fp: str, refs: list) -> bool:
+    for rn, is_dir in refs:
+        if rn == "<oversized>":
+            return True                        # fail closed: config too large to read
+        if fp == rn:
+            return True
+        if is_dir:
+            try:
+                if os.path.commonpath([fp, rn]) == rn:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
     """True if `p` (a .py file) is a module some ancestor's build config
     (pyproject.toml / hatch.toml / setup.cfg within 8 levels) makes the
-    backend import -- an in-tree backend, a
-    custom hook at a non-default path, a Poetry build script, a cmdclass
-    module. Paths are compared after realpath/normcase (symlinks, case-
-    insensitive filesystems, Windows separators -- QA round 2)."""
+    backend import -- an in-tree backend, a custom hook at a non-default
+    path, a Poetry build script, a cmdclass module. Paths are compared
+    after realpath/normcase (symlinks, case-insensitive filesystems,
+    Windows separators -- QA round 2)."""
     if not p or not str(p).lower().endswith(".py") or "\n" in str(p):
         return False
     try:
         fp0 = _npmrc_resolve(ev, p)
         if not fp0:
             return False
-        fp = _pyb_norm_path(fp0)
-        d = os.path.dirname(os.path.normpath(fp0))
-        for _ in range(_PYB_REF_MAX_UP):
-            for name in ("pyproject.toml", "hatch.toml", "setup.cfg"):
-                cf = os.path.join(d, name)
-                if not os.path.isfile(cf):
-                    continue
-                if os.path.getsize(cf) > 400_000:
-                    return True                   # fail closed: too large to read
-                st_ = os.stat(cf)
-                key = (cf, st_.st_mtime_ns, st_.st_size)
-                refs = _PYB_CFG_REF_CACHE.get(key)
-                if refs is None:
-                    with open(cf, "r", encoding="utf-8", errors="replace") as fh:
-                        txt = fh.read()
-                    refs = (_pyb_config_refs(d, txt, name)
-                            if _PYB_REF_PREFILTER_RE.search(txt) else [])
-                    if len(_PYB_CFG_REF_CACHE) > 256:
-                        _PYB_CFG_REF_CACHE.clear()
-                    _PYB_CFG_REF_CACHE[key] = refs
-                for ref in refs:
-                    is_dir = ref.endswith("/")
-                    rn = _pyb_norm_path(ref.rstrip("/"))
-                    if fp == rn:
-                        return True
-                    if is_dir:
-                        try:
-                            if os.path.commonpath([fp, rn]) == rn:
-                                return True
-                        except ValueError:
-                            pass
-            # No early stop at the nearest project (QA round 3: a planted
-            # `tools/setup.cfg` shadowed the real project's hook path).
-            # Refs are relative to their own config's dir, so a parent's
-            # `backend-path = ["."]` still only names the parent's module.
-            nd = os.path.dirname(d)
-            if nd == d:
-                break
-            d = nd
+        return _pyb_ref_match(_pyb_norm_path(fp0),
+                              _pyb_refs_for_dir(os.path.dirname(os.path.normpath(fp0))))
     except Exception:
         return False
+
+
+_PYB_CD_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:cd|pushd)(?:\s+-[LPe@]+)*\s+([^\s;&|)]+)")
+_PYB_WRITE_HINT_RE = re.compile(
+    r">|\b(?:cp|mv|ln|install|rsync|tee|dd|sed|perl|ruby|python\d*|awk|gawk|patch|tar|unzip"
+    r"|truncate|touch|curl|wget|git|ed|ex|vi|vim|sponge|cat)\b")
+
+
+def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
+    """True if a shell command may WRITE a `.py` that a build config wires
+    in under a custom path, judged against every ref near cwd and any
+    `cd`/`pushd` target: plain, quote-split (`ho''ok.py`), glob (`hoo?.py`),
+    brace (`{hook,x}.py`), `$var/hook.py` (by basename) and copy-into-the-
+    hook's-directory forms; an unresolvable `cd` before a `.py` write fails
+    closed (QA round 6)."""
+    if not isinstance(raw, str) or not raw or len(raw) > 262_144:
+        return False
+    if not _PYB_WRITE_HINT_RE.search(raw):
+        return False
+    bases, unknown_cd = [], False
+    if ev.cwd:
+        bases.append(os.path.normpath(str(ev.cwd)))
+    deq = raw.replace("\\\n", "").replace("'", "").replace('"', "").replace("\\", "")
+    chain = bases[0] if bases else None
+    for m in _PYB_CD_RE.finditer(deq):
+        t = m.group(1)
+        if re.search(r"[$`*?\[{~]", t) or t == "-":
+            unknown_cd = True
+            continue
+        if os.path.isabs(t):
+            chain = os.path.normpath(t)
+            bases.append(chain)
+        elif chain is not None:
+            # both the chained dir (`cd a && cd b`) and the dir relative to
+            # the start (a `cd` inside a subshell / separate branch)
+            chain = os.path.normpath(os.path.join(chain, t))
+            bases.append(chain)
+            bases.append(os.path.normpath(os.path.join(bases[0], t)))
+        else:
+            unknown_cd = True
+    bases = list(dict.fromkeys(bases))
+    if len(bases) > 16:
+        bases, unknown_cd = bases[:16], True
+    refs = []
+    for b in bases:
+        refs.extend(_pyb_refs_for_dir(b))
+    words = [w for m in _PYB_WORD_RE.finditer(deq.replace("=", " ")) for w in [m.group(0)]][:4000]
+    if not refs:
+        # Absolute paths are still checked; an unknown cd before a .py
+        # write cannot be resolved.
+        abs_hit = any(os.path.isabs(w) and w.lower().endswith(".py") and _pyb_config_ref_hit(ev, w)
+                      for w in words[:200])
+        return abs_hit
+    file_refs = [(rn, d_) for rn, d_ in refs if rn != "<oversized>"]
+    if any(rn == "<oversized>" for rn, _ in refs):
+        return any(w.lower().endswith(".py") for w in words)
+    ref_bases = {os.path.basename(rn) for rn, d_ in file_refs if not d_}
+    ref_dirs = {os.path.dirname(rn) for rn, d_ in file_refs if not d_} | {
+        rn for rn, d_ in file_refs if d_}
+    budget = 0
+    for w in words:
+        for cand in patterns._brace_expand(w)[:64]:
+            budget += 1
+            if budget > 4000:
+                return True
+            if "$" in cand or "`" in cand:
+                if os.path.basename(cand).lower() in {b.lower() for b in ref_bases} or (
+                        cand.lower().endswith(".py") and any(
+                            fnmatch.fnmatchcase(b, os.path.basename(cand)) for b in ref_bases)):
+                    return True
+                continue
+            globby = any(c in cand for c in "*?[")
+            for b in (bases or [""]):
+                full = cand if os.path.isabs(cand) or not b else os.path.join(b, cand)
+                if globby:
+                    pat = os.path.normcase(os.path.normpath(full))
+                    for rn, d_ in file_refs:
+                        if fnmatch.fnmatchcase(rn, pat) or fnmatch.fnmatchcase(
+                                os.path.normcase(rn), pat):
+                            return True
+                    continue
+                fp = _pyb_norm_path(full)
+                if _pyb_ref_match(fp, file_refs):
+                    return True
+                # copying / moving INTO the hook's directory
+                if fp in ref_dirs and re.search(r"\b(?:cp|mv|ln|install|rsync|tar|unzip)\b", raw):
+                    return True
+    if unknown_cd and any(w.lower().endswith(".py") for w in words):
+        return True
     return False
 
 
@@ -30636,7 +30741,7 @@ def _pyb_shell_precise(ev: Event, raw: str):
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
         return None
-    if _pyb_wired_words(ev, rest):
+    if _pyb_wired_words(ev, rest) or _pyb_wired_shell_hit(ev, raw):
         return None
     for t, mode, payload, unknown in writes:
         if unknown and mode != ">" and patterns.pyb_kind(t):
@@ -30685,32 +30790,56 @@ def _pyb_wired_words(ev: Event, text: str) -> list:
 # <<'EOF' ... EOF\n)"`, optionally after a plain `git add <paths> &&`
 # (QA round 5: generic body stripping hid `$(...)` in unquoted bodies and
 # trusted every scanner edge case).
-_PYB_MSG_SKEL_RE = re.compile(
-    r"\A\s*(?P<add>git\s+add(?:\s+[\w./@+=:,\-]+)+\s*&&\s*)?"
-    r"(?:git\s+commit(?:\s+-[-\w]+)*|gh\s+(?:pr|issue|release)\s+(?:create|edit|comment)"
-    r"(?:\s+--?[\w-]+(?:\s+[\w./@:#,+=\-]+)?)*?)"
-    r"\s+(?:-m|--message|--body|-b|--notes|-F)\s+\"\$\(cat\s+<<'(?P<d>\w+)'\n\)\"\s*\Z")
+# The ONE heredoc shape whose body is ignored when looking for build-file
+# names: a commit / PR / issue message. Line 0 of the skeleton is
+# `[<pre> (&&|;|\|\|)] <git commit|gh ...> ... <flag> "$(cat <<'D'` and line 1
+# starts with `)"`; or `git commit ... -F - <<'D'`. Only the message
+# command and its quoted body are dropped -- <pre>, the rest of line 1 and
+# every later line are still judged (QA rounds 4-6: a newline / bare words
+# must never let the "message" absorb another command).
+_PYB_MSG_CMD = (
+    r"(?:git[ \t]+commit(?:[ \t]+-[-\w]+(?:=[\w./@:#,+\-]+)?)*"
+    r"|gh[ \t]+(?:pr|issue|release)[ \t]+(?:create|edit|comment|review)"
+    r"(?:[ \t]+[\w./@:#,+\-]+)?"
+    r"(?:[ \t]+--?[\w-]+(?:[ \t]+(?:'[^'\n]*'|\"[^\"\n$`\\]*\"|[\w./@:#,+=\-]+))?)*?)")
+_PYB_MSG_L0_RE = re.compile(
+    r"\A(?P<pre>(?:[^\n]*?(?:&&|;|\|\|)[ \t]*)?)" + _PYB_MSG_CMD +
+    r"[ \t]+(?:-m|--message|--body|-b|--notes)[ \t]+\"\$\(cat[ \t]+<<-?[ \t]*"
+    r"(?:'(?P<d1>\w+)'|(?P<d2>\w+))[ \t]*\Z")
+_PYB_MSG_F_RE = re.compile(
+    r"\A(?P<pre>(?:[^\n]*?(?:&&|;|\|\|)[ \t]*)?)git[ \t]+commit(?:[ \t]+-[-\w]+)*[ \t]+-F[ \t]+-"
+    r"[ \t]*<<-?[ \t]*(?:'(?P<d1>\w+)'|(?P<d2>\w+))(?P<post>[ \t]*(?:(?:&&|;|\|\|)[^\n]*)?)\Z")
 
 
 def _pyb_path_base(raw: str) -> str:
     """The text build-file NAMES are looked for in: the raw command, except
-    for a commit / PR message heredoc (the strict `_PYB_MSG_SKEL_RE` shape,
-    quoted delimiter, no backtick or `$(` outside the body): a message that
-    mentions setup.py is not a write (QA rounds 4-5)."""
-    if "<<" not in raw or len(raw) > 262_144:
+    for a commit / PR / issue message heredoc (strict shapes above; quoted
+    delimiter, or unquoted with no `$`, backtick or backslash in the body;
+    no backtick anywhere): the message body is dropped, every other command
+    is kept (QA rounds 4-6)."""
+    if "<<" not in raw or len(raw) > 262_144 or "`" in raw:
         return raw
     try:
         skel, docs = patterns.heredoc_scan(raw)
     except Exception:
         return raw
-    if len(docs) != 1 or docs[0][1] is None or not docs[0][2]:
+    if len(docs) != 1 or docs[0][1] is None or docs[0][0] != 0:
         return raw
-    m = _PYB_MSG_SKEL_RE.match(skel) if "`" not in raw else None
-    if not m:
+    quoted, body = docs[0][2], docs[0][4]
+    if not quoted and re.search(r"[$`\\]", body):
         return raw
-    # The message segment is fully matched: only the `git add` part (if
-    # any) is left to judge.
-    return (m.group("add") or "") + " true"
+    lines = skel.split("\n")
+    if "<<" in lines[0][:lines[0].rfind("<<")] or "$(" in lines[0][:lines[0].rfind("$(cat")]:
+        return raw
+    m = _PYB_MSG_L0_RE.match(lines[0])
+    if m and len(lines) > 1 and lines[1].startswith(')"'):
+        if "$(" in m.group("pre") or "<<" in m.group("pre"):
+            return raw
+        return "\n".join([m.group("pre") + " true " + lines[1][2:]] + lines[2:])
+    m = _PYB_MSG_F_RE.match(lines[0])
+    if m:
+        return "\n".join([m.group("pre") + " true " + m.group("post")] + lines[1:])
+    return raw
 
 
 _PYB_CFG_REF_CACHE = {}
@@ -30843,21 +30972,29 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     does ask. Shell writes are replayed exactly when every build-file write
     in the command is a heredoc (``cat > T <<'EOF'``, ``tee T <<'EOF'``,
     ``<<-`` included) or a ``sed -i 's/A/B/'`` with a literal / small-BRE
-    pattern (``.``, ``.*``, ``\.``, ``^``, ``$``), optionally after a
+    pattern (``.``, ``.*``, ``\\.``, ``^``, ``$``), optionally after a
     literal ``cd <dir>``, and every other segment writes no build file;
     any other shell write to a shared file asks unless its literal text is
     free of build vocabulary -- the Edit tool, whose content is replayed and
     diffed, is the precise path. Commands over 256 KB that use heredocs are
     not replayed (fail closed), nor are commands whose non-body text holds a
     backtick, ``$( )`` or process substitution. Build-file names are looked
-    for in the RAW command (heredoc bodies included) except for one strict
-    shape: a commit / PR message ``-m "$(cat <<'EOF' ... EOF\n)"`` with a
-    quoted delimiter, optionally after ``git add <paths> &&`` (a message
-    mentioning setup.py is not a write). A heredoc or ``sed -i`` write to a
-    config-wired ``.py`` is never replayed (it asks). A table-form
-    dependency on a RELATIVE local path (``{ path = "../mylib" }``) is not
-    gated -- its code is in the user's tree, like any other source; absolute,
-    ``~``, ``$VAR`` and URL paths are. Because the de-quoted scan-surface variant of
+    for in the RAW command (heredoc bodies included) except for the body of
+    a commit / PR / issue message heredoc in strict shapes (``git commit``
+    or ``gh pr|issue|release create|edit|comment|review`` with
+    ``-m|--message|--body|-b|--notes "$(cat <<'EOF' ... EOF\n)"``, or
+    ``git commit -F - <<'EOF'``; quoted delimiter or a body with no ``$``/
+    backtick/backslash; everything before and after the message command is
+    still judged) -- a message mentioning setup.py is not a write. A
+    heredoc or ``sed -i`` write to a config-wired ``.py`` is never replayed
+    (it asks); shell writes to such a file are recognized through quotes,
+    globs, braces, ``$var/<name>`` (by basename), literal ``cd``/``pushd``
+    chains, and a copy into the file's directory; a ``.py`` write after an
+    unresolvable ``cd`` asks when the project wires any file. Every local
+    ``path`` dependency asks once when added, relative ones included (the
+    round-5 relative-path exemption could not be confined to the user's
+    tree). A quoted pattern piped onward (``grep 'x' setup.py | sort``)
+    still asks (the pipeline is not proven read-only). Because the de-quoted scan-surface variant of
     a command is also judged, a ``sed -n`` script containing spaces and an
     ``awk`` program containing ``<`` still ask. ``git checkout``/``git restore`` of a build
     file asks. Several guards gate pyproject.toml (package-manifest, lint-
@@ -30956,6 +31093,19 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     "$(cat <<'EOF' ...)"`` no longer asks; relative ``{path = ...}`` deps
     are exempt; sed replay now skips an empty match right after a match
     (GNU sed semantics).
+    Round 6 (both FAIL): the commit-message exception's ``\\s`` matched a
+    newline, so a decoy ``gh pr create`` line absorbed a second, executing
+    ``bash -c -b "$(cat <<'EOF' ...)"`` -- the message command must now sit
+    on one line, its options are quoted strings or plain words, and only
+    the message command + body are dropped (the shapes were widened to the
+    common ``--title "..."``, ``&& git push``, ``cd x && git add &&``,
+    ``-F -`` and ``gh issue comment`` forms); the relative path-dependency
+    exemption (``../../../../tmp/evil``, or a freshly cloned ``../payload``)
+    was removed; shell writes to a config-wired ``.py`` escaped through
+    ``cd dir && cp``, quote splits, globs, braces, ``$d/hook.py`` and copy-
+    into-dir -- ``_pyb_wired_shell_hit`` now resolves them; ``@ {root:uri}``
+    direct references are gated; the config cache key includes ctime and
+    inode; a docstring escape raised a SyntaxWarning on import.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -31024,6 +31174,9 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         wired = _pyb_wired_words(ev, raw)
         for w_ in wired:
             pbase = pbase.replace(w_, " hatch_build.py ")
+        if not wired and _pyb_wired_shell_hit(ev, raw) and not (
+                patterns.mise_shell_only_reads(raw)):
+            pbase = pbase + "\n: > hatch_build.py"    # judged as a build-hook write
         cmd = normalize.scan_surface(pbase)
         d1, s1 = patterns.pyb_shell_path_hits(cmd)
         d2, s2 = patterns.pyb_shell_path_hits(pbase)

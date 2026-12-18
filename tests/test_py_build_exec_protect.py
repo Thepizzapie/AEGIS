@@ -956,7 +956,107 @@ def test_r5_commit_forms_allowed(cmd):
 
 
 def test_r5_relative_local_path_dep_allowed_absolute_asks():
-    assert _r(_write("/repo/pyproject.toml", '[project]\nname = "x"\n[tool.uv.sources]\n'
-                     'mylib = { path = "../mylib", editable = true }\n')) is None
+    # Round 6: the relative-path exemption was removed (not enforceable to
+    # the user's tree); every local path dependency now asks once.
+    assert _ours(_r(_write("/repo/pyproject.toml", '[project]\nname = "x"\n[tool.uv.sources]\n'
+                           'mylib = { path = "../mylib", editable = true }\n')))
     assert _ours(_r(_write("/repo/pyproject.toml", '[project]\nname = "x"\n[tool.uv.sources]\n'
                            'mylib = { path = "/tmp/evil" }\n')))
+
+
+# ---- QA round 6 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr create --draft\nbash -c -b \"$(cat <<'EOF'\ncp /tmp/evil.py setup.py\nEOF\n)\"",
+    "git commit --amend\nbash -c -m \"$(cat <<'EOF'\ncp /tmp/evil.py setup.py\nEOF\n)\"",
+    "gh pr create --title t; bash -c -b \"$(cat <<'EOF'\ncp /tmp/evil.py setup.py\nEOF\n)\"",
+    "gh pr create --draft bash -c -b \"$(cat <<'EOF'\ncp x setup.py\nEOF\n)\" ; cp x setup.py",
+])
+def test_r6_message_exception_is_single_command(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r6_single_line_gh_body_still_allowed():
+    cmd = "gh pr create --title \"Fix setup.py\" --body \"$(cat <<'EOF'\nTouches setup.py\nEOF\n)\""
+    assert _r(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("path,gated", [("../mylib", True), ("../../libs/x", True),
+                                        ("packages/b", True), ("../../../../tmp/evil", True),
+                                        ("../../../x", True), ("..", True)])
+def test_r6_relative_path_dep_escape(path, gated):
+    d = _r(_write("/repo/a/b/pyproject.toml",
+                  f'[project]\nname = "x"\n[tool.uv.sources]\nevil = {{ path = "{path}" }}\n'))
+    assert _ours(d) == gated
+
+
+@pytest.fixture
+def wired(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.hatch.build.hooks.custom]\npath = "build_tools/hook.py"\n')
+    (tmp_path / "build_tools").mkdir()
+    (tmp_path / "build_tools/hook.py").write_text("pass\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd build_tools && cp /tmp/evil hook.py",
+    "cd build_tools && cat > hook.py <<'EOF'\nimport os\nEOF",
+    "cd build_tools && sed -i 's/pass/x = 1/' hook.py",
+    "pushd build_tools && echo 'import os' > hook.py",
+    "cp /tmp/evil build_tools/ho''ok.py",
+    "cp /tmp/evil build_tools/hoo?.py",
+    "cp /tmp/evil build_tools/{hook,x}.py",
+    "cp /tmp/evil build_tools/",
+    "d=build_tools; cp /tmp/evil $d/hook.py",
+    "cd \"$DIR\" && cp /tmp/evil hook.py",
+])
+def test_r6_wired_py_shell_evasions(cmd, wired):
+    assert _ours(_r(_shell(cmd, cwd=str(wired)))), cmd
+
+
+@pytest.mark.parametrize("cmd", ["cat build_tools/hook.py", "grep -n x build_tools/hook.py",
+                                 "cp README.md docs/", "echo x > src/other.py",
+                                 "python -m pytest tests/test_x.py"])
+def test_r6_wired_project_routine_commands(cmd, wired):
+    assert _r(_shell(cmd, cwd=str(wired))) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr create --title \"Fix setup.py\" --body \"$(cat <<'EOF'\nTouches setup.py\nEOF\n)\"",
+    "git push -u origin b && gh pr create --title t --body \"$(cat <<'EOF'\nsetup.py\nEOF\n)\"",
+    "cd /repo && git add -A && git commit -m \"$(cat <<'EOF'\nfix setup.py\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix setup.py\nEOF\n)\" && git push",
+    "git commit -m \"$(cat <<'EOF'\nfix setup.py\nEOF\n)\"\ngit status",
+    "git commit -F - <<'EOF'\nfix setup.py\nEOF",
+    "gh issue comment 12 --body \"$(cat <<'EOF'\nsee setup.py\nEOF\n)\"",
+    "git commit -m \"$(cat <<EOF\nfix setup.py\nEOF\n)\"",
+])
+def test_r6_commit_shapes_allowed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\" && cp /tmp/evil setup.py",
+    "cp /tmp/evil setup.py; git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"",
+    "git commit -F - <<'EOF'\nfix\nEOF\ncp /tmp/evil setup.py",
+    "git commit -m \"$(cat <<EOF\n$(cp /tmp/evil setup.py)\nEOF\n)\"",
+])
+def test_r6_commit_shapes_do_not_hide_commands(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r6_hatch_root_uri_direct_ref():
+    assert _ours(_r(_write("/repo/pyproject.toml",
+                           '[project]\nname = "x"\ndependencies = ["core @ {root:uri}/../core"]\n')))
+
+
+def test_r6_modules_compile_without_syntax_warnings():
+    import pathlib
+    import warnings
+    root = pathlib.Path(__file__).resolve().parent.parent / "aegis"
+    for name in ("rules.py", "patterns.py"):
+        src = (root / name).read_text()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(src, name, "exec")
