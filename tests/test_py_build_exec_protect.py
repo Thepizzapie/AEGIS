@@ -1391,3 +1391,67 @@ def test_r10_symlink_to_setup_py(tmp_path):
     (tmp_path / "notes.txt").symlink_to(tmp_path / "setup.py")
     assert _ours(_r(_write(str(tmp_path / "notes.txt"), "import os\nos.system('id')\n")))
     assert _ours(_r(_edit(str(tmp_path / "notes.txt"), "setup()", "setup()\n__import__('os').system('id')")))
+
+
+# ---- QA round 11 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo hi # it's\ncp evil.py setup.py\n# '",
+    "echo hi # \\\ncp evil.py hatch_build.py",
+    "echo hi # \\\ncp evil.py setup.py",
+    "git show HEAD:evil.py > setup\\.py", "git show HEAD:evil.py > set''up.py",
+    "git show HEAD:evil.py > \"setup\".py", "git show HEAD:evil.py > set\\up.py",
+    "( git show HEAD:evil.py ) > setup.py", "(git show HEAD:evil.py)>setup.py",
+    "cp evil.py \"$(echo setup).py\"", "cp evil.py $(printf set)up.py",
+    "mv evil.py \"$(echo setup).py\"", "cat evil.py > \"$(echo setup).py\"",
+    "cat evil.py | tee \"$(echo setup).py\"",
+    "cat evil.py > set$@up.py", "cat evil.py > set${@}up.py", "cat evil.py >\"set$@up.py\"",
+    "dd if=evil.py of=set$@up.py", "dd if=evil.py of=${x:-setup}.py",
+])
+def test_r11_bypasses(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+def test_r11_lint_guard_comment_and_quote_forms():
+    from aegis.rules import rule_lint_config_exec_protect
+    for cmd in ("echo hi # it's\ncp evil.py pyproject.toml\n# '",
+                "git show HEAD:evil.toml > pyproject.tom\\l"):
+        assert rule_lint_config_exec_protect(_shell(cmd), EMPTY) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git add setup.py pyproject.toml  # it's ready",
+    "coverage run $SCRIPT.py", "chmod +x $script.py",
+    "pre-commit run --files $CHANGED.py", "mv $f.py $f.py.bak", "cat ${PWD}/setup.py",
+])
+def test_r11_false_positives_fixed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+def test_r11_shell_segments_comments_and_param_expansion():
+    assert patterns.shell_segments("echo hi # it's\nls") == ["echo hi ", "ls"]
+    assert patterns.shell_segments("cat ${PWD}/setup.py") == ["cat ${PWD}/setup.py"]
+    assert patterns.strip_shell_comments("a # b \\\nc") == "a \nc"
+
+
+@pytest.mark.parametrize("cmd", ["source .venv/bin/activate && pytest", ". .venv/bin/activate",
+                                 "git -C . status"])
+def test_r11_design_wired_fp(cmd, wired):
+    assert _r(_shell(cmd, cwd=str(wired))) is None, cmd
+
+
+def test_r11_design_eval_literal_still_inner_shell(wired):
+    assert _ours(_r(_shell("eval 'cd build_tools' && cp /tmp/x/hook.py .", cwd=str(wired))))
+
+
+def test_r11_design_git_dash_c_case():
+    assert patterns.mise_shell_only_reads("git -C . log -3 -- mise.toml")
+    assert not patterns.mise_shell_only_reads("git -c core.pager=x log -- mise.toml")
+
+
+def test_r11_design_chdir_regex_not_quadratic(wired):
+    import time
+    cmd = "git show HEAD:x > /tmp/a; " * 10000
+    t = time.time()
+    _r(_shell(cmd, cwd=str(wired)))
+    assert time.time() - t < 2.0

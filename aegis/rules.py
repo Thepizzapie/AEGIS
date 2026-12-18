@@ -30387,7 +30387,13 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     deq = re.sub(r"\$(?=['\"])", "", raw.replace("\\\n", ""))
     deq = deq.replace("'", "").replace('"', "").replace("\\", "")
     home = os.path.expanduser("~")
-    unknown_cd = "CDPATH" in raw or bool(_PYB_CHDIR_OTHER_RE.search(deq))
+    # per segment, length-bounded: the regex's lazy word run is quadratic
+    # across a whole long command (QA round 11)
+    unknown_cd = "CDPATH" in raw or any(
+        len(sg) > 4096 or _PYB_CHDIR_OTHER_RE.search(sg)
+        for sg in re.split(r"&&|\|\||[;&|\n]", deq) if ("-C" in sg or "chdir" in sg
+                                                         or "--directory" in sg or "--cwd" in sg
+                                                         or "sh" in sg))
     parsed = 0
     chain = bases[0] if bases else None
     for m in _PYB_CD_PARSE_RE.finditer(deq):
@@ -30408,8 +30414,7 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
         else:
             unknown_cd = True
     unquoted = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", raw)
-    if re.search(r"(?:^|[\s;&|(])(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b|eval\b|source\b)"
-                 r"|(?:^|[;&|(\n])\s*\.\s", raw):
+    if re.search(r"(?:^|[\s;&|(])(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b|eval\s+['\"])", raw):
         unknown_cd = True                   # inner shell / eval: its text is quoted
     if len(_PYB_CD_ANY_RE.findall(unquoted)) > parsed:
         unknown_cd = True                   # a cd form the parser did not consume
@@ -30582,11 +30587,42 @@ _PYB_BUILD_NAMES = ("setup.py", "pyproject.toml", "setup.cfg", "hatch_build.py",
                     "hatch.toml", "uv.toml")
 
 
+_PYB_DYN_SKIP_VERBS = frozenset((
+    "pytest", "py.test", "uv", "poetry", "pdm", "hatch", "tox", "nox", "mypy", "ruff",
+    "echo", "printf", "cd", "pushd", "test", "[", "ls", "cat", "grep", "rg", "coverage",
+    "chmod", "chown", "pre-commit", "git", "black", "isort", "flake8", "pylint", "wc", "head",
+    "tail", "less", "diff", "stat", "file", "realpath", "basename", "dirname", "readlink",
+))
+_PYB_DEST_LAST_VERBS = frozenset(("cp", "mv", "install", "ln", "rsync", "gcp", "gmv"))
+
+
+def _pyb_dyn_name_hit(w: str) -> bool:
+    w2 = w.replace("'", "").replace('"', "")
+    w2 = re.sub(r"^-{0,2}[\w-]+=", "", w2)                    # dd of=..., --target=...
+    w2 = re.sub(r"\$[@*#?$!0-9-]|\$\{[@*#?$!0-9-]\}", "", w2)   # always-empty-ish specials
+    pat = re.sub(r"\$\{[^}]*\}|\$\w+|\$\([^)]*\)|`[^`]*`", "*", w2).rsplit("/", 1)[-1].lower()
+    if "*" not in pat:
+        return pat in _PYB_BUILD_NAMES
+    return (pat.endswith((".py", ".toml", ".cfg", "*")) and pat not in ("*", "*.*")
+            and any(fnmatch.fnmatchcase(n, pat) for n in _PYB_BUILD_NAMES))
+
+
 def _pyb_dynamic_build_word(raw: str) -> bool:
-    """A non-runner argument whose name is built by shell expansion and can
-    expand to a build-file name (`set$@up.py`, `${f:-setup}.py`, `$f.toml`)
-    -- QA round 10."""
-    for seg in re.split(r"&&|\|\||[;&|\n()]", raw[:262_144]):
+    """A written name built by shell expansion that can expand to a build-
+    file name (`set$@up.py`, `${f:-setup}.py`, `"$(echo setup).py"`,
+    `of=${x}.py`, `$f.toml`) -- QA rounds 10-11. Redirect / tee targets are
+    always judged; for cp / mv / install / ln / rsync only the destination;
+    runner / reader verbs' arguments are skipped."""
+    text = raw[:262_144]
+    # redirect targets, any verb
+    for m in re.finditer(r"(?:\d*|&)>>?\|?\s*((?:\$\([^)]*\)|`[^`]*`|[^\s;&|<>()])+)", text):
+        if "$" in m.group(1) or "`" in m.group(1):
+            if _pyb_dyn_name_hit(m.group(1)):
+                return True
+    # substitutions are opaque words: hide their inner separators first
+    flat = re.sub(r"\$\([^()]*\)", "$X", text)
+    flat = re.sub(r"`[^`]*`", "$X", flat)
+    for seg in re.split(r"&&|\|\||[;&|\n()]", flat):
         sw = seg.split()
         while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in (
                 "do", "then", "else", "elif", "!", "{", "}", "time", "command", "builtin",
@@ -30595,22 +30631,14 @@ def _pyb_dynamic_build_word(raw: str) -> bool:
         if not sw:
             continue
         verb = sw[0].strip("'\"").rsplit("/", 1)[-1].lower()
-        if re.fullmatch(r"python\d*(?:\.\d+)?", verb) or verb in (
-                "pytest", "py.test", "uv", "poetry", "pdm", "hatch", "tox", "nox", "mypy", "ruff",
-                "echo", "printf", "cd", "pushd", "test", "[", "ls", "cat", "grep", "rg"):
+        if re.fullmatch(r"python\d*(?:\.\d+)?", verb) or verb in _PYB_DYN_SKIP_VERBS:
             continue
-        for w in sw[1:]:
-            if "$" not in w:
-                continue
-            w2 = w.replace("'", "").replace('"', "")
-            w2 = re.sub(r"\$[@*#?$!0-9-]", "", w2)
-            pat = re.sub(r"\$\{[^}]*\}|\$\w+|\$\([^)]*\)", "*", w2).rsplit("/", 1)[-1].lower()
-            if "*" not in pat and "$" not in pat:
-                if pat in _PYB_BUILD_NAMES:
-                    return True
-                continue
-            if pat.endswith((".py", ".toml", ".cfg", "*")) and pat not in ("*", "*.*") \
-                    and any(fnmatch.fnmatchcase(n, pat) for n in _PYB_BUILD_NAMES):
+        args = [w for w in sw[1:] if not re.match(r"\d*[<>]", w)]
+        if verb in _PYB_DEST_LAST_VERBS:
+            plain = [w for w in args if not w.startswith("-") or "=" in w]
+            args = plain[-1:]
+        for w in args:
+            if "$" in w and _pyb_dyn_name_hit(w):
                 return True
     return False
 
@@ -31422,8 +31450,7 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ruff config with ``fix = true`` makes even ``ruff check`` rewrite).
     Round 10 (both FAIL): the shared helpers split commands with a regex
     that ignored quotes / escapes, so ``X=';:' cp evil.py setup.py`` read as
-    the safe ``:`` (also bypassing the mise, curlrc, lint-config, npmrc and
-    conftest guards) -- ``shell_segments`` now splits on unquoted,
+    the safe ``:`` (also bypassing the mise, curlrc and lint-config guards) -- ``shell_segments`` now splits on unquoted,
     unescaped separators and fails closed on unbalanced quotes and command
     substitution; git's GLOBAL options (``--namespace X``, ``-c``,
     ``--git-dir``) were taken for the subcommand -- ``_git_subcommand``
@@ -31438,12 +31465,29 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     file (``set$@up.py``, ``${f:-setup}.py``, ``f=setup; cp x $f.py``) ask
     (a fully dynamic name such as ``cp x $dest`` is not judged); a Write /
     Edit through a symlink to a build file is judged as that file; in wired
-    projects ``eval``/``source``/``.`` count as inner shells, a package
+    projects ``eval`` counts as an inner shell, a package
     hook ``__init__.py`` matches with its package dir named anywhere, an
     in-tree backend package dir name with a ``.py`` or a copy / archive
     verb asks, git tree-ops resolve the real subcommand (+ ``bisect``,
     ``sparse-checkout``, ``submodule``), and archive extraction after a
     ``cd`` into / above a wired path asks; ``shlex`` input is capped.
+    Round 11 (both FAIL): the quote-aware splitter had no comment model (a
+    quote in ``# it's`` desynced it; a trailing ``\\`` in a comment was
+    taken as a continuation) -- ``shell_segments`` and the literal-write
+    check now drop word-start ``#`` comments before any joining
+    (``strip_shell_comments``), and keep ``${...}`` whole;
+    ``_git_output_to_gated`` de-quotes its target (``> setup\\.py``) and is
+    run on the whole command (``( git show x ) > setup.py``); shell-expanded
+    names are now judged on redirect / tee targets for every verb, with
+    ``$(...)``/backtick words kept whole, ``$@``/``$*``/``${@}`` and ``of=``
+    prefixes handled, and only the destination of cp / mv / install / ln /
+    rsync; ``source``/``.`` are no longer treated as inner shells (venv
+    activation), ``eval`` of a quoted string still is (including ``eval
+    "$(pyenv init -)"`` -- dynamic code -- in wired projects); git's ``-c`` is matched case-
+    sensitively so ``git -C dir status`` is a read again; the chdir regex
+    runs per segment (it was quadratic). Writing a build file through an
+    existing symlink from the SHELL (``cp x link.py`` with ``link.py ->
+    setup.py``) is not resolved -- only Write / Edit targets are.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

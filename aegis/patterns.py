@@ -7535,6 +7535,54 @@ _HTTP_RC_HARMLESS_REDIR_RE = re.compile(
     r"\d*>{1,2}\s*(?:/dev/null|&\d|&-)|&>\s*/dev/null|\d*<&?\d?")
 
 
+def strip_shell_comments(cmd: str) -> str:
+    """`cmd` with unquoted word-start `#` comments removed up to (not
+    including) the newline -- before any backslash-newline joining, since
+    bash never continues a comment line (QA round 11). Quote-aware; on an
+    unbalanced quote the text is returned unchanged."""
+    if "#" not in cmd:
+        return cmd
+    out, q, i, n = [], None, 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            out.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if q == '"':
+            if c == "\\" and i + 1 < n:
+                out.append(cmd[i:i + 2])
+                i += 2
+                continue
+            out.append(c)
+            if c == '"':
+                q = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            q = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
+            nl = cmd.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        out.append(c)
+        i += 1
+    if q:
+        return cmd
+    return "".join(out)
+
+
 def shell_segments(cmd: str):
     """Split a shell command into simple-command segments on UNQUOTED,
     UNESCAPED `; & | ( ) { }` and newlines (quotes kept in the pieces).
@@ -7572,6 +7620,24 @@ def shell_segments(cmd: str):
             continue
         if c == "`" or cmd.startswith("$(", i):
             return None
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
+            # a comment runs to the newline; quotes and a trailing `\` in
+            # it mean nothing to bash (QA round 11)
+            nl = cmd.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if cmd.startswith("${", i):
+            close = cmd.find("}", i)
+            if close < 0:
+                return None
+            body_ = cmd[i:close + 1]
+            if any(ch in body_ for ch in "'\"`") or "$(" in body_[1:]:
+                return None
+            cur.append(body_)
+            i = close + 1
+            continue
         if c in "'\"":
             q = c
             cur.append(c)
@@ -7602,6 +7668,8 @@ def shell_segments(cmd: str):
 def http_client_rc_shell_only_reads(cmd: str) -> bool:
     """True if every simple command in `cmd` is a read-only/delete verb and
     nothing is redirected into a file."""
+    if not isinstance(cmd, str):
+        return False
     stripped = _HTTP_RC_HARMLESS_REDIR_RE.sub(" ", cmd)
     if ">" in stripped:
         return False
@@ -9838,8 +9906,9 @@ def mise_shell_path_hit(cmd) -> bool:
 _MISE_GIT_SAFE_SUBS = frozenset(("status", "diff", "log", "show", "add", "commit",
                                  "blame", "ls-files", "grep", "check-ignore", "rm", "tag"))
 _MISE_GIT_BAD_RE = re.compile(
-    r"(?:^|\s)(?:-c\b|--config-env|--exec-path|--output\b|-o\b|--ext-diff|--textconv)"
-    r"|GIT_\w+=|PAGER=|LESSOPEN=|EDITOR=|VISUAL=", re.IGNORECASE)
+    # `-c` is case-SENSITIVE: `git -C <dir>` is a plain chdir (QA round 11)
+    r"(?:^|\s)(?:-c\b|(?i:--config-env|--exec-path|--output\b|-o\b|--ext-diff|--textconv))"
+    r"|(?i:GIT_\w+=|PAGER=|LESSOPEN=|EDITOR=|VISUAL=)")
 # `git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` (any prefix: `--open`)
 # RUNS <cmd> with the matched paths appended (QA round 9 of
 # py-build-exec-protect: `git grep -Ocp\ evil.py -l x -- setup.py` copied
@@ -11730,7 +11799,7 @@ def _git_output_to_gated(seg: str) -> bool:
     (or a dynamic name) -- not into an unrelated file like /tmp/old.toml
     (QA round 10 false positives)."""
     for m in re.finditer(r"(?:\d*|&)>>?\|?\s*(\S+)", seg):
-        t = m.group(1).strip("'\"")
+        t = re.sub(r"[\\'\"]", "", m.group(1))
         if t in ("/dev/null", "/dev/stdout", "/dev/stderr") or t.startswith("&"):
             continue
         if re.search(r"[$`*?\[{]", t) or LINT_CONFIG_PATH_RE.search(" " + t) \
@@ -11765,7 +11834,7 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     # Bodies are stripped from the RAW command: bash keeps a backslash-
     # newline literally inside a quoted heredoc body, so joining first
     # would hide the terminator (QA round 3).
-    head = strip_heredoc_bodies(cmd).replace("\\\n", "")
+    head = strip_shell_comments(strip_heredoc_bodies(cmd)).replace("\\\n", "")
     if re.search(r"(?<![<\d])<(?![<&(])", head):
         return False                              # `cat < other > setup.cfg`
     q = ""
@@ -11791,7 +11860,7 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \
                     and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])) \
                     and not git_grep_runs_pager(words[1:]) \
-                    and not _git_output_to_gated(seg) \
+                    and not _git_output_to_gated(head) \
                     and "|" not in head:
                 # git output is NOT literal text: never redirected or piped
                 # into the target (QA round 9 of py-build-exec-protect:
@@ -21958,5 +22027,6 @@ def pyb_apply_sed(text: str, a: str, b: str, glob: bool) -> str:
 
 
 _PYB_DYN_TARGET_RE = re.compile(
-    r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[\"']?(?:[^\s\"'/]*/)*[^\s\"'/]*\$\{?\w+\}?[^\s\"'/]*"
+    r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[\"']?(?:[^\s\"'/]*/)*[^\s\"'/]*"
+    r"(?:\$(?:[@*#?$!0-9-]|\{[^}]*\}|\w+|\([^)]*\))|`[^`]*`)[^\s\"'/]*"
     r"\.(?:py|toml|cfg)[\"']?(?=[\s;&|)]|$)")
