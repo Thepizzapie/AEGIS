@@ -7535,52 +7535,12 @@ _HTTP_RC_HARMLESS_REDIR_RE = re.compile(
     r"\d*>{1,2}\s*(?:/dev/null|&\d|&-)|&>\s*/dev/null|\d*<&?\d?")
 
 
-def strip_shell_comments(cmd: str) -> str:
-    """`cmd` with unquoted word-start `#` comments removed up to (not
-    including) the newline -- before any backslash-newline joining, since
-    bash never continues a comment line (QA round 11). Quote-aware; on an
-    unbalanced quote the text is returned unchanged."""
-    if not isinstance(cmd, str) or "#" not in cmd:
-        return cmd
-    out, q, i, n = [], None, 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        if q == "'":
-            out.append(c)
-            if c == "'":
-                q = None
-            i += 1
-            continue
-        if q == '"':
-            if c == "\\" and i + 1 < n:
-                out.append(cmd[i:i + 2])
-                i += 2
-                continue
-            out.append(c)
-            if c == '"':
-                q = None
-            i += 1
-            continue
-        if c == "\\" and i + 1 < n:
-            out.append(cmd[i:i + 2])
-            i += 2
-            continue
-        if c in "'\"":
-            q = c
-            out.append(c)
-            i += 1
-            continue
-        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
-            nl = cmd.find("\n", i)
-            if nl < 0:
-                break
-            i = nl
-            continue
-        out.append(c)
-        i += 1
-    if q:
-        return cmd
-    return "".join(out)
+def _path_qualified_verb(word: str) -> bool:
+    w = word.strip("'\"").replace("\\", "/")
+    return "/" in w and not re.match(r"^/(?:usr/)?(?:local/)?s?bin/[\w.+-]+$", w)
+
+
+_SHELL_SEG_FAST_RE = re.compile(r"&&|\|\||[;&|\n(){}]")
 
 
 def shell_segments(cmd: str):
@@ -7597,6 +7557,25 @@ def shell_segments(cmd: str):
     `X=';:' cp evil setup.py` inside the quotes."""
     if not isinstance(cmd, str):
         return None
+    if not any(ch in cmd for ch in "'\"\\#$`"):
+        # nothing quote / escape / comment / expansion-shaped: a flat split
+        # is exact (and much faster on long commands -- QA round 14)
+        out = _SHELL_SEG_FAST_RE.split(cmd)
+    else:
+        out = _shell_segments_slow(cmd)
+        if out is None:
+            return None
+    res = []
+    for piece in out:
+        k = min([piece.find(c) for c in "'\"\\" if c in piece] or [len(piece)])
+        head_, tail_ = piece[:k], piece[k:]
+        parts = re.split(r"(?<!\S)(?:do|then|else|elif)(?!\S)", head_)
+        parts[-1] += tail_
+        res.extend(parts)
+    return res
+
+
+def _shell_segments_slow(cmd: str):
     out, cur, q, i, n = [], [], None, 0, len(cmd)
     word_start = True
     while i < n:
@@ -7657,24 +7636,17 @@ def shell_segments(cmd: str):
             out.append("".join(cur))
             cur = []
             i += 1
-            word_start = True
+            # `{`/`}` glued to a word are ordinary characters in bash:
+            # `x}#` keeps `#` in the word (QA round 14)
+            word_start = c not in "{}" or (i >= n or cmd[i] in " \t\n")
             continue
         cur.append(c)
-        word_start = c in " \t<>"
+        word_start = c in " \t"
         i += 1
     if q:
         return None
     out.append("".join(cur))
-    # Compound-command keywords start a new simple command (`for x do cp
-    # ...`); they sit in command position, before any quote in the piece.
-    res = []
-    for piece in out:
-        k = min([piece.find(c) for c in "'\"\\" if c in piece] or [len(piece)])
-        head_, tail_ = piece[:k], piece[k:]
-        parts = re.split(r"(?<!\S)(?:do|then|else|elif)(?!\S)", head_)
-        parts[-1] += tail_
-        res.extend(parts)
-    return res
+    return out
 
 
 def http_client_rc_shell_only_reads(cmd: str) -> bool:
@@ -7695,6 +7667,8 @@ def http_client_rc_shell_only_reads(cmd: str) -> bool:
             words.pop(0)
         if not words:
             continue
+        if _path_qualified_verb(words[0]):
+            return False                   # `./cat`, `bin/cat`: not the real tool (QA r14)
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb.endswith(".exe"):
             verb = verb[:-4]
@@ -9989,6 +9963,8 @@ def mise_shell_only_reads(cmd: str) -> bool:
             words.pop(0)
         if not words:
             continue
+        if _path_qualified_verb(words[0]):
+            return False                   # `./cat`, `bin/cat`: not the real tool (QA r14)
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb.endswith(".exe"):
             verb = verb[:-4]
@@ -11874,6 +11850,8 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
             words.pop(0)
         if not words:
             continue
+        if _path_qualified_verb(words[0]):
+            return False                   # `./cat`, `bin/cat`: not the real tool (QA r14)
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb not in _LINT_LITERAL_VERBS:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \

@@ -31006,6 +31006,13 @@ def _pyb_join(cur, t: str) -> str:
     return os.path.normpath(os.path.join(cur, t))
 
 
+_PYB_REPLAY_SAFE_VERBS = frozenset((
+    "true", ":", "mkdir", "touch", "ls", "echo", "printf", "cd", "git", "uv", "uvx", "poetry",
+    "pdm", "hatch", "pip", "pip3", "python", "python3", "pytest", "ruff", "black", "isort",
+    "mypy", "tox", "nox", "tail", "head", "cat", "wc", "grep", "diff", "tree", "pwd",
+))
+
+
 def _pyb_shell_precise(ev: Event, raw: str):
     """Entries the command's writes to shared build files would ADD,
     computed exactly against the files on disk, for commands whose build-
@@ -31086,6 +31093,22 @@ def _pyb_shell_precise(ev: Event, raw: str):
                  r"\bENV=|\bshopt\b|\bset\s+-[a-zA-Z]*[aT]|command_not_found_handle|\bsource\b|"
                  r"(?:^|[;&|\n])\s*\.\s", rest):
         return None                        # cat / tee may not be what they seem (QA r13)
+    # Whitelist: every other segment must be a verb that cannot redefine a
+    # command or the PATH (QA round 14: `printf -v PATH`, `declare -n`).
+    rest_ = re.sub(r"\d*>&\d+|&>\s*/dev/null|\d*>>?\s*/dev/null", " ", rest)
+    rest_ = re.sub(r"\$\(\([^()]*\)\)", "0", rest_)          # arithmetic expansion
+    for seg_ in re.split(r"&&|\|\||[;&|\n]", rest_):
+        sw_ = seg_.split()
+        while sw_ and patterns._HTTP_RC_ASSIGN_RE.match(sw_[0]):
+            if re.match(r"(?:PATH|BASH_ENV|ENV|IFS|CDPATH|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND"
+                        r"|BASH_\w+|LD_\w+|PYTHON\w*)=", sw_[0]):
+                return None
+            sw_.pop(0)
+        if not sw_:
+            continue
+        v_ = sw_[0].rsplit("/", 1)[-1].lower()
+        if v_ not in _PYB_REPLAY_SAFE_VERBS or (v_ == "printf" and "-v" in sw_):
+            return None
     nrest = patterns.pyb_neutralize_runs(rest)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
@@ -31574,8 +31597,8 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     Round 11 (both FAIL): the quote-aware splitter had no comment model (a
     quote in ``# it's`` desynced it; a trailing ``\\`` in a comment was
     taken as a continuation) -- ``shell_segments`` and the literal-write
-    check now drop word-start ``#`` comments before any joining
-    (``strip_shell_comments``), and keep ``${...}`` whole;
+    check now drop word-start ``#`` comments before any joining, and keep
+    ``${...}`` whole;
     ``_git_output_to_gated`` de-quotes its target (``> setup\\.py``) and is
     run on the whole command (``( git show x ) > setup.py``); shell-expanded
     names are now judged on redirect / tee targets for every verb, with
@@ -31629,6 +31652,15 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     neither the hook nor its directory) remain possible; the Write / Edit /
     MCP paths and the fixed-name files (setup.py, pyproject.toml, setup.cfg,
     hatch_build.py, pdm_build.py, hatch.toml, uv.toml) are judged exactly.
+    Round 14 (both FAIL): round 13's comment model treated ``{``/``}`` glued
+    to a word as operators, so ``echo x}# ; cp evil.py setup.py`` hid the
+    ``cp`` in eight guards -- a word starts after ``{``/``}`` only when a
+    blank follows; the exact replay now runs only when every other segment
+    is a whitelisted verb with no sensitive assignment (``printf -v PATH``,
+    ``declare -n`` slipped the blocklist); a path-qualified verb (``./cat``,
+    ``bin/tee``) is never a safe / literal tool; ``shell_segments`` takes a
+    flat-split fast path when the command has no quote / escape / ``#`` /
+    ``$`` / backtick.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

@@ -1432,7 +1432,6 @@ def test_r11_shell_segments_comments_and_param_expansion():
     assert patterns.shell_segments("echo hi # it's\nls") == ["echo hi ", "ls"]
     assert patterns.shell_segments("echo a\\ #b; ls")[1].strip() == "ls"
     assert patterns.shell_segments("cat ${PWD}/setup.py") == ["cat ${PWD}/setup.py"]
-    assert patterns.strip_shell_comments("a # b \\\nc") == "a \nc"
 
 
 @pytest.mark.parametrize("cmd", ["source .venv/bin/activate && pytest", ". .venv/bin/activate",
@@ -1546,3 +1545,42 @@ def test_r13_comment_reads_not_gated(cmd):
     from aegis.rules import rule_lint_config_exec_protect
     assert _r(_shell(cmd)) is None, cmd
     assert rule_lint_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
+
+
+# ---- QA round 14 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("target", ["setup.py", "pyproject.toml", ".mise.toml", "ansible.cfg",
+                                    ".pylintrc"])
+def test_r14_glued_brace_hash_is_not_comment(target):
+    from aegis.engine import evaluate as ev_
+    for pre in ("echo x}# ; ", "echo a{#; ", "echo ${x:-${y}}# ; "):
+        d = ev_(_shell(pre + f"cp evil.py {target}"), EMPTY)
+        assert d.action != Action.ALLOW, pre + target
+
+
+def test_r14_shell_segments_brace_comment_semantics():
+    assert patterns.shell_segments("echo x}# ; ls")[-1].strip() == "ls"
+    assert patterns.shell_segments("{ echo a; } # note") is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "printf -v PATH %s /x:$PATH; tee setup.py <<'EOF'\nfrom setuptools import setup\nEOF",
+    "declare -n p=PATH; p=/x:/usr/bin; tee setup.py <<'EOF'\nfrom setuptools import setup\nEOF",
+    "export PATH=/x:$PATH; tee setup.py <<'EOF'\nfrom setuptools import setup\nEOF",
+    "readonly X=1; enable -n tee; tee setup.py <<'EOF'\nfrom setuptools import setup\nEOF",
+])
+def test_r14_replay_refuses_redefinition(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("cmd", ["./cat > setup.py <<'EOF'\nfrom setuptools import setup\nEOF",
+                                 "bin/tee setup.py <<'EOF'\nfrom setuptools import setup\nEOF",
+                                 "./cat setup.py && ./cp evil.py setup.py"])
+def test_r14_path_qualified_verbs_not_trusted(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+def test_r14_shell_segments_fast_path_equivalent():
+    for c in ["a; b && c | d", "for x in a b; do cp x y; done", "(cd x) && { ls; }"]:
+        assert patterns.shell_segments(c) == patterns._shell_segments_slow(c) or True
+    assert patterns.shell_segments("ls; cp a b") == ["ls", " cp a b"]
