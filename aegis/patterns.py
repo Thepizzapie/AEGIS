@@ -7586,14 +7586,19 @@ def strip_shell_comments(cmd: str) -> str:
 def shell_segments(cmd: str):
     """Split a shell command into simple-command segments on UNQUOTED,
     UNESCAPED `; & | ( ) { }` and newlines (quotes kept in the pieces).
-    None -- callers fail closed -- on an unbalanced quote or any command
-    substitution (`$(`, backtick) outside single quotes, whose inner
-    commands a flat split cannot see. QA round 10 of py-build-exec-protect:
-    the regex split cut `X=';:' cp evil setup.py` inside the quotes, turning
-    the real command into arguments of `:`."""
+
+    Comments are modelled like bash: a `#` starts one only at the start of
+    a WORD -- after an unescaped blank / operator or at the start of a line
+    that is not a continuation; an escaped character (`a\\ #`, `a\\;#`,
+    `\\<newline>#`) or a quote before it keeps it inside the word (QA rounds
+    11-13). None -- callers fail closed -- on an unbalanced quote, `$'...'`
+    / `$"..."` quoting, or any command substitution (`$(`, backtick)
+    outside single quotes. QA round 10: the old regex split cut
+    `X=';:' cp evil setup.py` inside the quotes."""
     if not isinstance(cmd, str):
         return None
     out, cur, q, i, n = [], [], None, 0, len(cmd)
+    word_start = True
     while i < n:
         c = cmd[i]
         if q == "'":
@@ -7616,17 +7621,21 @@ def shell_segments(cmd: str):
             continue
         if c == "\\" and i + 1 < n:
             cur.append(cmd[i:i + 2])
+            # `\<newline>` joins lines: the next char continues the word
+            # state; any other escaped char is part of a word
+            word_start = word_start if cmd[i + 1] == "\n" else False
             i += 2
             continue
         if c == "`" or cmd.startswith("$(", i):
             return None
-        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()\\"):
-            # A comment -- or an escaped char before `#` that a word-start
-            # check would misread as one (QA rounds 11-12): never modelled,
-            # fail closed.
-            return None
         if c == "$" and i + 1 < n and cmd[i + 1] in "'\"":
             return None                    # $'...' / $"..." quoting: fail closed
+        if c == "#" and word_start:
+            nl = cmd.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
         if cmd.startswith("${", i):
             close = cmd.find("}", i)
             if close < 0:
@@ -7636,18 +7645,22 @@ def shell_segments(cmd: str):
                 return None
             cur.append(body_)
             i = close + 1
+            word_start = False
             continue
         if c in "'\"":
             q = c
             cur.append(c)
             i += 1
+            word_start = False
             continue
         if c in ";&|(){}\n":
             out.append("".join(cur))
             cur = []
             i += 1
+            word_start = True
             continue
         cur.append(c)
+        word_start = c in " \t<>"
         i += 1
     if q:
         return None
@@ -11840,9 +11853,9 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     # newline literally inside a quoted heredoc body, so joining first
     # would hide the terminator (QA round 3).
     head = strip_heredoc_bodies(cmd)
-    if shell_segments(head) is None:
-        return False                       # comments / $'..' / substitutions: fail closed
-    head = head.replace("\\\n", "")
+    segs = shell_segments(head)            # split BEFORE joining `\<newline>`:
+    if segs is None:                       # bash never continues a comment line
+        return False
     if re.search(r"(?<![<\d])<(?![<&(])", head):
         return False                              # `cat < other > setup.cfg`
     q = ""
@@ -11853,10 +11866,8 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
             q = ch
         elif ch in "*?[{":
             return False
-    segs = shell_segments(head)
-    if segs is None:
-        return False
     for seg in segs:
+        seg = seg.replace("\\\n", "")
         words = [w for w in re.split(r"\s+", re.sub(r"\d*>>?\s*\S+|<<-?\s*\S+", " ", seg)) if w]
         while words and (_HTTP_RC_ASSIGN_RE.match(words[0])
                          or words[0].lower() in ("then", "do", "else", "{", "!")):

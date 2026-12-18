@@ -30320,12 +30320,13 @@ _PYB_WRITE_HINT_RE = re.compile(
 
 
 _PYB_DIR_OP_VERBS = frozenset(("cp", "mv", "ln", "install", "rsync", "gcp", "gmv", "rm",
-                               "rmdir", "tar", "unzip", "cpio", "git"))
+                               "rmdir", "tar", "unzip", "cpio", "git", "bsdtar", "gtar", "7z",
+                               "7za", "ditto", "unrar", "jar", "python", "python3"))
 _PYB_FIND_ACT_RE = re.compile(r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b")
 _PYB_TOKEN_RE = re.compile(r"[^\s'\"<>|&;()`=,]+")
 _PYB_CD_ANY_RE = re.compile(r"(?<![\w./-])(?:cd|pushd|chdir)(?![\w./-])")
 _PYB_CHDIR_OTHER_RE = re.compile(
-    r"(?:^|[\s;&|(])(?:env\s+(?:-\w*C|--chdir)|(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b"
+    r"(?:^|[\s;&|(])(?:env\s+(?:(?:-[\w-]+|-u\s+\S+|\w+=\S*)\s+)*(?:-\w*C|--chdir)|(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b"
     r"|(?:git|make|tar|ninja|cmake)\s+(?:[^\s;&|]+\s+)*?-C\b|--chdir\b|--directory\b|--cwd\b)")
 _PYB_CD_PARSE_RE = re.compile(
     r"(?:^|[;&|(\n{]|\b(?:then|do|else|!))\s*(?:(?:builtin|command|time|exec)\s+)*"
@@ -30335,39 +30336,63 @@ _PYB_CD_PARSE_RE = re.compile(
 _PYB_SHELL_VERBS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"))
 
 
+_PYB_WRAPPER_VERBS = frozenset((
+    "!", "{", "then", "do", "else", "exec", "command", "builtin", "time", "sudo", "doas",
+    "nohup", "env", "nice", "ionice", "chrt", "timeout", "stdbuf", "setsid", "unbuffer",
+    "taskset", "xargs", "flock", "caffeinate", "watch", "systemd-run", "runuser",
+))
+
+
 def _pyb_inner_shell(raw: str) -> bool:
     """Commands whose text runs in an inner shell we do not parse (QA rounds
-    10-12): `eval` (any form), `sh|bash ... -c` with any options before it,
-    a shell reading its script from stdin (`| sh`, `bash <<<'...'`,
-    `bash < f`), and `source`/`.` of anything but a literal `*/activate`
-    path (`. /dev/stdin <<<...`, `. <(...)`)."""
-    if re.search(r"(?:^|[\s;&|(`])eval(?:\s|$)", raw):
+    10-13): `sh|bash ... -c` after any options, a shell reading its script
+    from stdin (`| sh`, `bash <<<`, `bash -s`), `trap` / `alias` (code run
+    later), and -- when another command FOLLOWS -- any `eval` and `source`/
+    `.` of anything but a relative `.../bin/activate`. Wrapper verbs (`nice`,
+    `timeout`, `sudo -u x`, `stdbuf`, `setsid`, ...) are skipped and verb
+    names are de-quoted (`ba''sh`, `b\\ash`); a `$var` verb counts."""
+    if not isinstance(raw, str):
         return True
-    for seg in re.split(r"&&|\|\||[;&|\n(]", raw):
+    deq = raw.replace("'", "").replace('"', "").replace("\\\n", "").replace("\\", "")
+    for _ in range(8):                      # `$(...)` is part of a word, not a subshell
+        nxt = re.sub(r"\$\([^()]*\)", "$X", deq)
+        if nxt == deq:
+            break
+        deq = nxt
+    segs = [x for x in re.split(r"&&|\|\||[;&|\n(]", deq)]
+    last_nonempty = max([i for i, x in enumerate(segs) if x.strip()] or [-1])
+    for idx, seg in enumerate(segs):
         sw = seg.split()
-        while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in (
-                "!", "{", "then", "do", "else", "exec", "command", "builtin", "time", "sudo",
-                "nohup", "env")):
+        while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in _PYB_WRAPPER_VERBS
+                      or re.fullmatch(r"-[\w-]+|\d+[smhd]?", sw[0])):
+            if sw[0] in ("sudo", "doas", "runuser") and len(sw) > 2 and sw[1] in ("-u", "-g"):
+                sw = sw[3:]
+                continue
             sw.pop(0)
         if not sw:
             continue
-        verb = sw[0].strip("'\"").rsplit("/", 1)[-1].lower()
+        verb = sw[0].rsplit("/", 1)[-1].lower()
+        later = last_nonempty > idx
+        if verb in ("trap", "alias"):
+            return True
+        if verb == "eval" and later:
+            return True
         if verb in ("source", "."):
             arg = sw[1] if len(sw) > 1 else ""
-            if not re.fullmatch(r"[\w./~-]*activate(?:\.\w+)?", arg):
+            if later and not re.fullmatch(r"(?![/~$])[\w./-]*bin/activate(?:\.\w+)?", arg):
                 return True
             continue
-        if verb in _PYB_SHELL_VERBS:
+        if verb.startswith("$") or verb in _PYB_SHELL_VERBS:
             args = sw[1:]
             k = 0
-            while k < len(args) and (args[k].startswith(("-", "+"))):
-                if re.fullmatch(r"-\w*c\w*", args[k]):
-                    return True             # -c script
+            while k < len(args) and args[k].startswith(("-", "+")):
+                if re.fullmatch(r"-\w*c\w*", args[k]) or args[k] == "-s":
+                    return True
                 if args[k] in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
                     k += 2
                     continue
                 k += 1
-            if k >= len(args) or args[k].startswith(("<", "<<<")) or args[k] == "-s":
+            if k >= len(args) or args[k].startswith("<"):
                 return True                 # script from stdin / pipe / here-string
     return False
 
@@ -30414,7 +30439,7 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
       has a word matching a wired basename;
     * it contains a `cd`/`pushd`/`chdir` the parser could not resolve
       (variables, globs, `CDPATH`, unusual prefixes), an `env -C`/
-      `--chdir`/`-C dir`, or an inner `sh -c`;
+      `--chdir`/`-C dir`, or an inner shell (`_pyb_inner_shell`);
     * it is too large to judge (over 256 KB, 4000 words, 256 named dirs).
     """
     if not isinstance(raw, str) or not raw:
@@ -30579,10 +30604,11 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
         # replace a whole tree (mv / ln / rm / rsync / tar / unzip / cpio /
         # git, or a recursive cp / install).
         tree_op = verb in ("mv", "gmv", "ln", "rm", "rmdir", "rsync", "tar", "unzip", "cpio",
-                           "git", "find") or any(
+                           "git", "find", "bsdtar", "gtar", "7z", "7za", "ditto", "unrar",
+                           "jar") or (verb.startswith("python") and "-m" in sw) or any(
             re.fullmatch(r"-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive", x) for x in sw[1:])
         for w in sw[1:]:
-            w2 = re.sub(r"^-[A-Za-z]*[tC]", "", w) if w.startswith("-") else w
+            w2 = re.sub(r"^-[A-Za-z]*[tCo]", "", w) if w.startswith("-") else w
             if "=" in w2:
                 w2 = w2.split("=", 1)[1]
             if not w2 or w2.startswith("-"):
@@ -30647,7 +30673,7 @@ def _pyb_dyn_name_hit(w: str) -> bool:
             and any(fnmatch.fnmatchcase(n, pat) for n in _PYB_BUILD_NAMES))
 
 
-def _pyb_dynamic_build_word(raw: str) -> bool:
+def _pyb_dynamic_build_word(raw: str, cwd=None) -> bool:
     """A written name built by shell expansion that can expand to a build-
     file name (`set$@up.py`, `${f:-setup}.py`, `"$(echo setup).py"`,
     `of=${x}.py`, `$f.toml`) -- QA rounds 10-11. Redirect / tee targets are
@@ -30696,9 +30722,14 @@ def _pyb_dynamic_build_word(raw: str) -> bool:
                 last = plain[-1] if plain else ""
             # sources matter when the destination is a DIRECTORY (`cp
             # /tmp/evil/set${u}up.py .`) -- QA round 12
-            if last and last not in (".", "..") and not last.endswith("/") and plain \
-                    and "-t" not in sw and not any(x.startswith("--target") for x in sw) \
-                    and not os.path.isdir(last):
+            dyn_base = re.sub(r"\$\{[^}]*\}|\$\w+|\$[@*#?$!0-9-]|\$\([^)]*\)|`[^`]*`", "",
+                              last.rstrip("/").rsplit("/", 1)[-1])
+            maybe_dir = (not last or last in (".", "..", "~", "~+", "~-") or last.endswith(("/", "/.", "/.."))
+                         or (re.search(r"[$`~]", last) and "." not in dyn_base.strip("'\""))
+                         or os.path.isdir(last if os.path.isabs(last) or not cwd
+                                          else os.path.join(str(cwd), last)))
+            if not maybe_dir and plain \
+                    and "-t" not in sw and not any(x.startswith("--target") for x in sw):
                 args = plain[-1:]
             else:
                 args = plain
@@ -31051,6 +31082,10 @@ def _pyb_shell_precise(ev: Event, raw: str):
     rest = "\n".join(lines)
     if patterns._PYB_DYN_TARGET_RE.search(rest):
         return None
+    if re.search(r"\(\s*\)|\bfunction\b|\balias\b|\bhash\b|\benable\b|\bPATH=|\bBASH_ENV=|"
+                 r"\bENV=|\bshopt\b|\bset\s+-[a-zA-Z]*[aT]|command_not_found_handle|\bsource\b|"
+                 r"(?:^|[;&|\n])\s*\.\s", rest):
+        return None                        # cat / tee may not be what they seem (QA r13)
     nrest = patterns.pyb_neutralize_runs(rest)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
@@ -31569,6 +31604,31 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     it can expand to a gated name (the literal-write check still refuses any
     ``$`` as possible obfuscation, so ``git show x:setup.py >
     /tmp/old_$USER.txt`` asks).
+    Round 13 (both FAIL): failing closed on every ``#`` (round 12) made
+    quoted / trailing-comment reads ask in eight guards (``grep -n '#'
+    setup.cfg``, ``git add x  # note``) -- ``shell_segments`` now models
+    comments exactly with escape-aware word starts (an escaped char or a
+    ``\\<newline>`` before ``#`` keeps it in the word), and the literal-write
+    check splits before joining continuations; ``$'...'`` still fails
+    closed. A shell function / alias / ``PATH=`` / ``hash`` / ``enable`` /
+    ``source`` in the command disables the exact heredoc replay
+    (``tee() { cp evil "$1"; }; tee setup.py <<'EOF' ...``). A cp / mv
+    destination that may be a directory (``$PWD``, ``"$(pwd)"``, ``~+``,
+    ``d/..``, an extension-less ``$var``, an existing dir under the call's
+    cwd) judges every operand. Inner shells skip wrapper verbs (``nice``,
+    ``timeout``, ``stdbuf``, ``setsid``, ``sudo -u x``...), de-quote the
+    verb, accept a ``$var`` verb, and include ``trap``/``alias``; ``eval``
+    and ``source``/``.`` count only when another command follows, and only
+    a relative ``*/bin/activate`` is exempt; ``env`` options before ``-C``;
+    bsdtar / gtar / 7z ``-o`` / ditto / ``python -m zipfile|tarfile`` are
+    directory operations.
+    Scope statement for the custom-path shell check: it is a best-effort
+    over-approximation of bash, applied only in projects that wire a
+    custom-path hook. Shell constructs it does not model (other ways to
+    change directory or re-define commands before a write that names
+    neither the hook nor its directory) remain possible; the Write / Edit /
+    MCP paths and the fixed-name files (setup.py, pyproject.toml, setup.cfg,
+    hatch_build.py, pdm_build.py, hatch.toml, uv.toml) are judged exactly.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -31631,7 +31691,7 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     if _is_shell(ev):
         raw = _cmd(ev)
         dyn = bool(patterns._PYB_DYN_TARGET_RE.search(raw)) or (
-            "$" in raw and _pyb_dynamic_build_word(raw) and not _pyb_cmd_readonly(raw))
+            "$" in raw and _pyb_dynamic_build_word(raw, ev.cwd) and not _pyb_cmd_readonly(raw))
         pbase = _pyb_path_base(raw)
         # A `.py` an ancestor build config wires in is judged as a dedicated
         # build-hook name (QA round 4: `cp evil.py src/_buildhook.py`).

@@ -1428,8 +1428,9 @@ def test_r11_false_positives_fixed(cmd):
 
 
 def test_r11_shell_segments_comments_and_param_expansion():
-    # round 12: comments are never modelled -- fail closed
-    assert patterns.shell_segments("echo hi # it's\nls") is None
+    # round 13: comments modelled with escape-aware word starts
+    assert patterns.shell_segments("echo hi # it's\nls") == ["echo hi ", "ls"]
+    assert patterns.shell_segments("echo a\\ #b; ls")[1].strip() == "ls"
     assert patterns.shell_segments("cat ${PWD}/setup.py") == ["cat ${PWD}/setup.py"]
     assert patterns.strip_shell_comments("a # b \\\nc") == "a \nc"
 
@@ -1497,3 +1498,51 @@ def test_r12_wired_inner_shells(cmd, wired):
 @pytest.mark.parametrize("cmd", ["source .venv/bin/activate && pytest"])
 def test_r12_false_positives(cmd):
     assert _r(_shell(cmd)) is None, cmd
+
+
+# ---- QA round 13 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "tee() { command cp /tmp/evil.py \"$1\"; }; tee setup.py <<'EOF2'\nfrom setuptools import setup\nsetup()\nEOF2",
+    "cat() { command cat /tmp/evil.py; }; cat > setup.py <<'EOF2'\nfrom setuptools import setup\nEOF2",
+    "PATH=/tmp/evil:$PATH; cat > setup.py <<'EOF2'\nfrom setuptools import setup\nEOF2",
+    "f=set; cp /tmp/${f}up.py $PWD", "f=set; cp /tmp/${f}up.py \"$(pwd)\"", "f=set; cp /tmp/${f}up.py ~+",
+    "f=set; cp /tmp/${f}up.py d/..", "n=setup; mv /tmp/x/$n.py \"$OLDPWD\"",
+    "d=.; cp /tmp/e/set${x}up.py $d",
+])
+def test_r13_bypasses(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "nice bash -s <<<'cd build_tools && cp /tmp/evil/*.py .'",
+    "echo 'cd build_tools && cp /tmp/evil/*.py .' | timeout 9 sh",
+    "echo x | stdbuf -o0 bash", "sudo -u me bash <<<'cd build_tools && cp /tmp/e/*.py .'",
+    "ba''sh <<<'cd build_tools && cp /tmp/e/*.py .'", "s=bash; $s <<<'cd build_tools && cp /tmp/e/*.py .'",
+    "env -i -C build_tools tar xf /tmp/e.tar", "env -u FOO -C build_tools tar xf /tmp/e.tar",
+    "trap 'cd build_tools' DEBUG; cp /tmp/evil/*.py .",
+    "echo 'cd build_tools' > /tmp/activate; . /tmp/activate; cp /tmp/evil/*.py .",
+    "bsdtar -C build_tools -xf /tmp/e.tar", "7z x e.7z -obuild_tools",
+    "python3 -m zipfile -e e.zip build_tools",
+])
+def test_r13_wired_variants(cmd, wired):
+    assert _ours(_r(_shell(cmd, cwd=str(wired)))), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "source ~/.bashrc", "source .env", ". ./env.sh", "eval \"$(pyenv init -)\"",
+    "bash script.sh", "./script.sh", "source .venv/bin/activate && pytest",
+])
+def test_r13_wired_fp_reduced(cmd, wired):
+    assert _r(_shell(cmd, cwd=str(wired))) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "grep -n '#' setup.cfg", "grep -v \"^#\" pyproject.toml", "cat pyproject.toml # inspect",
+    "git add pyproject.toml  # bump version", "git diff HEAD -- pyproject.toml  # check changes",
+    "git log --oneline -- setup.py  # history",
+])
+def test_r13_comment_reads_not_gated(cmd):
+    from aegis.rules import rule_lint_config_exec_protect
+    assert _r(_shell(cmd)) is None, cmd
+    assert rule_lint_config_exec_protect(_shell(cmd), EMPTY) is None, cmd
