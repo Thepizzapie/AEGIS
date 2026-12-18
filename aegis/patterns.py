@@ -7540,7 +7540,7 @@ def strip_shell_comments(cmd: str) -> str:
     including) the newline -- before any backslash-newline joining, since
     bash never continues a comment line (QA round 11). Quote-aware; on an
     unbalanced quote the text is returned unchanged."""
-    if "#" not in cmd:
+    if not isinstance(cmd, str) or "#" not in cmd:
         return cmd
     out, q, i, n = [], None, 0, len(cmd)
     while i < n:
@@ -7620,14 +7620,13 @@ def shell_segments(cmd: str):
             continue
         if c == "`" or cmd.startswith("$(", i):
             return None
-        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
-            # a comment runs to the newline; quotes and a trailing `\` in
-            # it mean nothing to bash (QA round 11)
-            nl = cmd.find("\n", i)
-            if nl < 0:
-                break
-            i = nl
-            continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()\\"):
+            # A comment -- or an escaped char before `#` that a word-start
+            # check would misread as one (QA rounds 11-12): never modelled,
+            # fail closed.
+            return None
+        if c == "$" and i + 1 < n and cmd[i + 1] in "'\"":
+            return None                    # $'...' / $"..." quoting: fail closed
         if cmd.startswith("${", i):
             close = cmd.find("}", i)
             if close < 0:
@@ -11802,9 +11801,15 @@ def _git_output_to_gated(seg: str) -> bool:
         t = re.sub(r"[\\'\"]", "", m.group(1))
         if t in ("/dev/null", "/dev/stdout", "/dev/stderr") or t.startswith("&"):
             continue
-        if re.search(r"[$`*?\[{]", t) or LINT_CONFIG_PATH_RE.search(" " + t) \
-                or PYB_PATH_RE.search(" " + t):
+        if LINT_CONFIG_PATH_RE.search(" " + t) or PYB_PATH_RE.search(" " + t):
             return True
+        if re.search(r"[$`*?\[{]", t):
+            # dynamic: gated only if it can expand to a gated NAME (QA r12)
+            pat = re.sub(r"\$\{[^}]*\}|\$\w+|\$[@*#?$!0-9-]|\$\([^)]*\)|`[^`]*`|\{[^}]*\}", "*",
+                         t).rsplit("/", 1)[-1].lower()
+            names = _LINT_DEDICATED_NAMES + _LINT_SHARED_NAMES + tuple(_PYB_NAMES)
+            if pat in ("*", "") or any(fnmatch.fnmatchcase(nm, pat) for nm in names):
+                return True
     return False
 
 
@@ -11834,7 +11839,10 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     # Bodies are stripped from the RAW command: bash keeps a backslash-
     # newline literally inside a quoted heredoc body, so joining first
     # would hide the terminator (QA round 3).
-    head = strip_shell_comments(strip_heredoc_bodies(cmd)).replace("\\\n", "")
+    head = strip_heredoc_bodies(cmd)
+    if shell_segments(head) is None:
+        return False                       # comments / $'..' / substitutions: fail closed
+    head = head.replace("\\\n", "")
     if re.search(r"(?<![<\d])<(?![<&(])", head):
         return False                              # `cat < other > setup.cfg`
     q = ""

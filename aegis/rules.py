@@ -30332,6 +30332,46 @@ _PYB_CD_PARSE_RE = re.compile(
     r"(?:cd|pushd)(?:\s+-[LPe@]+)*(?:\s+--)?\s+([^\s;&|)}]+)")
 
 
+_PYB_SHELL_VERBS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"))
+
+
+def _pyb_inner_shell(raw: str) -> bool:
+    """Commands whose text runs in an inner shell we do not parse (QA rounds
+    10-12): `eval` (any form), `sh|bash ... -c` with any options before it,
+    a shell reading its script from stdin (`| sh`, `bash <<<'...'`,
+    `bash < f`), and `source`/`.` of anything but a literal `*/activate`
+    path (`. /dev/stdin <<<...`, `. <(...)`)."""
+    if re.search(r"(?:^|[\s;&|(`])eval(?:\s|$)", raw):
+        return True
+    for seg in re.split(r"&&|\|\||[;&|\n(]", raw):
+        sw = seg.split()
+        while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in (
+                "!", "{", "then", "do", "else", "exec", "command", "builtin", "time", "sudo",
+                "nohup", "env")):
+            sw.pop(0)
+        if not sw:
+            continue
+        verb = sw[0].strip("'\"").rsplit("/", 1)[-1].lower()
+        if verb in ("source", "."):
+            arg = sw[1] if len(sw) > 1 else ""
+            if not re.fullmatch(r"[\w./~-]*activate(?:\.\w+)?", arg):
+                return True
+            continue
+        if verb in _PYB_SHELL_VERBS:
+            args = sw[1:]
+            k = 0
+            while k < len(args) and (args[k].startswith(("-", "+"))):
+                if re.fullmatch(r"-\w*c\w*", args[k]):
+                    return True             # -c script
+                if args[k] in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                    k += 2
+                    continue
+                k += 1
+            if k >= len(args) or args[k].startswith(("<", "<<<")) or args[k] == "-s":
+                return True                 # script from stdin / pipe / here-string
+    return False
+
+
 def _pyb_cmd_readonly(raw: str) -> bool:
     """Proven read-only: `mise_shell_only_reads`, or -- when the command has
     no output redirect at all -- the same after neutralizing check-only
@@ -30391,7 +30431,7 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     # across a whole long command (QA round 11)
     unknown_cd = "CDPATH" in raw or any(
         len(sg) > 4096 or _PYB_CHDIR_OTHER_RE.search(sg)
-        for sg in re.split(r"&&|\|\||[;&|\n]", deq) if ("-C" in sg or "chdir" in sg
+        for sg in re.split(r"&&|\|\||[;&|\n]", deq) if (re.search(r"-\w*C", sg) or "chdir" in sg
                                                          or "--directory" in sg or "--cwd" in sg
                                                          or "sh" in sg))
     parsed = 0
@@ -30414,8 +30454,8 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
         else:
             unknown_cd = True
     unquoted = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", raw)
-    if re.search(r"(?:^|[\s;&|(])(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b|eval\s+['\"])", raw):
-        unknown_cd = True                   # inner shell / eval: its text is quoted
+    if _pyb_inner_shell(raw):
+        unknown_cd = True                   # inner shell / eval / sourced stdin
     if len(_PYB_CD_ANY_RE.findall(unquoted)) > parsed:
         unknown_cd = True                   # a cd form the parser did not consume
     bases = list(dict.fromkeys(bases))
@@ -30590,14 +30630,14 @@ _PYB_BUILD_NAMES = ("setup.py", "pyproject.toml", "setup.cfg", "hatch_build.py",
 _PYB_DYN_SKIP_VERBS = frozenset((
     "pytest", "py.test", "uv", "poetry", "pdm", "hatch", "tox", "nox", "mypy", "ruff",
     "echo", "printf", "cd", "pushd", "test", "[", "ls", "cat", "grep", "rg", "coverage",
-    "chmod", "chown", "pre-commit", "git", "black", "isort", "flake8", "pylint", "wc", "head",
+    "chmod", "chown", "pre-commit", "black", "isort", "flake8", "pylint", "wc", "head",
     "tail", "less", "diff", "stat", "file", "realpath", "basename", "dirname", "readlink",
 ))
 _PYB_DEST_LAST_VERBS = frozenset(("cp", "mv", "install", "ln", "rsync", "gcp", "gmv"))
 
 
 def _pyb_dyn_name_hit(w: str) -> bool:
-    w2 = w.replace("'", "").replace('"', "")
+    w2 = w.replace("'", "").replace('"', "").replace("\\", "")
     w2 = re.sub(r"^-{0,2}[\w-]+=", "", w2)                    # dd of=..., --target=...
     w2 = re.sub(r"\$[@*#?$!0-9-]|\$\{[@*#?$!0-9-]\}", "", w2)   # always-empty-ish specials
     pat = re.sub(r"\$\{[^}]*\}|\$\w+|\$\([^)]*\)|`[^`]*`", "*", w2).rsplit("/", 1)[-1].lower()
@@ -30615,12 +30655,17 @@ def _pyb_dynamic_build_word(raw: str) -> bool:
     runner / reader verbs' arguments are skipped."""
     text = raw[:262_144]
     # redirect targets, any verb
-    for m in re.finditer(r"(?:\d*|&)>>?\|?\s*((?:\$\([^)]*\)|`[^`]*`|[^\s;&|<>()])+)", text):
+    for m in re.finditer(r"(?:\d*|&)>>?[|&]?\s*((?:\$\([^)]*\)|`[^`]*`|[^\s;&|<>()])+)", text):
         if "$" in m.group(1) or "`" in m.group(1):
             if _pyb_dyn_name_hit(m.group(1)):
                 return True
     # substitutions are opaque words: hide their inner separators first
-    flat = re.sub(r"\$\([^()]*\)", "$X", text)
+    flat = text
+    for _ in range(8):                      # nested $( $( ) ) -- QA round 12
+        nxt = re.sub(r"\$\([^()]*\)", "$X", flat)
+        if nxt == flat:
+            break
+        flat = nxt
     flat = re.sub(r"`[^`]*`", "$X", flat)
     for seg in re.split(r"&&|\|\||[;&|\n()]", flat):
         sw = seg.split()
@@ -30633,10 +30678,30 @@ def _pyb_dynamic_build_word(raw: str) -> bool:
         verb = sw[0].strip("'\"").rsplit("/", 1)[-1].lower()
         if re.fullmatch(r"python\d*(?:\.\d+)?", verb) or verb in _PYB_DYN_SKIP_VERBS:
             continue
+        if verb == "git":
+            sub = patterns._git_subcommand(sw[1:])
+            if sub in ("status", "diff", "log", "show", "add", "commit", "blame", "ls-files",
+                       "grep", "tag", "fetch", "push", "branch"):
+                continue
         args = [w for w in sw[1:] if not re.match(r"\d*[<>]", w)]
         if verb in _PYB_DEST_LAST_VERBS:
-            plain = [w for w in args if not w.startswith("-") or "=" in w]
-            args = plain[-1:]
+            words_ = [w for w in args if not w.startswith("-") or "=" in w]
+            plain = [x for w in words_ for x in (patterns._brace_expand(w)[:16] or [w])]
+            if words_ and "{" in words_[-1]:
+                # a brace word's alternatives: bash order is not modelled,
+                # judge them all (`cp {evil.py,$f.py}`)
+                plain = [x for w in words_ for x in (patterns._brace_expand(w)[:16] or [w])]
+                last = ""
+            else:
+                last = plain[-1] if plain else ""
+            # sources matter when the destination is a DIRECTORY (`cp
+            # /tmp/evil/set${u}up.py .`) -- QA round 12
+            if last and last not in (".", "..") and not last.endswith("/") and plain \
+                    and "-t" not in sw and not any(x.startswith("--target") for x in sw) \
+                    and not os.path.isdir(last):
+                args = plain[-1:]
+            else:
+                args = plain
         for w in args:
             if "$" in w and _pyb_dyn_name_hit(w):
                 return True
@@ -31480,14 +31545,30 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     run on the whole command (``( git show x ) > setup.py``); shell-expanded
     names are now judged on redirect / tee targets for every verb, with
     ``$(...)``/backtick words kept whole, ``$@``/``$*``/``${@}`` and ``of=``
-    prefixes handled, and only the destination of cp / mv / install / ln /
-    rsync; ``source``/``.`` are no longer treated as inner shells (venv
+    prefixes handled, and for cp / mv / install / ln / rsync only the
+    destination unless it is a directory (then every operand, round 12); ``source``/``.`` are no longer treated as inner shells (venv
     activation), ``eval`` of a quoted string still is (including ``eval
     "$(pyenv init -)"`` -- dynamic code -- in wired projects); git's ``-c`` is matched case-
     sensitively so ``git -C dir status`` is a read again; the chdir regex
     runs per segment (it was quadratic). Writing a build file through an
     existing symlink from the SHELL (``cp x link.py`` with ``link.py ->
     setup.py``) is not resolved -- only Write / Edit targets are.
+    Round 12 (both FAIL): round 11's comment model was itself desyncable --
+    a ``#`` after an ESCAPED blank / separator (``a\\ #``, ``a\\;#``,
+    ``\\<newline>#``) and ``$'\\' #'`` ANSI-C quoting hid a following ``cp``
+    in this and 7 sibling guards -- ``shell_segments`` now FAILS CLOSED on
+    any possible comment and on ``$'...'``/``$"..."`` instead of modelling
+    them (so ``git add x  # note`` asks again where a guarded file is named);
+    inner shells now include any ``eval``, ``sh|bash`` with ``-c`` after any
+    options, a shell reading stdin (``| sh``, ``bash <<<``), and ``source``/
+    ``.`` of anything but a literal ``*activate`` path; ``git mv``/
+    ``checkout`` with dynamic names are judged (only read subcommands are
+    skipped); ``>&`` targets, backslashes, brace alternatives and nested
+    ``$( )`` in dynamic names; cp / mv into a directory judges every
+    operand; bundled ``env -iC``; a ``$``-target of git output asks only if
+    it can expand to a gated name (the literal-write check still refuses any
+    ``$`` as possible obfuscation, so ``git show x:setup.py >
+    /tmp/old_$USER.txt`` asks).
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

@@ -1420,7 +1420,6 @@ def test_r11_lint_guard_comment_and_quote_forms():
 
 
 @pytest.mark.parametrize("cmd", [
-    "git add setup.py pyproject.toml  # it's ready",
     "coverage run $SCRIPT.py", "chmod +x $script.py",
     "pre-commit run --files $CHANGED.py", "mv $f.py $f.py.bak", "cat ${PWD}/setup.py",
 ])
@@ -1429,7 +1428,8 @@ def test_r11_false_positives_fixed(cmd):
 
 
 def test_r11_shell_segments_comments_and_param_expansion():
-    assert patterns.shell_segments("echo hi # it's\nls") == ["echo hi ", "ls"]
+    # round 12: comments are never modelled -- fail closed
+    assert patterns.shell_segments("echo hi # it's\nls") is None
     assert patterns.shell_segments("cat ${PWD}/setup.py") == ["cat ${PWD}/setup.py"]
     assert patterns.strip_shell_comments("a # b \\\nc") == "a \nc"
 
@@ -1455,3 +1455,45 @@ def test_r11_design_chdir_regex_not_quadratic(wired):
     t = time.time()
     _r(_shell(cmd, cwd=str(wired)))
     assert time.time() - t < 2.0
+
+
+# ---- QA round 12 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo a\\ #b; cp evil.py setup.py", "echo a\\ #; cp evil.py hatch_build.py",
+    "echo a\\;#b; cp evil.py setup.py", "echo a\\|#; cp evil.py setup.py",
+    "echo a\\\n#b; cp evil.py setup.py", "true x\\\t# ; cp evil.py setup.py",
+    ": $'\\' #'; cp evil.py setup.py", "echo $'x\\' #' ; cp evil.py setup.py",
+    "f=setup; git mv -f evil.py $f.py", "f=setup; git checkout HEAD~1 -- $f.py",
+    "f=setup; cat evil.py >& $f.py", "f=setup; cp evil.py $f.p\\y", "f=setup; cp {evil.py,$f.py}",
+    "cp evil.py \"$(echo $(echo set))up.py\"",
+    "cp /tmp/evil/set${u}up.py .", "cp /tmp/evil/${n}.py ./", "mv /tmp/evil/$f.toml .",
+])
+def test_r12_bypasses(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("cmd", [": \\ #; cp evil.toml mise.toml", ": \\ #; cp evil .curlrc"])
+def test_r12_shared_helper_comment_fail_closed(cmd):
+    assert not patterns.mise_shell_only_reads(cmd)
+    assert not patterns.http_client_rc_shell_only_reads(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    ". /dev/stdin <<<'cd build_tools' && cp /tmp/evil/*.py .",
+    "eval $'cd build_tools' && cp /tmp/evil/*.py .",
+    "eval -- 'cd build_tools' && cp /tmp/evil/*.py .",
+    ". <(echo 'cd build_tools'); tar xf /tmp/evil.tar",
+    "bash --norc -c 'cd build_tools && cp /tmp/evil/*.py .'",
+    "bash -o pipefail -c 'cd build_tools && cp /tmp/evil/*.py .'",
+    "bash <<<'cd build_tools && cp /tmp/evil/*.py .'",
+    "echo 'cd build_tools && cp /tmp/evil/*.py .' | sh",
+    "env -iC build_tools tar xf /tmp/e.tar",
+])
+def test_r12_wired_inner_shells(cmd, wired):
+    assert _ours(_r(_shell(cmd, cwd=str(wired)))), cmd
+
+
+@pytest.mark.parametrize("cmd", ["source .venv/bin/activate && pytest"])
+def test_r12_false_positives(cmd):
+    assert _r(_shell(cmd)) is None, cmd
