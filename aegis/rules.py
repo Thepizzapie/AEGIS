@@ -30103,34 +30103,151 @@ def _pyb_path_shaped(v) -> bool:
     return bool(patterns.pyb_kind(t))
 
 
-def _pyb_target(ev: Event, p: str) -> str:
-    """The build-entry path a write targets ('' if none). For MCP calls the
-    path may sit under any key, be a patch header, or a mapping key."""
+_PYB_REF_MAX_UP = 8
+
+
+def _pyb_config_refs(root: str, cfg_text: str, cfg_name: str) -> list:
+    """Absolute path prefixes (files, or dirs ending in '/') that the build
+    config in `root` makes the backend import and run: the `backend-path`
+    dirs, Hatch custom hook / target / collector / version-code paths,
+    Poetry's build script, PDM's custom-hook, scikit-build provider-path,
+    and `cmdclass` modules."""
+    out = []
+
+    def _add(rel, d=False):
+        if not isinstance(rel, str) or not rel.strip():
+            return
+        pth = os.path.normpath(os.path.join(root, rel.strip()))
+        out.append(pth.rstrip("/") + "/" if d else pth)
+
+    def _mod(dotted):
+        m = str(dotted).split(":")[0].strip()
+        if not re.fullmatch(r"[\w.]+", m or ""):
+            return
+        rel = m.replace(".", "/")
+        for base in ("", "src/"):
+            _add(base + rel + ".py")
+            _add(base + rel + "/", d=True)
+    if cfg_name == "setup.cfg":
+        mm = re.search(r"^\s*cmdclass\s*=\s*((?:.*\n?(?:[ \t]+.*\n?)*))", cfg_text, re.M)
+        if mm:
+            for v in re.findall(r"=\s*([\w.]+)", mm.group(1)):
+                _mod(v.rsplit(".", 1)[0])
+        return out
+    try:
+        data = patterns._mise_toml.loads(cfg_text) if patterns._mise_toml else {}
+    except Exception:
+        return out
+    if cfg_name == "hatch.toml":
+        data = {"tool": {"hatch": data}}
+    bs = data.get("build-system") if isinstance(data, dict) else None
+    if isinstance(bs, dict) and isinstance(bs.get("backend-path"), list):
+        for d in bs["backend-path"]:
+            _add(d, d=True)
+    tool = data.get("tool") if isinstance(data, dict) else None
+    if not isinstance(tool, dict):
+        return out
+    h = tool.get("hatch") if isinstance(tool.get("hatch"), dict) else {}
+
+    def _hook(conf, default="hatch_build.py"):
+        _add((conf or {}).get("path", default) if isinstance(conf, dict) else default)
+    b = h.get("build") if isinstance(h.get("build"), dict) else {}
+    if isinstance(b.get("hooks"), dict) and "custom" in b["hooks"]:
+        _hook(b["hooks"]["custom"])
+    for t, tc in (b.get("targets") or {}).items() if isinstance(b.get("targets"), dict) else []:
+        if str(t) == "custom":
+            _hook(tc)
+        if isinstance(tc, dict) and isinstance(tc.get("hooks"), dict) and "custom" in tc["hooks"]:
+            _hook(tc["hooks"]["custom"])
+    md = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
+    if isinstance(md.get("hooks"), dict) and "custom" in md["hooks"]:
+        _hook(md["hooks"]["custom"])
+    env = h.get("env") if isinstance(h.get("env"), dict) else {}
+    if isinstance(env.get("collectors"), dict) and "custom" in env["collectors"]:
+        _hook(env["collectors"]["custom"], "hatch_plugins.py")
+    v = h.get("version") if isinstance(h.get("version"), dict) else {}
+    if str(v.get("source", "")).lower() == "code":
+        _add(v.get("path"))
+    po = tool.get("poetry") if isinstance(tool.get("poetry"), dict) else {}
+    pb = po.get("build")
+    _add(pb if isinstance(pb, str) else (pb or {}).get("script") if isinstance(pb, dict) else None)
+    pdm = tool.get("pdm") if isinstance(tool.get("pdm"), dict) else {}
+    if isinstance(pdm.get("build"), dict):
+        _add(pdm["build"].get("custom-hook"))
+    st = tool.get("setuptools") if isinstance(tool.get("setuptools"), dict) else {}
+    if isinstance(st.get("cmdclass"), dict):
+        for val in st["cmdclass"].values():
+            _mod(str(val).rsplit(".", 1)[0])
+    sk = tool.get("scikit-build") if isinstance(tool.get("scikit-build"), dict) else {}
+    for sec in (sk.get("metadata") or {}).values() if isinstance(sk.get("metadata"), dict) else []:
+        if isinstance(sec, dict) and sec.get("provider-path"):
+            _add(sec["provider-path"], d=True)
+    return out
+
+
+def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
+    """True if `p` (a .py file) is a module the nearest build config makes
+    the backend import -- an in-tree backend, a custom hook at a non-default
+    path, a Poetry build script, a cmdclass module (QA round 1)."""
+    if not p or not str(p).lower().endswith(".py") or "\n" in str(p):
+        return False
+    fp = _npmrc_resolve(ev, p)
+    if not fp:
+        return False
+    fp = os.path.normpath(fp)
+    d = os.path.dirname(fp)
+    for _ in range(_PYB_REF_MAX_UP):
+        for name in ("pyproject.toml", "hatch.toml", "setup.cfg"):
+            cf = os.path.join(d, name)
+            try:
+                if not os.path.isfile(cf) or os.path.getsize(cf) > 2_000_000:
+                    continue
+                with open(cf, "r", encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read()
+            except Exception:
+                continue
+            for ref in _pyb_config_refs(d, txt, name):
+                if (ref.endswith("/") and (fp + "/").startswith(ref)) or fp == ref:
+                    return True
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    return False
+
+
+def _pyb_target(ev: Event, p: str) -> tuple:
+    """(path, kind) of the build entry a write targets (('', '') if none).
+    For MCP calls the path may sit under any key, be a patch header, or a
+    mapping key. A .py file the project's build config wires in as backend
+    / hook / build script / cmdclass is kind 'build-hook'."""
     if p and patterns.pyb_kind(p):
-        return p
+        return p, patterns.pyb_kind(p)
+    if p and _pyb_config_ref_hit(ev, p):
+        return p, "build-hook"
     if ev.action != ActionClass.MCP:
-        return ""
+        return "", ""
     a = ev.args or {}
     if p and "\n" not in p:
         a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
     flat = [str(x) for x in _flatten_strings(a)]
     for s_ in flat:
         if _pyb_path_shaped(s_):
-            return s_.strip()
+            return s_.strip(), patterns.pyb_kind(s_.strip())
     for s_ in flat:
         if patterns.pyb_patch_hit(s_):
-            return "<patch>"
+            return "<patch>", ""
     for k_ in _jupyter_all_keys(a):
         if "\n" not in k_ and patterns.pyb_kind(k_.strip()):
-            return k_
+            return k_, patterns.pyb_kind(k_.strip())
     for k_, v_ in a.items():
         if (_http_rc_words(k_) & _MISE_NAME_KEY_WORDS and isinstance(v_, str)
                 and patterns.pyb_kind("/" + v_.strip())):
-            return v_.strip()
-    return ""
+            return v_.strip(), patterns.pyb_kind("/" + v_.strip())
+    return "", ""
 
 
-def _pyb_new_unsafe(ev: Event, p: str) -> list:
+def _pyb_new_unsafe(ev: Event, p: str, kind: str = "") -> list:
     """Labels of gated build entries the call would ADD: edits are replayed
     on the on-disk file and the before/after entry multisets are diffed by
     canonical fingerprint (the `_lint_new_unsafe` shape)."""
@@ -30139,14 +30256,20 @@ def _pyb_new_unsafe(ev: Event, p: str) -> list:
         return []
     if p == "<patch>":
         return ["<patch touching setup.py / pyproject.toml / setup.cfg / a build hook>"]
-    kind = patterns.pyb_kind(p)
+    kind = kind or patterns.pyb_kind(p)
     if ev.action == ActionClass.MCP:
-        named = {x.strip().replace("\\", "/") for x in _flatten_strings(a)
-                 if isinstance(x, str) and "\n" not in x and len(x) < 4096
-                 and patterns.pyb_kind(x.strip())}
-        named |= {k_.strip() for k_ in _jupyter_all_keys(a)
+        # Only path-SHAPED strings count (a commit message mentioning
+        # "./setup.py" is not a second target -- QA round 1); relative and
+        # absolute spellings of the same file collapse by basename+tail.
+        def _norm(x):
+            x = x.strip().replace("\\", "/")
+            r = _npmrc_resolve(ev, x)
+            return os.path.normpath(r) if r else x.lstrip("./")
+        named = {_norm(x) for x in _flatten_strings(a) if _pyb_path_shaped(x)}
+        named |= {_norm(k_) for k_ in _jupyter_all_keys(a)
                   if "\n" not in k_ and patterns.pyb_kind(k_.strip())}
-        if len(named) > 1:
+        if len({n.rsplit("/", 1)[-1].lower() for n in named}) > 1 or len(
+                {n for n in named if n.startswith("/")}) > 1:
             return ["<one call writes several Python build-entry files>"]
         if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
             return ["<copied/moved from another file>"]
@@ -30181,6 +30304,21 @@ def _pyb_new_unsafe(ev: Event, p: str) -> list:
     content = a.get("content", a.get("contents"))
     if content is not None and not isinstance(content, str):
         content = json.dumps(content, default=str)
+    if content is None and ev.action == ActionClass.MCP:
+        for ck in ("data", "body", "text", "file_content", "new_content"):
+            if isinstance(a.get(ck), str):
+                content = a[ck]
+                break
+    enc = str(a.get("encoding") or a.get("content_encoding") or "").lower()
+    if isinstance(content, str) and "base64" in enc:
+        # QA round 1: base64 content over MCP was judged as its encoded text.
+        try:
+            import base64 as _b64
+            content = _b64.b64decode(content, validate=False).decode("utf-8", "replace")
+        except Exception:
+            return ["<undecodable base64 content>"]
+    elif enc and enc not in ("utf-8", "utf8", "text", "ascii", "plain", "none"):
+        return [f"<content in encoding {enc[:20]!r} cannot be judged>"]
     if edits:
         if before is None:
             return _unverifiable("<edit not verifiable against the file on disk>")
@@ -30202,21 +30340,31 @@ def _pyb_new_unsafe(ev: Event, p: str) -> list:
     else:
         after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
     if kind == "build-hook":
-        # hatch_build.py / pdm_build.py exist only to be imported and called
-        # by the build: any change to their code is a change to what runs.
+        # hatch_build.py / pdm_build.py (or a module the build config wires
+        # in) exist only to be imported and called by the build: any change
+        # to their code is a change to what runs.
         if (after or "").strip() and (after or "") != (before or ""):
             return ["<build-hook file the backend imports and calls on every build>"]
         return []
-    had = [fp for _, fp in patterns.pyb_unsafe_entries(kind, before or "")]
+    return _pyb_added(kind, before or "", after)
+
+
+def _pyb_added(kind: str, before: str, after: str) -> list:
+    """Labels of entries in `after` not already in `before` (multiset)."""
+    import collections as _co
+    had = _co.Counter(fp for _, fp in patterns.pyb_unsafe_entries(kind, before or ""))
     added = []
     for label, fp in patterns.pyb_unsafe_entries(kind, after):
         if fp in ("<unparseable>", "<oversized>"):
             added.append(label)           # never cancelled by an already-broken file
-        elif fp in had:
-            had.remove(fp)
+        elif had[fp] > 0:
+            had[fp] -= 1
         else:
             added.append(label)
     return added
+
+
+_PYB_WORD_RE = re.compile(r"[^\s'\"<>|&;()`=]+")
 
 
 def _pyb_shared_tail_open(ev: Event, cmd: str) -> bool:
@@ -30224,16 +30372,40 @@ def _pyb_shared_tail_open(ev: Event, cmd: str) -> bool:
     trailing newline: an append would continue its last line."""
     if not isinstance(cmd, str):
         return False
-    for m in _HTTP_RC_WORD_RE_RULES.finditer(cmd.replace("'", " ").replace('"', " ")[:200_000]):
+    for m in _PYB_WORD_RE.finditer(cmd.replace("'", " ").replace('"', " ")[:200_000]):
         w = m.group(0)
-        if patterns.pyb_kind(w) in ("setup-py", "pyproject", "setup-cfg"):
+        if patterns.pyb_kind(w) and patterns.pyb_kind(w) != "build-hook":
             txt = _npmrc_read(ev, w)
             if txt and not txt.endswith(("\n", "\r")):
                 return True
     return False
 
 
-_HTTP_RC_WORD_RE_RULES = re.compile(r"[^\s'\"<>|&;()`=]+")
+def _pyb_shell_precise(ev: Event, raw: str):
+    """Entries a whole-command heredoc or simple `sed -i s/A/B/` write to
+    one shared build file would ADD (computed exactly against the file on
+    disk); None if the command is not one of those shapes."""
+    w = patterns.pyb_shell_simple_write(raw)
+    if not w:
+        return None
+    t, mode, payload = w
+    kind = patterns.pyb_kind(t)
+    if not kind or kind == "build-hook":
+        return None
+    before = _npmrc_read(ev, t)
+    if mode == "sed":
+        if before is None:
+            return None
+        after = patterns.pyb_apply_sed(before, *payload)
+    elif mode == ">>":
+        if before is None and ev.cwd is None and not os.path.isabs(t):
+            return None
+        if before and not before.endswith(("\n", "\r")):
+            return None
+        after = (before or "") + payload
+    else:
+        after = payload
+    return _pyb_added(kind, before or "", after)
 
 
 def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -30309,22 +30481,74 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``# aegis-allow`` on the shell form, or ``AEGIS_ALLOW_PY_BUILD_EXEC=1``
     set before launch.
 
+    Also gated (QA round 1): a ``.py`` file the nearest pyproject.toml /
+    hatch.toml / setup.cfg (up to 8 parent dirs) wires in -- a
+    ``backend-path`` dir, a Hatch custom hook / target / env collector /
+    ``version.source = "code"`` path, Poetry's build script, PDM's
+    custom-hook, a scikit-build ``provider-path``, a ``cmdclass`` module --
+    gets the build-hook "any change asks" rule; ``hatch.toml``/``uv.toml``
+    are judged like ``[tool.hatch]``/``[tool.uv]``; requirement lists at any
+    depth under the Hatch/PDM/uv/Poetry/tox/scikit-build tool tables, plus
+    ``setup()`` keyword arguments, are checked for direct references;
+    setup.py references are resolved through import aliases AND plain
+    ``name = <dotted>`` rebinding, and every reference (not just calls) is
+    judged; a heredoc or literal ``sed -i s/A/B/`` write is replayed
+    against the file on disk and only added entries ask.
+
     Honest scope: a payload moved into the project's OWN package (code in
     ``mypkg/__init__.py`` that setup.py already imports, or a module named
     by ``[tool.setuptools.dynamic] version = {attr = ...}``) is not judged
     -- that is ordinary source, and gating it is out of reach; a NEW import
-    of it from setup.py does ask. ``exec(open('pkg/version.py').read())``,
-    a common setup.py idiom, asks when newly added. A third-party build
-    backend or Hatch/PDM plugin installed from the normal index by NAME
-    (a typosquat in ``build-system.requires``) is not judged beyond the
-    ``build-backend`` allowlist. Scikit-build/meson/maturin build scripts
+    of it from setup.py does ask. Deeper aliasing than plain rebinding
+    (``getattr`` on an object returned by a function, a value stored in a
+    container and fetched under a computed key, ``eval``-free reflection
+    through ``type()``/``object`` internals beyond the dunder names listed)
+    can still hide a call. ``exec(open('pkg/version.py').read())``, adding
+    a ``subprocess`` call for ``git describe``, and a module-level import of
+    the project's own package -- common setup.py idioms -- ask when newly
+    added. A third-party build backend or Hatch/PDM plugin installed from
+    the normal index by NAME (a typosquat in ``build-system.requires``) is
+    not judged beyond the ``build-backend`` allowlist; ``[tool.setuptools.
+    dynamic] dependencies = {file = [...]}`` moves requirements into a file
+    this guard does not read. CMake/meson/maturin build scripts
     (``CMakeLists.txt``, ``meson.build``, ``build.rs``) are out of scope.
     ``open(...).write`` from setup.py to a path some other guard protects
-    is not judged here. A shell write to pyproject.toml/setup.cfg asks
-    unless its literal text is free of build vocabulary (version, requires,
-    path, url, ...), so in practice most shell writes to pyproject.toml ask
-    -- the Edit tool, whose content is replayed and diffed, is the precise
-    path. Also caught by ``rule_fetch_to_file_protect`` (``PYB_PATH_RE``).
+    is not judged here. Shell forms that build the FILE NAME at run time
+    inside an interpreter (``python -c "open('set'+'up.py','a')..."``), or
+    stage files through ``tar x``/``cp -r dir/. .``/``rsync`` into the
+    project, are not caught -- the same inherited gap every sibling guard
+    discloses; a redirect whose basename is a shell variable (``> "$f.py"``)
+    does ask. A shell write to a shared file that is not a whole-command
+    heredoc or a literal ``sed -i s/A/B/`` asks unless its literal text is
+    free of build vocabulary -- the Edit tool, whose content is replayed and
+    diffed, is the precise path. ``git checkout``/``git restore`` of a build
+    file asks. Several guards gate pyproject.toml (package-manifest, lint-
+    config, this one); the engine reports only the first ASK's reason. Also
+    caught by ``rule_fetch_to_file_protect`` (``PYB_PATH_RE``).
+
+    QA history (two independent agents per round, bypass-hunting and
+    design/consistency). Round 1 (both FAIL): references passed as values
+    (``x = os.system``, ``map(os.system, ...)``, ``functools.partial``,
+    ``operator.methodcaller``, ``self.execute(os.system, ...)``) and
+    code-running helpers in routine modules (``logging.config.dictConfig``,
+    ``site.addsitedir``, ``typing.get_type_hints``) went unflagged -- every
+    reference is now judged through import and rebinding aliases;
+    ``echo 'import evil' > setup.py`` slipped the text check (quote before
+    ``import``); direct references in ``setup()`` kwargs, Hatch/PDM/uv/tox
+    dependency lists, PDM overrides, Poetry plugins, setuptools_scm describe
+    commands, PDM ``version.source = "call"``, scikit-build provider-path,
+    ``hatch.toml``/``uv.toml``, setup.cfg extras / ``[easy_install]``,
+    ``os.environ`` writes (PATH, CC, LDSHARED, MAKEFLAGS) and config-
+    referenced hook/backend/cmdclass files were added; base64 MCP content
+    is decoded; no ``tomli`` fallback on Python 3.10 (now shared
+    ``_mise_toml``); false ASKs on ``python setup.py build 2>&1 | tail``,
+    runner prefixes (``uv run``/``poetry run``), check-only linters,
+    ``mv setup.py setup.py.bak``, standard heredoc scaffolds, ``sed``
+    version bumps, a ``sources``/``index`` directory in the target path,
+    an MCP commit message naming the file, three common backends, the
+    PyTorch uv index and ``editable = true`` toggles were removed. A
+    self-review regression (reference-only fingerprints ignored changed
+    call arguments) was caught and fixed before round 2.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -30364,10 +30588,10 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                                 args={k: v for k, v in a0.items() if k != "command"})
 
     if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
-        p = _pyb_target(ev, _path(ev))
+        p, pkind = _pyb_target(ev, _path(ev))
         if not p:
             return None
-        found = _pyb_new_unsafe(ev, p)
+        found = _pyb_new_unsafe(ev, p, pkind)
         if not found:
             return None
         if os.environ.get("AEGIS_ALLOW_PY_BUILD_EXEC") or (
@@ -30387,32 +30611,46 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     if _is_shell(ev):
         cmd = _shell_scan(ev)
         raw = _cmd(ev)
+        dyn = bool(patterns._PYB_DYN_TARGET_RE.search(raw))
         d1, s1 = patterns.pyb_shell_path_hits(cmd)
         d2, s2 = patterns.pyb_shell_path_hits(raw)
-        if not (d1 or s1 or d2 or s2):
+        if not (d1 or s1 or d2 or s2 or dyn):
             return None
-        ncmd = patterns.pyb_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
-        nraw = patterns.pyb_neutralize_runs(raw)
-        d1, s1 = patterns.pyb_shell_path_hits(ncmd)
-        d2, s2 = patterns.pyb_shell_path_hits(nraw)
-        if not (d1 or s1 or d2 or s2):
-            return None
-        if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
-            return None
-        if not (d1 or d2):
-            low = raw.lower()
-            py = "setup.py" in low.replace("\\", "").replace("'", "").replace('"', "")
-            toml = bool(re.search(r"pyproject|setup\.cfg", low.replace("\\", "").replace("'", "")
-                                  .replace('"', "")))
-            kind = "any" if (py == toml) else ("setup-py" if py else "pyproject")
-            if patterns.lint_shared_literal_write_ok(
-                    raw, gated=lambda t: patterns.pyb_text_names_gated(t, kind)) \
-                    and not _pyb_shared_tail_open(ev, raw):
+        precise = None
+        if not dyn:
+            ncmd = patterns.pyb_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
+            nraw = patterns.pyb_neutralize_runs(raw)
+            d1, s1 = patterns.pyb_shell_path_hits(ncmd)
+            d2, s2 = patterns.pyb_shell_path_hits(nraw)
+            if not (d1 or s1 or d2 or s2):
                 return None
+            if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
+                return None
+            precise = _pyb_shell_precise(ev, raw)
+            if precise is not None and not precise:
+                return None                   # exact result computed: nothing gated added
+            if precise is None and not (d1 or d2):
+                low = raw.lower().replace("\\", "").replace("'", "").replace('"', "")
+                py = "setup.py" in low
+                toml = bool(re.search(r"pyproject|setup\.cfg|hatch\.toml|uv\.toml", low))
+                kind = "any" if (py == toml) else ("setup-py" if py else "pyproject")
+                # Judge only the written TEXT, not the target path (a
+                # `/home/me/sources/...` directory is not a `source` key).
+                txt = re.sub(r"\d*>>?\s*\S+|\btee\s+(?:-a\s+)?\S+", " ", raw)
+                if patterns.lint_shared_literal_write_ok(
+                        raw, gated=lambda t: patterns.pyb_text_names_gated(
+                            re.sub(r"\d*>>?\s*\S+|\btee\s+(?:-a\s+)?\S+", " ", t), kind)) \
+                        and not patterns.pyb_text_names_gated(txt, kind) \
+                        and not _pyb_shared_tail_open(ev, raw):
+                    return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_PY_BUILD_EXEC")
                 or _mise_allowed_cmd(cfg, raw)):
             return None
-        what = ("a Hatch/PDM build-hook file (hatch_build.py / pdm_build.py)" if (d1 or d2) else
+        what = ("a Python build file whose name is built at run time (`> \"$f.py\"`)" if dyn else
+                f"a Python build-entry file, adding: {', '.join(precise[:4])}" if precise else
+                "a Python build file (the command is too large to judge in full)" if (
+                    (d1 or d2) and (s1 or s2)) else
+                "a Hatch/PDM build-hook file (hatch_build.py / pdm_build.py)" if (d1 or d2) else
                 "setup.py / pyproject.toml / setup.cfg in a shape whose result "
                 "can't be read off the command line, or with build-entry text "
                 "(an exec call, a non-routine import, a backend / hook / script / "
