@@ -1584,3 +1584,56 @@ def test_r14_shell_segments_fast_path_equivalent():
     for c in ["a; b && c | d", "for x in a b; do cp x y; done", "(cd x) && { ls; }"]:
         assert patterns.shell_segments(c) == patterns._shell_segments_slow(c) or True
     assert patterns.shell_segments("ls; cp a b") == ["ls", " cp a b"]
+
+
+# ---- QA round 15 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "X=-exec; Y=\";\"; find evil.py $X cp {} setup.py $Y",
+    "X=-exec; Y=\";\"; find evil.py $X cp {} hatch_build.py $Y",
+    "X='--source=BEGIN{system(\"cp e setup.py\")}'; awk $X setup.py",
+    "X=-i; sed -n $X 's/a/b/' setup.py",
+])
+def test_r15_expansion_option_injection(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("cmd", ["awk '{print $1}' setup.py", "sed -n '$p' setup.py",
+                                 "find . -name setup.py", "find . -name '*.py'"])
+def test_r15_quoted_dollar_reads_allowed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+# ---- QA round 15 (design) -------------------------------------------------------
+
+HD = "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF"
+
+
+@pytest.mark.parametrize("pre", [
+    "printf -vPATH /tmp/x; ", "printf \"-v\" PATH /tmp/x; ", "printf '-vPATH' /tmp/x; ",
+    "printf \\-v PATH /tmp/x; ", ": $((PATH = 0)); ", "echo $(( PATH = 0 )); ",
+    ": ${BASH_CMDS[cat]:=/tmp/x/cat}; ", "for PATH in /tmp/x; do :; done; ",
+])
+def test_r15_replay_redefinition_variants(pre):
+    assert _ours(_r(_shell(pre + HD))), pre
+
+
+@pytest.mark.parametrize("pre", ["set -euo pipefail; ", "chmod +x run.sh && ", "make clean && ",
+                                 "rm -rf build && ", "npm ci && ", "sleep 1; ",
+                                 "python3 -c \"import sys; print(1)\" && "])
+def test_r15_replay_ordinary_companions_allowed(pre):
+    assert _r(_shell(pre + HD)) is None, pre
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"update setup.py\" && git push",
+    "gh pr create --title \"Bump\" --body \"Updates setup.py version\"",
+    "gh issue comment 12 --body \"Fixed in setup.py\"",
+])
+def test_r15_message_commands_allowed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["./cat setup.py && cp e setup.py", "bin/grep x setup.py; ./cp e setup.py"])
+def test_r15_neutralizer_path_qualified(cmd):
+    assert _ours(_r(_shell(cmd))), cmd

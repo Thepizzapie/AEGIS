@@ -30407,7 +30407,7 @@ def _pyb_cmd_readonly(raw: str) -> bool:
     stripped = re.sub(r"\d*>&\d+|\d*>\s*/dev/null|&>\s*/dev/null", " ", raw)
     if ">" in stripped:
         return False
-    return patterns.mise_shell_only_reads(patterns.pyb_neutralize_runs(raw))
+    return patterns.mise_shell_only_reads(patterns.pyb_neutralize_runs(raw, strict=True))
 
 
 def _pyb_glob_match(pat: str, rn: str) -> bool:
@@ -31006,6 +31006,39 @@ def _pyb_join(cur, t: str) -> str:
     return os.path.normpath(os.path.join(cur, t))
 
 
+_PYB_REDEFINE_BUILTINS = frozenset((
+    "printf", "declare", "typeset", "local", "export", "readonly", "read", "mapfile",
+    "readarray", "let", "eval", "source", ".", "alias", "hash", "enable", "shopt", "exec",
+    "getopts", "wait", "coproc", "select", "trap", "function", "builtin", "command",
+))
+
+
+def _pyb_rest_may_redefine(rest: str) -> bool:
+    """True if the non-heredoc text could change what a later command name
+    resolves to: a builtin that assigns variables / aliases / functions /
+    hash entries, an assignment or expansion touching PATH-like variables
+    or BASH_CMDS / BASH_ALIASES, a function definition, or anything the
+    quote-aware splitter cannot parse."""
+    deq = rest.replace("'", "").replace('"', "").replace("\\\n", "").replace("\\", "")
+    if re.search(r"\b(?:PATH|BASH_ENV|ENV|BASH_CMDS|BASH_ALIASES|BASH_FUNC\w*|CDPATH|IFS)\b", deq):
+        return True
+    if re.search(r"\(\s*\)|\$\(\([^)]*[^=!<>]=[^=]|\$\{[^}]*:?=", deq):
+        return True                        # function def / arithmetic or default assignment
+    segs = patterns.shell_segments(re.sub(r"\$\(\([^()]*\)\)", "0", rest))
+    if segs is None:
+        return True
+    for seg_ in segs:
+        sw_ = seg_.split()
+        while sw_ and patterns._HTTP_RC_ASSIGN_RE.match(sw_[0]):
+            sw_.pop(0)
+        if not sw_:
+            continue
+        v_ = re.sub(r"['\"\\]", "", sw_[0]).lower()
+        if v_ in _PYB_REDEFINE_BUILTINS or v_ in ("for", "case", "{", "(("):
+            return True
+    return False
+
+
 _PYB_REPLAY_SAFE_VERBS = frozenset((
     "true", ":", "mkdir", "touch", "ls", "echo", "printf", "cd", "git", "uv", "uvx", "poetry",
     "pdm", "hatch", "pip", "pip3", "python", "python3", "pytest", "ruff", "black", "isort",
@@ -31093,23 +31126,14 @@ def _pyb_shell_precise(ev: Event, raw: str):
                  r"\bENV=|\bshopt\b|\bset\s+-[a-zA-Z]*[aT]|command_not_found_handle|\bsource\b|"
                  r"(?:^|[;&|\n])\s*\.\s", rest):
         return None                        # cat / tee may not be what they seem (QA r13)
-    # Whitelist: every other segment must be a verb that cannot redefine a
-    # command or the PATH (QA round 14: `printf -v PATH`, `declare -n`).
-    rest_ = re.sub(r"\d*>&\d+|&>\s*/dev/null|\d*>>?\s*/dev/null", " ", rest)
-    rest_ = re.sub(r"\$\(\([^()]*\)\)", "0", rest_)          # arithmetic expansion
-    for seg_ in re.split(r"&&|\|\||[;&|\n]", rest_):
-        sw_ = seg_.split()
-        while sw_ and patterns._HTTP_RC_ASSIGN_RE.match(sw_[0]):
-            if re.match(r"(?:PATH|BASH_ENV|ENV|IFS|CDPATH|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND"
-                        r"|BASH_\w+|LD_\w+|PYTHON\w*)=", sw_[0]):
-                return None
-            sw_.pop(0)
-        if not sw_:
-            continue
-        v_ = sw_[0].rsplit("/", 1)[-1].lower()
-        if v_ not in _PYB_REPLAY_SAFE_VERBS or (v_ == "printf" and "-v" in sw_):
-            return None
-    nrest = patterns.pyb_neutralize_runs(rest)
+    # Only BUILTINS and EXPANSIONS can change how a later `cat`/`tee`
+    # resolves (external programs cannot touch the parent shell), so those
+    # are what is refused -- QA rounds 14-15 (`printf -vPATH`, `declare -n`,
+    # `$((PATH = 0))`, `${BASH_CMDS[cat]:=x}`); ordinary commands (`set -e`,
+    # `make`, `chmod`) are fine.
+    if _pyb_rest_may_redefine(rest):
+        return None
+    nrest = patterns.pyb_neutralize_runs(rest, strict=True)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
         return None
@@ -31661,6 +31685,20 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``bin/tee``) is never a safe / literal tool; ``shell_segments`` takes a
     flat-split fast path when the command has no quote / escape / ``#`` /
     ``$`` / backtick.
+    Round 15 (bypass FAIL; design PASS-WITH-SHOULD-FIXES): ``find`` / awk /
+    sed read detection was fooled by an expansion injecting an option
+    (``X=-exec; find evil.py $X cp {} setup.py \\;``) -- on the raw command
+    any unquoted ``$`` now disqualifies a read (the de-quoted scan view is
+    judged leniently; both must be clean); the replay's verb whitelist was
+    both bypassable (``printf -vPATH``, ``$((PATH = 0))``,
+    ``${BASH_CMDS[cat]:=x}``, ``for PATH in``) and noisy (``set -e``,
+    ``make``, ``chmod``) -- replaced by ``_pyb_rest_may_redefine``, which
+    refuses only builtins / expansions / assignments that can change
+    command resolution (external programs cannot); ``git push``/``fetch``
+    and ``gh pr|issue|release create|comment|...`` messages are read-only
+    (``git commit -m "...setup.py" && git push``); this guard's own
+    neutralizer no longer trusts path-qualified tools (``./cat``) except a
+    ``venv``/``.venv``/``env`` ``bin/`` tool.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -31742,7 +31780,7 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         precise = None
         if not dyn:
             ncmd = patterns.pyb_neutralize_runs(normalize.scan_surface(pbase, sep="\n"))
-            nraw = patterns.pyb_neutralize_runs(pbase)
+            nraw = patterns.pyb_neutralize_runs(pbase, strict=True)
             d1, s1 = patterns.pyb_shell_path_hits(ncmd)
             d2, s2 = patterns.pyb_shell_path_hits(nraw)
             if not (d1 or s1 or d2 or s2):

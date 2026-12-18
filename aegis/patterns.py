@@ -9890,7 +9890,8 @@ def mise_shell_path_hit(cmd) -> bool:
 # program from config the agent controls (`-c`/`--exec-path`/an
 # exec-bearing env prefix void the exemption).
 _MISE_GIT_SAFE_SUBS = frozenset(("status", "diff", "log", "show", "add", "commit",
-                                 "blame", "ls-files", "grep", "check-ignore", "rm", "tag"))
+                                 "blame", "ls-files", "grep", "check-ignore", "rm", "tag",
+                                 "push", "fetch"))
 _MISE_GIT_BAD_RE = re.compile(
     # `-c` is case-SENSITIVE: `git -C <dir>` is a plain chdir (QA round 11)
     r"(?:^|\s)(?:-c\b|(?i:--config-env|--exec-path|--output\b|-o\b|--ext-diff|--textconv))"
@@ -9970,6 +9971,10 @@ def mise_shell_only_reads(cmd: str) -> bool:
             verb = verb[:-4]
         if verb in _HTTP_RC_NOOP_KEYWORDS:
             continue
+        if verb == "gh" and len(words) > 2 and words[1] in ("pr", "issue", "release") \
+                and words[2] in ("create", "comment", "edit", "view", "list", "close", "review") \
+                and not any(w.startswith(("--body-file", "-F", "--editor", "-e")) for w in words[3:]):
+            continue                       # a message / metadata call (QA round 15)
         if verb == "git":
             rest = words[1:]
             if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) or git_grep_runs_pager(rest):
@@ -21751,7 +21756,7 @@ def _pyb_sed_script_readonly(sc: str) -> bool:
     return True
 
 
-def _pyb_readonly_seg(seg: str) -> bool:
+def _pyb_readonly_seg(seg: str, strict: bool = False) -> bool:
     """`find` without exec/delete/fprint actions, `awk` without output or
     `system`/pipes, `sed -n` without `w`/`e`/`-i`, `jq`/`yq`/`tomlq`
     without `-i` -- reads, whatever file they name (QA round 2). No
@@ -21759,6 +21764,12 @@ def _pyb_readonly_seg(seg: str) -> bool:
     if len(seg) > 20_000:
         return False                       # shlex is quadratic on one huge token
     unq = re.sub(r"'[^']*'", "", seg)
+    if strict and "$" in unq:
+        # `X=-exec; find . $X cp {} setup.py \;` / `awk $X` / `sed $X`: an
+        # expansion can inject an option (QA round 15). Strict on the RAW
+        # command only -- the de-quoted scan surface turns `'{print $1}'`
+        # into a bare `$`; the rule requires both views to be clean.
+        return False
     if any(c in seg for c in "`>") or any(c in unq for c in "<") or "$(" in seg or "\n" in seg:
         return False
     try:
@@ -21815,7 +21826,7 @@ def _pyb_readonly_seg(seg: str) -> bool:
     return False
 
 
-def pyb_neutralize_runs(cmd: str) -> str:
+def pyb_neutralize_runs(cmd: str, strict: bool = False) -> str:
     """`cmd` with plain invocations that only READ or RUN a build file
     replaced by `true`: `python [-X dev] setup.py build_ext -i`, the same
     under `uv run`/`poetry run`/`pdm run`/`hatch run`, check-only tools
@@ -21831,7 +21842,11 @@ def pyb_neutralize_runs(cmd: str) -> str:
         if _LINT_SEG_SPLIT_RE.fullmatch(seg or "x"):
             out.append(seg)
             continue
-        if _pyb_readonly_seg(seg):
+        _w0 = next((w for w in seg.split() if not _BUNFIG_ASSIGN_RE.match(w)), "")
+        if _path_qualified_verb(_w0) and not re.match(r"^\.?/?(?:\.?venv|env)/bin/", _w0.strip("'\"")):
+            out.append(seg)                # `./cat`, `bin/grep`: not the real tool (QA r15)
+            continue
+        if _pyb_readonly_seg(seg, strict):
             out.append(" true ")
             continue
         body = _pyb_strip_redirects(seg)
