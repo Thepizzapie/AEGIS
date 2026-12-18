@@ -20919,7 +20919,10 @@ def setup_py_unsafe_entries(content) -> list:
         return [("<setup.py too large to judge>", "<oversized>")]
     txt = content.lstrip("\ufeff")
     try:
-        tree = _ast.parse(txt)
+        import warnings as _warnings
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore")
+            tree = _ast.parse(txt)
     except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError):
         # Unparseable: gate only if it names something we would gate.
         if CONFTEST_DANGEROUS_CALL_RE.search(txt) or _PYB_TEXT_EXEC_RE.search(txt) \
@@ -21298,6 +21301,13 @@ def pyproject_unsafe_entries(content, wrap: str = "") -> list:
     # uv
     uv = tool.get("uv")
     if isinstance(uv, dict):
+        ws = uv.get("workspace")
+        if isinstance(ws, dict) and isinstance(ws.get("members"), list):
+            for mem in ws["members"]:
+                if isinstance(mem, str) and re.match(r"^\s*(?:[/\\~$]|[A-Za-z]:|\.\.)", mem):
+                    # outside the project: `uv sync` builds it (QA round 7)
+                    out.append((f"uv workspace member outside the project {mem[:50]!r}",
+                                ("uvws", mem.strip())))
         srcs = uv.get("sources")
         if isinstance(srcs, dict):
             for n, spec in srcs.items():

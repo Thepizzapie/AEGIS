@@ -1007,7 +1007,8 @@ def wired(tmp_path):
     "cp /tmp/evil build_tools/ho''ok.py",
     "cp /tmp/evil build_tools/hoo?.py",
     "cp /tmp/evil build_tools/{hook,x}.py",
-    "cp /tmp/evil build_tools/",
+    "cp /tmp/x/hook.py build_tools/",
+    "cp -r /tmp/stage/ build_tools",
     "d=build_tools; cp /tmp/evil $d/hook.py",
     "cd \"$DIR\" && cp /tmp/evil hook.py",
 ])
@@ -1060,3 +1061,117 @@ def test_r6_modules_compile_without_syntax_warnings():
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             compile(src, name, "exec")
+
+
+# ---- QA round 7 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git() { cp /tmp/evil.py \"$3\"; }; git commit -m \"$(cat <<'EOF'\nsetup.py\nEOF\n)\"",
+    "git() { read f; cat > \"$f\"; }; git commit -F - <<'EOF'\nsetup.py\nimport os\nEOF",
+    "gh() { cp evil.py \"$4\"; }; gh pr create -b \"$(cat <<'EOF'\nsetup.py\nEOF\n)\"",
+    "export GIT_EDITOR=x; git commit -m \"$(cat <<'EOF'\nsetup.py\nEOF\n)\"",
+])
+def test_r7_message_side_commands_whitelisted(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp /tmp/evil.py src/my\\\\hook.py", "cp /tmp/evil.py src/myhook\\\\.py",
+    "sort -o src/my''hook.py /tmp/evil.py", "xxd -r x src/my''hook.py",
+    "h=hook; cp e.py src/my$h.py", "n=myhook.py; cp e.py src/$n",
+    "cp e.py src/my$'hook'.py",
+])
+def test_r7_wired_escape_writer_dynamic(cmd, tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[tool.hatch.build.hooks.custom]\npath = "src/myhook.py"\n')
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/myhook.py").write_text("pass\n")
+    assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp e.py pkg/tools/b''h.py", "cp e.py pkg/tools/b?.py", "cp e.py pkg/tools/{bh,x}.py",
+    "cp e.py pkg/tools/bh\\\\.py", "cp /tmp/x/bh.py pkg/tools/",
+])
+def test_r7_monorepo_subpackage_config(cmd, tmp_path):
+    (tmp_path / "pkg/tools").mkdir(parents=True)
+    (tmp_path / "pkg/pyproject.toml").write_text('[tool.hatch.build.hooks.custom]\npath = "tools/bh.py"\n')
+    (tmp_path / "pkg/tools/bh.py").write_text("pass\n")
+    assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+
+
+def test_r7_cdpath_fails_closed(tmp_path):
+    assert _ours(_r(_shell("export CDPATH=/proj; cd src && cp evil.py myhook.py", cwd=str(tmp_path))))
+
+
+def test_r7_unknown_cd_without_wiring_is_routine(tmp_path):
+    assert _r(_shell('cd "$DIR" && python -m pytest tests/test_x.py', cwd=str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("mem", ["../evil", "/tmp/evil"])
+def test_r7_uv_workspace_member_outside(mem):
+    body = f'[project]\nname = "x"\n[tool.uv.workspace]\nmembers = ["{mem}"]\n'
+    assert _ours(_r(_write("/repo/pyproject.toml", body)))
+    assert _r(_write("/repo/pyproject.toml",
+                     '[project]\nname = "x"\n[tool.uv.workspace]\nmembers = ["packages/*"]\n')) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -am \"$(cat <<'EOF'\nfix setup.py\nEOF\n)\"",
+    "git commit --message=\"$(cat <<'EOF'\nfix setup.py\nEOF\n)\"",
+    "git -C sub commit -m \"$(cat <<'EOF'\nfix setup.py\nEOF\n)\"",
+])
+def test_r7_commit_flag_forms_allowed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+def test_r7_cd_home_is_resolved(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text('[tool.hatch.build.hooks.custom]\npath = "src/myhook.py"\n')
+    assert _r(_shell("cd ~/proj && cp notes.py /tmp/", cwd=str(proj))) is None
+
+
+# ---- QA round 7 (design) -------------------------------------------------------
+
+def test_r7_wired_fail_closed_on_size_and_word_caps(wired):
+    pad = "echo " + "x " * 4100 + ">/dev/null; "
+    assert _ours(_r(_shell(pad + "cp payload build_tools/ho''ok.py", cwd=str(wired))))
+    big = "echo " + "A" * 270_000 + " >/dev/null; cd build_tools && cp /tmp/evil hook.py"
+    assert _ours(_r(_shell(big, cwd=str(wired))))
+
+
+def test_r7_wired_perf_many_cds(wired):
+    import time
+    cds = "".join(f"cd {'a/' * 300}x && " for _ in range(16))
+    cmd = cds + " ".join(f"f{i}.txt" for i in range(3500)) + " > out"
+    t = time.time()
+    _r(_shell(cmd, cwd=str(wired)))
+    assert time.time() - t < 2.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "python -m mypy *.py", "git ls-files '*.py' | xargs ruff check",
+    "for f in src/*.py; do python -m py_compile \"$f\"; done",
+    "cd \"$(git rev-parse --show-toplevel)\" && pytest tests/test_x.py",
+    "cd \"$PROJECT_DIR\" && python -m pytest tests/test_x.py",
+    "cp /tmp/fixture.json build_tools/",
+])
+def test_r7_wired_project_no_false_positives(cmd, wired):
+    assert _r(_shell(cmd, cwd=str(wired))) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<'EOF'\nFix `setup.py` build\nEOF\n)\"",
+    "gh pr create --title t --body \"$(cat <<'EOF'\nTouches `setup.py`\nEOF\n)\"",
+    "git commit -m \"Title\" -m \"$(cat <<'EOF'\nfix setup.py\nEOF\n)\"",
+    "git tag -a v1 -m \"$(cat <<'EOF'\nsetup.py\nEOF\n)\"",
+    "gh pr merge 3 --body \"$(cat <<'EOF'\nsetup.py\nEOF\n)\"",
+    "gh pr create --title t --body-file - <<'EOF'\nsetup.py\nEOF",
+])
+def test_r7_more_message_shapes_allowed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+def test_r7_unquoted_body_with_backtick_still_asks():
+    assert _ours(_r(_shell("git commit -m \"$(cat <<EOF\n`cp /tmp/e setup.py`\nEOF\n)\"")))
