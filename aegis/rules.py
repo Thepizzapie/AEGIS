@@ -31167,15 +31167,21 @@ def _pyb_shell_precise(ev: Event, raw: str):
     # Belt and braces for the same-command case path-hijack cannot resolve
     # (`cd /usr/local/bin && cp x c''at`): a segment that WRITES something
     # whose de-quoted basename is cat / tee / sed disables the replay.
+    # QA round 18: `tee`/`chmod` operands count too, and a target whose
+    # basename is assembled at run time (`$n`, `${N:-cat}`, `{cat,x}`,
+    # globs, backticks) is assumed to be one of them.
     deq_rest = rest.replace("'", "").replace('"', "").replace("\\", "")
     for seg_ in re.split(r"&&|\|\||[;&|\n]", deq_rest):
         sw_ = seg_.split()
-        targets = [m.group(1) for m in re.finditer(r"\d*>>?\s*(\S+)", seg_)]
-        if sw_ and sw_[0].rsplit("/", 1)[-1] in ("cp", "mv", "install", "ln", "rsync", "dd", "gcp",
-                                                 "gmv", "curl", "wget"):
-            targets += [w.split("=", 1)[-1] for w in sw_[1:]]
-        if any(t.rstrip("/").rsplit("/", 1)[-1] in ("cat", "tee", "sed") for t in targets):
-            return None
+        while sw_ and (re.fullmatch(r"\w+=\S*", sw_[0]) or sw_[0] in _PYB_PLANT_PREFIX):
+            sw_ = sw_[1:]
+        targets = [m.group(1) for m in re.finditer(r"\d*>>?\|?\s*([^\s&][^\s]*)", seg_)]
+        if sw_ and sw_[0].rsplit("/", 1)[-1] in _PYB_PLANT_VERBS:
+            targets += [w.split("=", 1)[-1] for w in sw_[1:] if not w.startswith("-") or "=" in w]
+        for t in targets:
+            base = t.rstrip("/").rsplit("/", 1)[-1]
+            if base in ("cat", "tee", "sed") or _PYB_PLANT_DYN_RE.search(base):
+                return None
     nrest = patterns.pyb_neutralize_runs(rest, strict=True)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
@@ -31190,6 +31196,14 @@ def _pyb_shell_precise(ev: Event, raw: str):
             return None                    # a config-wired .py (QA round 5) / unknown dir
     return _pyb_replay(ev, [(t if not unknown or os.path.isabs(t) else _PYB_UNKNOWN_DIR + "/" + t,
                              mode, payload) for t, mode, payload, unknown in writes])
+
+
+_PYB_PLANT_PREFIX = frozenset(("sudo", "doas", "command", "env", "nice", "nohup", "time", "exec",
+                               "builtin", "xargs"))
+_PYB_PLANT_VERBS = frozenset(("cp", "mv", "install", "ln", "rsync", "dd", "gcp", "gmv", "curl",
+                              "wget", "tee", "chmod", "gtee", "ginstall", "scp", "unzip", "tar",
+                              "touch", "truncate", "patch", "busybox"))
+_PYB_PLANT_DYN_RE = re.compile(r"[$`{}*?\[]")
 
 
 def _pyb_unknown_dir_writes(writes):
@@ -31738,10 +31752,8 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``${BASH_CMDS[cat]:=x}``, ``for PATH in``) and noisy (``set -e``,
     ``make``, ``chmod``) -- replaced by ``_pyb_rest_may_redefine``, which
     refuses builtins / expansions / assignments that can change command
-    resolution, plus (round 16) any other segment that names ``cat``/
-    ``tee`` as an argument or touches a ``bin/`` path (an external program
-    can plant one in a PATH directory); a build tool run in the same
-    command that installs a ``cat``/``tee`` without naming it is not seen; ``git push``/``fetch``
+    resolution (for programs that plant a ``cat``/``tee``/``sed`` in a PATH
+    directory, see rounds 17-18); ``git push``/``fetch``
     and ``gh pr|issue|release create|comment|...`` messages are read-only
     (``git commit -m "...setup.py" && git push``); this guard's own
     neutralizer no longer trusts path-qualified tools (``./cat``) except a
@@ -31749,8 +31761,36 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     Round 16 (both FAIL): round 15's read-only ``git push``/``fetch`` ran
     their program options (``--receive-pack``/``--upload-pack``/``--exec``,
     any unique prefix, ``fetch -u``) -- ``git_runs_remote_program`` now
-    refuses them in the shared helpers (all sibling guards); the replay
-    refuses a command that may plant a ``cat``/``tee`` in a PATH dir.
+    refuses them in the shared helpers (all sibling guards).
+    Round 17 (both FAIL): round 16's plant refusal (any ``cat``/``tee``
+    argument or ``bin/`` path) was bypassable and noisy, so it was removed.
+    ``cat``/``tee``/``sed`` were added to ``rule_path_hijack_protect``'s
+    names, and the replay keeps a narrow same-command check on de-quoted
+    write targets. Quoted, escaped and split ``git --output`` forms ask.
+    The quote stripper is linear.
+    Round 18 (bypass reviewer stopped before testing, audit done in-house;
+    design FAIL): the shared read-only helpers dropped environment prefixes
+    unchecked (``LESSOPEN='|cmd' less f``, ``RIPGREP_CONFIG_PATH=x rg``,
+    ``PATH=``). ``_READ_ENV_BAD_RE`` now refuses them in both helpers.
+    ``rg --hostname-bin``/``--search-zip``/``-z`` and ``bat --config-file``
+    are refused, also when quoted. Round 17's same-command plant check was
+    blind to run-time names (``n=cat; cp evil ~/.local/bin/$n``,
+    ``${N:-cat}``, ``{cat,x}``, ``c\\at``) and to ``tee``/``chmod``
+    operands. The replay is now refused when a write target's basename is
+    ``cat``/``tee``/``sed`` or contains ``$``, a backtick, a brace or a
+    glob. Write targets are redirects plus the operands of cp, mv,
+    install, ln, rsync, dd, tee, chmod, touch, tar, unzip and similar
+    verbs, after any ``sudo``/``env``/``VAR=`` prefix. The dynamic-target
+    regex was quadratic on runs of ``>``: 48k of them took 68 s, which is
+    past the hook timeout, and a timed-out hook fails open. It is now a
+    linear scanner.
+    Honest scope (replay trust): the exact heredoc / ``sed`` replay trusts
+    that ``cat``/``tee``/``sed`` are the system tools. A plant in an
+    EARLIER command, or in an uncurated PATH directory, is only caught as
+    well as ``rule_path_hijack_protect`` catches it: that guard matches
+    literal paths, so variable-, brace- or escape-assembled plants are not
+    seen there. Setting ``path_hijack`` to ``off``/``monitor`` weakens this
+    guard's replay.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

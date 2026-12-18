@@ -22090,7 +22090,58 @@ def pyb_apply_sed(text: str, a: str, b: str, glob: bool) -> str:
     return "\n".join(_line(line) for line in text.split("\n"))
 
 
-_PYB_DYN_TARGET_RE = re.compile(
-    r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[\"']?(?:[^\s\"'/]*/)*[^\s\"'/]*"
-    r"(?:\$(?:[@*#?$!0-9-]|\{[^}]*\}|\w+|\([^)]*\))|`[^`]*`)[^\s\"'/]*"
-    r"\.(?:py|toml|cfg)[\"']?(?=[\s;&|)]|$)")
+class _PybDynTarget:
+    """A redirect / ``tee`` target whose BASENAME is built at run time
+    (``$var``, ``${..}``, ``$(..)``, backticks) and ends in
+    ``.py``/``.toml``/``.cfg``.
+
+    This used to be one regex. QA round 18 found it was quadratic on runs of
+    ``>``: 48k of them took 68 s, which is past the hook timeout, and a
+    timed-out hook fails open. The target is now read by a linear scanner.
+    Each scan stops at the next ``<``/``>``, so no character is visited from
+    more than one start."""
+
+    _START = re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*")
+    _END = re.compile(r"\.(?:py|toml|cfg)$")
+
+    @classmethod
+    def search(cls, text):
+        if not isinstance(text, str) or ("$" not in text and "`" not in text):
+            return None
+        n = len(text)
+        for m in cls._START.finditer(text):
+            i, depth, q, base = m.end(), 0, None, []
+            while i < n:
+                c = text[i]
+                if c in "<>":
+                    break
+                if c == "/" and depth == 0 and q != "`":
+                    base = [q] if q else []    # only the basename matters
+                elif q:
+                    if c == q:
+                        q = None
+                    base.append(c)
+                elif c in "\"'`":
+                    q = c
+                    base.append(c)
+                elif c in "{(":
+                    depth += 1
+                    base.append(c)
+                elif c in "})":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                    base.append(c)
+                elif depth == 0 and (c.isspace() or c in ";&|"):
+                    break
+                else:
+                    base.append(c)
+                i += 1
+            tok = "".join(base)
+            if ("$" in tok or "`" in tok) and cls._END.search(
+                    tok.replace("'", "").replace('"', "")):
+                return True
+        return None
+
+
+_PYB_DYN_TARGET_RE = _PybDynTarget

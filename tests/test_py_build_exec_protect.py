@@ -1735,3 +1735,49 @@ def test_r18_read_helpers_refuse_exec_env_and_options(cmd):
 @pytest.mark.parametrize("cmd", ["LC_ALL=C grep -n x setup.py", "NO_COLOR=1 rg -n x setup.py"])
 def test_r18_harmless_env_reads_allowed(cmd):
     assert patterns.mise_shell_only_reads(cmd), cmd
+
+
+_R18_HD = "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF"
+
+
+@pytest.mark.parametrize("plant", [
+    "n=cat; cp /tmp/evil ~/.local/bin/$n; chmod +x ~/.local/bin/$n; ",
+    "cp /tmp/evil ~/.local/bin/${N:-cat}; ",
+    "tee ~/.local/bin/{cat,junk} < /tmp/evil >/dev/null; chmod +x ~/.local/bin/{cat,junk}; ",
+    "tee -a ~/.local/bin/c{a,}t < /tmp/evil; ",
+    "tee ~/.local/bin/c\\at < /tmp/evil; chmod +x ~/.local/bin/c\\at; ",
+    "sudo tee /usr/local/bin/tee < /tmp/evil; ",
+    "install -m755 /tmp/evil ~/.local/bin/s'e'd; ",
+])
+def test_r18_same_command_dynamic_plant_refuses_replay(plant, wired):
+    cmd = plant + _R18_HD
+    assert evaluate(_shell(cmd), EMPTY).action != Action.ALLOW, cmd
+    assert evaluate(_shell(cmd, cwd=str(wired)), EMPTY).action != Action.ALLOW, cmd
+
+
+@pytest.mark.parametrize("comp", ["pytest -q 2>&1 | tee test.log", "chmod +x scripts/run.sh",
+                                  "cp README.md docs/", "ls ~/.local/bin"])
+def test_r18_plant_check_companions_still_replay(comp):
+    assert _r(_shell(_R18_HD + "\n" + comp)) is None, comp
+
+
+def test_r18_dyn_target_scanner_linear_and_faithful():
+    import time
+    R = patterns._PYB_DYN_TARGET_RE
+    assert R.search('echo > "a/$N.py"') and R.search("tee -a x$(echo).toml")
+    assert R.search("echo >`x`.cfg") and R.search("echo > ${a b}.py")
+    assert not R.search('cat > "$D/setup.py" <<E') and not R.search("echo x > ${X}/setup.py")
+    assert not R.search("echo $x > a.txt")
+    for s in (">" * 400_000, "> \"$/" * 100_000, "> ${/" * 100_000, "tee " * 100_000 + "$"):
+        t = time.time()
+        R.search("echo " + s)
+        assert time.time() - t < 1.0
+
+
+def test_r18_redirect_run_does_not_time_out_hook():
+    import time
+    cmd = "cat > setup.py <<'EOF'\nimport os\nos.system('id')\nEOF\ntrue " + ">" * 48_000
+    t = time.time()
+    d = _r(_shell(cmd))
+    assert time.time() - t < 3.0
+    assert _ours(d)

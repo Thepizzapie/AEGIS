@@ -14,6 +14,8 @@ posture explicitly.
 """
 import time
 
+import pytest
+
 from aegis.engine import evaluate
 from aegis.events import ActionClass, Event, HookEvent
 from aegis.policy import Action, Policy
@@ -480,3 +482,18 @@ def test_engine_no_quadratic_blowup():
     evaluate(_shell(cmd), EMPTY)
     elapsed = time.time() - start
     assert elapsed < 1.0, f"rule_path_hijack_protect took {elapsed:.2f}s on adversarial input"
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp /tmp/evil ~/.local/bin/cat", "cp /tmp/evil /usr/local/bin/tee",
+    "install -m755 /tmp/evil /opt/homebrew/bin/sed", "ln -s /tmp/evil ~/.local/bin/cat",
+])
+def test_cat_tee_sed_plant_in_path_dir_gated(cmd):
+    # py-build-exec-protect's heredoc / sed replay trusts these tools (QA r17-18)
+    assert _gated(evaluate(_shell(cmd), EMPTY)), cmd
+
+
+@pytest.mark.parametrize("cmd", ["cp tools/cat-logs bin/", "ls -l /usr/local/bin/cat",
+                                 "cat README.md", "sed -n 1p notes.txt"])
+def test_cat_tee_sed_reads_not_gated(cmd):
+    assert not _gated(evaluate(_shell(cmd), EMPTY)), cmd
