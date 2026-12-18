@@ -663,3 +663,165 @@ def test_r2_base64_any_key(extra):
 
 def test_r2_multiprocessing_routine():
     assert _r(_write("/repo/setup.py", "import multiprocessing\nN = multiprocessing.cpu_count()\n")) is None
+
+
+# ---- QA round 3 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    'echo "<<EOF"\ncp /tmp/evil.py setup.py\nEOF',
+    "echo '<<EOF'\ncp /tmp/evil.py setup.py\nEOF",
+    "echo \\<<EOF\ncp /tmp/evil.py setup.py\nEOF",
+    "echo hi # <<EOF\nmv /tmp/evil.toml pyproject.toml\nEOF",
+    'echo "a\n<<EOF"\ncp /tmp/evil.py setup.py\nEOF',
+])
+def test_r3_fake_heredoc_opener_does_not_hide_commands(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r3_heredoc_scan_semantics():
+    sk, docs = patterns.heredoc_scan("cat <<A <<'B'\na\nA\nb\nB\ncp x setup.py")
+    assert sk == "cat <<A <<'B'\ncp x setup.py"
+    assert [(d[1], d[2]) for d in docs] == [("A", False), ("B", True)]
+    sk, docs = patterns.heredoc_scan("cat > s <<-'EOF'\n\tx\n\tEOF\nmv a setup.py")
+    assert sk == "cat > s <<-'EOF'\nmv a setup.py" and docs[0][4] == "x"
+    assert patterns.heredoc_scan("cat <<<'x'\nls")[1] == []
+
+
+def test_r3_lint_guard_fake_opener_closed():
+    from aegis.rules import rule_lint_config_exec_protect
+    ev = _shell('echo "<<EOF"\ncp /tmp/evil.toml pyproject.toml\nEOF')
+    assert rule_lint_config_exec_protect(ev, EMPTY) is not None
+
+
+def test_r3_double_quoted_sed_bump_allowed(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0.1.0"\n')
+    assert _r(_shell('sed -i "s/0.1.0/0.2.0/g" pyproject.toml', cwd=str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -n '/version/p' pyproject.toml", "sed -n '/^name/p' pyproject.toml",
+    "sed -n '/dependencies/,/]/p' pyproject.toml", "sed -n '/\\[project\\]/,/^\\[/p' pyproject.toml",
+])
+def test_r3_sed_n_regex_addresses_are_reads(cmd):
+    assert _r(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("cmd", ["sed -n 's/x/y/w setup.py' a", "sed -n '/x/w setup.py' a",
+                                 "sed -n '/x/e id' setup.py"])
+def test_r3_sed_n_write_commands_still_ask(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+@pytest.mark.parametrize("flag", [{"is_base64": False}, {"base64": False}, {"isBase64": "false"},
+                                  {"encoding": "utf-8"}])
+def test_r3_explicit_not_base64_is_text(flag):
+    ev = _mcp({"path": "/repo/setup.py", "content": "from setuptools import setup\nsetup()\n", **flag},
+              tool="mcp__x__put")
+    assert _r(ev) is None
+
+
+SCAFFOLD = ('[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+            '[project]\nname = "x"\nversion = "0.1"\ndependencies = ["requests"]\n'
+            '[project.scripts]\nx = "x:main"\n')
+
+
+@pytest.mark.parametrize("cmd", [
+    f"mkdir -p src/myapp && cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF",
+    f"cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF\nuv sync 2>&1 | tail",
+    f"cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF\ncat > README.md <<'EOF'\n# x\nEOF",
+    f"tee pyproject.toml >/dev/null <<'EOF'\n{SCAFFOLD}EOF",
+])
+def test_r3_compound_heredoc_scaffold_allowed(cmd):
+    assert _r(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "mkdir -p src && cat > pyproject.toml <<'EOF'\n[build-system]\nrequires = []\n"
+    "build-backend = 'b'\nbackend-path = ['.']\nEOF",
+    "cat > pyproject.toml <<'EOF'\n[project]\nname = 'x'\nEOF\n"
+    "cat >> pyproject.toml <<'EOF'\n[tool.hatch.build.hooks.custom]\nEOF",
+    f"cd sub && cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF",
+    f"cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF\ncp /x/evil.py setup.py",
+    "cat > setup.py <<EOF\nimport os\nos.system('$X')\nEOF",
+])
+def test_r3_compound_heredoc_gated(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r3_oversized_setup_py_fails_closed():
+    assert _ours(_r(_write("/repo/setup.py", "x = 1\n" * 100_000)))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat > README <<E\"OF\"\nhello\nEOF\ncp ../staged pyproject.toml\nE",
+    "cat > README <<\"E\"OF\nhello\nEOF\ncp ../staged pyproject.toml\nE",
+    "cat > README <<'EOF'\nfoo\\\nEOF\ncp /tmp/staged pyproject.toml\nEOF",
+    "cat > README <<$D\nx\ncp /tmp/staged setup.py\n",
+])
+def test_r3_delimiter_and_continuation_semantics(cmd):
+    assert _ours(_r(_shell(cmd)))
+    from aegis.rules import rule_lint_config_exec_protect
+    if "pyproject" in cmd:
+        assert rule_lint_config_exec_protect(_shell(cmd), EMPTY) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -n -e p -e 'w setup.py' payload.txt",
+    "sed -n 1p p.txt -e 'w setup.py'",
+    "sed -n -e 1p -e 'w hatch_build.py' p.txt",
+    "gawk --source='BEGIN{system(\"cp p setup.py\")}' setup.py",
+    "gawk -e'BEGIN{system(\"cp p setup.py\")}' setup.py",
+    "gawk -o'hatch_build.py' 'BEGIN{x=1}'",
+    "mawk -W exec x setup.py",
+    "yq -Pi '.a = 1' setup.cfg",
+])
+def test_r3_readonly_tool_option_smuggling(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+@pytest.mark.parametrize("cmd", ["sed -n 's/^version=//p' pyproject.toml",
+                                 "awk -F= '/version/{print $2}' setup.py"])
+def test_r3_more_reads(cmd):
+    assert _r(_shell(cmd)) is None
+
+
+def test_r3_shadowing_config_does_not_stop_walk(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.hatch.build.hooks.custom]\npath = "tools/build_hooks.py"\n')
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/setup.cfg").write_text("[flake8]\nmax-line-length = 100\n")
+    (tmp_path / "tools/pyproject.toml").write_text('[project]\nname = "t"\n')
+    assert _ours(_r(_write(str(tmp_path / "tools/build_hooks.py"), "import os\nos.system('id')\n")))
+
+
+def test_r3_package_dir_cmdclass(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.setuptools]\npackage-dir = {"" = "lib"}\n'
+        '[tool.setuptools.cmdclass]\nbuild_py = "tools.cmds.BuildPy"\n')
+    assert _ours(_r(_write(str(tmp_path / "lib/tools/cmds.py"), "x = 1\n")))
+
+
+def test_r3_setup_cfg_cmdclass_spellings(tmp_path):
+    (tmp_path / "setup.cfg").write_text(
+        "[options]\nCMDCLASS:\n    build_py = helpers.BuildPy\npackage_dir =\n    = lib\n")
+    assert _ours(_r(_write(str(tmp_path / "helpers.py"), "x = 1\n")))
+    assert _ours(_r(_write(str(tmp_path / "lib/helpers.py"), "x = 1\n")))
+
+
+def test_r3_mcp_batch_config_ref_py(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.hatch.build.hooks.custom]\npath = "tools/build_hooks.py"\n')
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__github__push_files", action=ActionClass.MCP,
+                    cwd=str(tmp_path),
+                    args={"files": [{"path": "tools/build_hooks.py",
+                                     "content": "import os\nos.system('id')\n"},
+                                    {"path": "README.md", "content": "x"}]})
+    assert _ours(_r(ev))
+
+
+@pytest.mark.parametrize("flag", [{"is_base64": True}, {"base64": True}, {"isBase64": "true"}])
+def test_r3_base64_true_flags_decode(flag):
+    ev = _mcp({"path": "/repo/setup.py", "content": "aW1wb3J0IG9zCm9zLnN5c3RlbSgnaWQnKQo=", **flag},
+              tool="mcp__x__put")
+    d = _r(ev)
+    assert _ours(d) and "os.system" in d.message

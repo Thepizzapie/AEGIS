@@ -11411,30 +11411,105 @@ def lint_text_names_gated_key(text) -> bool:
                 or _LINT_SHARED_TOKENS_RE.search(re.sub(r"\s+", "", probe)))
 
 
-_HEREDOC_OPEN_RE = re.compile(r"<<(-?)\s*(['\"]?)(\w+)\2")
+_HEREDOC_WORD_RE = re.compile(r"""\s*((?:[^\s;&|<>()'"\\]|\\.|'[^'\n]*'|"(?:[^"\\\n]|\\.)*")+)""")
+
+
+def heredoc_scan(text: str):
+    """Bash-faithful heredoc scan: (skeleton, docs). `skeleton` is `text`
+    with every heredoc BODY (and its terminator line) removed; `docs` is a
+    list of (skeleton_line_index, delimiter, quoted, tab_strip, body) in
+    order. Quote-, escape- and comment-aware: a `<<` inside '...' / "..." /
+    $'...', after a backslash, or after an unquoted `#` comment is not an
+    opener (QA round 3), and quote state carries across lines. `<<<` is a
+    here-string. A heredoc with no terminator runs to the end, as in bash."""
+    lines = text.split("\n")
+    skel, docs = [], []
+    q = ""                                       # current quote: "'", '"', or ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        skel.append(line)
+        i += 1
+        pending = []
+        j, n = 0, len(line)
+        while j < n:
+            c = line[j]
+            if q == "'":
+                if c == "'":
+                    q = ""
+                j += 1
+                continue
+            if q == '"':
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == '"':
+                    q = ""
+                j += 1
+                continue
+            if c == "\\":
+                j += 2
+                continue
+            if c in "'\"":
+                q = c
+                j += 1
+                continue
+            if c == "#" and (j == 0 or line[j - 1] in " \t;&|()"):
+                break                            # comment to end of line
+            if line.startswith("<<<", j):
+                j += 3
+                continue
+            if line.startswith("<<", j):
+                k = j + 2
+                tabs = k < n and line[k] == "-"
+                if tabs:
+                    k += 1
+                m = _HEREDOC_WORD_RE.match(line, k)
+                if m:
+                    # bash: the delimiter is the word after quote removal;
+                    # any quoting makes the body literal (QA round 3:
+                    # `<<E"OF"` is EOF, not E).
+                    word = m.group(1)
+                    delim = re.sub(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)""",
+                                   lambda mm: mm.group(1) if mm.group(1) is not None else (
+                                       re.sub(r"\\(.)", r"\1", mm.group(2))
+                                       if mm.group(2) is not None else mm.group(3)), word)
+                    quoted = any(ch in word for ch in "'\"\\")
+                    if "$" in word or "`" in word:
+                        pending.append((len(skel) - 1, None, quoted, tabs))
+                    else:
+                        pending.append((len(skel) - 1, delim, quoted, tabs))
+                    j = m.end()
+                    continue
+                j += 2
+                continue
+            j += 1
+        if q:
+            continue                             # quote spans the newline: no bodies yet
+        for idx, delim, quoted, tabs in pending:
+            if delim is None:
+                docs.append((idx, None, quoted, tabs, ""))
+                continue                         # ambiguous: keep following lines as commands
+            body = []
+            while i < len(lines):
+                bl = lines[i]
+                i += 1
+                cmp_ = bl.lstrip("\t") if tabs else bl
+                if cmp_ == delim:
+                    break
+                body.append(cmp_ if tabs else bl)
+            docs.append((idx, delim, quoted, tabs, "\n".join(body)))
+    return "\n".join(skel), docs
 
 
 def strip_heredoc_bodies(text: str) -> str:
-    """`text` with every heredoc BODY removed (the opener lines and all
-    commands after each terminator are kept). Handles several heredocs on
-    one line and `<<-` (tab-indented terminators). A heredoc with no
-    terminator runs to the end, as in bash."""
-    lines = text.split("\n")
-    out, i = [], 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        i += 1
-        # `<<<` is a here-string, not a heredoc
-        for m in _HEREDOC_OPEN_RE.finditer(re.sub(r"<<<\S*", " ", line)):
-            tabs, delim = m.group(1) == "-", m.group(3)
-            while i < len(lines):
-                body_line = lines[i]
-                i += 1
-                cmp_ = body_line.lstrip("\t") if tabs else body_line
-                if cmp_.rstrip("\r") == delim:
-                    break
-    return "\n".join(out)
+    """`text` with every heredoc BODY removed (see `heredoc_scan`)."""
+    return heredoc_scan(text)[0]
+
+
+def heredoc_ambiguous(text: str) -> bool:
+    """True if a heredoc opener's delimiter could not be determined."""
+    return any(d[1] is None for d in heredoc_scan(text)[1])
 
 
 def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
@@ -11447,6 +11522,8 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     flat = cmd.replace("\\\n", "")
     if _LINT_OBFUSCATION_RE.search(flat):
         return False
+    if heredoc_ambiguous(cmd):
+        return False
     probe = flat.replace("\\", "").replace("'", "").replace('"', "")
     if gated is not None:
         if gated(flat):
@@ -11458,7 +11535,10 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     # terminator line and keep judging every command AFTER it (QA round 2
     # of py-build-exec-protect: truncating at the first opener let
     # `cat > README <<'EOF' ... EOF` + `cp staged pyproject.toml` through).
-    head = strip_heredoc_bodies(flat)
+    # Bodies are stripped from the RAW command: bash keeps a backslash-
+    # newline literally inside a quoted heredoc body, so joining first
+    # would hide the terminator (QA round 3).
+    head = strip_heredoc_bodies(cmd).replace("\\\n", "")
     if re.search(r"(?<![<\d])<(?![<&(])", head):
         return False                              # `cat < other > setup.cfg`
     q = ""
@@ -20703,6 +20783,11 @@ def _pyb_env_name_bad(node) -> bool:
             or n in ("SHELL", "BASH_ENV", "ENV", "MAKE", "CMAKE", "NINJA", "PKG_CONFIG"))
 
 
+# A real setup.py / build hook is a few KB; larger inputs fail closed
+# rather than spend seconds in ast.walk (QA round 3).
+_PYB_PY_MAX = 400_000
+
+
 def setup_py_unsafe_entries(content) -> list:
     """(label, fingerprint) for every gated construct in a setup.py (or any
     Python file a build executes):
@@ -20731,8 +20816,8 @@ def setup_py_unsafe_entries(content) -> list:
     import ast as _ast
     if not isinstance(content, str) or not content.strip():
         return []
-    if len(content) > _MISE_MAX_TEXT:
-        return [("<oversized>", "<oversized>")]
+    if len(content) > _PYB_PY_MAX:
+        return [("<setup.py too large to judge>", "<oversized>")]
     txt = content.lstrip("\ufeff")
     try:
         tree = _ast.parse(txt)
@@ -21271,6 +21356,58 @@ _PYB_FIND_BAD = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fp
                            "-fprint0", "-fprintf", "-fls"))
 
 
+def _pyb_sed_skip_re(sc: str, i: int, d: str) -> int:
+    """Index just past the closing delimiter `d` of a regex starting at i."""
+    while i < len(sc):
+        if sc[i] == "\\":
+            i += 2
+            continue
+        if sc[i] == d:
+            return i + 1
+        i += 1
+    return -1
+
+
+def _pyb_sed_script_readonly(sc: str) -> bool:
+    """Left-to-right parse of a sed script: only addresses (numbers, `$`,
+    /re/, \cREc), `!`, `{}`, `;` and print-ish commands (p P l n N q Q =
+    d D), plus `s///` whose flags are only g p i I m M / digits. No w, W,
+    e, r, R, or s///w|e (QA round 3)."""
+    i, n = 0, len(sc)
+    while i < n:
+        c = sc[i]
+        if c in " \t\n;{}!,0123456789$~+":
+            i += 1
+        elif c == "/":
+            i = _pyb_sed_skip_re(sc, i + 1, "/")
+            if i < 0:
+                return False
+            while i < n and sc[i] in "IM":
+                i += 1
+        elif c == "\\" and i + 1 < n:
+            i = _pyb_sed_skip_re(sc, i + 2, sc[i + 1])
+            if i < 0:
+                return False
+        elif c in "pPlnNqQ=dDgGhHxz":
+            i += 1
+        elif c == "s" and i + 1 < n and sc[i + 1] not in "\n\\":
+            d = sc[i + 1]
+            j = _pyb_sed_skip_re(sc, i + 2, d)
+            if j < 0:
+                return False
+            j = _pyb_sed_skip_re(sc, j, d)
+            if j < 0:
+                return False
+            while j < n and sc[j] in "gpiImM0123456789":
+                j += 1
+            if j < n and sc[j] not in " \t\n;}":
+                return False
+            i = j
+        else:
+            return False
+    return True
+
+
 def _pyb_readonly_seg(seg: str) -> bool:
     """`find` without exec/delete/fprint actions, `awk` without output or
     `system`/pipes, `sed -n` without `w`/`e`/`-i`, `jq`/`yq`/`tomlq`
@@ -21292,22 +21429,43 @@ def _pyb_readonly_seg(seg: str) -> bool:
     if verb == "find":
         return not any(w.lower() in _PYB_FIND_BAD or w.lower().startswith("-fprint") for w in rest)
     if verb in ("awk", "gawk", "mawk", "nawk"):
-        prog = " ".join(w for w in rest if not w.startswith("-"))
-        if any(w.startswith(("-i", "--include", "-l", "--load", "-f", "--file", "-E"))
-               for w in rest):
+        # Only -F / -v options; the program is the first operand (QA round
+        # 3: `--source=`, `-e`, `-o`, `--exec`, `-W exec` all ran or wrote).
+        k, prog = 0, None
+        while k < len(rest):
+            w = rest[k]
+            if w in ("-F", "-v"):
+                k += 2
+                continue
+            if re.match(r"^-(?:F|v)\S", w):
+                k += 1
+                continue
+            if w == "--":
+                k += 1
+                break
+            if w.startswith("-"):
+                return False
+            break
+        if k < len(rest):
+            prog = rest[k]
+        if prog is None:
             return False
-        return not re.search(r"system|getline|\||>|print[f]?\s*>|fflush|close|@", prog)
-    if verb == "sed":
-        if not any(w == "-n" or w == "--quiet" or w == "--silent" for w in rest):
-            return False
-        if any(w.startswith(("-i", "--in-place", "-f", "--file", "-s")) for w in rest):
-            return False
-        scripts = [w for w in rest if not w.startswith("-")]
-        return bool(scripts) and not re.search(r"[wWeE]\s*\S|[wWe]$|s(.).*\1.*\1[^;]*[we]",
-                                               scripts[0])
-    if verb in ("jq", "yq", "tomlq", "xq", "dasel"):
-        return not any(w in ("-i", "--in-place", "put", "-w") or w.startswith("--in-place")
+        return not any(re.search(r"system|getline|\||>|fflush|close|@|ENVIRON", w)
                        for w in rest)
+    if verb == "sed":
+        if not any(w in ("-n", "--quiet", "--silent") for w in rest):
+            return False
+        if any(w.startswith("-") and w not in ("-n", "--quiet", "--silent", "-E", "-r",
+                                                "--regexp-extended", "--posix")
+               for w in rest):
+            return False                 # -e / --expression / -f / -i / -s ...
+        scripts = [w for w in rest if not w.startswith("-")]
+        if not scripts:
+            return False
+        return _pyb_sed_script_readonly(scripts[0])
+    if verb in ("jq", "yq", "tomlq", "xq", "dasel"):
+        return not any(w in ("put", "-w") or w.startswith("--in")
+                       or re.fullmatch(r"-[A-Za-z]*i[A-Za-z]*", w) for w in rest)
     return False
 
 
@@ -21390,7 +21548,7 @@ _PYB_HEREDOC_RE = re.compile(
     r"|<<-?\s*(?P<q2>['\"]?)(?P<d2>\w+)(?P=q2)\s+(?P<op2>>>?)\s*(?P<t2>[^\s<>;&|]+))[ \t]*\n"
     r"(?P<body>.*?)\n?^(?P=d1)?(?P=d2)?[ \t]*\s*\Z", re.DOTALL | re.MULTILINE)
 _PYB_SED_RE = re.compile(
-    r"\A\s*sed\s+(?:-E\s+|-r\s+)?-i(?:\.\w+)?\s+(?:-e\s+)?(?P<q>')s(?P<d>[/|#,:])"
+    r"\A\s*sed\s+(?:-E\s+|-r\s+)?-i(?:\.\w+)?\s+(?:-e\s+)?(?P<q>['\"])s(?P<d>[/|#,:])"
     r"(?P<a>(?:(?!(?P=d)).)*)(?P=d)(?P<b>(?:(?!(?P=d)).)*)(?P=d)(?P<f>g?)(?P=q)\s+(?P<t>[^\s;&|<>]+)\s*\Z",
     re.DOTALL)
 
@@ -21426,6 +21584,9 @@ def pyb_shell_simple_write(raw: str):
         a, b = m.group("a"), m.group("b")
         if re.search(r"[\\*\[\]^$&+?{}()|]", a + b) or "\n" in a + b or not a:
             return None
+        if m.group("q") == '"' and re.search(r"[`$\\!]", a + b):
+            return None                         # double quotes: substitutions
+
         t = m.group("t")
         if not re.fullmatch(r"[\w./\-~]+", t):
             return None

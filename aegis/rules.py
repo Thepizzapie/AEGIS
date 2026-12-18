@@ -30120,23 +30120,52 @@ def _pyb_config_refs(root: str, cfg_text: str, cfg_name: str) -> list:
         pth = os.path.normpath(os.path.join(root, rel.strip()))
         out.append(pth.rstrip("/") + "/" if d else pth)
 
-    def _mod(dotted, base_dirs=("", "src/")):
+    pkg_dirs = {}                                   # package-dir / package_dir mapping
+
+    def _mod(dotted):
         """The files importing dotted module `a.b.c` runs: a/__init__.py,
         a/b/__init__.py, a/b/c.py or a/b/c/__init__.py (QA round 2: not the
-        whole package dir)."""
+        whole package dir), under "", src/ and any package-dir mapping
+        (QA round 3)."""
         m = str(dotted).split(":")[0].strip()
         if not re.fullmatch(r"[\w.]+", m or ""):
             return
         parts = m.split(".")
-        for base in base_dirs:
-            for i in range(1, len(parts)):
-                _add(base + "/".join(parts[:i]) + "/__init__.py")
-            _add(base + "/".join(parts) + ".py")
-            _add(base + "/".join(parts) + "/__init__.py")
+        roots = [("", parts), ("src/", parts)]
+        if "" in pkg_dirs:
+            roots.append((pkg_dirs[""].strip("/") + "/", parts))
+        for i in range(len(parts), 0, -1):
+            key = ".".join(parts[:i])
+            if key in pkg_dirs:
+                roots.append((pkg_dirs[key].strip("/") + "/", ["@"] + parts[i:]))
+                break
+        for base, ps in roots:
+            if ps and ps[0] == "@":
+                ps = ps[1:]
+                _add(base.rstrip("/") + "/__init__.py")
+                if not ps:
+                    continue
+            for i in range(1, len(ps)):
+                _add(base + "/".join(ps[:i]) + "/__init__.py")
+            _add(base + "/".join(ps) + ".py")
+            _add(base + "/".join(ps) + "/__init__.py")
     if cfg_name == "setup.cfg":
-        mm = re.search(r"^\s*cmdclass\s*=\s*((?:.*\n?(?:[ \t]+.*\n?)*))", cfg_text, re.M)
-        if mm:
-            for v in re.findall(r"=\s*([\w.]+)", mm.group(1)):
+        import configparser as _cp
+        cp = _cp.ConfigParser(interpolation=None, strict=False)
+        cp.optionxform = lambda x: x.strip().lower().replace("-", "_")
+        try:
+            cp.read_string(cfg_text)
+        except Exception:
+            return out
+        for sec in cp.sections():
+            if sec.strip().lower() != "options":
+                continue
+            pdv = cp.get(sec, "package_dir", fallback="")
+            for ln in re.split(r"[\n,]", pdv):
+                if "=" in ln:
+                    k_, v_ = ln.split("=", 1)
+                    pkg_dirs[k_.strip()] = v_.strip()
+            for v in re.findall(r"=\s*([\w.]+)", cp.get(sec, "cmdclass", fallback="")):
                 _mod(v.rsplit(".", 1)[0])
         return out
     try:
@@ -30188,6 +30217,8 @@ def _pyb_config_refs(root: str, cfg_text: str, cfg_name: str) -> list:
     if isinstance(pdm.get("build"), dict):
         _add(pdm["build"].get("custom-hook"))
     st = tool.get("setuptools") if isinstance(tool.get("setuptools"), dict) else {}
+    if isinstance(st.get("package-dir"), dict):
+        pkg_dirs.update({str(k): str(v) for k, v in st["package-dir"].items()})
     if isinstance(st.get("cmdclass"), dict):
         for val in st["cmdclass"].values():
             _mod(str(val).rsplit(".", 1)[0])
@@ -30211,9 +30242,9 @@ def _pyb_norm_path(x: str) -> str:
 
 
 def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
-    """True if `p` (a .py file) is a module the NEAREST project's build
-    config (the first ancestor dir holding pyproject.toml / setup.cfg,
-    within 8 levels) makes the backend import -- an in-tree backend, a
+    """True if `p` (a .py file) is a module some ancestor's build config
+    (pyproject.toml / hatch.toml / setup.cfg within 8 levels) makes the
+    backend import -- an in-tree backend, a
     custom hook at a non-default path, a Poetry build script, a cmdclass
     module. Paths are compared after realpath/normcase (symlinks, case-
     insensitive filesystems, Windows separators -- QA round 2)."""
@@ -30226,14 +30257,11 @@ def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
         fp = _pyb_norm_path(fp0)
         d = os.path.dirname(os.path.normpath(fp0))
         for _ in range(_PYB_REF_MAX_UP):
-            found_project = False
             for name in ("pyproject.toml", "hatch.toml", "setup.cfg"):
                 cf = os.path.join(d, name)
                 if not os.path.isfile(cf):
                     continue
-                if name != "hatch.toml":
-                    found_project = True
-                if os.path.getsize(cf) > 2_000_000:
+                if os.path.getsize(cf) > 400_000:
                     return True                   # fail closed: too large to read
                 with open(cf, "r", encoding="utf-8", errors="replace") as fh:
                     txt = fh.read()
@@ -30250,8 +30278,10 @@ def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
                                 return True
                         except ValueError:
                             pass
-            if found_project:
-                break
+            # No early stop at the nearest project (QA round 3: a planted
+            # `tools/setup.cfg` shadowed the real project's hook path).
+            # Refs are relative to their own config's dir, so a parent's
+            # `backend-path = ["."]` still only names the parent's module.
             nd = os.path.dirname(d)
             if nd == d:
                 break
@@ -30279,6 +30309,12 @@ def _pyb_target(ev: Event, p: str) -> tuple:
     for s_ in flat:
         if _pyb_path_shaped(s_):
             return s_.strip(), patterns.pyb_kind(s_.strip())
+    for s_ in flat + [k_ for k_ in _jupyter_all_keys(a) if "\n" not in k_]:
+        # a .py the build config wires in, named inside a batch (QA round 3)
+        t_ = s_.strip()
+        if t_.lower().endswith(".py") and "\n" not in t_ and len(t_) < 4096 \
+                and _pyb_config_ref_hit(ev, t_):
+            return t_, "build-hook"
     for s_ in flat:
         if patterns.pyb_patch_hit(s_):
             return "<patch>", ""
@@ -30290,6 +30326,36 @@ def _pyb_target(ev: Event, p: str) -> tuple:
                 and patterns.pyb_kind("/" + v_.strip())):
             return v_.strip(), patterns.pyb_kind("/" + v_.strip())
     return "", ""
+
+
+_PYB_TEXT_ENCODINGS = frozenset(("", "utf-8", "utf8", "text", "ascii", "plain", "none",
+                                 "utf-8-sig", "latin-1", "latin1", "iso-8859-1", "string"))
+
+
+def _pyb_content_encoding(a: dict) -> str:
+    """'base64', 'text', '' or the unknown encoding name, decided per
+    key/value pair (QA round 3: `is_base64: false` matched the key name).
+    `encoding: base64`, `content_type: "base64"`, `is_base64: true` /
+    `"true"` -> base64; an encoding key naming a text codec -> text."""
+    res = ""
+    for k, v in a.items():
+        kl = str(k).lower()
+        if isinstance(v, (dict, list)):
+            continue
+        vs = str(v).strip().lower()
+        flagish = bool(re.search(r"base64|b64", kl))
+        if flagish and not re.search(r"encod|type|format", kl):
+            if v is True or vs in ("true", "1", "yes", "y", "on"):
+                return "base64"
+            continue                       # `is_base64: false`
+        if re.fullmatch(r"base64|b64", vs):
+            return "base64"
+        if re.search(r"encod", kl):
+            if vs in _PYB_TEXT_ENCODINGS:
+                res = res or "text"
+            else:
+                return vs or "text"
+    return res
 
 
 def _pyb_new_unsafe(ev: Event, p: str, kind: str = "") -> list:
@@ -30359,20 +30425,15 @@ def _pyb_new_unsafe(ev: Event, p: str, kind: str = "") -> list:
             if isinstance(a.get(ck), str):
                 content = a[ck]
                 break
-    enc = " ".join(f"{k}={v}" for k, v in a.items()
-                   if (re.search(r"encod|base64|b64", str(k), re.I)
-                       or (isinstance(v, str) and re.fullmatch(r"\s*(?:base64|b64)\s*", v, re.I)))
-                   and not isinstance(v, (dict, list))).lower()
-    if re.search(r"base64|b64", enc) and not re.search(r"=(?:false|none|0|)\b(?!.*base64)", enc):
-        enc = "base64"
-    if isinstance(content, str) and "base64" in enc:
+    enc = _pyb_content_encoding(a)
+    if isinstance(content, str) and enc == "base64":
         # QA round 1: base64 content over MCP was judged as its encoded text.
         try:
             import base64 as _b64
             content = _b64.b64decode(content, validate=False).decode("utf-8", "replace")
         except Exception:
             return ["<undecodable base64 content>"]
-    elif enc and not re.fullmatch(r"(?:\S+=(?:utf-?8|text|ascii|plain|none|false|0|)\s*)+", enc):
+    elif enc not in ("", "text"):
         return [f"<content in encoding {enc[:30]!r} cannot be judged>"]
     if edits:
         if before is None:
@@ -30436,33 +30497,94 @@ def _pyb_shared_tail_open(ev: Event, cmd: str) -> bool:
     return False
 
 
+_PYB_HD_SEG_RE = re.compile(
+    r"\s*(?:cat\s*(?P<op>>>?)\s*(?P<t>[\w./\-~]+)\s*<<-?\s*\S+"
+    r"|cat\s*<<-?\s*\S+\s*(?P<op2>>>?)\s*(?P<t2>[\w./\-~]+)"
+    r"|tee\s+(?P<ta>-a\s+)?(?P<t3>[\w./\-~]+)\s*(?:>\s*/dev/null\s*)?<<-?\s*\S+)\s*")
+_PYB_SKEL_SPLIT_RE = re.compile(r"(&&|\|\||[;&|])")
+
+
+def _pyb_replay(ev: Event, writes: list):
+    """Entries a sequence of (target, mode, payload) writes ADDS to the
+    shared build files among the targets; None if one can't be replayed."""
+    state, added = {}, []
+    for t, mode, payload in writes:
+        kind = patterns.pyb_kind(t)
+        if not kind:
+            continue                       # README.md etc.
+        if kind == "build-hook":
+            return None
+        if t not in state:
+            before = _npmrc_read(ev, t)
+            if before is None and mode != ">":
+                rp = _npmrc_resolve(ev, t)
+                if rp is None or os.path.lexists(rp):
+                    return None            # exists but unreadable / unresolvable
+            state[t] = (before or "", before or "")
+        orig, cur = state[t]
+        if mode == "sed":
+            if not cur and orig == "":
+                return None
+            new = patterns.pyb_apply_sed(cur, *payload)
+        elif mode == ">>":
+            if cur and not cur.endswith(("\n", "\r")):
+                return None
+            new = cur + payload
+        else:
+            new = payload
+        state[t] = (orig, new)
+    for t, (orig, cur) in state.items():
+        added += _pyb_added(patterns.pyb_kind(t), orig, cur)
+    return added
+
+
 def _pyb_shell_precise(ev: Event, raw: str):
-    """Entries a whole-command heredoc or simple `sed -i s/A/B/` write to
-    one shared build file would ADD (computed exactly against the file on
-    disk); None if the command is not one of those shapes."""
+    """Entries the command's writes to shared build files would ADD,
+    computed exactly against the files on disk -- for a single literal
+    `sed -i s/A/B/` or for heredoc writes (`cat > T <<'EOF'`, `tee T
+    <<'EOF'`, several per command, QA round 3) whose OTHER segments write
+    no build file. None if the command is not of that shape."""
     w = patterns.pyb_shell_simple_write(raw)
-    if not w:
+    if w and w[1] == "sed":
+        return _pyb_replay(ev, [w])
+    if not isinstance(raw, str) or len(raw) > 2_000_000 or "<<" not in raw:
         return None
-    t, mode, payload = w
-    kind = patterns.pyb_kind(t)
-    if not kind or kind == "build-hook":
+    skel, docs = patterns.heredoc_scan(raw)
+    if not docs:
         return None
-    before = _npmrc_read(ev, t)
-    if before is None and mode != ">":
-        rp = _npmrc_resolve(ev, t)
-        if rp is None or os.path.lexists(rp):
-            return None                   # exists but unreadable / unresolvable: can't replay
-    if mode == "sed":
-        if before is None:
+    lines = skel.split("\n")
+    by_line = {}
+    for idx, delim, quoted, tabs, body in docs:
+        by_line.setdefault(idx, []).append((quoted, body))
+    writes = []
+    for idx, items in by_line.items():
+        if len(items) != 1:
             return None
-        after = patterns.pyb_apply_sed(before, *payload)
-    elif mode == ">>":
-        if before and not before.endswith(("\n", "\r")):
+        quoted, body = items[0]
+        if not quoted and re.search(r"[$`\\]", body):
+            return None                    # expansions in an unquoted heredoc
+        parts = _PYB_SKEL_SPLIT_RE.split(lines[idx])
+        hit = [k for k, seg in enumerate(parts) if "<<" in seg]
+        if len(hit) != 1:
             return None
-        after = (before or "") + payload
-    else:
-        after = payload
-    return _pyb_added(kind, before or "", after)
+        m = _PYB_HD_SEG_RE.fullmatch(parts[hit[0]])
+        if not m:
+            return None
+        t = m.group("t") or m.group("t2") or m.group("t3")
+        mode = m.group("op") or m.group("op2") or (">>" if m.group("ta") else ">")
+        writes.append((idx, t, mode, body + "\n"))
+        parts[hit[0]] = " true "
+        lines[idx] = "".join(parts)
+    rest = "\n".join(lines)
+    if re.search(r"(?:^|[\s;&|(])(?:cd|pushd|popd)(?:\s|$)", rest) \
+            or patterns._PYB_DYN_TARGET_RE.search(rest):
+        return None
+    nrest = patterns.pyb_neutralize_runs(rest)
+    d, s_ = patterns.pyb_shell_path_hits(nrest)
+    if (d or s_) and not (patterns.mise_shell_only_reads(nrest)):
+        return None
+    writes.sort(key=lambda x: x[0])
+    return _pyb_replay(ev, [(t, mode, body) for _, t, mode, body in writes])
 
 
 def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -30538,14 +30660,15 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``# aegis-allow`` on the shell form, or ``AEGIS_ALLOW_PY_BUILD_EXEC=1``
     set before launch.
 
-    Also gated (QA round 1): a ``.py`` file the NEAREST project's
-    pyproject.toml / hatch.toml / setup.cfg (the first ancestor dir within 8
-    levels holding pyproject.toml or setup.cfg; paths compared after
+    Also gated (QA round 1): a ``.py`` file that any ancestor's
+    pyproject.toml / hatch.toml / setup.cfg (within 8 levels, each config's
+    references resolved relative to its own dir; paths compared after
     realpath/normcase) wires in -- the ``build-backend``'s top-level module
     or package under a ``backend-path`` dir, a Hatch custom hook / target / env collector /
     ``version.source = "code"`` path, Poetry's build script, PDM's
     custom-hook, a scikit-build ``provider-path``, a ``cmdclass`` module
-    (and the ``__init__.py`` of each package on its dotted path) -- gets
+    (and the ``__init__.py`` of each package on its dotted path, under
+    ``""``, ``src/`` and any ``package-dir``/``package_dir`` mapping) -- gets
     the build-hook "any change asks" rule; ``hatch.toml``/``uv.toml``
     are judged like ``[tool.hatch]``/``[tool.uv]``; requirement lists at any
     depth under the Hatch/PDM/uv/Poetry/tox/scikit-build tool tables, plus
@@ -30573,7 +30696,10 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     without ``-exec``/``-delete``, ``awk`` without output/``system``,
     ``sed -n`` without ``w``, ``jq``/``yq`` without ``-i``, check-only
     linters without output flags, ``cp|mv <file> <file>.<suffix>`` -- are
-    neutral; ``git mv`` and ``python -c`` reads of a build file ask. A third-party build backend or Hatch/PDM plugin installed from
+    neutral; ``git mv`` and ``python -c`` reads of a build file ask, as
+    does a ``sed -n`` script containing spaces (the scan surface's
+    de-quoted variant no longer parses as a read). The lint-config guard
+    still asks on ``sed -n``/``awk`` reads of pyproject.toml/setup.cfg. A third-party build backend or Hatch/PDM plugin installed from
     the normal index by NAME (a typosquat in ``build-system.requires``) is
     not judged beyond the ``build-backend`` allowlist; ``[tool.setuptools.
     dynamic] dependencies = {file = [...]}`` moves requirements into a file
@@ -30634,6 +30760,27 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``"base64"`` value; an existing-but-unreadable ``>>``/``sed`` target is
     not replayed; ``find``/``awk``/``sed -n``/``jq`` reads,
     ``multiprocessing`` and ``bandit -o`` / output flags handled.
+    Round 3 (both FAIL): the heredoc stripper treated ``<<EOF`` inside
+    quotes, after ``\\`` or after ``#`` as an opener, hiding the next
+    commands (both guards) -- replaced by a quote/comment/escape-aware
+    ``heredoc_scan`` that carries quote state across lines; delimiters are
+    computed by bash quote removal (``<<E"OF"`` is ``EOF``), a ``$``/
+    backtick delimiter fails closed, and backslash-newlines are joined only
+    AFTER bodies are stripped; ``sed -n`` read detection now parses the
+    script left to right (``/re/`` addresses and ``s///`` with only
+    g/p/i/m flags pass, any ``-e``/``-f``/``--expression`` asks); ``awk``
+    reads allow only ``-F``/``-v`` (``--source``, ``-e``, ``-o``, ``-W
+    exec`` asked); ``yq -Pi``/``--inplace``; the config walk no longer stops
+    at the nearest project (a planted ``tools/setup.cfg`` shadowed the real
+    hook path); cmdclass modules resolve through ``package-dir`` and
+    setup.cfg is read with configparser (``CMDCLASS:``); MCP batches check
+    config-wired ``.py`` paths; ``is_base64: false`` no longer decodes and
+    ``is_base64: true`` does; double-quoted ``sed`` bumps without ``$``/
+    backtick/``\\``/``!`` replay again; heredoc writes inside compound
+    commands (``mkdir -p src && cat > pyproject.toml <<'EOF'``, several
+    heredocs, ``tee T <<'EOF'``) are replayed when every other segment
+    writes no build file; setup.py over 400 KB and configs over 400 KB
+    fail closed.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
