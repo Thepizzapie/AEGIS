@@ -30319,16 +30319,30 @@ _PYB_WRITE_HINT_RE = re.compile(
     r"|truncate|touch|curl|wget|git|ed|ex|vi|vim|sponge|cat)\b")
 
 
-# Verbs whose `.py` arguments are run / read, not written -- used only to
-# decide whether an unresolvable `cd` must fail closed (QA round 7).
-_PYB_RUNNER_VERBS = frozenset((
-    "python", "python3", "py", "pypy3", "pytest", "py.test", "ruff", "black", "isort",
-    "mypy", "dmypy", "flake8", "pylint", "pyright", "coverage", "tox", "nox", "uv", "uvx",
-    "poetry", "pdm", "hatch", "pipx", "cat", "less", "more", "head", "tail", "grep", "rg",
-    "wc", "diff", "bat", "file", "stat", "ls", "echo", "printf", "true", ":", "cd",
-    "pushd", "popd", "source", ".", "ipython", "jupyter", "pre-commit", "codespell",
-))
-_PYB_COPY_VERBS = frozenset(("cp", "mv", "ln", "install", "rsync", "gcp", "gmv"))
+_PYB_DIR_OP_VERBS = frozenset(("cp", "mv", "ln", "install", "rsync", "gcp", "gmv", "rm",
+                               "rmdir", "tar", "unzip", "cpio", "git"))
+_PYB_FIND_ACT_RE = re.compile(r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b")
+_PYB_TOKEN_RE = re.compile(r"[^\s'\"<>|&;()`=,]+")
+_PYB_CD_ANY_RE = re.compile(r"(?<![\w./-])(?:cd|pushd|popd|chdir)(?![\w./-])")
+_PYB_CHDIR_OTHER_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:env\s+(?:-\w*C|--chdir)|(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b"
+    r"|(?:git|make|tar|ninja|cmake)\s+(?:\S+\s+)*?-C\b|--chdir\b|--directory\b|--cwd\b)")
+_PYB_CD_PARSE_RE = re.compile(
+    r"(?:^|[;&|(\n{]|\b(?:then|do|else|!))\s*(?:(?:builtin|command|time|exec)\s+)*"
+    r"(?:cd|pushd)(?:\s+-[LPe@]+)*(?:\s+--)?\s+([^\s;&|)}]+)")
+
+
+def _pyb_cmd_readonly(raw: str) -> bool:
+    """Proven read-only: `mise_shell_only_reads`, or -- when the command has
+    no output redirect at all -- the same after neutralizing check-only
+    runs (`ruff check x.py`). The neutralizer drops redirects to non-build
+    files, so it is never trusted when one is present (QA round 8)."""
+    if patterns.mise_shell_only_reads(raw):
+        return True
+    stripped = re.sub(r"\d*>&\d+|\d*>\s*/dev/null|&>\s*/dev/null", " ", raw)
+    if ">" in stripped:
+        return False
+    return patterns.mise_shell_only_reads(patterns.pyb_neutralize_runs(raw))
 
 
 def _pyb_glob_match(pat: str, rn: str) -> bool:
@@ -30342,33 +30356,42 @@ def _pyb_glob_match(pat: str, rn: str) -> bool:
 
 
 def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
-    """True if a shell command may WRITE a `.py` that a build config wires
-    in under a custom path, judged against every ref of the configs at /
-    above cwd, any `cd`/`pushd` target, and the directories the command's
-    words name (monorepo subpackages): plain, quote-split (`ho''ok.py`),
-    backslash, glob (`hoo?.py`, per path segment), brace (`{hook,x}.py`),
-    `$var` in the name (by basename pattern), and a copy / move whose
-    DESTINATION is the hook's directory with a source named like the hook
-    or a directory / glob source. A `.py` written (not run or read) after
-    an unresolvable `cd` (or with `CDPATH`) fails closed when a wired file
-    exists. Inputs too large to judge fail closed when a wired file
-    exists (QA round 7)."""
+    """True if a shell command may write a `.py` that a build config wires
+    in under a custom path. Deliberately an OVER-approximation, applied only
+    in projects that wire such a file (QA rounds 6-8 kept finding bash
+    spellings an exact parser missed). With refs found at / above cwd, at
+    any parsed `cd` target, or in a directory the command names (monorepo
+    subpackages), a command that is not proven read-only asks when:
+
+    * it mentions a wired file's basename anywhere after quote / backslash
+      / `$'..'` removal (`ho''ok.py`, `my\\hook.py`, `'hook.py',` inside
+      `python -c`), or a glob / brace / `$var` word matches it per path
+      segment;
+    * a word resolves (against cwd and every parsed `cd` target) to a wired
+      file, its directory, or an ancestor of it, in a directory-level
+      operation (cp / mv / ln / install / rsync / rm / tar / unzip / git);
+    * a `find` with an action (-exec, -execdir, -ok, -delete, -fprint)
+      has a word matching a wired basename;
+    * it contains a `cd`/`pushd`/`chdir` the parser could not resolve
+      (variables, globs, `CDPATH`, unusual prefixes), an `env -C`/
+      `--chdir`/`-C dir`, or an inner `sh -c`;
+    * it is too large to judge (over 256 KB, 4000 words, 256 named dirs).
+    """
     if not isinstance(raw, str) or not raw:
         return False
-    if patterns.mise_shell_only_reads(raw):
+    if _pyb_cmd_readonly(raw):
         return False
-    bases, unknown_cd = [], False
-    if ev.cwd:
-        bases.append(os.path.normpath(str(ev.cwd)))
+    bases = [os.path.normpath(str(ev.cwd))] if ev.cwd else []
     if len(raw) > 262_144:
-        return any(rn for b in bases for rn, _ in _pyb_refs_for_dir(b)) or ".py" in raw.lower()
+        return any(True for b in bases for _ in _pyb_refs_for_dir(b)) or ".py" in raw.lower()
     deq = re.sub(r"\$(?=['\"])", "", raw.replace("\\\n", ""))
     deq = deq.replace("'", "").replace('"', "").replace("\\", "")
-    if "CDPATH" in raw:
-        unknown_cd = bool(_PYB_CD_RE.search(deq))
-    chain = bases[0] if bases else None
     home = os.path.expanduser("~")
-    for m in _PYB_CD_RE.finditer(deq):
+    unknown_cd = "CDPATH" in raw or bool(_PYB_CHDIR_OTHER_RE.search(deq))
+    parsed = 0
+    chain = bases[0] if bases else None
+    for m in _PYB_CD_PARSE_RE.finditer(deq):
+        parsed += 1
         t = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", home, m.group(1))
         if ev.cwd:
             t = re.sub(r"^(?:\$PWD|\$\{PWD\})(?=/|$)", str(ev.cwd), t)
@@ -30384,117 +30407,133 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
             bases.append(os.path.normpath(os.path.join(bases[0], t)))
         else:
             unknown_cd = True
+    if len(_PYB_CD_ANY_RE.findall(deq)) > parsed:
+        unknown_cd = True                   # a cd form the parser did not consume
     bases = list(dict.fromkeys(bases))
     if len(bases) > 16:
         bases, unknown_cd = bases[:16], True
-    # Resolve each base ONCE (symlinks), then join words lexically (QA round
-    # 7: realpath per word x base hit the hook timeout).
     rbases = [_pyb_norm_path(b) for b in bases]
     refs = []
     for b in bases:
         refs.extend(_pyb_refs_for_dir(b))
-    all_words = [m.group(0) for m in _PYB_WORD_RE.finditer(deq.replace("=", " "))]
-    too_many = len(all_words) > 4000
-    words = all_words[:4000]
-    extra_dirs = []
-    for w in words[:400]:
+    words = [m.group(0) for m in _PYB_TOKEN_RE.finditer(deq)]
+    if len(words) > 4000:
+        # Bodies of plain `cat`/`tee` heredocs (not fed to a pipe or an
+        # interpreter) are data: count the skeleton only (QA round 8).
+        skel_words = None
+        try:
+            sk, docs = patterns.heredoc_scan(raw)
+            lines_ = sk.split("\n")
+            opener_lines = {d[0] for d in docs}
+            if docs and len(docs) <= 200 and all(d[1] is not None for d in docs) and all(
+                    re.search(r"(?:^|[\s;&(])(?:cat|tee)\b", lines_[i_])
+                    and not re.search(r"\||\b(?:sh|bash|zsh|python\d*|perl|ruby|node|eval|source|xargs)\b",
+                                      lines_[i_]) for i_ in opener_lines):
+                skel_words = [m.group(0) for m in _PYB_TOKEN_RE.finditer(
+                    sk.replace("'", "").replace('"', "").replace("\\", ""))]
+        except Exception:
+            skel_words = None
+        if skel_words is None or len(skel_words) > 4000:
+            return True if (refs or ".py" in deq.lower()) else False
+        words = skel_words
+    # configs BELOW cwd: every directory a word names (glob / brace expanded)
+    dirs = []
+    for w in words:
         if "/" not in w:
             continue
         for cand in patterns._brace_expand(w)[:16]:
-            par = os.path.dirname(cand)
+            par = os.path.dirname(cand.rstrip("/")) if not cand.endswith("/") else cand
             for b in (bases[:4] or [""]):
                 full = par if os.path.isabs(par) or not b else os.path.join(b, par)
                 if any(c in full for c in "*?["):
                     try:
-                        extra_dirs.extend(glob.glob(full)[:16])
+                        dirs.extend(glob.glob(full)[:16])
                     except Exception:
                         pass
                 elif full:
-                    extra_dirs.append(full)
-                    extra_dirs.append(os.path.dirname(full.rstrip("/")))
-    for xd in list(dict.fromkeys(os.path.normpath(x) for x in extra_dirs if x))[:32]:
+                    dirs.append(full)
+    dirs = list(dict.fromkeys(os.path.normpath(x) for x in dirs if x))
+    if len(dirs) > 256:
+        return True                         # fail closed: too many dirs to look up
+    for xd in dirs:
         if xd not in bases and os.path.isdir(xd):
             refs.extend(_pyb_refs_for_dir(xd))
-    if too_many:
-        return bool(refs)                  # fail closed: not judged in full
-    if unknown_cd and (refs or "CDPATH" in raw):
-        for seg in re.split(r"&&|\|\||[;&|\n(){}]", deq):
-            sw = seg.split()
-            while sw and patterns._HTTP_RC_ASSIGN_RE.match(sw[0]):
-                sw.pop(0)
-            if not sw:
-                continue
-            verb = sw[0].rsplit("/", 1)[-1].lower()
-            if re.fullmatch(r"python\d*(?:\.\d+)?", verb):
-                verb = "python"
-            if verb in _PYB_RUNNER_VERBS or (verb == "git" and len(sw) > 1 and sw[1] in (
-                    "status", "diff", "log", "show", "add", "commit", "push", "pull", "fetch")):
-                continue
-            if any(w.lower().endswith(".py") or w.endswith("/") for w in sw[1:]):
-                return True
     if not refs:
-        return any(os.path.isabs(w) and w.lower().endswith(".py") and _pyb_config_ref_hit(ev, w)
-                   for w in words[:200])
+        # CDPATH can land the cd in another (wired) project: fail closed.
+        return "CDPATH" in raw and ".py" in deq.lower()
     if any(rn == "<oversized>" for rn, _ in refs):
-        return any(w.lower().endswith(".py") for w in words)
-    file_refs = [(rn, d_) for rn, d_ in refs]
-    ref_bases = {os.path.basename(rn).lower() for rn, d_ in file_refs if not d_}
-    if "$" in deq and any(os.path.basename(w).lower() in ref_bases for w in words):
-        return True                        # `n=myhook.py; cp e src/$n`
-    # Hook directories: only dirs holding a wired FILE (not a whole
-    # backend-path / package dir).
-    hook_dirs = {os.path.dirname(rn) for rn, d_ in file_refs if not d_}
-    budget = 0
+        return True
+    if unknown_cd:
+        return True
+    file_refs = [rn for rn, d_ in refs if not d_]
+    dir_refs = [rn for rn, d_ in refs if d_]
+    ref_bases = {os.path.basename(rn).lower() for rn in file_refs}
+    low = deq.lower()
+    if any(b_ in low for b_ in ref_bases):
+        return True                         # named anywhere (glued, quoted, split)
+    protected = set(file_refs) | set(dir_refs) | {os.path.dirname(rn) for rn in file_refs}
+    segs = re.split(r"&&|\|\||[;&|\n(){}]", deq)
+    for seg in segs:
+        sw = seg.split()
+        while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in (
+                "!", "then", "do", "else", "builtin", "command", "time", "exec", "sudo", "nohup")):
+            sw.pop(0)
+        if not sw:
+            continue
+        verb = sw[0].rsplit("/", 1)[-1].lower()
+        if verb == "find" and _PYB_FIND_ACT_RE.search(seg):
+            for w in sw[1:]:
+                for cand in patterns._brace_expand(w)[:16]:
+                    if any(fnmatch.fnmatchcase(b_, cand.lower().rsplit("/", 1)[-1])
+                           for b_ in ref_bases):
+                        return True
+        if verb not in _PYB_DIR_OP_VERBS and verb != "find":
+            continue
+        # An ANCESTOR of a wired path matters only when the operation can
+        # replace a whole tree (mv / ln / rm / rsync / tar / unzip / cpio /
+        # git, or a recursive cp / install).
+        tree_op = verb in ("mv", "gmv", "ln", "rm", "rmdir", "rsync", "tar", "unzip", "cpio",
+                           "git", "find") or any(
+            re.fullmatch(r"-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive", x) for x in sw[1:])
+        for w in sw[1:]:
+            w2 = re.sub(r"^-[A-Za-z]*[tC]", "", w) if w.startswith("-") else w
+            if "=" in w2:
+                w2 = w2.split("=", 1)[1]
+            if not w2 or w2.startswith("-"):
+                continue
+            for cand in patterns._brace_expand(w2)[:16]:
+                for rb in (rbases or [""]):
+                    full = cand if os.path.isabs(cand) or not rb else os.path.join(rb, cand)
+                    full = os.path.normcase(os.path.normpath(full))
+                    globby = any(c in cand for c in "*?[")
+                    for pr in protected:
+                        if globby:
+                            if _pyb_glob_match(full, pr):
+                                return True
+                            continue
+                        if full == pr:
+                            return True
+                        if tree_op:
+                            try:
+                                if os.path.commonpath([full, pr]) == full:
+                                    return True     # an ancestor of a wired path
+                            except ValueError:
+                                pass
     for w in words:
-        for cand in patterns._brace_expand(w)[:64]:
-            budget += 1
-            if budget > 8000:
-                return True
+        for cand in patterns._brace_expand(w)[:16]:
             if "$" in cand or "`" in cand:
-                pat = re.sub(r"\$\{?\w+\}?|\$\(.*?\)|`[^`]*`", "*", os.path.basename(cand)).lower()
+                pat = re.sub(r"\$\{?\w+\}?|\$\(.*?\)|`[^`]*`", "*",
+                             os.path.basename(cand)).lower()
                 if pat.endswith(".py") and any(fnmatch.fnmatchcase(b_, pat) for b_ in ref_bases):
                     return True
                 continue
-            globby = any(c in cand for c in "*?[")
+            if not any(c in cand for c in "*?["):
+                continue
             for rb in (rbases or [""]):
                 full = cand if os.path.isabs(cand) or not rb else os.path.join(rb, cand)
                 full = os.path.normcase(os.path.normpath(full))
-                if globby:
-                    if any(_pyb_glob_match(full, rn) for rn, d_ in file_refs if not d_):
-                        return True
-                    continue
-                if _pyb_ref_match(full, file_refs):
+                if any(_pyb_glob_match(full, rn) for rn in file_refs):
                     return True
-    # copy / move whose DESTINATION is a hook directory
-    for seg in re.split(r"&&|\|\||[;&|\n(){}]", deq):
-        sw = [x for x in seg.split()]
-        while sw and patterns._HTTP_RC_ASSIGN_RE.match(sw[0]):
-            sw.pop(0)
-        if not sw or sw[0].rsplit("/", 1)[-1].lower() not in _PYB_COPY_VERBS:
-            continue
-        args = sw[1:]
-        dest, srcs = None, []
-        for i_, x in enumerate(args):
-            if x in ("-t", "--target-directory") and i_ + 1 < len(args):
-                dest = args[i_ + 1]
-            elif x.startswith("--target-directory="):
-                dest = x.split("=", 1)[1]
-        plain = [x for x in args if not x.startswith("-")]
-        if dest is None and len(plain) >= 2:
-            dest, srcs = plain[-1], plain[:-1]
-        elif dest is not None:
-            srcs = [x for x in plain if x != dest]
-        if not dest:
-            continue
-        for rb in (rbases or [""]):
-            dfull = os.path.normcase(os.path.normpath(
-                dest if os.path.isabs(dest) or not rb else os.path.join(rb, dest)))
-            if dfull in hook_dirs and any(
-                    os.path.basename(x.rstrip("/")).lower() in ref_bases or x.endswith("/")
-                    or x.endswith("/.") or any(c in x for c in "*?[{")
-                    or os.path.isdir(x if os.path.isabs(x) or not rb else os.path.join(rb, x))
-                    for x in srcs):
-                return True
     return False
 
 
@@ -30873,7 +30912,8 @@ def _pyb_wired_words(ev: Event, text: str) -> list:
         if not w.lower().endswith(".py") or patterns.pyb_kind(w):
             continue
         seen += 1
-        if seen > 64:
+        if seen > 1000:
+            out.append(w)                  # fail closed (QA round 8)
             break
         if _pyb_config_ref_hit(ev, w):
             out.append(w)
@@ -31111,10 +31151,18 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     still asks (the pipeline is not proven read-only), as does copying a
     wired hook OUT (``cp build_tools/hook.py /tmp/x.bak`` -- any non-read
     command naming the file is judged a write, the same as for
-    hatch_build.py). After an unresolvable ``cd`` in a project that wires
-    a file, a ``.py`` argument of anything but a runner / reader (python,
-    pytest, ruff, uv/poetry/pdm/hatch, cat, grep, git status/add/commit...)
-    asks. Commands over 256 KB or 4000 words fail closed in such projects. Because the de-quoted scan-surface variant of
+    hatch_build.py). In a project that wires a custom-path file the shell
+    check is a deliberate OVER-approximation (``_pyb_wired_shell_hit``):
+    any command not proven read-only asks when it names the file's basename
+    anywhere, runs a directory-level operation on the hook's directory (or,
+    for mv / ln / rm / rsync / tar / unzip / git / recursive cp, an ancestor
+    of it), runs a ``find`` action matching it, contains a ``cd`` /
+    ``chdir`` / ``env -C`` / ``-C dir`` / inner ``sh -c`` that cannot be
+    resolved, or is too large to judge -- so ``cd "$(git rev-parse
+    --show-toplevel)" && pytest`` and copying any file into the hook's
+    directory ask in such projects. Content that arrives from outside the
+    command line -- ``git pull``/``merge``/``apply``, ``patch``, archive
+    extraction, ``cp -r dir/.`` -- is not judged by this guard. Because the de-quoted scan-surface variant of
     a command is also judged, a ``sed -n`` script containing spaces and an
     ``awk`` program containing ``<`` still ask. ``git checkout``/``git restore`` of a build
     file asks. Several guards gate pyproject.toml (package-manifest, lint-
@@ -31244,6 +31292,22 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     shapes ``-am``, ``--message=``, ``git -C``, ``-m "Title" -m``,
     ``git tag -a``, ``gh pr merge``, ``--body-file -`` and backticks inside
     a quoted body no longer ask; ``ast.parse`` warnings are silenced.
+    Round 8 (bypass review FAIL): the wired-file shell check kept missing
+    bash spellings (redirects inside "runner" segments after an unknown
+    ``cd``, ``cd --``/``builtin cd``/``{ cd``/``if cd``/``sh -c``/``env
+    -C``, names glued to ``,`` inside ``python -c``, ``cp -tDIR``/``-vt``/
+    ``--target-dir=``, replacing the hook's directory with ``mv``/``ln -s``,
+    ``find -exec``, padding past the discovery caps) -- replaced by the
+    over-approximation described in the scope section; the read-only test
+    no longer trusts the neutralizer when an output redirect is present;
+    uv workspace members with ``..`` anywhere ask; a commit message or a
+    ``ruff check`` naming the wired hook no longer asks. Design review
+    (FAIL on HEAD, closed by the same change): glob redirects after an
+    unknown ``cd`` and the ``CDPATH=x cd`` prefix form; reads (``find
+    -name``, ``ruff``/``mypy``/``pytest`` on globs, ``sed -n``,
+    ``py_compile``) of a wired file no longer ask; ``git tag -m`` is a
+    read-only git subcommand; the 4000-word cap counts only the skeleton
+    of plain ``cat``/``tee`` heredocs.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -31309,10 +31373,10 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         pbase = _pyb_path_base(raw)
         # A `.py` an ancestor build config wires in is judged as a dedicated
         # build-hook name (QA round 4: `cp evil.py src/_buildhook.py`).
-        wired = _pyb_wired_words(ev, raw)
+        wired = _pyb_wired_words(ev, pbase)
         for w_ in wired:
             pbase = pbase.replace(w_, " hatch_build.py ")
-        if not patterns.mise_shell_only_reads(raw) and (wired or _pyb_wired_shell_hit(ev, raw)):
+        if not _pyb_cmd_readonly(raw) and (wired or _pyb_wired_shell_hit(ev, pbase)):
             # judged as a build-hook write (QA round 7: an escaped spelling
             # `src/my\hook.py` left nothing for the in-place replace)
             pbase = pbase + "\n: > hatch_build.py"

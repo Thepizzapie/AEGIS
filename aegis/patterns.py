@@ -9769,7 +9769,7 @@ def mise_shell_path_hit(cmd) -> bool:
 # program from config the agent controls (`-c`/`--exec-path`/an
 # exec-bearing env prefix void the exemption).
 _MISE_GIT_SAFE_SUBS = frozenset(("status", "diff", "log", "show", "add", "commit",
-                                 "blame", "ls-files", "grep", "check-ignore", "rm"))
+                                 "blame", "ls-files", "grep", "check-ignore", "rm", "tag"))
 _MISE_GIT_BAD_RE = re.compile(
     r"(?:^|\s)(?:-c\b|--exec-path|--output\b|-o\b|--ext-diff|--textconv)"
     r"|GIT_\w+=|PAGER=|LESSOPEN=", re.IGNORECASE)
@@ -21304,7 +21304,9 @@ def pyproject_unsafe_entries(content, wrap: str = "") -> list:
         ws = uv.get("workspace")
         if isinstance(ws, dict) and isinstance(ws.get("members"), list):
             for mem in ws["members"]:
-                if isinstance(mem, str) and re.match(r"^\s*(?:[/\\~$]|[A-Za-z]:|\.\.)", mem):
+                if isinstance(mem, str) and (
+                        re.match(r"^\s*(?:[/\\~$]|[A-Za-z]:)", mem)
+                        or ".." in re.split(r"[/\\]", mem.strip())):
                     # outside the project: `uv sync` builds it (QA round 7)
                     out.append((f"uv workspace member outside the project {mem[:50]!r}",
                                 ("uvws", mem.strip())))

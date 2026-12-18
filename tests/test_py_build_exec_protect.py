@@ -1153,9 +1153,7 @@ def test_r7_wired_perf_many_cds(wired):
 @pytest.mark.parametrize("cmd", [
     "python -m mypy *.py", "git ls-files '*.py' | xargs ruff check",
     "for f in src/*.py; do python -m py_compile \"$f\"; done",
-    "cd \"$(git rev-parse --show-toplevel)\" && pytest tests/test_x.py",
-    "cd \"$PROJECT_DIR\" && python -m pytest tests/test_x.py",
-    "cp /tmp/fixture.json build_tools/",
+    "cp notes.txt .", "cp /tmp/data.csv ./",
 ])
 def test_r7_wired_project_no_false_positives(cmd, wired):
     assert _r(_shell(cmd, cwd=str(wired))) is None, cmd
@@ -1175,3 +1173,76 @@ def test_r7_more_message_shapes_allowed(cmd):
 
 def test_r7_unquoted_body_with_backtick_still_asks():
     assert _ours(_r(_shell("git commit -m \"$(cat <<EOF\n`cp /tmp/e setup.py`\nEOF\n)\"")))
+
+
+# ---- QA round 8 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cd build_t* && cat /tmp/evil.py > hook.py",
+    "cd build_t* && printf 'import os\\n' >> hook.py",
+    "cd build_t* && python3 -c \"open('hook.py','w').write('import os')\"",
+    "cd -- build_tools && cat /tmp/e > hook.py",
+    "builtin cd build_tools && cat /tmp/e > hook.py",
+    "{ cd build_tools; cat /tmp/e > hook.py; }",
+    "if cd build_tools; then cat /tmp/e > hook.py; fi",
+    "sh -c 'cd build_tools && cat /tmp/e > hook.py'",
+    "env -C build_tools sh -c 'cat /tmp/e > hook.py'",
+    "cd build_tools && python3 -c \"open('hook.py', 'w').write('G')\"",
+    "cp -tbuild_tools /tmp/x/hook.py",
+    "cp -vt build_tools /tmp/x/hook.py",
+    "cp --target-dir=build_tools /tmp/x/hook.py",
+    "mv build_tools /tmp/old && mv /tmp/s9 build_tools",
+    "mv build_tools /tmp/old && ln -s /tmp/s9 build_tools",
+    "find . -name hook.py -exec cp /tmp/e {} \\;",
+    "find build_tools -name '*.py' -exec cp /tmp/e {} \\;",
+    # documented over-approximations in wired projects
+    "cd \"$(git rev-parse --show-toplevel)\" && pytest tests/test_x.py",
+    "cp /tmp/fixture.json build_tools/",
+])
+def test_r8_wired_overapproximation(cmd, wired):
+    assert _ours(_r(_shell(cmd, cwd=str(wired)))), cmd
+
+
+def test_r8_padding_does_not_defeat_subpackage_discovery(tmp_path):
+    (tmp_path / "packages/foo/tools").mkdir(parents=True)
+    (tmp_path / "packages/foo/pyproject.toml").write_text(
+        '[tool.hatch.build.hooks.custom]\npath = "tools/hook.py"\n')
+    pad = " ".join(f"/nonexist{i}/f{i}.py" for i in range(70))
+    cmd = f"ls {pad} 2>/dev/null; cp /tmp/e packages/foo/tools/hook.py"
+    assert _ours(_r(_shell(cmd, cwd=str(tmp_path))))
+
+
+@pytest.mark.parametrize("mem", ["./../evil", "pkgs/../../evil", "*/../../evil"])
+def test_r8_uv_workspace_member_dotdot_anywhere(mem):
+    body = f'[project]\nname = "x"\n[tool.uv.workspace]\nmembers = ["{mem}"]\n'
+    assert _ours(_r(_write("/repo/pyproject.toml", body)))
+
+
+def test_r8_commit_message_naming_wired_hook_allowed(wired):
+    cmd = "git commit -m \"$(cat <<'EOF'\nTidy hook.py logging\nEOF\n)\""
+    assert _r(_shell(cmd, cwd=str(wired))) is None
+
+
+def test_r8_ruff_check_wired_hook_allowed(wired):
+    assert _r(_shell("ruff check build_tools/hook.py", cwd=str(wired))) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd $(echo build_tools) && printf 'import os\\n' > hoo[k].py",
+    "cd `echo build_tools` && echo pwn >> h*k.py",
+    "cd ${D:-build_tools} && cat /tmp/evil > hoo?.py",
+    "CDPATH=sub/pkg cd tools && cp /tmp/evil gen.py",
+])
+def test_r8_design_unknown_cd_redirects(cmd, wired):
+    assert _ours(_r(_shell(cmd, cwd=str(wired)))), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "find . -name '*.py'", "ruff check *.py", "mypy *.py", "pytest *.py -q",
+    "sed -n '1,20p' build_tools/hook.py", "python -m py_compile build_tools/hook.py",
+    "git tag -a v1 -m \"fix setup.py\"",
+    "gh pr edit 5 --body \"$(cat <<'EOF'\nTouches build_tools/hook.py\nEOF\n)\"",
+    "cat > big.py <<'EOF'\n" + "x = 1 + 2 + 3\n" * 1500 + "EOF",
+])
+def test_r8_design_reads_and_messages_allowed(cmd, wired):
+    assert _r(_shell(cmd, cwd=str(wired))) is None, cmd[:60]
