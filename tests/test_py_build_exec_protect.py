@@ -684,7 +684,7 @@ def test_r3_heredoc_scan_semantics():
     assert [(d[1], d[2]) for d in docs] == [("A", False), ("B", True)]
     sk, docs = patterns.heredoc_scan("cat > s <<-'EOF'\n\tx\n\tEOF\nmv a setup.py")
     assert sk == "cat > s <<-'EOF'\nmv a setup.py" and docs[0][4] == "x"
-    assert patterns.heredoc_scan("cat <<<'x'\nls")[1] == []
+    assert list(patterns.heredoc_scan("cat <<<'x'\nls")[1]) == []
 
 
 def test_r3_lint_guard_fake_opener_closed():
@@ -740,7 +740,7 @@ def test_r3_compound_heredoc_scaffold_allowed(cmd):
     "build-backend = 'b'\nbackend-path = ['.']\nEOF",
     "cat > pyproject.toml <<'EOF'\n[project]\nname = 'x'\nEOF\n"
     "cat >> pyproject.toml <<'EOF'\n[tool.hatch.build.hooks.custom]\nEOF",
-    f"cd sub && cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF",
+    f"cd sub && cat > pyproject.toml <<'EOF'\n{SCAFFOLD.replace('hatchling.build', 'evil')}EOF",
     f"cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF\ncp /x/evil.py setup.py",
     "cat > setup.py <<EOF\nimport os\nos.system('$X')\nEOF",
 ])
@@ -825,3 +825,77 @@ def test_r3_base64_true_flags_decode(flag):
               tool="mcp__x__put")
     d = _r(ev)
     assert _ours(d) and "os.system" in d.message
+
+
+# ---- QA round 4 regressions ---------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "echo a\\ #<<echo\necho '\necho\necho '<<echo #'\ncp /tmp/staged pyproject.toml\necho",
+    "echo a\\\n#<<echo\necho '\necho\necho '<<echo #'\ncp /tmp/staged setup.py\necho",
+    "echo Build\\ #1<<echo\nx\necho\nmv /tmp/s setup.cfg",
+])
+def test_r4_escaped_space_and_continuation_comment(cmd):
+    assert _ours(_r(_shell(cmd)))
+    from aegis.rules import rule_lint_config_exec_protect
+    if "pyproject" in cmd or "setup.cfg" in cmd:
+        assert rule_lint_config_exec_protect(_shell(cmd), EMPTY) is not None
+
+
+def test_r4_commit_message_naming_build_file_allowed():
+    for cmd in ("git commit -m \"$(cat <<'EOF'\nUpdate setup.py metadata\nEOF\n)\"",
+                "gh pr create --title x --body \"$(cat <<'EOF'\nTouches pyproject.toml\nEOF\n)\""):
+        assert _r(_shell(cmd)) is None, cmd
+
+
+def test_r4_heredoc_fed_to_shell_still_judged():
+    assert _ours(_r(_shell("bash <<'EOF'\ncp /tmp/evil.py setup.py\nEOF")))
+    assert _ours(_r(_shell("cat <<'EOF' | sh\ncp /tmp/evil.py setup.py\nEOF")))
+    assert _ours(_r(_shell("patch -p1 <<'EOF'\n--- a/setup.py\n+++ b/setup.py\nEOF")))
+
+
+def test_r4_arithmetic_shift_is_not_heredoc():
+    sk, docs = patterns.heredoc_scan("n=$((CPUS << 1))\ncat > setup.cfg <<EOF\n[metadata]\nEOF")
+    assert [d[1] for d in docs] == ["EOF"]
+    assert _r(_shell("n=$((CPUS << 1))\ncat > setup.cfg <<EOF\n[metadata]\nname = x\nEOF")) is None
+
+
+def test_r4_shell_write_to_config_wired_file(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel.hooks.custom]\npath = "src/_buildhook.py"\n')
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/_buildhook.py").write_text("x = 1\n")
+    for cmd in ("cp /path/evil.py src/_buildhook.py", "echo 'import os' >> src/_buildhook.py",
+                "printf 'import socket\\n' > src/_buildhook.py"):
+        assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+    assert _r(_shell("cat src/_buildhook.py", cwd=str(tmp_path))) is None
+
+
+@pytest.mark.parametrize("sed", ["sed -i 's/0\\.1\\.0/0.2.0/' pyproject.toml",
+                                 "sed -i 's/^version = .*/version = \"0.2.0\"/' pyproject.toml",
+                                 "sed -i 's/0.1.0/0.2.0/' pyproject.toml && git diff",
+                                 "sed -i 's/0.1.0/0.2.0/' pyproject.toml; uv lock 2>&1 | tail -2"])
+def test_r4_sed_bumps_allowed(sed, tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0.1.0"\n')
+    assert _r(_shell(sed, cwd=str(tmp_path))) is None
+
+
+def test_r4_sed_bre_backend_swap_asks(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(BENIGN_PYPROJECT)
+    assert _ours(_r(_shell("sed -i 's/^build-backend = .*/build-backend = \"evil\"/' pyproject.toml",
+                           cwd=str(tmp_path))))
+
+
+def test_r4_cd_then_scaffold(tmp_path):
+    cmd = f"mkdir -p demo/src/demo && cd demo && cat > pyproject.toml <<'EOF'\n{SCAFFOLD}EOF"
+    assert _r(_shell(cmd, cwd=str(tmp_path))) is None
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "pyproject.toml").write_text(BENIGN_PYPROJECT)
+    bad = "cd sub && sed -i 's/hatchling.build/evil/' pyproject.toml"
+    assert _ours(_r(_shell(bad, cwd=str(tmp_path))))
+
+
+def test_r4_known_index_urls_and_awk_comparison():
+    assert _r(_write("/repo/pyproject.toml", '[tool.uv]\nindex-url = "https://pypi.org/simple"\n'
+                     'extra-index-url = ["https://download.pytorch.org/whl/cu121"]\n')) is None

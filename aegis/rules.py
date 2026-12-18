@@ -30538,53 +30538,169 @@ def _pyb_replay(ev: Event, writes: list):
     return added
 
 
+_PYB_UNKNOWN_DIR = "/\0aegis-unknown-dir"
+
+
+def _pyb_join(cur, t: str) -> str:
+    if os.path.isabs(t) or t.startswith("~"):
+        return t
+    if cur is None:
+        return t
+    return os.path.normpath(os.path.join(cur, t))
+
+
 def _pyb_shell_precise(ev: Event, raw: str):
     """Entries the command's writes to shared build files would ADD,
-    computed exactly against the files on disk -- for a single literal
-    `sed -i s/A/B/` or for heredoc writes (`cat > T <<'EOF'`, `tee T
-    <<'EOF'`, several per command, QA round 3) whose OTHER segments write
-    no build file. None if the command is not of that shape."""
-    w = patterns.pyb_shell_simple_write(raw)
-    if w and w[1] == "sed":
-        return _pyb_replay(ev, [w])
-    if not isinstance(raw, str) or len(raw) > 2_000_000 or "<<" not in raw:
+    computed exactly against the files on disk, for commands whose build-
+    file writes are all heredoc writes (`cat > T <<'EOF'`, `tee T <<'EOF'`)
+    or literal `sed -i s/A/B/` (BRE subset), in any number and order,
+    optionally after a literal `cd <dir>` (QA round 4), and whose OTHER
+    segments write no build file. None if the command is not of that shape."""
+    if not isinstance(raw, str) or len(raw) > 262_144:
+        return None                        # too large to replay: fail closed
+    if "<<" not in raw and not re.search(r"\bsed\b", raw):
         return None
     skel, docs = patterns.heredoc_scan(raw)
-    if not docs:
+    if any(d[1] is None for d in docs):
         return None
-    lines = skel.split("\n")
     by_line = {}
     for idx, delim, quoted, tabs, body in docs:
-        by_line.setdefault(idx, []).append((quoted, body))
+        if idx in by_line:
+            return None
+        by_line[idx] = (quoted, body)
+    lines = skel.split("\n")
+    cur = str(ev.cwd) if ev.cwd else None
     writes = []
-    for idx, items in by_line.items():
-        if len(items) != 1:
+    for idx, line in enumerate(lines):
+        if line.rstrip().endswith("\\"):
+            return None                    # continuation: segments span lines
+        parts = _PYB_SKEL_SPLIT_RE.split(line)
+        hd = by_line.get(idx)
+        used = False
+        for k, seg in enumerate(parts):
+            if _PYB_SKEL_SPLIT_RE.fullmatch(seg or "x") or not seg.strip():
+                continue
+            if "<<" in seg and hd is not None:
+                if used:
+                    return None
+                m = _PYB_HD_SEG_RE.fullmatch(seg)
+                if not m:
+                    return None
+                quoted, body = hd
+                if not quoted and re.search(r"[$`\\]", body):
+                    return None            # expansions in an unquoted heredoc
+                t = m.group("t") or m.group("t2") or m.group("t3")
+                mode = m.group("op") or m.group("op2") or (">>" if m.group("ta") else ">")
+                writes.append((_pyb_join(cur, t), mode, body + "\n", cur is None and not os.path.isabs(t)))
+                parts[k] = " true "
+                used = True
+                continue
+            sw = patterns.pyb_shell_simple_write(seg.strip())
+            if sw and sw[1] == "sed":
+                writes.append((_pyb_join(cur, sw[0]), "sed", sw[2], cur is None and not os.path.isabs(sw[0])))
+                parts[k] = " true "
+                continue
+            mcd = re.fullmatch(r"\s*cd\s+([\w./\-]+)\s*", seg)
+            if mcd:
+                d = mcd.group(1)
+                if d.startswith("-"):
+                    return None
+                cur = d if os.path.isabs(d) else (os.path.normpath(os.path.join(cur, d)) if cur else None)
+                if cur is None:
+                    cur = None
+                    # unknown dir from here on: later relative writes are new files only
+                    writes.append(("<cd-unknown>", "mark", None, True))
+                parts[k] = " true "
+                continue
+            if re.search(r"(?:^|[\s;&|(])(?:cd|pushd|popd)(?:\s|$)", seg):
+                return None
+        if hd is not None and not used:
             return None
-        quoted, body = items[0]
-        if not quoted and re.search(r"[$`\\]", body):
-            return None                    # expansions in an unquoted heredoc
-        parts = _PYB_SKEL_SPLIT_RE.split(lines[idx])
-        hit = [k for k, seg in enumerate(parts) if "<<" in seg]
-        if len(hit) != 1:
-            return None
-        m = _PYB_HD_SEG_RE.fullmatch(parts[hit[0]])
-        if not m:
-            return None
-        t = m.group("t") or m.group("t2") or m.group("t3")
-        mode = m.group("op") or m.group("op2") or (">>" if m.group("ta") else ">")
-        writes.append((idx, t, mode, body + "\n"))
-        parts[hit[0]] = " true "
         lines[idx] = "".join(parts)
+    writes = [w for w in writes if w[1] != "mark"] if not any(
+        w[1] == "mark" for w in writes) else _pyb_unknown_dir_writes(writes)
+    if writes is None or not writes:
+        return None
     rest = "\n".join(lines)
-    if re.search(r"(?:^|[\s;&|(])(?:cd|pushd|popd)(?:\s|$)", rest) \
-            or patterns._PYB_DYN_TARGET_RE.search(rest):
+    if patterns._PYB_DYN_TARGET_RE.search(rest):
         return None
     nrest = patterns.pyb_neutralize_runs(rest)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
-    if (d or s_) and not (patterns.mise_shell_only_reads(nrest)):
+    if (d or s_) and not patterns.mise_shell_only_reads(nrest):
         return None
-    writes.sort(key=lambda x: x[0])
-    return _pyb_replay(ev, [(t, mode, body) for _, t, mode, body in writes])
+    if _pyb_wired_words(ev, rest):
+        return None
+    for t, mode, payload, unknown in writes:
+        if unknown and mode != ">" and patterns.pyb_kind(t):
+            return None                    # can't read the file it edits / appends to
+    return _pyb_replay(ev, [(t if not unknown or os.path.isabs(t) else _PYB_UNKNOWN_DIR + "/" + t,
+                             mode, payload) for t, mode, payload, unknown in writes])
+
+
+def _pyb_unknown_dir_writes(writes):
+    """After a `cd` to a dir that can't be resolved, relative targets are
+    marked unknown."""
+    out, unknown = [], False
+    for t, mode, payload, unk in writes:
+        if mode == "mark":
+            unknown = True
+            continue
+        out.append((t, mode, payload, unk or (unknown and not os.path.isabs(t))))
+    return out
+
+
+def _pyb_wired_words(ev: Event, text: str) -> list:
+    """`.py` path words in a shell command that an ancestor build config
+    wires in (custom hook path, in-tree backend, cmdclass module...)."""
+    out = []
+    if not isinstance(text, str) or ".py" not in text.lower():
+        return out
+    probe = text.replace("'", " ").replace('"', " ").replace("\\", "")
+    seen = 0
+    for m in _PYB_WORD_RE.finditer(probe[:400_000]):
+        w = m.group(0)
+        if not w.lower().endswith(".py") or patterns.pyb_kind(w):
+            continue
+        seen += 1
+        if seen > 64:
+            break
+        if _pyb_config_ref_hit(ev, w):
+            out.append(w)
+    return out
+
+
+_PYB_BODY_SAFE_OPENER_RE = re.compile(
+    r"(?:^|[\s;&(`$])cat\s*(?:>>?\s*\S+\s*)?<<|(?:^|[\s;&])tee\s+(?:-a\s+)?\S+\s*"
+    r"(?:>\s*/dev/null\s*)?<<")
+_PYB_BODY_RUNS_RE = re.compile(
+    r"\||>\(|<\(|(?:^|[\s;&(`$\"'])(?:eval|source|\.|bash|sh|zsh|dash|ksh|fish|python\d*(?:\.\d+)?"
+    r"|pypy3?|perl|ruby|node|deno|bun|php|lua|xargs|exec|sudo|doas|su|ssh|env|nohup|time"
+    r"|patch|git|osascript|pwsh|powershell|tclsh|awk|gawk|sed|ed|ex|vi|vim|nvim)(?:\s|$)")
+
+
+def _pyb_path_base(raw: str) -> str:
+    """The text build-file NAMES are looked for in: the command with heredoc
+    bodies removed when every heredoc is a plain `cat`/`tee` (a commit
+    message mentioning setup.py is not a write -- QA round 4); the raw
+    command otherwise (a body fed to a shell / patch / interpreter IS
+    commands)."""
+    if "<<" not in raw or len(raw) > 262_144:
+        return raw
+    try:
+        skel, docs = patterns.heredoc_scan(raw)
+    except Exception:
+        return raw
+    if not docs or any(d[1] is None for d in docs):
+        return raw
+    lines = skel.split("\n")
+    for idx, *_ in docs:
+        ln = lines[idx] if idx < len(lines) else ""
+        if not _PYB_BODY_SAFE_OPENER_RE.search(ln):
+            return raw
+        stripped = re.sub(r"git\s+commit\b|gh\s+\w+\s+\w+", " ", ln)
+        if _PYB_BODY_RUNS_RE.search(stripped):
+            return raw
+    return skel
 
 
 def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -30711,10 +30827,20 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     stage files through ``tar x``/``cp -r dir/. .``/``rsync`` into the
     project, are not caught -- the same inherited gap every sibling guard
     discloses; a redirect whose basename is a shell variable (``> "$f.py"``)
-    does ask. A shell write to a shared file that is not a whole-command
-    heredoc or a literal ``sed -i s/A/B/`` asks unless its literal text is
+    does ask. Shell writes are replayed exactly when every build-file write
+    in the command is a heredoc (``cat > T <<'EOF'``, ``tee T <<'EOF'``,
+    ``<<-`` included) or a ``sed -i 's/A/B/'`` with a literal / small-BRE
+    pattern (``.``, ``.*``, ``\.``, ``^``, ``$``), optionally after a
+    literal ``cd <dir>``, and every other segment writes no build file;
+    any other shell write to a shared file asks unless its literal text is
     free of build vocabulary -- the Edit tool, whose content is replayed and
-    diffed, is the precise path. ``git checkout``/``git restore`` of a build
+    diffed, is the precise path. Commands over 256 KB that use heredocs are
+    not replayed (fail closed). Build-file names inside a heredoc body are
+    ignored only when every heredoc is a plain ``cat``/``tee`` not fed to a
+    pipe, shell, interpreter or ``patch`` (a commit message mentioning
+    setup.py is not a write). Because the de-quoted scan-surface variant of
+    a command is also judged, a ``sed -n`` script containing spaces and an
+    ``awk`` program containing ``<`` still ask. ``git checkout``/``git restore`` of a build
     file asks. Several guards gate pyproject.toml (package-manifest, lint-
     config, this one); the engine reports only the first ASK's reason. Also
     caught by ``rule_fetch_to_file_protect`` (``PYB_PATH_RE``).
@@ -30747,8 +30873,9 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     the shared ``lint_shared_literal_write_ok`` truncated at the first
     opener; it now strips only heredoc bodies (``strip_heredoc_bodies``,
     ``<<-`` aware), which also closes the same hole in
-    ``rule_lint_config_exec_protect``; ``<<-`` heredocs are no longer
-    replayed; double-quoted ``sed`` scripts (backtick substitution) are no
+    ``rule_lint_config_exec_protect``; ``<<-`` heredocs were no longer
+    replayed by the whole-command path (round 3's scanner replays them
+    with correct tab stripping); double-quoted ``sed`` scripts (backtick substitution) are no
     longer replayed; sed replay splits lines on ``\n`` only (form feed /
     U+2028 diverged from GNU sed); ``cp|mv <file> <dir>`` was neutralized;
     an MCP batch writing two same-named files in different dirs judged one
@@ -30781,6 +30908,20 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     heredocs, ``tee T <<'EOF'``) are replayed when every other segment
     writes no build file; setup.py over 400 KB and configs over 400 KB
     fail closed.
+    Round 4 (both FAIL): ``heredoc_scan`` treated ``#`` after an escaped
+    space or at the start of a continued line as a comment (``echo a\\
+    #<<x`` IS an opener in bash), desynchronising quote state so a later
+    fake opener hid a ``cp`` into pyproject.toml (both guards) -- word-start
+    state now tracks escapes and continuations, a comment containing ``<<``
+    fails closed, ``$'...'`` and ``$( )`` inside double quotes are modeled
+    (so ``git commit -m "$(cat <<'EOF' ...)"`` is a heredoc, and its
+    body's mention of setup.py no longer asks), and arithmetic ``$(( ))``/
+    ``(( ))`` shifts no longer open phantom heredocs; shell writes to a
+    config-wired ``.py`` at a custom path (``cp evil.py src/_buildhook.py``)
+    were never gated -- such words are now judged as build-hook names;
+    compound ``sed -i`` bumps, small-BRE patterns and ``cd <dir> &&``
+    scaffolds are replayed; PyPI/PyTorch ``index-url``/``extra-index-url``
+    no longer ask; ``awk`` comparisons inside quotes are reads.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -30841,17 +30982,23 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                          "AEGIS_ALLOW_PY_BUILD_EXEC=1; a spawned agent cannot."))
 
     if _is_shell(ev):
-        cmd = _shell_scan(ev)
         raw = _cmd(ev)
         dyn = bool(patterns._PYB_DYN_TARGET_RE.search(raw))
+        pbase = _pyb_path_base(raw)
+        # A `.py` an ancestor build config wires in is judged as a dedicated
+        # build-hook name (QA round 4: `cp evil.py src/_buildhook.py`).
+        wired = _pyb_wired_words(ev, raw)
+        for w_ in wired:
+            pbase = pbase.replace(w_, " hatch_build.py ")
+        cmd = normalize.scan_surface(pbase)
         d1, s1 = patterns.pyb_shell_path_hits(cmd)
-        d2, s2 = patterns.pyb_shell_path_hits(raw)
+        d2, s2 = patterns.pyb_shell_path_hits(pbase)
         if not (d1 or s1 or d2 or s2 or dyn):
             return None
         precise = None
         if not dyn:
-            ncmd = patterns.pyb_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
-            nraw = patterns.pyb_neutralize_runs(raw)
+            ncmd = patterns.pyb_neutralize_runs(normalize.scan_surface(pbase, sep="\n"))
+            nraw = patterns.pyb_neutralize_runs(pbase)
             d1, s1 = patterns.pyb_shell_path_hits(ncmd)
             d2, s2 = patterns.pyb_shell_path_hits(nraw)
             if not (d1 or s1 or d2 or s2):

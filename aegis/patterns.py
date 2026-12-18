@@ -11415,28 +11415,76 @@ _HEREDOC_WORD_RE = re.compile(r"""\s*((?:[^\s;&|<>()'"\\]|\\.|'[^'\n]*'|"(?:[^"\
 
 
 def heredoc_scan(text: str):
+    """Cached `_heredoc_scan` (the shell branch of py-build-exec-protect and
+    the shared literal-write check scan the same command several times)."""
+    if not isinstance(text, str):
+        return "", ()
+    if "<<" not in text:
+        return text, ()
+    return _heredoc_scan_cached(text)
+
+
+@functools.lru_cache(maxsize=8)
+def _heredoc_scan_cached(text: str):
+    skel, docs = _heredoc_scan(text)
+    return skel, tuple(docs)
+
+
+def _heredoc_scan(text: str):
     """Bash-faithful heredoc scan: (skeleton, docs). `skeleton` is `text`
     with every heredoc BODY (and its terminator line) removed; `docs` is a
     list of (skeleton_line_index, delimiter, quoted, tab_strip, body) in
-    order. Quote-, escape- and comment-aware: a `<<` inside '...' / "..." /
-    $'...', after a backslash, or after an unquoted `#` comment is not an
-    opener (QA round 3), and quote state carries across lines. `<<<` is a
-    here-string. A heredoc with no terminator runs to the end, as in bash."""
+    order; a delimiter of None marks an opener this scanner cannot judge
+    (callers fail closed).
+
+    Tracks, like bash: '...', "...", $'...' (backslash escapes), `$(...)`
+    nested inside double quotes (its `<<` IS a heredoc -- QA round 4),
+    backslash escapes, line continuations (a backslash-newline joins the
+    next physical line into the same word), and comments -- a `#` starts a
+    comment only at the start of a WORD (after unescaped whitespace or a
+    metacharacter, or at the start of a line that is not a continuation;
+    QA round 4: `a\\ #<<x` is an opener). A comment that itself contains
+    `<<` is reported as ambiguous (fail closed). `<<<` is a here-string. A
+    heredoc with no terminator runs to the end, as in bash."""
     lines = text.split("\n")
     skel, docs = [], []
-    q = ""                                       # current quote: "'", '"', or ""
+    stack = []                         # contexts: "'", '"', "$'", "(" (subst inside ""), "A" (arith)
+    adepth = []
+    ws_meta = " \t;&|()<>"
+    cont_ws = True                     # word-start state carried over a continuation
     i = 0
+    pending = []
     while i < len(lines):
         line = lines[i]
         skel.append(line)
         i += 1
-        pending = []
         j, n = 0, len(line)
+        word_start = cont_ws
+        continued = False
         while j < n:
             c = line[j]
+            q = stack[-1] if stack else ""
             if q == "'":
                 if c == "'":
-                    q = ""
+                    stack.pop()
+                j += 1
+                continue
+            if q == "$'":
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'":
+                    stack.pop()
+                j += 1
+                continue
+            if q == "A":                       # $(( )) / (( )): `<<` is a shift
+                if c == "(":
+                    adepth[-1] += 1
+                elif c == ")":
+                    adepth[-1] -= 1
+                    if adepth[-1] <= 0:
+                        stack.pop()
+                        adepth.pop()
                 j += 1
                 continue
             if q == '"':
@@ -11444,20 +11492,61 @@ def heredoc_scan(text: str):
                     j += 2
                     continue
                 if c == '"':
-                    q = ""
+                    stack.pop()
+                elif line.startswith("$((", j):
+                    stack.append("A")
+                    adepth.append(2)
+                    j += 3
+                    continue
+                elif line.startswith("$(", j):
+                    stack.append("(")
+                    j += 2
+                    word_start = True
+                    continue
                 j += 1
                 continue
+            # unquoted, or inside a $( ) nested in double quotes
             if c == "\\":
+                if j == n - 1:
+                    continued = True
+                    cont_ws = word_start
+                    j += 1
+                    continue
                 j += 2
+                word_start = False
                 continue
-            if c in "'\"":
-                q = c
+            if c == "'":
+                if j > 0 and line[j - 1] == "$" and (j < 2 or line[j - 2] != "\\"):
+                    stack.append("$'")
+                else:
+                    stack.append("'")
                 j += 1
+                word_start = False
                 continue
-            if c == "#" and (j == 0 or line[j - 1] in " \t;&|()"):
+            if c == '"':
+                stack.append('"')
+                j += 1
+                word_start = False
+                continue
+            if q == "(" and c == ")":
+                stack.pop()
+                j += 1
+                word_start = False
+                continue
+            if line.startswith("$((", j) or (line.startswith("((", j) and word_start):
+                # arithmetic expansion / command (QA round 4: `$((x << 1))`
+                # opened a phantom heredoc)
+                stack.append("A")
+                adepth.append(2)
+                j += 3 if c == "$" else 2
+                continue
+            if c == "#" and word_start:
+                if "<<" in line[j:]:
+                    docs.append((len(skel) - 1, None, False, False, ""))
                 break                            # comment to end of line
             if line.startswith("<<<", j):
                 j += 3
+                word_start = True
                 continue
             if line.startswith("<<", j):
                 k = j + 2
@@ -11475,17 +11564,24 @@ def heredoc_scan(text: str):
                                        re.sub(r"\\(.)", r"\1", mm.group(2))
                                        if mm.group(2) is not None else mm.group(3)), word)
                     quoted = any(ch in word for ch in "'\"\\")
-                    if "$" in word or "`" in word:
+                    if "$" in word or "`" in word or word.endswith("\\"):
                         pending.append((len(skel) - 1, None, quoted, tabs))
                     else:
                         pending.append((len(skel) - 1, delim, quoted, tabs))
                     j = m.end()
+                    word_start = False
                     continue
+                pending.append((len(skel) - 1, None, False, tabs))
                 j += 2
                 continue
+            word_start = c in ws_meta
             j += 1
-        if q:
+        if not continued:
+            cont_ws = True
+        if stack and stack[-1] in ("'", '"', "$'", "A"):
             continue                             # quote spans the newline: no bodies yet
+        if continued:
+            continue                             # logical line continues
         for idx, delim, quoted, tabs in pending:
             if delim is None:
                 docs.append((idx, None, quoted, tabs, ""))
@@ -11499,6 +11595,9 @@ def heredoc_scan(text: str):
                     break
                 body.append(cmp_ if tabs else bl)
             docs.append((idx, delim, quoted, tabs, "\n".join(body)))
+        pending = []
+    for idx, delim, quoted, tabs in pending:
+        docs.append((idx, None, quoted, tabs, ""))
     return "\n".join(skel), docs
 
 
@@ -21209,14 +21308,17 @@ def pyproject_unsafe_entries(content, wrap: str = "") -> list:
                 if isinstance(s, dict) and s.get("url") and not _PYB_KNOWN_INDEXES.match(
                         str(s.get("url")).strip()):
                     out.append((f"uv index {str(s.get('url'))[:60]!r}", ("uvidx", _pyb_norm(s))))
+        def _idx_ok(v):
+            vals = v if isinstance(v, list) else [v]
+            return all(isinstance(x, str) and _PYB_KNOWN_INDEXES.match(x.strip()) for x in vals)
         for key in ("index-url", "extra-index-url", "find-links",
                     "python-install-mirror", "python-downloads-json-url", "pypy-install-mirror"):
-            if uv.get(key):
+            if uv.get(key) and not (key in ("index-url", "extra-index-url") and _idx_ok(uv[key])):
                 out.append((f"uv {key}", ("uvkey", key, _pyb_norm(uv[key]))))
         pip = uv.get("pip")
         if isinstance(pip, dict):
             for key in ("index-url", "extra-index-url", "find-links"):
-                if pip.get(key):
+                if pip.get(key) and not (key != "find-links" and _idx_ok(pip[key])):
                     out.append((f"uv pip {key}", ("uvkey", "pip." + key, _pyb_norm(pip[key]))))
     for t in _PYB_DEP_TOOLS:
         if isinstance(tool.get(t), dict):
@@ -21369,7 +21471,7 @@ def _pyb_sed_skip_re(sc: str, i: int, d: str) -> int:
 
 
 def _pyb_sed_script_readonly(sc: str) -> bool:
-    """Left-to-right parse of a sed script: only addresses (numbers, `$`,
+    r"""Left-to-right parse of a sed script: only addresses (numbers, `$`,
     /re/, \cREc), `!`, `{}`, `;` and print-ish commands (p P l n N q Q =
     d D), plus `s///` whose flags are only g p i I m M / digits. No w, W,
     e, r, R, or s///w|e (QA round 3)."""
@@ -21413,7 +21515,8 @@ def _pyb_readonly_seg(seg: str) -> bool:
     `system`/pipes, `sed -n` without `w`/`e`/`-i`, `jq`/`yq`/`tomlq`
     without `-i` -- reads, whatever file they name (QA round 2). No
     redirects, substitutions or backticks anywhere in the segment."""
-    if any(c in seg for c in "`<>") or "$(" in seg or "\n" in seg:
+    unq = re.sub(r"'[^']*'", "", seg)
+    if any(c in seg for c in "`>") or any(c in unq for c in "<") or "$(" in seg or "\n" in seg:
         return False
     try:
         words = shlex.split(seg, posix=True)
@@ -21582,11 +21685,13 @@ def pyb_shell_simple_write(raw: str):
     m = _PYB_SED_RE.match(raw)
     if m:
         a, b = m.group("a"), m.group("b")
-        if re.search(r"[\\*\[\]^$&+?{}()|]", a + b) or "\n" in a + b or not a:
+        # A small BRE subset is modeled exactly: literal chars, `.`, `.*`,
+        # `\.`, `^` at the start, `$` at the end; the replacement is literal
+        # (QA round 4: `s/0\.1\.0/0.2.0/`, `s/^version = .*/.../`).
+        if not _PYB_SED_BRE_RE.fullmatch(a) or not re.fullmatch(r"[^\\&\n]*", b) or not a:
             return None
-        if m.group("q") == '"' and re.search(r"[`$\\!]", a + b):
+        if m.group("q") == '"' and re.search(r"[`$\\!]", a.rstrip("$") + b):
             return None                         # double quotes: substitutions
-
         t = m.group("t")
         if not re.fullmatch(r"[\w./\-~]+", t):
             return None
@@ -21594,11 +21699,41 @@ def pyb_shell_simple_write(raw: str):
     return None
 
 
+_PYB_SED_BRE_RE = re.compile(r"\^?(?:[^\\*\[\]^$&+?{}()|.\n]|\\\.|\.\*?)*\$?")
+
+
+def _pyb_bre_to_re(a: str) -> str:
+    out, i = [], 0
+    if a.startswith("^"):
+        out.append("^")
+        i = 1
+    end = ""
+    body = a[i:]
+    if body.endswith("$") and not body.endswith("\\$"):
+        body, end = body[:-1], "$"
+    k = 0
+    while k < len(body):
+        c = body[k]
+        if c == "\\" and k + 1 < len(body):
+            out.append(re.escape(body[k + 1]))
+            k += 2
+        elif c == "." and body[k + 1:k + 2] == "*":
+            out.append("[^\\n]*")
+            k += 2
+        elif c == ".":
+            out.append("[^\\n]")
+            k += 1
+        else:
+            out.append(re.escape(c))
+            k += 1
+    return "".join(out) + end
+
+
 def pyb_apply_sed(text: str, a: str, b: str, glob: bool) -> str:
     """GNU sed `s/A/B/[g]` with literal A (`.` = any char) and B, applied per
     `\n`-delimited line -- sed's line model, NOT str.splitlines(), which
     also splits on form feed / vertical tab / U+2028 (QA round 2)."""
-    rx = re.compile(re.escape(a).replace("\\.", "[^\\n]"))
+    rx = re.compile(_pyb_bre_to_re(a))
     return "\n".join(rx.sub(lambda _m: b, line, count=0 if glob else 1)
                      for line in text.split("\n"))
 
