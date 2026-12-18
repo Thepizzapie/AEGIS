@@ -7535,13 +7535,80 @@ _HTTP_RC_HARMLESS_REDIR_RE = re.compile(
     r"\d*>{1,2}\s*(?:/dev/null|&\d|&-)|&>\s*/dev/null|\d*<&?\d?")
 
 
+def shell_segments(cmd: str):
+    """Split a shell command into simple-command segments on UNQUOTED,
+    UNESCAPED `; & | ( ) { }` and newlines (quotes kept in the pieces).
+    None -- callers fail closed -- on an unbalanced quote or any command
+    substitution (`$(`, backtick) outside single quotes, whose inner
+    commands a flat split cannot see. QA round 10 of py-build-exec-protect:
+    the regex split cut `X=';:' cp evil setup.py` inside the quotes, turning
+    the real command into arguments of `:`."""
+    if not isinstance(cmd, str):
+        return None
+    out, cur, q, i, n = [], [], None, 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            cur.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if q == '"':
+            if c == "\\" and i + 1 < n:
+                cur.append(cmd[i:i + 2])
+                i += 2
+                continue
+            if c == "`" or cmd.startswith("$(", i):
+                return None
+            cur.append(c)
+            if c == '"':
+                q = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            cur.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if c == "`" or cmd.startswith("$(", i):
+            return None
+        if c in "'\"":
+            q = c
+            cur.append(c)
+            i += 1
+            continue
+        if c in ";&|(){}\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    if q:
+        return None
+    out.append("".join(cur))
+    # Compound-command keywords start a new simple command (`for x do cp
+    # ...`); they sit in command position, before any quote in the piece.
+    res = []
+    for piece in out:
+        k = min([piece.find(c) for c in "'\"\\" if c in piece] or [len(piece)])
+        head_, tail_ = piece[:k], piece[k:]
+        parts = re.split(r"(?<!\S)(?:do|then|else|elif)(?!\S)", head_)
+        parts[-1] += tail_
+        res.extend(parts)
+    return res
+
+
 def http_client_rc_shell_only_reads(cmd: str) -> bool:
     """True if every simple command in `cmd` is a read-only/delete verb and
     nothing is redirected into a file."""
     stripped = _HTTP_RC_HARMLESS_REDIR_RE.sub(" ", cmd)
     if ">" in stripped:
         return False
-    for seg in _HTTP_RC_SEG_SPLIT_RE.split(stripped):
+    segs = shell_segments(stripped)
+    if segs is None:
+        return False
+    for seg in segs:
         words = seg.split()
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
@@ -9771,13 +9838,52 @@ def mise_shell_path_hit(cmd) -> bool:
 _MISE_GIT_SAFE_SUBS = frozenset(("status", "diff", "log", "show", "add", "commit",
                                  "blame", "ls-files", "grep", "check-ignore", "rm", "tag"))
 _MISE_GIT_BAD_RE = re.compile(
-    r"(?:^|\s)(?:-c\b|--exec-path|--output\b|-o\b|--ext-diff|--textconv)"
-    r"|GIT_\w+=|PAGER=|LESSOPEN=", re.IGNORECASE)
+    r"(?:^|\s)(?:-c\b|--config-env|--exec-path|--output\b|-o\b|--ext-diff|--textconv)"
+    r"|GIT_\w+=|PAGER=|LESSOPEN=|EDITOR=|VISUAL=", re.IGNORECASE)
 # `git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` (any prefix: `--open`)
 # RUNS <cmd> with the matched paths appended (QA round 9 of
 # py-build-exec-protect: `git grep -Ocp\ evil.py -l x -- setup.py` copied
 # over setup.py). Case-sensitive: lowercase `-o` is `--only-matching`.
-_MISE_GIT_PAGER_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z]*O|--op(?:e(?:n(?:-[\w-]*)?)?)?(?:=|\s|$))")
+_MISE_GIT_PAGER_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z0-9]*O|--op(?:e(?:n(?:-[\w-]*)?)?)?(?:=|\s|$))")
+
+
+def git_grep_runs_pager(rest) -> bool:
+    """`git grep` with -O<cmd> / --open-files-in-pager in any spelling:
+    quotes and backslashes removed first (`'-Ocp x'`, `\\-O`, `-l''O`),
+    digits allowed in the bundle (`-2O`) -- QA round 10."""
+    words = [re.sub(r"[\'\"\\]", "", w) for w in rest]
+    if _git_subcommand(words) != "grep":
+        return False
+    return bool(_MISE_GIT_PAGER_RE.search(" " + " ".join(words)))
+
+
+_GIT_GLOBAL_VALUE_OPTS = frozenset(("-C", "--git-dir", "--work-tree", "--namespace",
+                                    "--attr-source", "--super-prefix", "--list-cmds",
+                                    "--exec-path", "--config-env", "-c"))
+_GIT_GLOBAL_FLAG_OPTS = frozenset(("--no-pager", "-P", "--paginate", "-p", "--bare",
+                                   "--no-replace-objects", "--literal-pathspecs",
+                                   "--glob-pathspecs", "--noglob-pathspecs",
+                                   "--icase-pathspecs", "--no-optional-locks", "--no-lazy-fetch"))
+
+
+def _git_subcommand(rest: list) -> str:
+    """git's subcommand after its GLOBAL options (QA round 10: `git
+    --namespace status mv -f x setup.py` took `status` for the subcommand).
+    '' when an unknown leading option makes it ambiguous."""
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        if not w.startswith("-"):
+            return w
+        name = w.split("=", 1)[0]
+        if name in _GIT_GLOBAL_VALUE_OPTS:
+            i += 1 if "=" in w else 2
+            continue
+        if w in _GIT_GLOBAL_FLAG_OPTS:
+            i += 1
+            continue
+        return ""
+    return ""
 
 
 def mise_shell_only_reads(cmd: str) -> bool:
@@ -9790,7 +9896,10 @@ def mise_shell_only_reads(cmd: str) -> bool:
     stripped = _HTTP_RC_HARMLESS_REDIR_RE.sub(" ", cmd)
     if ">" in stripped:
         return False
-    for seg in _HTTP_RC_SEG_SPLIT_RE.split(stripped):
+    segs = shell_segments(stripped)
+    if segs is None:
+        return False
+    for seg in segs:
         words = seg.split()
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
@@ -9806,11 +9915,10 @@ def mise_shell_only_reads(cmd: str) -> bool:
             continue
         if verb == "git":
             rest = words[1:]
-            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) \
-                    or _MISE_GIT_PAGER_RE.search(" " + " ".join(rest)):
+            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) or git_grep_runs_pager(rest):
                 return False
-            sub = next((w for w in rest if not w.startswith("-")), "")
-            if sub.lower() in _MISE_GIT_SAFE_SUBS:
+            sub = _git_subcommand(rest)
+            if sub and sub.lower() in _MISE_GIT_SAFE_SUBS:
                 continue
             return False
         if verb not in HTTP_RC_SAFE_VERBS:
@@ -11617,6 +11725,20 @@ def heredoc_ambiguous(text: str) -> bool:
     return any(d[1] is None for d in heredoc_scan(text)[1])
 
 
+def _git_output_to_gated(seg: str) -> bool:
+    """A git segment whose output is redirected into a config / build file
+    (or a dynamic name) -- not into an unrelated file like /tmp/old.toml
+    (QA round 10 false positives)."""
+    for m in re.finditer(r"(?:\d*|&)>>?\|?\s*(\S+)", seg):
+        t = m.group(1).strip("'\"")
+        if t in ("/dev/null", "/dev/stdout", "/dev/stderr") or t.startswith("&"):
+            continue
+        if re.search(r"[$`*?\[{]", t) or LINT_CONFIG_PATH_RE.search(" " + t) \
+                or PYB_PATH_RE.search(" " + t):
+            return True
+    return False
+
+
 def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     """True if `cmd` (raw) writes the shared file only with literal text
     that names no gated key. `gated`, when given, is a predicate on the
@@ -11654,7 +11776,10 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
             q = ch
         elif ch in "*?[{":
             return False
-    for seg in _HTTP_RC_SEG_SPLIT_RE.split(head):
+    segs = shell_segments(head)
+    if segs is None:
+        return False
+    for seg in segs:
         words = [w for w in re.split(r"\s+", re.sub(r"\d*>>?\s*\S+|<<-?\s*\S+", " ", seg)) if w]
         while words and (_HTTP_RC_ASSIGN_RE.match(words[0])
                          or words[0].lower() in ("then", "do", "else", "{", "!")):
@@ -11665,8 +11790,8 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
         if verb not in _LINT_LITERAL_VERBS:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \
                     and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])) \
-                    and not _MISE_GIT_PAGER_RE.search(" " + " ".join(words[1:])) \
-                    and ">" not in re.sub(r"\d*>&\d+|\d*>\s*/dev/null|&>\s*/dev/null", " ", seg) \
+                    and not git_grep_runs_pager(words[1:]) \
+                    and not _git_output_to_gated(seg) \
                     and "|" not in head:
                 # git output is NOT literal text: never redirected or piped
                 # into the target (QA round 9 of py-build-exec-protect:
@@ -21453,7 +21578,7 @@ def pyb_text_names_gated(text, kind: str) -> bool:
 # `add_imports`) makes a fixer insert an import (QA round 9).
 _PYB_FIXER_TOOLS = frozenset(("ruff", "black", "isort", "yapf", "autopep8", "pyproject-fmt",
                               "toml-sort", "taplo", "docformatter", "pyupgrade", "add-trailing-comma"))
-_PYB_FIXER_CHECK_FLAGS = frozenset(("--check", "--diff", "--check-only", "-c", "--dry-run"))
+_PYB_FIXER_CHECK_FLAGS = frozenset(("--check", "--diff", "--check-only", "--dry-run"))
 _PYB_CHECK_TOOLS = frozenset((
     "ruff", "black", "isort", "flake8", "pylint", "mypy", "dmypy", "pyright", "basedpyright",
     "validate-pyproject", "taplo", "pyproject-fmt", "toml-sort", "yapf", "autopep8",
@@ -21467,6 +21592,25 @@ _PYB_RUNNERS = {"uv": "run", "poetry": "run", "pdm": "run", "hatch": "run", "pip
 _PYB_RUNNER_VALUE_FLAGS = frozenset(("--project", "--directory", "--with", "--python", "-p",
                                      "--env", "-e", "--group", "--extra", "-n", "--name",
                                      "--package", "--spec"))
+# Per-runner option tables (value-taking, flag) -- QA round 10: a single
+# table took uv's `-n` (--no-cache) as value-taking and skipped the verb.
+_PYB_RUNNER_FLAGS = {
+    "uv": ({"--project", "--directory", "--with", "--python", "-p", "--group", "--extra",
+            "--package", "--with-requirements", "--env-file", "--index", "--index-url"},
+           {"--no-project", "--no-sync", "--frozen", "--locked", "-q", "--quiet", "-v",
+            "--verbose", "--isolated", "--active", "--no-dev", "--all-extras", "-n",
+            "--no-cache", "--offline", "--all-packages", "--exact"}),
+    "poetry": ({"--directory", "-C", "--project", "-P"},
+               {"-q", "--quiet", "-v", "-vv", "-vvv", "--no-interaction", "-n", "--ansi",
+                "--no-ansi", "--no-plugins", "--no-cache"}),
+    "pdm": ({"-p", "--project", "-r"}, {"-q", "-v", "--verbose", "-g", "--global", "-s",
+                                        "--site-packages", "--venv"}),
+    "hatch": ({"-e", "--env"}, {"-q", "-v"}),
+    "pipx": ({"--spec", "--python"}, {"--no-cache", "-q", "-v"}),
+    "rye": ({"--pyproject"}, {"-q", "-v"}),
+    "pixi": ({"-e", "--environment", "--manifest-path"}, {"--frozen", "--locked", "-q", "-v"}),
+    "conda": ({"-n", "--name", "-p", "--prefix"}, {"--no-capture-output", "--live-stream"}),
+}
 _PYB_PY_RE = re.compile(r"python(?:\d(?:\.\d+)?)?(?:\.exe)?|pypy3?")
 _PYB_HARMLESS_REDIR_RE = re.compile(r"\d*>&\d+|&>\s*/dev/null|\d*>\s*/dev/null|<\s*/dev/null")
 
@@ -21546,6 +21690,8 @@ def _pyb_readonly_seg(seg: str) -> bool:
     `system`/pipes, `sed -n` without `w`/`e`/`-i`, `jq`/`yq`/`tomlq`
     without `-i` -- reads, whatever file they name (QA round 2). No
     redirects, substitutions or backticks anywhere in the segment."""
+    if len(seg) > 20_000:
+        return False                       # shlex is quadratic on one huge token
     unq = re.sub(r"'[^']*'", "", seg)
     if any(c in seg for c in "`>") or any(c in unq for c in "<") or "$(" in seg or "\n" in seg:
         return False
@@ -21634,9 +21780,22 @@ def pyb_neutralize_runs(cmd: str) -> str:
         def _v(j):
             return words[j].replace("\\", "/").rsplit("/", 1)[-1].lower() if j < len(words) else ""
         if _v(i) in _PYB_RUNNERS and _v(i + 1) == _PYB_RUNNERS[_v(i)]:
+            runner = _v(i)
             i += 2
+            known = _PYB_RUNNER_FLAGS.get(runner, ({}, set()))
+            bad = False
             while i < len(words) and words[i].startswith("-"):
-                i += 2 if words[i] in _PYB_RUNNER_VALUE_FLAGS else 1
+                f = words[i].split("=", 1)[0]
+                if f in known[0]:
+                    i += 1 if "=" in words[i] else 2
+                elif f in known[1]:
+                    i += 1
+                else:
+                    bad = True             # unknown runner option: no neutralizing
+                    break
+            if bad:
+                out.append(seg)
+                continue
         elif _v(i) in ("npx", "pipx", "uvx"):
             i += 1
         verb = _v(i)
@@ -21656,9 +21815,17 @@ def pyb_neutralize_runs(cmd: str) -> str:
                 out.append(seg)
                 continue
         if verb in _PYB_FIXER_TOOLS and not (
-                (verb == "ruff" and rest[:1] == ["check"] and not any(
-                    w.startswith(("--fix", "--unsafe-fixes", "--add-noqa")) for w in rest))
-                or any(w in _PYB_FIXER_CHECK_FLAGS for w in rest)):
+                # `ruff check` fixes when the config says `fix = true` or
+                # `--config fix=true` is passed (QA round 10): only an
+                # explicit --no-fix / --diff run is neutral.
+                (verb == "ruff" and rest[:1] == ["check"]
+                 and any(w in ("--no-fix", "--diff") for w in rest)
+                 and not any(w.startswith(("--fix", "--unsafe-fixes", "--add-noqa", "--config"))
+                             for w in rest))
+                or (verb != "ruff" and any(w in _PYB_FIXER_CHECK_FLAGS for w in rest))
+                or (verb == "ruff" and any(w in ("--check", "--diff") for w in rest)
+                    and not any(w.startswith("--config") for w in rest))
+                or (verb == "isort" and "-c" in rest)):
             out.append(seg)                   # may rewrite the file
             continue
         if verb in _PYB_CHECK_TOOLS and not any(

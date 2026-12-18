@@ -513,7 +513,7 @@ def test_r1_shell_bypasses(cmd):
     "python3 -X dev setup.py build",
     "python setup.py build_ext --inplace 2>&1 | tail -20",
     "python setup.py build > build.log 2>&1",
-    "ruff check setup.py", "mypy setup.py", "black --check setup.py",
+    "ruff check --no-fix setup.py", "mypy setup.py", "black --check setup.py",
     "python -m py_compile setup.py",
     "validate-pyproject pyproject.toml",
     "python -m pytest -c pyproject.toml",
@@ -1224,7 +1224,7 @@ def test_r8_commit_message_naming_wired_hook_allowed(wired):
 
 
 def test_r8_ruff_check_wired_hook_allowed(wired):
-    assert _r(_shell("ruff check build_tools/hook.py", cwd=str(wired))) is None
+    assert _r(_shell("ruff check --no-fix build_tools/hook.py", cwd=str(wired))) is None
 
 
 @pytest.mark.parametrize("cmd", [
@@ -1288,7 +1288,7 @@ def test_r9_fixers_on_build_file_ask(cmd):
     assert _ours(_r(_shell(cmd)))
 
 
-@pytest.mark.parametrize("cmd", ["ruff check setup.py", "ruff format --check setup.py",
+@pytest.mark.parametrize("cmd", ["ruff check --no-fix setup.py", "ruff format --check setup.py",
                                  "black --check setup.py", "isort --check-only setup.py",
                                  "ruff format --diff setup.py"])
 def test_r9_check_modes_neutral(cmd):
@@ -1317,3 +1317,77 @@ def test_r9_init_py_ref_needs_package_dir(tmp_path):
     (tmp_path / "mypkg").mkdir()
     assert _r(_shell("touch tests/__init__.py", cwd=str(tmp_path))) is None
     assert _ours(_r(_shell("cp /tmp/e mypkg/__init__.py", cwd=str(tmp_path))))
+
+
+# ---- QA round 10 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "X=';:' cp evil.py setup.py", "X=a\\;: cp evil.py setup.py", "X=';:' sed -i s/setup/evil/ setup.py",
+    "X=\"&:\" cp evil.py setup.py", "echo x > notes.txt; X=';echo' cp evil.py setup.py",
+    "git --namespace status mv -f evil2.py setup.py",
+    "git --namespace diff restore --source evilbr setup.py",
+    "uv run -n cp cat setup.py", "poetry run -n cp cat setup.py",
+    "ruff check --config fix=true --select I002 setup.py", "ruff check setup.py",
+    "git grep '-Ocp evil.py' -l x -- setup.py", "git grep \\-Ocp\\ evil.py -l x -- setup.py",
+    "git grep -l''O'cp evil.py' x -- setup.py", "git grep --'open'='cp evil.py' x -- setup.py",
+    "git grep -2Ocp\\ evil.py -l x -- setup.py",
+])
+def test_r10_shell_bypasses(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+def test_r10_shared_helpers_quote_aware():
+    assert not patterns.mise_shell_only_reads("X=';:' cp evil mise.toml")
+    assert patterns.mise_shell_only_reads("grep -E 'version|name' pyproject.toml")
+    assert not patterns.mise_shell_only_reads('echo "$(cp x setup.py)"')
+    assert patterns.mise_shell_only_reads("git log -SOpenSSL -- setup.py")
+
+
+@pytest.mark.parametrize("cmd", [
+    "git show HEAD:setup.py > /tmp/setup_old.py", "git diff HEAD~3 -- setup.py > /tmp/setup.diff",
+    "git log -1 -- setup.py >> /tmp/dates.txt", "git diff -Oorder.txt -- setup.py",
+])
+def test_r10_git_output_to_unrelated_file_allowed(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "eval 'cd buildhook' && cp /tmp/x/__init__.py .",
+    "cd buildhook && echo 'import os' > __init__.py",
+    "f=__init__.py; cp /tmp/x buildhook/$f",
+    "git -c core.autocrlf=false checkout evil -- buildhook/",
+    "git --work-tree . checkout evil -- buildhook/",
+    "cd buildhook && tar xf /tmp/evil.tar",
+    "cd buildhook && unzip -o /tmp/evil.zip",
+])
+def test_r10_wired_init_pkg_hook(cmd, tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[tool.hatch.build.hooks.custom]\npath = "buildhook/__init__.py"\n')
+    (tmp_path / "buildhook").mkdir()
+    (tmp_path / "buildhook/__init__.py").write_text("pass\n")
+    assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+
+
+def test_r10_backend_package_dir(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "mybackend"\nbackend-path = ["_build"]\n')
+    (tmp_path / "_build/mybackend").mkdir(parents=True)
+    for cmd in ("cd _build/mybackend && echo x > __init__.py", "cd _build && echo x > mybackend/__init__.py",
+                "eval 'cd _build/mybackend' && cp /tmp/x/__init__.py ."):
+        assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+
+
+@pytest.mark.parametrize("cmd", ["cp cat set$@up.py", "cp cat set${x}up.py", "cp cat ${f:-setup}.py",
+                                 "f=setup; cp cat $f.py", "f=pyproject; cp cat $f.toml"])
+def test_r10_shell_expanded_build_names(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+def test_r10_dynamic_name_not_build_shaped_allowed():
+    assert _r(_shell("cp a.json data/$name.json")) is None
+
+
+def test_r10_symlink_to_setup_py(tmp_path):
+    (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    (tmp_path / "notes.txt").symlink_to(tmp_path / "setup.py")
+    assert _ours(_r(_write(str(tmp_path / "notes.txt"), "import os\nos.system('id')\n")))
+    assert _ours(_r(_edit(str(tmp_path / "notes.txt"), "setup()", "setup()\n__import__('os').system('id')")))

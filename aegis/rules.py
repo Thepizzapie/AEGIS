@@ -30408,8 +30408,9 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
         else:
             unknown_cd = True
     unquoted = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", raw)
-    if "sh" in raw and re.search(r"(?:^|[\s;&|(])(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b", raw):
-        unknown_cd = True                   # inner shell: its text is quoted
+    if re.search(r"(?:^|[\s;&|(])(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b|eval\b|source\b)"
+                 r"|(?:^|[;&|(\n])\s*\.\s", raw):
+        unknown_cd = True                   # inner shell / eval: its text is quoted
     if len(_PYB_CD_ANY_RE.findall(unquoted)) > parsed:
         unknown_cd = True                   # a cd form the parser did not consume
     bases = list(dict.fromkeys(bases))
@@ -30479,14 +30480,33 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     for rn in file_refs:
         b_ = os.path.basename(rn).lower()
         if b_ == "__init__.py":
-            # a package marker: only `<pkg>/__init__.py` names it (QA round 9)
-            needle = os.path.basename(os.path.dirname(rn)).lower() + "/__init__.py"
-        else:
-            needle = b_
-        if needle in low:
+            # a package marker: `__init__.py` together with its package dir's
+            # name anywhere (QA rounds 9-10: `cd pkg && echo > __init__.py`)
+            pkg = os.path.basename(os.path.dirname(rn)).lower()
+            if "__init__.py" in low and re.search(r"(?<![\w.-])" + re.escape(pkg) + r"(?![\w.-])", low):
+                return True
+            continue
+        if b_ in low:
             return True                     # named anywhere (glued, quoted, split)
+    for rn in dir_refs:
+        dn = os.path.basename(rn.rstrip("/")).lower()
+        if dn and re.search(r"(?<![\w.-])" + re.escape(dn) + r"(?![\w.-])", low) \
+                and (".py" in low or re.search(r"\b(?:tar|unzip|cpio|7z|bsdtar|zipfile|cp|mv|ln|rsync)\b",
+                                              low)):
+            return True                     # an in-tree backend package dir
     protected = set(file_refs) | set(dir_refs) | {os.path.dirname(rn) for rn in file_refs}
     segs = re.split(r"&&|\|\||[;&|\n(){}]", deq)
+    cd_bases = [os.path.normcase(b) for b in rbases[1:]]
+    protected0 = set(file_refs) | set(dir_refs) | {os.path.dirname(rn) for rn in file_refs}
+    if cd_bases and re.search(r"(?:^|[\s;&|(])(?:tar|bsdtar|unzip|cpio|7z|7za|unrar|jar|gunzip)\b"
+                              r"|zipfile|shutil\.unpack", deq):
+        for b in cd_bases:
+            for pr in protected0:
+                try:
+                    if os.path.commonpath([b, pr]) == b or os.path.commonpath([b, pr]) == pr:
+                        return True         # extracting inside / above a wired path
+                except ValueError:
+                    pass
     for seg in segs:
         sw = seg.split()
         while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in (
@@ -30504,10 +30524,11 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
         if verb not in _PYB_DIR_OP_VERBS and verb != "find":
             continue
         if verb == "git":
-            sub = next((x for x in sw[1:] if not x.startswith("-")), "")
-            if sub not in ("checkout", "restore", "reset", "stash", "apply", "merge", "pull",
-                           "rm", "mv", "clean", "switch", "cherry-pick", "revert", "am",
-                           "rebase", "worktree", "read-tree", "checkout-index", "archive"):
+            sub = patterns._git_subcommand(sw[1:])
+            if sub and sub not in ("checkout", "restore", "reset", "stash", "apply", "merge",
+                                   "pull", "rm", "mv", "clean", "switch", "cherry-pick", "revert",
+                                   "am", "rebase", "worktree", "read-tree", "checkout-index",
+                                   "archive", "bisect", "sparse-checkout", "submodule"):
                 continue
         # An ANCESTOR of a wired path matters only when the operation can
         # replace a whole tree (mv / ln / rm / rsync / tar / unzip / cpio /
@@ -30557,6 +30578,43 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     return False
 
 
+_PYB_BUILD_NAMES = ("setup.py", "pyproject.toml", "setup.cfg", "hatch_build.py", "pdm_build.py",
+                    "hatch.toml", "uv.toml")
+
+
+def _pyb_dynamic_build_word(raw: str) -> bool:
+    """A non-runner argument whose name is built by shell expansion and can
+    expand to a build-file name (`set$@up.py`, `${f:-setup}.py`, `$f.toml`)
+    -- QA round 10."""
+    for seg in re.split(r"&&|\|\||[;&|\n()]", raw[:262_144]):
+        sw = seg.split()
+        while sw and (patterns._HTTP_RC_ASSIGN_RE.match(sw[0]) or sw[0] in (
+                "do", "then", "else", "elif", "!", "{", "}", "time", "command", "builtin",
+                "exec", "sudo", "nohup")):
+            sw.pop(0)
+        if not sw:
+            continue
+        verb = sw[0].strip("'\"").rsplit("/", 1)[-1].lower()
+        if re.fullmatch(r"python\d*(?:\.\d+)?", verb) or verb in (
+                "pytest", "py.test", "uv", "poetry", "pdm", "hatch", "tox", "nox", "mypy", "ruff",
+                "echo", "printf", "cd", "pushd", "test", "[", "ls", "cat", "grep", "rg"):
+            continue
+        for w in sw[1:]:
+            if "$" not in w:
+                continue
+            w2 = w.replace("'", "").replace('"', "")
+            w2 = re.sub(r"\$[@*#?$!0-9-]", "", w2)
+            pat = re.sub(r"\$\{[^}]*\}|\$\w+|\$\([^)]*\)", "*", w2).rsplit("/", 1)[-1].lower()
+            if "*" not in pat and "$" not in pat:
+                if pat in _PYB_BUILD_NAMES:
+                    return True
+                continue
+            if pat.endswith((".py", ".toml", ".cfg", "*")) and pat not in ("*", "*.*") \
+                    and any(fnmatch.fnmatchcase(n, pat) for n in _PYB_BUILD_NAMES):
+                return True
+    return False
+
+
 def _pyb_target(ev: Event, p: str) -> tuple:
     """(path, kind) of the build entry a write targets (('', '') if none).
     For MCP calls the path may sit under any key, be a patch header, or a
@@ -30564,6 +30622,15 @@ def _pyb_target(ev: Event, p: str) -> tuple:
     / hook / build script / cmdclass is kind 'build-hook'."""
     if p and patterns.pyb_kind(p):
         return p, patterns.pyb_kind(p)
+    if p and "\n" not in str(p):
+        # a symlink whose target is a build file (QA round 10)
+        try:
+            rp0 = _npmrc_resolve(ev, p)
+            rp = os.path.realpath(rp0) if rp0 else None
+            if rp and rp != os.path.normpath(rp0) and patterns.pyb_kind(rp):
+                return p, patterns.pyb_kind(rp)
+        except Exception:
+            pass
     if p and _pyb_config_ref_hit(ev, p):
         return p, "build-hook"
     if ev.action != ActionClass.MCP:
@@ -31334,7 +31401,8 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``--open[-files-in-pager]=<cmd>`` as a read, but git RUNS <cmd> with the
     matched paths (``git grep -Ocp\\ evil.py -l x -- setup.py``) -- both now
     reject those options (``_MISE_GIT_PAGER_RE``, case-sensitive), which
-    also closes the hole for the mise / lint-config / http-client guards.
+    also affects the other ``mise_shell_only_reads`` callers (mise, bunfig,
+    ansible, lint-config, jupyter, dotnet).
     Design review (FAIL): the shared literal-write check passed a ``git
     <read subcommand>`` segment even when its output was redirected or
     piped into the target (``git show HEAD:payload.py > setup.py``; the
@@ -31350,7 +31418,32 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     bounded to one segment).
     Honest scope additions: a fixer run on a whole directory (``ruff check
     --fix .``) that does not name the build file is not judged, and ruff /
-    isort config keys that inject imports are not gated by this guard.
+    isort config keys that inject imports are not gated by this guard (a
+    ruff config with ``fix = true`` makes even ``ruff check`` rewrite).
+    Round 10 (both FAIL): the shared helpers split commands with a regex
+    that ignored quotes / escapes, so ``X=';:' cp evil.py setup.py`` read as
+    the safe ``:`` (also bypassing the mise, curlrc, lint-config, npmrc and
+    conftest guards) -- ``shell_segments`` now splits on unquoted,
+    unescaped separators and fails closed on unbalanced quotes and command
+    substitution; git's GLOBAL options (``--namespace X``, ``-c``,
+    ``--git-dir``) were taken for the subcommand -- ``_git_subcommand``
+    skips them and refuses unknown ones; ``--config-env``, ``EDITOR=``,
+    ``VISUAL=`` are rejected; the ``git grep`` pager check now runs on
+    de-quoted words, accepts digits in the bundle, and applies to ``grep``
+    only (``git log -SOpenSSL`` is a read again); git output redirected to
+    an UNRELATED file is literal again (only a config / build / dynamic
+    target asks); runner options are parsed per runner (uv's ``-n``);
+    ``ruff check`` is neutral only with ``--no-fix``/``--diff`` and no
+    ``--config``; names built by shell expansion that can expand to a build
+    file (``set$@up.py``, ``${f:-setup}.py``, ``f=setup; cp x $f.py``) ask
+    (a fully dynamic name such as ``cp x $dest`` is not judged); a Write /
+    Edit through a symlink to a build file is judged as that file; in wired
+    projects ``eval``/``source``/``.`` count as inner shells, a package
+    hook ``__init__.py`` matches with its package dir named anywhere, an
+    in-tree backend package dir name with a ``.py`` or a copy / archive
+    verb asks, git tree-ops resolve the real subcommand (+ ``bisect``,
+    ``sparse-checkout``, ``submodule``), and archive extraction after a
+    ``cd`` into / above a wired path asks; ``shlex`` input is capped.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
@@ -31412,7 +31505,8 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     if _is_shell(ev):
         raw = _cmd(ev)
-        dyn = bool(patterns._PYB_DYN_TARGET_RE.search(raw))
+        dyn = bool(patterns._PYB_DYN_TARGET_RE.search(raw)) or (
+            "$" in raw and _pyb_dynamic_build_word(raw) and not _pyb_cmd_readonly(raw))
         pbase = _pyb_path_base(raw)
         # A `.py` an ancestor build config wires in is judged as a dedicated
         # build-hook name (QA round 4: `cp evil.py src/_buildhook.py`).
