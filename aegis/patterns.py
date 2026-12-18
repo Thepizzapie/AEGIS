@@ -11411,6 +11411,32 @@ def lint_text_names_gated_key(text) -> bool:
                 or _LINT_SHARED_TOKENS_RE.search(re.sub(r"\s+", "", probe)))
 
 
+_HEREDOC_OPEN_RE = re.compile(r"<<(-?)\s*(['\"]?)(\w+)\2")
+
+
+def strip_heredoc_bodies(text: str) -> str:
+    """`text` with every heredoc BODY removed (the opener lines and all
+    commands after each terminator are kept). Handles several heredocs on
+    one line and `<<-` (tab-indented terminators). A heredoc with no
+    terminator runs to the end, as in bash."""
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        # `<<<` is a here-string, not a heredoc
+        for m in _HEREDOC_OPEN_RE.finditer(re.sub(r"<<<\S*", " ", line)):
+            tabs, delim = m.group(1) == "-", m.group(3)
+            while i < len(lines):
+                body_line = lines[i]
+                i += 1
+                cmp_ = body_line.lstrip("\t") if tabs else body_line
+                if cmp_.rstrip("\r") == delim:
+                    break
+    return "\n".join(out)
+
+
 def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     """True if `cmd` (raw) writes the shared file only with literal text
     that names no gated key. `gated`, when given, is a predicate on the
@@ -11428,13 +11454,11 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     elif _LINT_SHARED_TOKENS_RE.search(probe) or _LINT_SHARED_TOKENS_RE.search(
             re.sub(r"\s+", "", probe)):
         return False
-    # Heredoc bodies are content, not commands: judge only the lines up to
-    # the first heredoc opener's line.
-    head = flat
-    m = re.search(r"<<-?\s*['\"]?\w+['\"]?", flat)
-    if m:
-        nl = flat.find("\n", m.end())
-        head = flat if nl < 0 else flat[:nl]
+    # Heredoc bodies are content, not commands: drop each body up to its
+    # terminator line and keep judging every command AFTER it (QA round 2
+    # of py-build-exec-protect: truncating at the first opener let
+    # `cat > README <<'EOF' ... EOF` + `cp staged pyproject.toml` through).
+    head = strip_heredoc_bodies(flat)
     if re.search(r"(?<![<\d])<(?![<&(])", head):
         return False                              # `cat < other > setup.cfg`
     q = ""
@@ -20436,7 +20460,8 @@ _PYB_STEM_RE = re.compile(r"setup\.(?:py|cfg)|hatch_build|pdm_build|pyproject|(?
 
 
 def pyb_kind(path) -> str:
-    """'setup-py' | 'build-hook' | 'pyproject' | 'setup-cfg' for a path whose
+    """'setup-py' | 'build-hook' | 'pyproject' | 'setup-cfg' | 'hatch-toml' |
+    'uv-toml' for a path whose
     final component is one of the build-entry files (raw, URL-decoded or
     `..`-normalized; NTFS ` .`/`::$DATA` trims tolerated), else ''."""
     if not isinstance(path, str) or not path or "\n" in path or len(path) > 4096:
@@ -20540,6 +20565,7 @@ _PYB_SAFE_IMPORTS = frozenset((
     "abc", "importlib", "operator", "site", "setuptools_scm", "setuptools_rust",
     "Cython", "pybind11", "numpy", "wheel", "packaging", "cffi", "mypyc",
     "setuptools_git_versioning", "typing_extensions", "skbuild", "torch", "versioneer",
+    "multiprocessing", "concurrent",
 ))
 # Fully-resolved dotted names that run a program, load/evaluate code, open a
 # network connection, or hand a string to something that imports/evals it.
@@ -20574,8 +20600,7 @@ _PYB_CALL_PREFIX = (
     "os.exec", "os.spawn", "subprocess.", "pty.", "ctypes.", "socket.", "urllib.request.",
     "urllib3.", "http.client.", "requests.", "httpx.", "aiohttp.", "runpy.", "pip.",
     "webbrowser.", "asyncio.create_subprocess", "commands.", "ftplib.", "telnetlib.",
-    "smtplib.", "paramiko.", "fabric.", "pexpect.", "sh.", "plumbum.", "multiprocessing.",
-    "concurrent.futures.", "code.", "codeop.", "zipimport.", "_posixsubprocess.",
+    "smtplib.", "paramiko.", "fabric.", "pexpect.", "sh.", "plumbum.", "code.", "codeop.", "zipimport.", "_posixsubprocess.",
     "_winapi.", "nt.system", "posix.system", "posix.exec", "posix.spawn",
     "distutils.spawn.", "setuptools.sandbox.", "logging.config.", "Cython.Build.Inline",
     "importlib.util.", "importlib.machinery.", "marshal.", "pickle.", "shelve.",
@@ -21242,6 +21267,50 @@ def _pyb_strip_redirects(seg: str):
     return re.sub(r"\d*>>?\|?\s*\S+", " ", seg)
 
 
+_PYB_FIND_BAD = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
+                           "-fprint0", "-fprintf", "-fls"))
+
+
+def _pyb_readonly_seg(seg: str) -> bool:
+    """`find` without exec/delete/fprint actions, `awk` without output or
+    `system`/pipes, `sed -n` without `w`/`e`/`-i`, `jq`/`yq`/`tomlq`
+    without `-i` -- reads, whatever file they name (QA round 2). No
+    redirects, substitutions or backticks anywhere in the segment."""
+    if any(c in seg for c in "`<>") or "$(" in seg or "\n" in seg:
+        return False
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    i = 0
+    while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
+        i += 1
+    if i >= len(words):
+        return False
+    verb = words[i].rsplit("/", 1)[-1].lower()
+    rest = words[i + 1:]
+    if verb == "find":
+        return not any(w.lower() in _PYB_FIND_BAD or w.lower().startswith("-fprint") for w in rest)
+    if verb in ("awk", "gawk", "mawk", "nawk"):
+        prog = " ".join(w for w in rest if not w.startswith("-"))
+        if any(w.startswith(("-i", "--include", "-l", "--load", "-f", "--file", "-E"))
+               for w in rest):
+            return False
+        return not re.search(r"system|getline|\||>|print[f]?\s*>|fflush|close|@", prog)
+    if verb == "sed":
+        if not any(w == "-n" or w == "--quiet" or w == "--silent" for w in rest):
+            return False
+        if any(w.startswith(("-i", "--in-place", "-f", "--file", "-s")) for w in rest):
+            return False
+        scripts = [w for w in rest if not w.startswith("-")]
+        return bool(scripts) and not re.search(r"[wWeE]\s*\S|[wWe]$|s(.).*\1.*\1[^;]*[we]",
+                                               scripts[0])
+    if verb in ("jq", "yq", "tomlq", "xq", "dasel"):
+        return not any(w in ("-i", "--in-place", "put", "-w") or w.startswith("--in-place")
+                       for w in rest)
+    return False
+
+
 def pyb_neutralize_runs(cmd: str) -> str:
     """`cmd` with plain invocations that only READ or RUN a build file
     replaced by `true`: `python [-X dev] setup.py build_ext -i`, the same
@@ -21257,6 +21326,9 @@ def pyb_neutralize_runs(cmd: str) -> str:
     for seg in _LINT_SEG_SPLIT_RE.split(_PYB_HARMLESS_REDIR_RE.sub(" ", cmd)):
         if _LINT_SEG_SPLIT_RE.fullmatch(seg or "x"):
             out.append(seg)
+            continue
+        if _pyb_readonly_seg(seg):
+            out.append(" true ")
             continue
         body = _pyb_strip_redirects(seg)
         if body is None or any(c in body for c in "<>`$'\"\\(){}*?["):
@@ -21292,21 +21364,23 @@ def pyb_neutralize_runs(cmd: str) -> str:
                 out.append(seg)
                 continue
         if verb in _PYB_CHECK_TOOLS and not any(
-                w.startswith(("-o", "--out", "--write", "--output")) or w in ("-i", "--inplace")
-                for w in rest if verb in ("cat", "head", "tail", "grep", "rg")) and not any(
-                w.startswith(("--output", "--out-file", "--outfile", "--junit", "--cov-report",
-                              "--log-file", "--report", "--resultlog"))
-                for w in rest):
+                w.startswith(("-o", "--o", "--write", "--junit", "--cov-report", "--log-file",
+                              "--report", "--resultlog", "--basetemp", "--rootdir"))
+                or w in ("-i", "--inplace", "-w") for w in rest):
             out.append(" true ")
             continue
         if verb in ("cp", "mv") and not any(w.startswith("-") and w not in ("-f", "-v", "-p", "-n")
                                             for w in rest):
+            # Only `cp|mv <buildfile> <buildfile>.<suffix>` (a backup / a
+            # move-aside) is neutral; a bare directory destination is a
+            # plant (QA round 2).
             args = [w for w in rest if not w.startswith("-")]
-            if len(args) == 2 and not pyb_kind(args[1]) and not os.path.basename(
-                    args[1].rstrip("/")) in ("", ".", "..") and pyb_kind(args[0]) \
-                    and not args[1].endswith("/"):
-                out.append(" true ")          # moving / backing up a build file away
-                continue
+            if len(args) == 2 and pyb_kind(args[0]) and not pyb_kind(args[1]):
+                sb = args[0].replace("\\", "/").rsplit("/", 1)[-1]
+                db = args[1].replace("\\", "/").rsplit("/", 1)[-1]
+                if db.lower().startswith(sb.lower() + ".") and "/" not in args[1].rstrip("/")[-1:]:
+                    out.append(" true ")
+                    continue
         out.append(seg)
     return "".join(out)
 
@@ -21316,7 +21390,7 @@ _PYB_HEREDOC_RE = re.compile(
     r"|<<-?\s*(?P<q2>['\"]?)(?P<d2>\w+)(?P=q2)\s+(?P<op2>>>?)\s*(?P<t2>[^\s<>;&|]+))[ \t]*\n"
     r"(?P<body>.*?)\n?^(?P=d1)?(?P=d2)?[ \t]*\s*\Z", re.DOTALL | re.MULTILINE)
 _PYB_SED_RE = re.compile(
-    r"\A\s*sed\s+(?:-E\s+|-r\s+)?-i(?:\.\w+)?\s+(?:-e\s+)?(?P<q>['\"])s(?P<d>[/|#,:])"
+    r"\A\s*sed\s+(?:-E\s+|-r\s+)?-i(?:\.\w+)?\s+(?:-e\s+)?(?P<q>')s(?P<d>[/|#,:])"
     r"(?P<a>(?:(?!(?P=d)).)*)(?P=d)(?P<b>(?:(?!(?P=d)).)*)(?P=d)(?P<f>g?)(?P=q)\s+(?P<t>[^\s;&|<>]+)\s*\Z",
     re.DOTALL)
 
@@ -21330,6 +21404,8 @@ def pyb_shell_simple_write(raw: str):
     if not isinstance(raw, str) or len(raw) > 2_000_000:
         return None
     m = _PYB_HEREDOC_RE.match(raw)
+    if m and re.search(r"<<-", raw.split("\n", 1)[0]):
+        return None                             # tab-stripping heredoc: not modeled
     if m:
         d = m.group("d1") or m.group("d2")
         q = m.group("q1") if m.group("d1") else m.group("q2")
@@ -21358,9 +21434,12 @@ def pyb_shell_simple_write(raw: str):
 
 
 def pyb_apply_sed(text: str, a: str, b: str, glob: bool) -> str:
-    rx = re.compile(re.escape(a).replace("\\.", "."))
-    return "".join(rx.sub(lambda _m: b, line, count=0 if glob else 1)
-                   for line in text.splitlines(keepends=True))
+    """GNU sed `s/A/B/[g]` with literal A (`.` = any char) and B, applied per
+    `\n`-delimited line -- sed's line model, NOT str.splitlines(), which
+    also splits on form feed / vertical tab / U+2028 (QA round 2)."""
+    rx = re.compile(re.escape(a).replace("\\.", "[^\\n]"))
+    return "\n".join(rx.sub(lambda _m: b, line, count=0 if glob else 1)
+                     for line in text.split("\n"))
 
 
 _PYB_DYN_TARGET_RE = re.compile(

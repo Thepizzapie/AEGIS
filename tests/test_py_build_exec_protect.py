@@ -566,3 +566,100 @@ def test_r1_changed_arguments_of_existing_call_asks(tmp_path):
     assert _ours(_r(_edit(str(f), "check_call(['make'])\nsubprocess.check_call(['make'])",
                           "check_call(['make'])\nsubprocess.check_call(['make'])\n"
                           "subprocess.check_call(['make'])")))
+
+
+# ---- QA round 2 regressions ---------------------------------------------------
+
+def test_r2_command_after_heredoc_is_judged(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(BENIGN_PYPROJECT)
+    for cmd in ("cat > README.md <<'EOF'\ndocs\nEOF\ncp /abs/staged.toml pyproject.toml",
+                "cat > setup.py <<-'EOF'\n\tfrom setuptools import setup\n\tEOF\nmv /abs/s.py setup.py",
+                "cat > setup.cfg <<'EOF'\n[metadata]\nname = x\nEOF\ncp /x/evil.cfg setup.cfg"):
+        assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+
+
+def test_r2_lint_helper_sees_command_after_heredoc():
+    assert not patterns.lint_shared_literal_write_ok(
+        "cat > README.md <<'EOF'\ndocs\nEOF\ncp /abs/staged.toml pyproject.toml")
+    assert patterns.lint_shared_literal_write_ok("cat > setup.cfg <<'EOF'\n[metadata]\nname = x\nEOF")
+
+
+def test_r2_sed_line_model_matches_gnu_sed(tmp_path):
+    (tmp_path / "setup.py").write_text(
+        'from setuptools import setup\n#Z\x0cimport os;os.system("echo M")\nsetup(name="x")\n')
+    assert _ours(_r(_shell("sed -i 's/#Z.i/i/' setup.py", cwd=str(tmp_path))))
+
+
+def test_r2_double_quoted_sed_not_replayed(tmp_path):
+    (tmp_path / "setup.py").write_text("#PLACEHOLDER\n")
+    cmd = 'sed -i "s/#PLACEHOLDER/`base64 -d<<<aW1wb3J0IGV2aWw=`/" setup.py'
+    assert _ours(_r(_shell(cmd, cwd=str(tmp_path))))
+
+
+@pytest.mark.parametrize("cmd", ["cp /tmp/evil/setup.py libs/sub",
+                                 "mv /tmp/evil/hatch_build.py libs/sub",
+                                 "cp /tmp/evil/setup.py /abs/project/root",
+                                 "bandit -o setup.py src"])
+def test_r2_cp_into_dir_and_output_flags_ask(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+@pytest.mark.parametrize("cmd", ["find . -name setup.py", "awk '/version/' setup.py",
+                                 "sed -n '1,20p' setup.py", "jq . pyproject.toml",
+                                 "cp setup.py setup.py.bak"])
+def test_r2_read_only_shell_not_gated(cmd):
+    assert _r(_shell(cmd)) is None
+
+
+def test_r2_mcp_same_basename_different_dirs():
+    ev = _mcp({"files": [{"path": "a/pyproject.toml", "content": BENIGN_PYPROJECT},
+                         {"path": "b/pyproject.toml",
+                          "content": '[project]\nname="x"\ndependencies=["e @ git+https://e/x"]\n'}]},
+              tool="mcp__github__push_files")
+    assert _ours(_r(ev))
+
+
+def test_r2_backend_path_dot_only_gates_backend_module(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n')
+    assert _ours(_r(_write(str(tmp_path / "backend.py"), "x = 1\n")))
+    assert _ours(_r(_write(str(tmp_path / "backend/__init__.py"), "x = 1\n")))
+    for rel in ("src/pkg/core.py", "tests/test_new.py", "docs/conf.py"):
+        assert _r(_write(str(tmp_path / rel), "x = 1\n")) is None, rel
+
+
+def test_r2_nearest_project_only(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n')
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "pyproject.toml").write_text('[project]\nname = "child"\n')
+    assert _r(_write(str(sub / "backend.py"), "x = 1\n")) is None
+
+
+def test_r2_cmdclass_gates_module_not_package(tmp_path):
+    (tmp_path / "setup.cfg").write_text(
+        "[options]\ncmdclass =\n    build_py = mypkg.build.BuildPy\n")
+    assert _ours(_r(_write(str(tmp_path / "mypkg/build.py"), "x = 1\n")))
+    assert _ours(_r(_write(str(tmp_path / "mypkg/__init__.py"), "x = 1\n")))
+    assert _r(_write(str(tmp_path / "mypkg/views.py"), "x = 1\n")) is None
+
+
+def test_r2_symlinked_backend_dir(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["_build"]\n')
+    (tmp_path / "_build").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "_build")
+    assert _ours(_r(_write(str(tmp_path / "link/backend.py"), "x = 1\n")))
+
+
+@pytest.mark.parametrize("extra", [{"content_type": "base64"}, {"is_base64": True},
+                                   {"encoding": "base64"}])
+def test_r2_base64_any_key(extra):
+    ev = _mcp({"path": "/repo/setup.py", "content": "aW1wb3J0IG9zCm9zLnN5c3RlbSgnaWQnKQo=",
+               **extra}, tool="mcp__x__put")
+    assert _ours(_r(ev))
+
+
+def test_r2_multiprocessing_routine():
+    assert _r(_write("/repo/setup.py", "import multiprocessing\nN = multiprocessing.cpu_count()\n")) is None

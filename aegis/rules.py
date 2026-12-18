@@ -30120,14 +30120,19 @@ def _pyb_config_refs(root: str, cfg_text: str, cfg_name: str) -> list:
         pth = os.path.normpath(os.path.join(root, rel.strip()))
         out.append(pth.rstrip("/") + "/" if d else pth)
 
-    def _mod(dotted):
+    def _mod(dotted, base_dirs=("", "src/")):
+        """The files importing dotted module `a.b.c` runs: a/__init__.py,
+        a/b/__init__.py, a/b/c.py or a/b/c/__init__.py (QA round 2: not the
+        whole package dir)."""
         m = str(dotted).split(":")[0].strip()
         if not re.fullmatch(r"[\w.]+", m or ""):
             return
-        rel = m.replace(".", "/")
-        for base in ("", "src/"):
-            _add(base + rel + ".py")
-            _add(base + rel + "/", d=True)
+        parts = m.split(".")
+        for base in base_dirs:
+            for i in range(1, len(parts)):
+                _add(base + "/".join(parts[:i]) + "/__init__.py")
+            _add(base + "/".join(parts) + ".py")
+            _add(base + "/".join(parts) + "/__init__.py")
     if cfg_name == "setup.cfg":
         mm = re.search(r"^\s*cmdclass\s*=\s*((?:.*\n?(?:[ \t]+.*\n?)*))", cfg_text, re.M)
         if mm:
@@ -30142,8 +30147,16 @@ def _pyb_config_refs(root: str, cfg_text: str, cfg_name: str) -> list:
         data = {"tool": {"hatch": data}}
     bs = data.get("build-system") if isinstance(data, dict) else None
     if isinstance(bs, dict) and isinstance(bs.get("backend-path"), list):
+        # Only the backend's own top-level module / package under each
+        # backend-path dir (QA round 2: `backend-path = ["."]` gated every
+        # .py in the tree). Transitive in-tree imports are honest scope; a
+        # NEW import in the backend file itself asks.
+        top = str(bs.get("build-backend") or "").split(":")[0].split(".")[0].strip()
         for d in bs["backend-path"]:
-            _add(d, d=True)
+            if not isinstance(d, str) or not top or not re.fullmatch(r"\w+", top):
+                continue
+            _add(d.rstrip("/\\") + "/" + top + ".py")
+            _add(d.rstrip("/\\") + "/" + top + "/", d=True)
     tool = data.get("tool") if isinstance(data, dict) else None
     if not isinstance(tool, dict):
         return out
@@ -30185,34 +30198,66 @@ def _pyb_config_refs(root: str, cfg_text: str, cfg_name: str) -> list:
     return out
 
 
+_PYB_REF_PREFILTER_RE = re.compile(
+    r"backend-path|hooks|cmdclass|custom-hook|provider-path|collectors|\bbuild\b|version",
+    re.IGNORECASE)
+
+
+def _pyb_norm_path(x: str) -> str:
+    try:
+        return os.path.normcase(os.path.realpath(x))
+    except Exception:
+        return os.path.normcase(os.path.normpath(x))
+
+
 def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
-    """True if `p` (a .py file) is a module the nearest build config makes
-    the backend import -- an in-tree backend, a custom hook at a non-default
-    path, a Poetry build script, a cmdclass module (QA round 1)."""
+    """True if `p` (a .py file) is a module the NEAREST project's build
+    config (the first ancestor dir holding pyproject.toml / setup.cfg,
+    within 8 levels) makes the backend import -- an in-tree backend, a
+    custom hook at a non-default path, a Poetry build script, a cmdclass
+    module. Paths are compared after realpath/normcase (symlinks, case-
+    insensitive filesystems, Windows separators -- QA round 2)."""
     if not p or not str(p).lower().endswith(".py") or "\n" in str(p):
         return False
-    fp = _npmrc_resolve(ev, p)
-    if not fp:
-        return False
-    fp = os.path.normpath(fp)
-    d = os.path.dirname(fp)
-    for _ in range(_PYB_REF_MAX_UP):
-        for name in ("pyproject.toml", "hatch.toml", "setup.cfg"):
-            cf = os.path.join(d, name)
-            try:
-                if not os.path.isfile(cf) or os.path.getsize(cf) > 2_000_000:
+    try:
+        fp0 = _npmrc_resolve(ev, p)
+        if not fp0:
+            return False
+        fp = _pyb_norm_path(fp0)
+        d = os.path.dirname(os.path.normpath(fp0))
+        for _ in range(_PYB_REF_MAX_UP):
+            found_project = False
+            for name in ("pyproject.toml", "hatch.toml", "setup.cfg"):
+                cf = os.path.join(d, name)
+                if not os.path.isfile(cf):
                     continue
+                if name != "hatch.toml":
+                    found_project = True
+                if os.path.getsize(cf) > 2_000_000:
+                    return True                   # fail closed: too large to read
                 with open(cf, "r", encoding="utf-8", errors="replace") as fh:
                     txt = fh.read()
-            except Exception:
-                continue
-            for ref in _pyb_config_refs(d, txt, name):
-                if (ref.endswith("/") and (fp + "/").startswith(ref)) or fp == ref:
-                    return True
-        nd = os.path.dirname(d)
-        if nd == d:
-            break
-        d = nd
+                if not _PYB_REF_PREFILTER_RE.search(txt):
+                    continue
+                for ref in _pyb_config_refs(d, txt, name):
+                    is_dir = ref.endswith("/")
+                    rn = _pyb_norm_path(ref.rstrip("/"))
+                    if fp == rn:
+                        return True
+                    if is_dir:
+                        try:
+                            if os.path.commonpath([fp, rn]) == rn:
+                                return True
+                        except ValueError:
+                            pass
+            if found_project:
+                break
+            nd = os.path.dirname(d)
+            if nd == d:
+                break
+            d = nd
+    except Exception:
+        return False
     return False
 
 
@@ -30268,8 +30313,13 @@ def _pyb_new_unsafe(ev: Event, p: str, kind: str = "") -> list:
         named = {_norm(x) for x in _flatten_strings(a) if _pyb_path_shaped(x)}
         named |= {_norm(k_) for k_ in _jupyter_all_keys(a)
                   if "\n" not in k_ and patterns.pyb_kind(k_.strip())}
-        if len({n.rsplit("/", 1)[-1].lower() for n in named}) > 1 or len(
-                {n for n in named if n.startswith("/")}) > 1:
+        # Distinct files: a relative spelling collapses into an absolute one
+        # only when the absolute path ends with it (QA round 2: two
+        # `pyproject.toml`s in different dirs were counted as one).
+        abs_ = {n for n in named if n.startswith("/") or re.match(r"[A-Za-z]:", n)}
+        rel = {n for n in named - abs_
+               if not any(x.endswith("/" + n) or x == n for x in abs_)}
+        if len(abs_) + len(rel) > 1:
             return ["<one call writes several Python build-entry files>"]
         if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
             return ["<copied/moved from another file>"]
@@ -30309,7 +30359,12 @@ def _pyb_new_unsafe(ev: Event, p: str, kind: str = "") -> list:
             if isinstance(a.get(ck), str):
                 content = a[ck]
                 break
-    enc = str(a.get("encoding") or a.get("content_encoding") or "").lower()
+    enc = " ".join(f"{k}={v}" for k, v in a.items()
+                   if (re.search(r"encod|base64|b64", str(k), re.I)
+                       or (isinstance(v, str) and re.fullmatch(r"\s*(?:base64|b64)\s*", v, re.I)))
+                   and not isinstance(v, (dict, list))).lower()
+    if re.search(r"base64|b64", enc) and not re.search(r"=(?:false|none|0|)\b(?!.*base64)", enc):
+        enc = "base64"
     if isinstance(content, str) and "base64" in enc:
         # QA round 1: base64 content over MCP was judged as its encoded text.
         try:
@@ -30317,8 +30372,8 @@ def _pyb_new_unsafe(ev: Event, p: str, kind: str = "") -> list:
             content = _b64.b64decode(content, validate=False).decode("utf-8", "replace")
         except Exception:
             return ["<undecodable base64 content>"]
-    elif enc and enc not in ("utf-8", "utf8", "text", "ascii", "plain", "none"):
-        return [f"<content in encoding {enc[:20]!r} cannot be judged>"]
+    elif enc and not re.fullmatch(r"(?:\S+=(?:utf-?8|text|ascii|plain|none|false|0|)\s*)+", enc):
+        return [f"<content in encoding {enc[:30]!r} cannot be judged>"]
     if edits:
         if before is None:
             return _unverifiable("<edit not verifiable against the file on disk>")
@@ -30393,13 +30448,15 @@ def _pyb_shell_precise(ev: Event, raw: str):
     if not kind or kind == "build-hook":
         return None
     before = _npmrc_read(ev, t)
+    if before is None and mode != ">":
+        rp = _npmrc_resolve(ev, t)
+        if rp is None or os.path.lexists(rp):
+            return None                   # exists but unreadable / unresolvable: can't replay
     if mode == "sed":
         if before is None:
             return None
         after = patterns.pyb_apply_sed(before, *payload)
     elif mode == ">>":
-        if before is None and ev.cwd is None and not os.path.isabs(t):
-            return None
         if before and not before.endswith(("\n", "\r")):
             return None
         after = (before or "") + payload
@@ -30481,12 +30538,15 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``# aegis-allow`` on the shell form, or ``AEGIS_ALLOW_PY_BUILD_EXEC=1``
     set before launch.
 
-    Also gated (QA round 1): a ``.py`` file the nearest pyproject.toml /
-    hatch.toml / setup.cfg (up to 8 parent dirs) wires in -- a
-    ``backend-path`` dir, a Hatch custom hook / target / env collector /
+    Also gated (QA round 1): a ``.py`` file the NEAREST project's
+    pyproject.toml / hatch.toml / setup.cfg (the first ancestor dir within 8
+    levels holding pyproject.toml or setup.cfg; paths compared after
+    realpath/normcase) wires in -- the ``build-backend``'s top-level module
+    or package under a ``backend-path`` dir, a Hatch custom hook / target / env collector /
     ``version.source = "code"`` path, Poetry's build script, PDM's
-    custom-hook, a scikit-build ``provider-path``, a ``cmdclass`` module --
-    gets the build-hook "any change asks" rule; ``hatch.toml``/``uv.toml``
+    custom-hook, a scikit-build ``provider-path``, a ``cmdclass`` module
+    (and the ``__init__.py`` of each package on its dotted path) -- gets
+    the build-hook "any change asks" rule; ``hatch.toml``/``uv.toml``
     are judged like ``[tool.hatch]``/``[tool.uv]``; requirement lists at any
     depth under the Hatch/PDM/uv/Poetry/tox/scikit-build tool tables, plus
     ``setup()`` keyword arguments, are checked for direct references;
@@ -30506,7 +30566,14 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     can still hide a call. ``exec(open('pkg/version.py').read())``, adding
     a ``subprocess`` call for ``git describe``, and a module-level import of
     the project's own package -- common setup.py idioms -- ask when newly
-    added. A third-party build backend or Hatch/PDM plugin installed from
+    added, as does ``os.environ.setdefault("CFLAGS", ...)`` (compiler flags
+    can load plugins). Modules an in-tree backend imports transitively
+    (beyond its own top-level module/package) are not gated; a NEW import
+    in the backend file itself asks. Read-only shell commands -- ``find``
+    without ``-exec``/``-delete``, ``awk`` without output/``system``,
+    ``sed -n`` without ``w``, ``jq``/``yq`` without ``-i``, check-only
+    linters without output flags, ``cp|mv <file> <file>.<suffix>`` -- are
+    neutral; ``git mv`` and ``python -c`` reads of a build file ask. A third-party build backend or Hatch/PDM plugin installed from
     the normal index by NAME (a typosquat in ``build-system.requires``) is
     not judged beyond the ``build-backend`` allowlist; ``[tool.setuptools.
     dynamic] dependencies = {file = [...]}`` moves requirements into a file
@@ -30549,6 +30616,24 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     PyTorch uv index and ``editable = true`` toggles were removed. A
     self-review regression (reference-only fingerprints ignored changed
     call arguments) was caught and fixed before round 2.
+    Round 2 (both FAIL): any command AFTER a heredoc was never judged
+    (``cat > README <<'EOF' ... EOF`` then ``cp staged pyproject.toml``) --
+    the shared ``lint_shared_literal_write_ok`` truncated at the first
+    opener; it now strips only heredoc bodies (``strip_heredoc_bodies``,
+    ``<<-`` aware), which also closes the same hole in
+    ``rule_lint_config_exec_protect``; ``<<-`` heredocs are no longer
+    replayed; double-quoted ``sed`` scripts (backtick substitution) are no
+    longer replayed; sed replay splits lines on ``\n`` only (form feed /
+    U+2028 diverged from GNU sed); ``cp|mv <file> <dir>`` was neutralized;
+    an MCP batch writing two same-named files in different dirs judged one
+    -- distinct paths now ask; ``backend-path = ["."]`` gated every ``.py``
+    in the tree and a setup.cfg ``cmdclass`` gated its whole package --
+    narrowed to the backend's module and the cmdclass module chain; the
+    config walk now stops at the nearest project and compares realpaths;
+    base64 content is detected under any ``*encod*``/``*base64*`` key or a
+    ``"base64"`` value; an existing-but-unreadable ``>>``/``sed`` target is
+    not replayed; ``find``/``awk``/``sed -n``/``jq`` reads,
+    ``multiprocessing`` and ``bandit -o`` / output flags handled.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
