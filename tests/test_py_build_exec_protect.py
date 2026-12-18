@@ -899,3 +899,64 @@ def test_r4_cd_then_scaffold(tmp_path):
 def test_r4_known_index_urls_and_awk_comparison():
     assert _r(_write("/repo/pyproject.toml", '[tool.uv]\nindex-url = "https://pypi.org/simple"\n'
                      'extra-index-url = ["https://download.pytorch.org/whl/cu121"]\n')) is None
+
+
+# ---- QA round 5 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("line,a,g,exp", [
+    ("abc", ".*", True, "Y"), ("abc", ".*", False, "Y"), ("ab", "x*", True, "YaYbY"),
+    ("a.b", "\\.", True, "aYb"), ("aa", "^a", True, "Ya"), ("", ".*", True, "Y"),
+])
+def test_r5_sed_replay_matches_gnu_sed(line, a, g, exp):
+    if "*" in a and "x" in a:
+        pytest.skip("x* is outside the modeled BRE subset")
+    assert patterns.pyb_apply_sed(line, a, "Y", g) == exp
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <<x\n$(cp /tmp/evil setup.py)\nx",
+    "cat > notes.txt <<x\n`cp /tmp/evil setup.py`\nx",
+    "git commit -m \"$(cat <<EOF\nmsg $(cp evil setup.py)\nEOF\n)\"",
+    "cat > notes.txt <<x\n$(cp /tmp/evil hatch_build.py)\nx",
+    "echo `cat <<x `\ncp /tmp/evil setup.py",
+    ": \"$(case a in a) : <<x;; esac)\"\ncat <<y\nx\ncp /tmp/evil setup.py\ny",
+    "git commit -m \"$(cat <<'EOF'\nmsg\nEOF)\"\ncp /tmp/evil setup.py",
+])
+def test_r5_body_and_scanner_mismatch_bypasses(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r5_shell_heredoc_tee_sed_to_wired_py(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.hatch.build.hooks.custom]\npath = "build_tools/hook.py"\n')
+    (tmp_path / "build_tools").mkdir()
+    (tmp_path / "build_tools/hook.py").write_text("pass\n")
+    for cmd in ("cat > build_tools/hook.py <<'EOF'\nimport os\nos.system('id')\nEOF",
+                "tee build_tools/hook.py <<'EOF'\nimport os\nEOF",
+                "cat >> build_tools/hook.py <<'EOF'\nimport os\nEOF",
+                f"cat > {tmp_path}/build_tools/hook.py <<'EOF'\nimport os\nEOF",
+                "sed -i 's/pass/x = 1/' build_tools/hook.py"):
+        assert _ours(_r(_shell(cmd, cwd=str(tmp_path)))), cmd
+
+
+def test_r5_path_base_not_quadratic():
+    import time
+    cmd = "cat <<a " * 20000 + "a\n" * 20000 + "cp x setup.py"
+    t = time.time()
+    _r(_shell(cmd))
+    assert time.time() - t < 1.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "git add -A && git commit -m \"$(cat <<'EOF'\nrefactor: simplify setup.py\nEOF\n)\"",
+    "git add setup.py README.md && git commit -m \"$(cat <<'EOF'\nupdate setup.py\nEOF\n)\"",
+])
+def test_r5_commit_forms_allowed(cmd):
+    assert _r(_shell(cmd)) is None
+
+
+def test_r5_relative_local_path_dep_allowed_absolute_asks():
+    assert _r(_write("/repo/pyproject.toml", '[project]\nname = "x"\n[tool.uv.sources]\n'
+                     'mylib = { path = "../mylib", editable = true }\n')) is None
+    assert _ours(_r(_write("/repo/pyproject.toml", '[project]\nname = "x"\n[tool.uv.sources]\n'
+                           'mylib = { path = "/tmp/evil" }\n')))

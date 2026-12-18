@@ -21162,6 +21162,9 @@ def _pyb_dep_value(where: str, v, out: list) -> None:
             _pyb_dep_value(where, x, out)
     elif isinstance(v, dict):
         loc = {k: v[k] for k in ("git", "path", "url", "file") if k in v}
+        if set(loc) == {"path"} and isinstance(loc["path"], str) and not re.match(
+                r"^\s*(?:[/\\~]|[A-Za-z]:|\$|[a-z][\w+.\-]*:)", loc["path"]):
+            return                                 # relative local path dep (QA round 5)
         if loc:
             loc.update({k: v[k] for k in ("rev", "tag", "branch", "subdirectory") if k in v})
             if not v.get("workspace"):
@@ -21734,8 +21737,23 @@ def pyb_apply_sed(text: str, a: str, b: str, glob: bool) -> str:
     `\n`-delimited line -- sed's line model, NOT str.splitlines(), which
     also splits on form feed / vertical tab / U+2028 (QA round 2)."""
     rx = re.compile(_pyb_bre_to_re(a))
-    return "\n".join(rx.sub(lambda _m: b, line, count=0 if glob else 1)
-                     for line in text.split("\n"))
+
+    def _line(line):
+        # GNU sed skips an empty match right after a previous match
+        # (`s/.*/Y/g` on "abc" is "Y"; Python's re.sub gives "YY").
+        out, pos, last_end, done = [], 0, -1, False
+        for m in rx.finditer(line):
+            if done:
+                break
+            if m.start() == m.end() and m.start() == last_end:
+                continue
+            out.append(line[pos:m.start()])
+            out.append(b)
+            pos = last_end = m.end()
+            done = not glob
+        out.append(line[pos:])
+        return "".join(out)
+    return "\n".join(_line(line) for line in text.split("\n"))
 
 
 _PYB_DYN_TARGET_RE = re.compile(

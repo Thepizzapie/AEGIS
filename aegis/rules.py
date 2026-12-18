@@ -30263,11 +30263,18 @@ def _pyb_config_ref_hit(ev: Event, p: str) -> bool:
                     continue
                 if os.path.getsize(cf) > 400_000:
                     return True                   # fail closed: too large to read
-                with open(cf, "r", encoding="utf-8", errors="replace") as fh:
-                    txt = fh.read()
-                if not _PYB_REF_PREFILTER_RE.search(txt):
-                    continue
-                for ref in _pyb_config_refs(d, txt, name):
+                st_ = os.stat(cf)
+                key = (cf, st_.st_mtime_ns, st_.st_size)
+                refs = _PYB_CFG_REF_CACHE.get(key)
+                if refs is None:
+                    with open(cf, "r", encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read()
+                    refs = (_pyb_config_refs(d, txt, name)
+                            if _PYB_REF_PREFILTER_RE.search(txt) else [])
+                    if len(_PYB_CFG_REF_CACHE) > 256:
+                        _PYB_CFG_REF_CACHE.clear()
+                    _PYB_CFG_REF_CACHE[key] = refs
+                for ref in refs:
                     is_dir = ref.endswith("/")
                     rn = _pyb_norm_path(ref.rstrip("/"))
                     if fp == rn:
@@ -30505,7 +30512,7 @@ _PYB_SKEL_SPLIT_RE = re.compile(r"(&&|\|\||[;&|])")
 
 
 def _pyb_replay(ev: Event, writes: list):
-    """Entries a sequence of (target, mode, payload) writes ADDS to the
+    """Entries a sequence of (target, mode, payload) triples ADDS to the
     shared build files among the targets; None if one can't be replayed."""
     state, added = {}, []
     for t, mode, payload in writes:
@@ -30563,6 +30570,8 @@ def _pyb_shell_precise(ev: Event, raw: str):
     skel, docs = patterns.heredoc_scan(raw)
     if any(d[1] is None for d in docs):
         return None
+    if "`" in skel or re.search(r"\$\((?!\()|[<>]\(", skel):
+        return None                        # substitutions: scanner parity not trusted
     by_line = {}
     for idx, delim, quoted, tabs, body in docs:
         if idx in by_line:
@@ -30607,7 +30616,6 @@ def _pyb_shell_precise(ev: Event, raw: str):
                     return None
                 cur = d if os.path.isabs(d) else (os.path.normpath(os.path.join(cur, d)) if cur else None)
                 if cur is None:
-                    cur = None
                     # unknown dir from here on: later relative writes are new files only
                     writes.append(("<cd-unknown>", "mark", None, True))
                 parts[k] = " true "
@@ -30633,6 +30641,9 @@ def _pyb_shell_precise(ev: Event, raw: str):
     for t, mode, payload, unknown in writes:
         if unknown and mode != ">" and patterns.pyb_kind(t):
             return None                    # can't read the file it edits / appends to
+        if not patterns.pyb_kind(t) and t.lower().endswith(".py") and (
+                unknown or _pyb_config_ref_hit(ev, t)):
+            return None                    # a config-wired .py (QA round 5) / unknown dir
     return _pyb_replay(ev, [(t if not unknown or os.path.isabs(t) else _PYB_UNKNOWN_DIR + "/" + t,
                              mode, payload) for t, mode, payload, unknown in writes])
 
@@ -30669,38 +30680,40 @@ def _pyb_wired_words(ev: Event, text: str) -> list:
     return out
 
 
-_PYB_BODY_SAFE_OPENER_RE = re.compile(
-    r"(?:^|[\s;&(`$])cat\s*(?:>>?\s*\S+\s*)?<<|(?:^|[\s;&])tee\s+(?:-a\s+)?\S+\s*"
-    r"(?:>\s*/dev/null\s*)?<<")
-_PYB_BODY_RUNS_RE = re.compile(
-    r"\||>\(|<\(|(?:^|[\s;&(`$\"'])(?:eval|source|\.|bash|sh|zsh|dash|ksh|fish|python\d*(?:\.\d+)?"
-    r"|pypy3?|perl|ruby|node|deno|bun|php|lua|xargs|exec|sudo|doas|su|ssh|env|nohup|time"
-    r"|patch|git|osascript|pwsh|powershell|tclsh|awk|gawk|sed|ed|ex|vi|vim|nvim)(?:\s|$)")
+# The ONE heredoc shape whose body is ignored when looking for build-file
+# names: a commit / PR message passed as `-m|--body|--message "$(cat
+# <<'EOF' ... EOF\n)"`, optionally after a plain `git add <paths> &&`
+# (QA round 5: generic body stripping hid `$(...)` in unquoted bodies and
+# trusted every scanner edge case).
+_PYB_MSG_SKEL_RE = re.compile(
+    r"\A\s*(?P<add>git\s+add(?:\s+[\w./@+=:,\-]+)+\s*&&\s*)?"
+    r"(?:git\s+commit(?:\s+-[-\w]+)*|gh\s+(?:pr|issue|release)\s+(?:create|edit|comment)"
+    r"(?:\s+--?[\w-]+(?:\s+[\w./@:#,+=\-]+)?)*?)"
+    r"\s+(?:-m|--message|--body|-b|--notes|-F)\s+\"\$\(cat\s+<<'(?P<d>\w+)'\n\)\"\s*\Z")
 
 
 def _pyb_path_base(raw: str) -> str:
-    """The text build-file NAMES are looked for in: the command with heredoc
-    bodies removed when every heredoc is a plain `cat`/`tee` (a commit
-    message mentioning setup.py is not a write -- QA round 4); the raw
-    command otherwise (a body fed to a shell / patch / interpreter IS
-    commands)."""
+    """The text build-file NAMES are looked for in: the raw command, except
+    for a commit / PR message heredoc (the strict `_PYB_MSG_SKEL_RE` shape,
+    quoted delimiter, no backtick or `$(` outside the body): a message that
+    mentions setup.py is not a write (QA rounds 4-5)."""
     if "<<" not in raw or len(raw) > 262_144:
         return raw
     try:
         skel, docs = patterns.heredoc_scan(raw)
     except Exception:
         return raw
-    if not docs or any(d[1] is None for d in docs):
+    if len(docs) != 1 or docs[0][1] is None or not docs[0][2]:
         return raw
-    lines = skel.split("\n")
-    for idx, *_ in docs:
-        ln = lines[idx] if idx < len(lines) else ""
-        if not _PYB_BODY_SAFE_OPENER_RE.search(ln):
-            return raw
-        stripped = re.sub(r"git\s+commit\b|gh\s+\w+\s+\w+", " ", ln)
-        if _PYB_BODY_RUNS_RE.search(stripped):
-            return raw
-    return skel
+    m = _PYB_MSG_SKEL_RE.match(skel) if "`" not in raw else None
+    if not m:
+        return raw
+    # The message segment is fully matched: only the `git add` part (if
+    # any) is left to judge.
+    return (m.group("add") or "") + " true"
+
+
+_PYB_CFG_REF_CACHE = {}
 
 
 def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -30835,10 +30848,16 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     any other shell write to a shared file asks unless its literal text is
     free of build vocabulary -- the Edit tool, whose content is replayed and
     diffed, is the precise path. Commands over 256 KB that use heredocs are
-    not replayed (fail closed). Build-file names inside a heredoc body are
-    ignored only when every heredoc is a plain ``cat``/``tee`` not fed to a
-    pipe, shell, interpreter or ``patch`` (a commit message mentioning
-    setup.py is not a write). Because the de-quoted scan-surface variant of
+    not replayed (fail closed), nor are commands whose non-body text holds a
+    backtick, ``$( )`` or process substitution. Build-file names are looked
+    for in the RAW command (heredoc bodies included) except for one strict
+    shape: a commit / PR message ``-m "$(cat <<'EOF' ... EOF\n)"`` with a
+    quoted delimiter, optionally after ``git add <paths> &&`` (a message
+    mentioning setup.py is not a write). A heredoc or ``sed -i`` write to a
+    config-wired ``.py`` is never replayed (it asks). A table-form
+    dependency on a RELATIVE local path (``{ path = "../mylib" }``) is not
+    gated -- its code is in the user's tree, like any other source; absolute,
+    ``~``, ``$VAR`` and URL paths are. Because the de-quoted scan-surface variant of
     a command is also judged, a ``sed -n`` script containing spaces and an
     ``awk`` program containing ``<`` still ask. ``git checkout``/``git restore`` of a build
     file asks. Several guards gate pyproject.toml (package-manifest, lint-
@@ -30921,7 +30940,22 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     were never gated -- such words are now judged as build-hook names;
     compound ``sed -i`` bumps, small-BRE patterns and ``cd <dir> &&``
     scaffolds are replayed; PyPI/PyTorch ``index-url``/``extra-index-url``
-    no longer ask; ``awk`` comparisons inside quotes are reads.
+    no longer ask (an ``awk`` program containing ``<`` or ``>`` still
+    asks, see scope).
+    Round 5 (bypass review PASS; design review FAIL): round 4's generic
+    heredoc-body stripping for path detection ignored ``$( )``/backticks
+    that bash expands in UNQUOTED bodies, and trusted the scanner on shapes
+    it does not model (backticks, ``case`` parens inside ``$( )``, a
+    ``EOF)`` terminator), hiding a following ``cp x setup.py`` -- path
+    detection is back on the raw command except the strict commit-message
+    shape, and the exact replay refuses commands with substitutions in
+    their non-body text; heredoc / ``tee`` / ``sed -i`` writes to config-
+    wired ``.py`` files were replayed as non-build files -- they now ask;
+    the per-opener rescans were quadratic (gone); parsed config refs are
+    cached by (path, mtime, size); ``git add ... && git commit -m
+    "$(cat <<'EOF' ...)"`` no longer asks; relative ``{path = ...}`` deps
+    are exempt; sed replay now skips an empty match right after a match
+    (GNU sed semantics).
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
