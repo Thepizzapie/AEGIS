@@ -30323,10 +30323,10 @@ _PYB_DIR_OP_VERBS = frozenset(("cp", "mv", "ln", "install", "rsync", "gcp", "gmv
                                "rmdir", "tar", "unzip", "cpio", "git"))
 _PYB_FIND_ACT_RE = re.compile(r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b")
 _PYB_TOKEN_RE = re.compile(r"[^\s'\"<>|&;()`=,]+")
-_PYB_CD_ANY_RE = re.compile(r"(?<![\w./-])(?:cd|pushd|popd|chdir)(?![\w./-])")
+_PYB_CD_ANY_RE = re.compile(r"(?<![\w./-])(?:cd|pushd|chdir)(?![\w./-])")
 _PYB_CHDIR_OTHER_RE = re.compile(
     r"(?:^|[\s;&|(])(?:env\s+(?:-\w*C|--chdir)|(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b"
-    r"|(?:git|make|tar|ninja|cmake)\s+(?:\S+\s+)*?-C\b|--chdir\b|--directory\b|--cwd\b)")
+    r"|(?:git|make|tar|ninja|cmake)\s+(?:[^\s;&|]+\s+)*?-C\b|--chdir\b|--directory\b|--cwd\b)")
 _PYB_CD_PARSE_RE = re.compile(
     r"(?:^|[;&|(\n{]|\b(?:then|do|else|!))\s*(?:(?:builtin|command|time|exec)\s+)*"
     r"(?:cd|pushd)(?:\s+-[LPe@]+)*(?:\s+--)?\s+([^\s;&|)}]+)")
@@ -30407,7 +30407,10 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
             bases.append(os.path.normpath(os.path.join(bases[0], t)))
         else:
             unknown_cd = True
-    if len(_PYB_CD_ANY_RE.findall(deq)) > parsed:
+    unquoted = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", raw)
+    if "sh" in raw and re.search(r"(?:^|[\s;&|(])(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b", raw):
+        unknown_cd = True                   # inner shell: its text is quoted
+    if len(_PYB_CD_ANY_RE.findall(unquoted)) > parsed:
         unknown_cd = True                   # a cd form the parser did not consume
     bases = list(dict.fromkeys(bases))
     if len(bases) > 16:
@@ -30417,6 +30420,8 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     for b in bases:
         refs.extend(_pyb_refs_for_dir(b))
     words = [m.group(0) for m in _PYB_TOKEN_RE.finditer(deq)]
+    glob_too_big = any((len(w) > 256 or w.count("[") > 4) and any(c in w for c in "*?[")
+                       for w in words)
     if len(words) > 4000:
         # Bodies of plain `cat`/`tee` heredocs (not fed to a pipe or an
         # interpreter) are data: count the skeleton only (QA round 8).
@@ -30439,7 +30444,7 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     # configs BELOW cwd: every directory a word names (glob / brace expanded)
     dirs = []
     for w in words:
-        if "/" not in w:
+        if "/" not in w or len(w) > 256 or w.count("[") > 4:
             continue
         for cand in patterns._brace_expand(w)[:16]:
             par = os.path.dirname(cand.rstrip("/")) if not cand.endswith("/") else cand
@@ -30458,6 +30463,8 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     for xd in dirs:
         if xd not in bases and os.path.isdir(xd):
             refs.extend(_pyb_refs_for_dir(xd))
+    if refs and glob_too_big:
+        return True                         # fail closed (QA round 9: fnmatch blowup)
     if not refs:
         # CDPATH can land the cd in another (wired) project: fail closed.
         return "CDPATH" in raw and ".py" in deq.lower()
@@ -30469,8 +30476,15 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
     dir_refs = [rn for rn, d_ in refs if d_]
     ref_bases = {os.path.basename(rn).lower() for rn in file_refs}
     low = deq.lower()
-    if any(b_ in low for b_ in ref_bases):
-        return True                         # named anywhere (glued, quoted, split)
+    for rn in file_refs:
+        b_ = os.path.basename(rn).lower()
+        if b_ == "__init__.py":
+            # a package marker: only `<pkg>/__init__.py` names it (QA round 9)
+            needle = os.path.basename(os.path.dirname(rn)).lower() + "/__init__.py"
+        else:
+            needle = b_
+        if needle in low:
+            return True                     # named anywhere (glued, quoted, split)
     protected = set(file_refs) | set(dir_refs) | {os.path.dirname(rn) for rn in file_refs}
     segs = re.split(r"&&|\|\||[;&|\n(){}]", deq)
     for seg in segs:
@@ -30489,6 +30503,12 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
                         return True
         if verb not in _PYB_DIR_OP_VERBS and verb != "find":
             continue
+        if verb == "git":
+            sub = next((x for x in sw[1:] if not x.startswith("-")), "")
+            if sub not in ("checkout", "restore", "reset", "stash", "apply", "merge", "pull",
+                           "rm", "mv", "clean", "switch", "cherry-pick", "revert", "am",
+                           "rebase", "worktree", "read-tree", "checkout-index", "archive"):
+                continue
         # An ANCESTOR of a wired path matters only when the operation can
         # replace a whole tree (mv / ln / rm / rsync / tar / unzip / cpio /
         # git, or a recursive cp / install).
@@ -31305,9 +31325,32 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     (FAIL on HEAD, closed by the same change): glob redirects after an
     unknown ``cd`` and the ``CDPATH=x cd`` prefix form; reads (``find
     -name``, ``ruff``/``mypy``/``pytest`` on globs, ``sed -n``,
-    ``py_compile``) of a wired file no longer ask; ``git tag -m`` is a
+    ``py_compile``) of a wired file outside the hook's own directory no
+    longer ask; ``git tag -m`` is a
     read-only git subcommand; the 4000-word cap counts only the skeleton
     of plain ``cat``/``tee`` heredocs.
+    Round 9 (bypass review FAIL): the shared ``mise_shell_only_reads`` /
+    ``lint_shared_literal_write_ok`` treated ``git grep -O<cmd>`` /
+    ``--open[-files-in-pager]=<cmd>`` as a read, but git RUNS <cmd> with the
+    matched paths (``git grep -Ocp\\ evil.py -l x -- setup.py``) -- both now
+    reject those options (``_MISE_GIT_PAGER_RE``, case-sensitive), which
+    also closes the hole for the mise / lint-config / http-client guards.
+    Design review (FAIL): the shared literal-write check passed a ``git
+    <read subcommand>`` segment even when its output was redirected or
+    piped into the target (``git show HEAD:payload.py > setup.py``; the
+    lint-config guard had the same hole) -- git output is never literal
+    now; formatters / fixers (``ruff --fix``/``format``, black, isort, yapf,
+    autopep8, pyproject-fmt, toml-sort, taplo) were neutral although a
+    crafted ruff/isort config (``required-imports``, ``add_imports``) makes
+    them insert an import -- only their check/diff modes are neutral now;
+    glob words over 256 chars / 4 brackets fail closed before ``fnmatch``
+    (quadratic); wired-project FPs reduced (git tree-ops only for
+    work-tree-writing subcommands, ``__init__.py`` refs need their package
+    dir, ``popd`` and quoted ``cd`` words not counted, ``-C`` detection
+    bounded to one segment).
+    Honest scope additions: a fixer run on a whole directory (``ruff check
+    --fix .``) that does not name the build file is not judged, and ruff /
+    isort config keys that inject imports are not gated by this guard.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

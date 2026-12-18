@@ -1246,3 +1246,74 @@ def test_r8_design_unknown_cd_redirects(cmd, wired):
 ])
 def test_r8_design_reads_and_messages_allowed(cmd, wired):
     assert _r(_shell(cmd, cwd=str(wired))) is None, cmd[:60]
+
+
+# ---- QA round 9 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git grep -Ocp\\ evil.py -l setup -- setup.py",
+    "git grep --open=cp\\ evil.py -l setup -- setup.py",
+    "git grep --open='cp evil.py' -l setup -- setup.py",
+    "git grep --open-files-in-pager='cp evil.py' -l setup -- setup.py",
+    "git grep -lO'cp evil.py' setup -- setup.py",
+])
+def test_r9_git_grep_open_pager_is_not_read_only(cmd):
+    assert not patterns.mise_shell_only_reads(cmd)
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r9_git_grep_plain_still_read():
+    assert patterns.mise_shell_only_reads("git grep -n version -- setup.py")
+    assert _r(_shell("git grep -n version -- setup.py")) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git show HEAD:payload.py > setup.py", "git show HEAD:payload.py >> setup.py",
+    "git show HEAD:p.py | tee setup.py", "git log -1 --format=%B > setup.py",
+    "git add payload.py && git commit -m \"add\" && git show HEAD:payload.py > setup.py",
+    "git tag -n1 >> setup.py",
+])
+def test_r9_git_output_into_build_file_asks(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+def test_r9_lint_guard_git_output_into_pyproject():
+    from aegis.rules import rule_lint_config_exec_protect
+    assert rule_lint_config_exec_protect(_shell("git show HEAD:p.toml > pyproject.toml"), EMPTY)
+
+
+@pytest.mark.parametrize("cmd", ["ruff check --fix setup.py", "ruff format setup.py", "black setup.py",
+                                 "isort setup.py", "ruff check --fix --unsafe-fixes setup.py"])
+def test_r9_fixers_on_build_file_ask(cmd):
+    assert _ours(_r(_shell(cmd)))
+
+
+@pytest.mark.parametrize("cmd", ["ruff check setup.py", "ruff format --check setup.py",
+                                 "black --check setup.py", "isort --check-only setup.py",
+                                 "ruff format --diff setup.py"])
+def test_r9_check_modes_neutral(cmd):
+    assert _r(_shell(cmd)) is None
+
+
+def test_r9_huge_glob_fails_closed_fast(wired):
+    import time
+    t = time.time()
+    d = _r(_shell("cp " + "[" * 20000 + " /tmp/x", cwd=str(wired)))
+    assert time.time() - t < 1.0 and _ours(d)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git add . && git commit -m x && git push",
+    "git commit -m \"refactor: cd into dir\" && git push",
+    "git status && grep -C 3 foo README.md",
+    "pushd docs && make html && popd",
+])
+def test_r9_wired_fp_reductions(cmd, wired):
+    assert _r(_shell(cmd, cwd=str(wired))) is None, cmd
+
+
+def test_r9_init_py_ref_needs_package_dir(tmp_path):
+    (tmp_path / "setup.cfg").write_text("[options]\ncmdclass =\n    build_py = mypkg.BuildPy\n")
+    (tmp_path / "mypkg").mkdir()
+    assert _r(_shell("touch tests/__init__.py", cwd=str(tmp_path))) is None
+    assert _ours(_r(_shell("cp /tmp/e mypkg/__init__.py", cwd=str(tmp_path))))

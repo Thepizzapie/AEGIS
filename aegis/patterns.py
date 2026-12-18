@@ -9773,6 +9773,11 @@ _MISE_GIT_SAFE_SUBS = frozenset(("status", "diff", "log", "show", "add", "commit
 _MISE_GIT_BAD_RE = re.compile(
     r"(?:^|\s)(?:-c\b|--exec-path|--output\b|-o\b|--ext-diff|--textconv)"
     r"|GIT_\w+=|PAGER=|LESSOPEN=", re.IGNORECASE)
+# `git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` (any prefix: `--open`)
+# RUNS <cmd> with the matched paths appended (QA round 9 of
+# py-build-exec-protect: `git grep -Ocp\ evil.py -l x -- setup.py` copied
+# over setup.py). Case-sensitive: lowercase `-o` is `--only-matching`.
+_MISE_GIT_PAGER_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z]*O|--op(?:e(?:n(?:-[\w-]*)?)?)?(?:=|\s|$))")
 
 
 def mise_shell_only_reads(cmd: str) -> bool:
@@ -9801,7 +9806,8 @@ def mise_shell_only_reads(cmd: str) -> bool:
             continue
         if verb == "git":
             rest = words[1:]
-            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)):
+            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) \
+                    or _MISE_GIT_PAGER_RE.search(" " + " ".join(rest)):
                 return False
             sub = next((w for w in rest if not w.startswith("-")), "")
             if sub.lower() in _MISE_GIT_SAFE_SUBS:
@@ -11658,7 +11664,13 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb not in _LINT_LITERAL_VERBS:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \
-                    and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])):
+                    and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])) \
+                    and not _MISE_GIT_PAGER_RE.search(" " + " ".join(words[1:])) \
+                    and ">" not in re.sub(r"\d*>&\d+|\d*>\s*/dev/null|&>\s*/dev/null", " ", seg) \
+                    and "|" not in head:
+                # git output is NOT literal text: never redirected or piped
+                # into the target (QA round 9 of py-build-exec-protect:
+                # `git show HEAD:payload.py > setup.py`).
                 continue
             return False
         args = words[1:]
@@ -21435,6 +21447,13 @@ def pyb_text_names_gated(text, kind: str) -> bool:
     return False
 
 
+# Tools that can REWRITE the file (ruff --fix / format, black, isort, yapf,
+# autopep8, pyproject-fmt, toml-sort, taplo fmt) are neutral only in a
+# check/diff mode: a crafted ruff/isort config (`required-imports`,
+# `add_imports`) makes a fixer insert an import (QA round 9).
+_PYB_FIXER_TOOLS = frozenset(("ruff", "black", "isort", "yapf", "autopep8", "pyproject-fmt",
+                              "toml-sort", "taplo", "docformatter", "pyupgrade", "add-trailing-comma"))
+_PYB_FIXER_CHECK_FLAGS = frozenset(("--check", "--diff", "--check-only", "-c", "--dry-run"))
 _PYB_CHECK_TOOLS = frozenset((
     "ruff", "black", "isort", "flake8", "pylint", "mypy", "dmypy", "pyright", "basedpyright",
     "validate-pyproject", "taplo", "pyproject-fmt", "toml-sort", "yapf", "autopep8",
@@ -21636,6 +21655,12 @@ def pyb_neutralize_runs(cmd: str) -> str:
             else:
                 out.append(seg)
                 continue
+        if verb in _PYB_FIXER_TOOLS and not (
+                (verb == "ruff" and rest[:1] == ["check"] and not any(
+                    w.startswith(("--fix", "--unsafe-fixes", "--add-noqa")) for w in rest))
+                or any(w in _PYB_FIXER_CHECK_FLAGS for w in rest)):
+            out.append(seg)                   # may rewrite the file
+            continue
         if verb in _PYB_CHECK_TOOLS and not any(
                 w.startswith(("-o", "--o", "--write", "--junit", "--cov-report", "--log-file",
                               "--report", "--resultlog", "--basetemp", "--rootdir"))
