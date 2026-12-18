@@ -614,6 +614,14 @@ class Policy:
     # redirects in nuget.config / global.json / launchSettings.json /
     # runtimeconfig.template.json. See rules.rule_dotnet_build_exec_protect.
     dotnet_build_exec: dict = field(default_factory=dict)
+    # Python build-backend exec protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on path/command]}. Empty -> defaults (mode=ask) apply.
+    # Covers exec calls / non-routine imports added to setup.py, any change
+    # to hatch_build.py / pdm_build.py, and build-backend / backend-path /
+    # Hatch-PDM-Poetry hooks / auto-run scripts / cmdclass / direct-reference
+    # dependency sources added to pyproject.toml or setup.cfg. See
+    # rules.rule_py_build_exec_protect.
+    py_build_exec: dict = field(default_factory=dict)
     # Fetch-to-file backstop: {mode: deny|ask|monitor|off, allow: [regex on
     # command]}. Empty -> defaults (mode=ask) apply. Governs ONLY the
     # human-escapable tier -- a curl/wget/PowerShell/certutil fetch writing

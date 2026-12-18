@@ -13254,6 +13254,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.BAZELVERSION_PATH_RE, "a .bazelversion file"),
     (patterns.JS_TOOL_CONFIG_PATH_RE, "a JS/TS tool config Node executes (eslint/vite/jest/webpack/babel/... .config.*, .eslintrc.js, gulpfile, .pnp.cjs)"),
     (patterns.LINT_CONFIG_PATH_RE, "a linter/test-runner config (.pylintrc/mypy.ini/pytest.ini/.rubocop.yml/.prettierrc/pyproject.toml)"),
+    (patterns.PYB_PATH_RE, "a Python build-entry file (setup.py, pyproject.toml, setup.cfg, hatch_build.py, pdm_build.py)"),
 )
 
 
@@ -30090,6 +30091,343 @@ def rule_dotnet_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]
 
 
 
+# ---- Python build-backend exec hijack: human-escapable ----------------------
+def _pyb_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or len(t) > 4096:
+        return False
+    if not (_HTTP_RC_PATH_SHAPE_RE.match(t) or re.fullmatch(r"[\w.\-]+(?:[/\\][^\r\n]*)?", t)):
+        return False
+    return bool(patterns.pyb_kind(t))
+
+
+def _pyb_target(ev: Event, p: str) -> str:
+    """The build-entry path a write targets ('' if none). For MCP calls the
+    path may sit under any key, be a patch header, or a mapping key."""
+    if p and patterns.pyb_kind(p):
+        return p
+    if ev.action != ActionClass.MCP:
+        return ""
+    a = ev.args or {}
+    if p and "\n" not in p:
+        a = {k: v for k, v in a.items() if str(k) not in _ED_PLAIN_CONTENT_KEYS}
+    flat = [str(x) for x in _flatten_strings(a)]
+    for s_ in flat:
+        if _pyb_path_shaped(s_):
+            return s_.strip()
+    for s_ in flat:
+        if patterns.pyb_patch_hit(s_):
+            return "<patch>"
+    for k_ in _jupyter_all_keys(a):
+        if "\n" not in k_ and patterns.pyb_kind(k_.strip()):
+            return k_
+    for k_, v_ in a.items():
+        if (_http_rc_words(k_) & _MISE_NAME_KEY_WORDS and isinstance(v_, str)
+                and patterns.pyb_kind("/" + v_.strip())):
+            return v_.strip()
+    return ""
+
+
+def _pyb_new_unsafe(ev: Event, p: str) -> list:
+    """Labels of gated build entries the call would ADD: edits are replayed
+    on the on-disk file and the before/after entry multisets are diffed by
+    canonical fingerprint (the `_lint_new_unsafe` shape)."""
+    a = ev.args or {}
+    if _http_rc_mcp_read_only(ev) or _mise_mcp_delete_only(ev):
+        return []
+    if p == "<patch>":
+        return ["<patch touching setup.py / pyproject.toml / setup.cfg / a build hook>"]
+    kind = patterns.pyb_kind(p)
+    if ev.action == ActionClass.MCP:
+        named = {x.strip().replace("\\", "/") for x in _flatten_strings(a)
+                 if isinstance(x, str) and "\n" not in x and len(x) < 4096
+                 and patterns.pyb_kind(x.strip())}
+        named |= {k_.strip() for k_ in _jupyter_all_keys(a)
+                  if "\n" not in k_ and patterns.pyb_kind(k_.strip())}
+        if len(named) > 1:
+            return ["<one call writes several Python build-entry files>"]
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return ["<copied/moved from another file>"]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/")):
+                    return [f"<content from another file: {v.strip()[:60]}>"]
+    if "content" in a and a.get("content") is not None and not isinstance(a.get("content"), str):
+        return ["<non-text content for a Python build-entry file>"]
+    edits, unreplayable = _http_rc_edit_list(a)
+
+    def _unverifiable(why):
+        # The new text alone is judged when it can't be replayed: it can only
+        # plant a gated entry by naming one -- unless the file on disk already
+        # names one an edit could re-enable (a commented-out `# os.system`).
+        on_disk = _npmrc_read(ev, p)
+        if kind != "build-hook" \
+                and not (on_disk and patterns.pyb_text_names_gated(on_disk, kind)) \
+                and not any(patterns.pyb_text_names_gated(str(x), kind)
+                            for x in _http_rc_written_strings(a)):
+            return []
+        return [why]
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return _unverifiable("<edit shape not replayable against the file on disk>")
+    before = _npmrc_read(ev, p)
+    if len(edits) > 500 or len(edits) * len(before or "") > 50_000_000:
+        return ["<too many edits to replay>"]
+    content = a.get("content", a.get("contents"))
+    if content is not None and not isinstance(content, str):
+        content = json.dumps(content, default=str)
+    if edits:
+        if before is None:
+            return _unverifiable("<edit not verifiable against the file on disk>")
+        after = _npmrc_apply_edits(before, edits)
+        if after is None:
+            return _unverifiable("<edit not verifiable against the file on disk>")
+    elif isinstance(content, str):
+        after = content
+    elif ev.action == ActionClass.MCP and _jupyter_item_content(a, p) is not None:
+        after = _jupyter_item_content(a, p)
+    elif ev.action == ActionClass.MCP and _mise_mcp_item_content(a, p) is not None:
+        after = _mise_mcp_item_content(a, p)
+    elif ev.action == ActionClass.MCP:
+        after = "\n".join(x for x in _http_rc_mcp_strings(ev, a) if x.strip() and x.strip() != p)
+        if not after.strip():
+            after = "\n".join(str(x) for x in _flatten_strings(a)
+                               if isinstance(x, str) and x.strip() and x.strip() != p
+                               and not patterns.pyb_kind(x.strip()))
+    else:
+        after = "\n".join(x for x in _http_rc_written_strings(a) if x != p)
+    if kind == "build-hook":
+        # hatch_build.py / pdm_build.py exist only to be imported and called
+        # by the build: any change to their code is a change to what runs.
+        if (after or "").strip() and (after or "") != (before or ""):
+            return ["<build-hook file the backend imports and calls on every build>"]
+        return []
+    had = [fp for _, fp in patterns.pyb_unsafe_entries(kind, before or "")]
+    added = []
+    for label, fp in patterns.pyb_unsafe_entries(kind, after):
+        if fp in ("<unparseable>", "<oversized>"):
+            added.append(label)           # never cancelled by an already-broken file
+        elif fp in had:
+            had.remove(fp)
+        else:
+            added.append(label)
+    return added
+
+
+def _pyb_shared_tail_open(ev: Event, cmd: str) -> bool:
+    """A shared build file the command names exists on disk without a
+    trailing newline: an append would continue its last line."""
+    if not isinstance(cmd, str):
+        return False
+    for m in _HTTP_RC_WORD_RE_RULES.finditer(cmd.replace("'", " ").replace('"', " ")[:200_000]):
+        w = m.group(0)
+        if patterns.pyb_kind(w) in ("setup-py", "pyproject", "setup-cfg"):
+            txt = _npmrc_read(ev, w)
+            if txt and not txt.endswith(("\n", "\r")):
+                return True
+    return False
+
+
+_HTTP_RC_WORD_RE_RULES = re.compile(r"[^\s'\"<>|&;()`=]+")
+
+
+def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Gate planting code in the files a Python build front end executes:
+    ``setup.py``, ``hatch_build.py``/``pdm_build.py``, and the build
+    entries of ``pyproject.toml``/``setup.cfg``.
+
+    PLAN / THREAT MODEL: ``pip install .``/``pip install -e .``, ``uv
+    sync`` and every ``uv run`` in a packaged project (uv re-builds the
+    editable install whenever pyproject.toml/setup.py/setup.cfg change),
+    ``poetry install``, ``pdm install``, ``hatch run``/``hatch env
+    create``, ``tox``, ``nox`` sessions that install the project, ``python
+    -m build`` and ``pipx install .`` all import and run the project's PEP
+    517 build backend with no prompt, by this agent, the human, or CI --
+    often within minutes of the plant, because "install the project / run
+    the tests through uv" is the first thing anyone does. What runs:
+
+    * ``setup.py`` -- executed top to bottom; a module-level
+      ``os.system``, a ``cmdclass`` command's ``run()`` shelling out, or an
+      ``import`` of a helper module all run on every build;
+    * ``[build-system] backend-path`` -- puts an in-tree module on
+      ``sys.path`` AS the backend; ``build-backend`` naming anything but a
+      well-known backend imports that package; a direct-reference
+      ``requires`` (``x @ git+https://...``) installs and runs a build
+      dependency from a source of the writer's choosing;
+    * Hatch ``[tool.hatch.build(.targets.*).hooks.custom]`` /
+      ``[tool.hatch.metadata.hooks.custom]`` / ``targets.custom`` import
+      ``hatch_build.py``; ``[tool.hatch.version] source = "code"`` executes
+      a file; Hatch env ``pre-/post-install-commands`` run as shell on env
+      creation (``hatch run`` creates it);
+    * PDM ``[tool.pdm.build] custom-hook``/``run-setuptools`` and an
+      auto-loaded ``pdm_build.py``; PDM ``pre_/post_install|lock|build|...``
+      scripts run as shell on every ``pdm install``/``lock``/``build``;
+    * Poetry ``build`` script; ``[tool.setuptools] cmdclass`` and setup.cfg
+      ``[options] cmdclass`` swap in in-tree command classes;
+    * direct-reference dependencies (``project.dependencies``, optional
+      deps, dependency groups, Poetry ``git``/``path``/``url`` deps,
+      ``[tool.uv.sources]``, ``[[tool.uv.index]]``/``index-url``/
+      ``find-links``, PDM sources, setup.cfg ``install_requires``/
+      ``dependency_links``) -- ``uv sync``/``uv run`` builds (i.e.
+      executes) whatever they point to.
+
+    Nothing else in this file reaches this surface:
+    ``rule_package_manifest_protect`` gates registry/index-url redirects
+    (``index-url = https://...`` text, ``[[tool.poetry.source]]``) and JS/
+    PHP lifecycle scripts; ``rule_lint_config_exec_protect`` gates
+    pylint/mypy/pytest keys in the same pyproject.toml/setup.cfg; the
+    conftest/pysite guards gate pytest collection and interpreter startup.
+    None looks at setup.py code, ``build-system``, Hatch/PDM/Poetry build
+    hooks or uv sources.
+
+    Design: the same diff-aware "gate the dangerous SHAPE, not the file"
+    trade-off as ``rule_lint_config_exec_protect``/``rule_jupyter_config_
+    exec_protect``. Edit/Write/MCP writes are replayed against the file on
+    disk and only entries the write ADDS ask (fingerprints ignore line
+    numbers). setup.py is parsed with ``ast``: a call that runs a program,
+    loads/evaluates code or opens a connection (resolved through import
+    aliases), a dynamic ``getattr`` on os/subprocess/builtins/..., a
+    dunder escape, a ``vars()``/``sys.modules`` lookup, a star import from
+    os/subprocess, or an import of any module outside a small routine set
+    (setuptools, os, sys, re, pathlib, Cython, numpy, pybind11, ...) is an
+    entry. ``hatch_build.py``/``pdm_build.py`` exist only to be run by the
+    build, so any change to them asks. Shell writes: a dedicated hook file
+    named in a write asks; a shared file (setup.py, pyproject.toml,
+    setup.cfg) asks unless the command is a plain literal ``echo``/
+    ``printf``/heredoc write whose text names nothing this guard gates
+    (``lint_shared_literal_write_ok`` with this guard's own predicate);
+    read-only commands and ``python setup.py <cmd>`` runs are neutral.
+
+    Config (``policy.py_build_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the normalized path; a shell
+    command must fullmatch). Escapable only by a human: a trailing
+    ``# aegis-allow`` on the shell form, or ``AEGIS_ALLOW_PY_BUILD_EXEC=1``
+    set before launch.
+
+    Honest scope: a payload moved into the project's OWN package (code in
+    ``mypkg/__init__.py`` that setup.py already imports, or a module named
+    by ``[tool.setuptools.dynamic] version = {attr = ...}``) is not judged
+    -- that is ordinary source, and gating it is out of reach; a NEW import
+    of it from setup.py does ask. ``exec(open('pkg/version.py').read())``,
+    a common setup.py idiom, asks when newly added. A third-party build
+    backend or Hatch/PDM plugin installed from the normal index by NAME
+    (a typosquat in ``build-system.requires``) is not judged beyond the
+    ``build-backend`` allowlist. Scikit-build/meson/maturin build scripts
+    (``CMakeLists.txt``, ``meson.build``, ``build.rs``) are out of scope.
+    ``open(...).write`` from setup.py to a path some other guard protects
+    is not judged here. A shell write to pyproject.toml/setup.cfg asks
+    unless its literal text is free of build vocabulary (version, requires,
+    path, url, ...), so in practice most shell writes to pyproject.toml ask
+    -- the Edit tool, whose content is replayed and diffed, is the precise
+    path. Also caught by ``rule_fetch_to_file_protect`` (``PYB_PATH_RE``).
+    """
+    cfg = getattr(policy, "py_build_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "py-build-exec-protect-monitor")
+            return None
+        return would
+
+    if isinstance(ev.args, dict) and isinstance(ev.args.get("command"), (list, tuple)):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={**ev.args, "command": " ".join(str(x) for x in ev.args["command"])})
+    if not isinstance(ev.args, dict):
+        raw_args = ev.args
+        txt = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)[:400000]
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command": txt} if _is_shell(ev) else {"input": txt})
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            for c in dict.fromkeys((shell_cmd, shell_cmd.replace("\n", " "))):
+                sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                                 args={"command": c}, cwd=ev.cwd)
+                d = rule_py_build_exec_protect(sub, policy)
+                if d is not None:
+                    return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                    "command that writes a Python build file. " + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _pyb_target(ev, _path(ev))
+        if not p:
+            return None
+        found = _pyb_new_unsafe(ev, p)
+        if not found:
+            return None
+        if os.environ.get("AEGIS_ALLOW_PY_BUILD_EXEC") or (
+                p != "<patch>" and _mise_allowed_path(cfg, p)):
+            return None
+        shown = ", ".join(found[:5]) + (", ..." if len(found) > 5 else "")
+        return _finish(Decision(action, "py-build-exec-protect",
+                         f"'{p}' is executed or read with no prompt by every Python "
+                         "build/install of this project (`pip install .`/`-e .`, "
+                         "`uv sync`/`uv run`, `poetry`/`pdm`/`hatch` install, tox, "
+                         f"`python -m build`), and this write adds: {shown}. These "
+                         "entries run a program, import code into the build, or "
+                         "build a dependency from a source of the writer's choosing. "
+                         "Review the change, then confirm with "
+                         "AEGIS_ALLOW_PY_BUILD_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        cmd = _shell_scan(ev)
+        raw = _cmd(ev)
+        d1, s1 = patterns.pyb_shell_path_hits(cmd)
+        d2, s2 = patterns.pyb_shell_path_hits(raw)
+        if not (d1 or s1 or d2 or s2):
+            return None
+        ncmd = patterns.pyb_neutralize_runs(normalize.scan_surface(raw, sep="\n"))
+        nraw = patterns.pyb_neutralize_runs(raw)
+        d1, s1 = patterns.pyb_shell_path_hits(ncmd)
+        d2, s2 = patterns.pyb_shell_path_hits(nraw)
+        if not (d1 or s1 or d2 or s2):
+            return None
+        if patterns.mise_shell_only_reads(ncmd) and patterns.mise_shell_only_reads(nraw):
+            return None
+        if not (d1 or d2):
+            low = raw.lower()
+            py = "setup.py" in low.replace("\\", "").replace("'", "").replace('"', "")
+            toml = bool(re.search(r"pyproject|setup\.cfg", low.replace("\\", "").replace("'", "")
+                                  .replace('"', "")))
+            kind = "any" if (py == toml) else ("setup-py" if py else "pyproject")
+            if patterns.lint_shared_literal_write_ok(
+                    raw, gated=lambda t: patterns.pyb_text_names_gated(t, kind)) \
+                    and not _pyb_shared_tail_open(ev, raw):
+                return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_PY_BUILD_EXEC")
+                or _mise_allowed_cmd(cfg, raw)):
+            return None
+        what = ("a Hatch/PDM build-hook file (hatch_build.py / pdm_build.py)" if (d1 or d2) else
+                "setup.py / pyproject.toml / setup.cfg in a shape whose result "
+                "can't be read off the command line, or with build-entry text "
+                "(an exec call, a non-routine import, a backend / hook / script / "
+                "source key)")
+        return _finish(Decision(action, "py-build-exec-protect",
+                         f"A shell command writes {what}. Every `pip install .`, "
+                         "`uv sync`/`uv run`, `poetry`/`pdm`/`hatch` install, tox "
+                         "and `python -m build` runs that code with no prompt. "
+                         "Prefer the Edit tool (its content is checked); a human "
+                         "may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_PY_BUILD_EXEC=1; a spawned agent cannot."))
+    return None
+
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -30203,6 +30541,11 @@ _CORE_RULES = (
     # redirect added to an MSBuild/NuGet/global.json config); tail block so
     # it never pre-empts a DENY.
     rule_dotnet_build_exec_protect,
+    # Path+content/command ASK (exec call / non-routine import added to
+    # setup.py, a build-backend / hook / auto-run script / direct-reference
+    # source added to pyproject.toml or setup.cfg, any hatch_build.py /
+    # pdm_build.py change); tail block so it never pre-empts a DENY.
+    rule_py_build_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

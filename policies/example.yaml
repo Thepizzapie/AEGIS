@@ -264,6 +264,20 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/repo/nuget\.config$']
 
+# Python build-backend exec hijack (optional tuning). Built in and ON by
+# default (mode: ask): adding an exec/code-loading/network call or a
+# non-routine import to setup.py; any change to hatch_build.py /
+# pdm_build.py; adding backend-path, a non-standard build-backend, Hatch /
+# PDM / Poetry build hooks, PDM pre_/post_ install scripts, Hatch env
+# install commands, cmdclass, or a direct-reference dependency / uv source /
+# uv index to pyproject.toml or setup.cfg -- all run by the next
+# `pip install .`, `uv sync`/`uv run`, poetry/pdm/hatch install, tox or
+# `python -m build`. Diff-aware. Human escapes:
+# AEGIS_ALLOW_PY_BUILD_EXEC=1 or a trailing '# aegis-allow'.
+#   py_build_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/repo/setup\.py$']
+
 default_action: allow
 on_error: allow
 

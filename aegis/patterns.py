@@ -11411,16 +11411,21 @@ def lint_text_names_gated_key(text) -> bool:
                 or _LINT_SHARED_TOKENS_RE.search(re.sub(r"\s+", "", probe)))
 
 
-def lint_shared_literal_write_ok(cmd: str) -> bool:
+def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     """True if `cmd` (raw) writes the shared file only with literal text
-    that names no gated key."""
+    that names no gated key. `gated`, when given, is a predicate on the
+    command text that replaces this guard's own token check (reused by
+    `rules.rule_py_build_exec_protect`)."""
     if not isinstance(cmd, str) or len(cmd) > 200_000:
         return False
     flat = cmd.replace("\\\n", "")
     if _LINT_OBFUSCATION_RE.search(flat):
         return False
     probe = flat.replace("\\", "").replace("'", "").replace('"', "")
-    if _LINT_SHARED_TOKENS_RE.search(probe) or _LINT_SHARED_TOKENS_RE.search(
+    if gated is not None:
+        if gated(flat):
+            return False
+    elif _LINT_SHARED_TOKENS_RE.search(probe) or _LINT_SHARED_TOKENS_RE.search(
             re.sub(r"\s+", "", probe)):
         return False
     # Heredoc bodies are content, not commands: judge only the lines up to
@@ -20396,3 +20401,635 @@ def _dotnet_unsafe_entries(kind: str, text) -> list:
     if kind == "runtimeconfig":
         return runtimeconfig_unsafe_entries(text)
     return []
+
+
+# ---- Python build-backend exec hijack (`rules.rule_py_build_exec_protect`) --
+# Every PEP 517 front end -- `pip install .`/`pip install -e .`, `uv sync`
+# and EVERY `uv run` of a packaged project (uv rebuilds the editable install
+# whenever pyproject.toml/setup.py/setup.cfg change), `poetry install`,
+# `pdm install`, `hatch run`/`hatch env create`, `tox`, `python -m build`,
+# `pipx install .` -- imports the project's build backend and runs it with
+# no prompt. `setup.py` is executed top to bottom; `[build-system]
+# backend-path` puts an in-tree module on the path AS the backend; Hatch
+# custom build/metadata hooks (`hatch_build.py`), the PDM build hook
+# (`pdm_build.py`, auto-loaded when present) and Poetry's `build.script` are
+# imported and called; `[tool.setuptools] cmdclass` / setup.cfg `cmdclass`
+# swap in in-tree command classes; PDM `pre_/post_install|lock|build`
+# scripts and Hatch env `pre-/post-install-commands` run as shell on the
+# next install/env creation. A direct-reference dependency (`pkg @ git+...`,
+# `{path = "../x"}` in `[tool.uv.sources]`, a `[[tool.uv.index]]`) makes the
+# same front end build -- i.e. execute -- code from a source of the
+# writer's choosing.
+PYB_SETUP_PY_RE = re.compile(_HTTP_RC_B + r"setup\.py" + _LINT_END, re.IGNORECASE)
+PYB_HOOK_PY_RE = re.compile(_HTTP_RC_B + r"(?:hatch_build|pdm_build)\.py" + _LINT_END,
+                            re.IGNORECASE)
+PYB_PYPROJECT_RE = re.compile(_HTTP_RC_B + r"pyproject\.toml" + _LINT_END, re.IGNORECASE)
+PYB_SETUP_CFG_RE = re.compile(_HTTP_RC_B + r"setup\.cfg" + _LINT_END, re.IGNORECASE)
+PYB_PATH_RE = re.compile(
+    _HTTP_RC_B + r"(?:setup\.py|hatch_build\.py|pdm_build\.py|pyproject\.toml|setup\.cfg)"
+    + _LINT_END, re.IGNORECASE)
+_PYB_NAMES = {"setup.py": "setup-py", "hatch_build.py": "build-hook",
+              "pdm_build.py": "build-hook", "pyproject.toml": "pyproject",
+              "setup.cfg": "setup-cfg"}
+_PYB_STEM_RE = re.compile(r"setup\.(?:py|cfg)|hatch_build|pdm_build|pyproject")
+
+
+def pyb_kind(path) -> str:
+    """'setup-py' | 'build-hook' | 'pyproject' | 'setup-cfg' for a path whose
+    final component is one of the build-entry files (raw, URL-decoded or
+    `..`-normalized; NTFS ` .`/`::$DATA` trims tolerated), else ''."""
+    if not isinstance(path, str) or not path or "\n" in path or len(path) > 4096:
+        return ""
+    cands = [path]
+    try:
+        import urllib.parse as _up
+        if "%" in path or path.lower().startswith("file://"):
+            cands.append(_up.unquote(path[7:] if path.lower().startswith("file://") else path))
+    except Exception:
+        pass
+    for c in list(cands):
+        cands.append(_ed_dotdot_normalize(c.replace("\\", "/")))
+    for c in cands:
+        m = None
+        for m in PYB_PATH_RE.finditer(c):
+            pass
+        if m and re.fullmatch(r"[ .]*(?::[^\s/\\]*)?[/\\]?", c[m.end():]):
+            t = c[:m.end()].replace("\\", "/").rstrip(" .")
+            base = t.rsplit("/", 1)[-1].lower().lstrip("'\"=:<>|&;(`{,")
+            k = _PYB_NAMES.get(base)
+            if k:
+                return k
+    return ""
+
+
+def pyb_shell_path_hits(cmd) -> tuple:
+    """(dedicated, shared) for a shell command: whether it names a dedicated
+    build-hook file (hatch_build.py / pdm_build.py) / a shared build entry
+    (setup.py, pyproject.toml, setup.cfg) -- literally, through backslash
+    escapes or quote splits, or through a glob/brace word."""
+    if not isinstance(cmd, str) or not cmd:
+        return (False, False)
+    squeezed = cmd.lower().replace("\\", "").replace("'", "").replace('"', "")
+    if not any(c in cmd for c in "*?[{") and not _PYB_STEM_RE.search(squeezed):
+        return (False, False)
+    ded = shr = False
+    unesc = cmd.replace("\\", "")
+    views = [cmd, unesc] + [unesc.replace(q, "") for q in ("'", '"') if q in unesc]
+    for v in views:
+        if not ded and PYB_HOOK_PY_RE.search(v):
+            ded = True
+        if not shr and (PYB_SETUP_PY_RE.search(v) or PYB_PYPROJECT_RE.search(v)
+                        or PYB_SETUP_CFG_RE.search(v)):
+            shr = True
+    if ded and shr:
+        return (True, True)
+    budget = 0
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc.replace("'", "").replace('"', ""))):
+        if i > 8000:
+            return (True, True)
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        base = w.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if not base:
+            continue
+        if len(base) > 200:
+            return (True, True)
+        for cand in _brace_expand(base):
+            budget += 1
+            if budget > 4000:
+                return (True, True)
+            lc = cand.lower()
+            k = _PYB_NAMES.get(lc)
+            if k:
+                ded, shr = ded or k == "build-hook", shr or k != "build-hook"
+                continue
+            if not any(c in lc for c in "*?["):
+                continue
+            # A bare extension glob (`*.py`, `*.toml`, `*`) is too generic.
+            if re.fullmatch(r"[*?]*(?:\.[*?]*(?:py|toml|cfg)?)?", lc):
+                continue
+            for name, k in _PYB_NAMES.items():
+                if fnmatch.fnmatchcase(name, lc):
+                    ded, shr = ded or k == "build-hook", shr or k != "build-hook"
+    return (ded, shr)
+
+
+def pyb_patch_hit(text) -> bool:
+    if not isinstance(text, str) or "\n" not in text:
+        return False
+    for m in _MISE_PATCH_HDR_RE.finditer(text[:2_000_000]):
+        if PYB_PATH_RE.search(m.group(0)):
+            return True
+    return False
+
+
+# -- setup.py: executed top to bottom by every build ------------------------
+# Imports whose mere import is routine in a setup.py (their CALLS are still
+# judged below). Anything else imported -- including the project's own
+# package (`from mypkg import __version__` runs mypkg/__init__.py) or a
+# sibling helper module -- is a gated entry: it moves code into the build.
+_PYB_SAFE_IMPORTS = frozenset((
+    "__future__", "setuptools", "distutils", "pkg_resources", "os", "sys", "io", "re",
+    "pathlib", "codecs", "glob", "json", "platform", "sysconfig", "shutil", "subprocess",
+    "typing", "textwrap", "warnings", "itertools", "collections", "functools", "tomllib",
+    "tomli", "configparser", "datetime", "time", "string", "ast", "fnmatch", "contextlib",
+    "tempfile", "stat", "struct", "logging", "copy", "math", "enum", "dataclasses",
+    "abc", "importlib", "operator", "site", "setuptools_scm", "setuptools_rust",
+    "Cython", "pybind11", "numpy", "wheel", "packaging", "cffi", "mypyc",
+    "setuptools_git_versioning", "typing_extensions",
+))
+# Fully-resolved dotted names of calls that run a program, load/evaluate
+# code, or open a network connection.
+_PYB_CALL_EXACT = frozenset((
+    "os.system", "os.popen", "os.startfile", "os.fork", "os.forkpty", "os.posix_spawn",
+    "os.posix_spawnp", "eval", "exec", "compile", "__import__", "execfile",
+    "importlib.import_module", "importlib.__import__", "importlib.reload",
+    "importlib.util.spec_from_file_location", "importlib.util.spec_from_loader",
+    "importlib.util.module_from_spec", "importlib.machinery.SourceFileLoader",
+    "importlib.machinery.SourcelessFileLoader", "imp.load_source", "imp.load_module",
+    "urllib.urlopen", "urllib.urlretrieve", "urllib2.urlopen",
+    "setuptools.sandbox.run_setup", "distutils.core.run_setup", "distutils.spawn.spawn",
+    "builtins.eval", "builtins.exec", "builtins.compile", "builtins.__import__",
+    "marshal.loads", "pickle.loads", "pickle.load", "code.interact",
+    "sys.settrace", "sys.setprofile", "sys.addaudithook",
+))
+_PYB_CALL_PREFIX = (
+    "os.exec", "os.spawn", "subprocess.", "pty.", "ctypes.", "socket.", "urllib.request.",
+    "urllib3.", "http.client.", "requests.", "httpx.", "aiohttp.", "runpy.", "pip.",
+    "webbrowser.", "asyncio.create_subprocess", "commands.", "ftplib.", "telnetlib.",
+    "smtplib.", "paramiko.", "fabric.", "pexpect.", "sh.", "plumbum.", "multiprocessing.",
+    "concurrent.futures.", "code.", "codeop.", "zipimport.", "_posixsubprocess.",
+    "_winapi.", "nt.system", "posix.system", "posix.exec", "posix.spawn",
+    "distutils.spawn.", "setuptools.sandbox.",
+)
+# Method names that run/load code whatever object they are called on.
+_PYB_CALL_METHODS = frozenset((
+    "exec_module", "load_module", "run_path", "run_module", "system", "popen",
+    "check_output", "check_call", "Popen", "spawn", "spawnv", "spawnve", "execv",
+    "execve", "execvp", "execvpe", "urlopen", "urlretrieve", "create_subprocess_exec",
+    "create_subprocess_shell", "run_setup", "getoutput", "getstatusoutput",
+    "load_source", "exec_",
+))
+# Modules whose attributes must not be fetched dynamically
+# (`getattr(os, 'sys' + 'tem')`).
+_PYB_GETATTR_ROOTS = frozenset((
+    "os", "subprocess", "builtins", "__builtins__", "importlib", "pty", "ctypes",
+    "socket", "sys", "posix", "nt", "runpy", "imp", "urllib", "shutil", "pickle", "marshal",
+))
+_PYB_DUNDER_NAMES = frozenset(("__builtins__", "__loader__", "__spec__", "__globals__",
+                               "__code__", "__subclasses__", "__dict__", "__getattribute__"))
+
+
+def _pyb_dotted(node):
+    import ast as _ast
+    parts = []
+    while isinstance(node, _ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, _ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _pyb_resolve(name: str, aliases: dict) -> str:
+    head, _, rest = name.partition(".")
+    base = aliases.get(head, head)
+    return base + ("." + rest if rest else "")
+
+
+def _pyb_call_bad(full: str) -> bool:
+    if full in _PYB_CALL_EXACT:
+        return True
+    if any(full.startswith(p) for p in _PYB_CALL_PREFIX):
+        return True
+    return full.rsplit(".", 1)[-1] in _PYB_CALL_METHODS and "." in full
+
+
+def setup_py_unsafe_entries(content) -> list:
+    """(label, fingerprint) for every gated construct in a setup.py (or any
+    Python file a build executes): a call that runs a program / loads or
+    evaluates code / opens a connection (resolved through `import x as y`
+    and `from x import y as z` aliases), a dynamic attribute fetch from
+    os/subprocess/builtins/importlib..., a dunder escape (`__builtins__`,
+    `__subclasses__`), and an import of any module outside a small routine
+    set. Fingerprints ignore line numbers, so moving code does not re-ask."""
+    import ast as _ast
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    txt = content.lstrip("\ufeff")
+    try:
+        tree = _ast.parse(txt)
+    except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError):
+        # Unparseable: gate only if it names something we would gate.
+        if CONFTEST_DANGEROUS_CALL_RE.search(txt) or _PYB_TEXT_EXEC_RE.search(txt) \
+                or _pyb_text_bad_import(txt):
+            return [("<unparseable Python naming an exec / import>", "<unparseable>")]
+        return []
+    out = []
+    try:
+        aliases, imported = {}, set()
+        nodes = list(_ast.walk(tree))
+        for node in nodes:
+            if isinstance(node, _ast.Import):
+                for a in node.names:
+                    if a.asname:
+                        aliases[a.asname] = a.name
+                        imported.add(a.asname)
+                    else:
+                        imported.add(a.name.split(".")[0])
+                    top = a.name.split(".")[0]
+                    if top not in _PYB_SAFE_IMPORTS:
+                        out.append((f"import of {a.name[:60]!r}", ("imp", a.name)))
+            elif isinstance(node, _ast.ImportFrom):
+                mod = ("." * (node.level or 0)) + (node.module or "")
+                top = (node.module or "").split(".")[0]
+                for a in node.names:
+                    if a.name == "*":
+                        if _pyb_call_bad((node.module or "") + ".system") or \
+                                (node.module or "") in _PYB_GETATTR_ROOTS:
+                            out.append((f"star import from {mod[:60]!r}", ("star", mod)))
+                        continue
+                    aliases[a.asname or a.name] = (node.module or "") + "." + a.name \
+                        if not node.level else mod + "." + a.name
+                    imported.add(a.asname or a.name)
+                if node.level or top not in _PYB_SAFE_IMPORTS:
+                    out.append((f"import from {mod[:60]!r}", ("imp", mod,
+                                tuple(sorted(a.name for a in node.names)))))
+        for node in nodes:
+            if isinstance(node, _ast.Call):
+                name = _pyb_dotted(node.func)
+                if name is None:
+                    if isinstance(node.func, _ast.Attribute) and \
+                            node.func.attr in _PYB_CALL_METHODS:
+                        out.append((f"line {getattr(node, 'lineno', '?')}: "
+                                    f".{node.func.attr}(...) call",
+                                    ("call", node.func.attr, _ast.dump(node))))
+                    continue
+                full = _pyb_resolve(name, aliases)
+                if full.split(".")[-1] == "getattr" and full in ("getattr", "builtins.getattr") \
+                        and node.args:
+                    root = _pyb_dotted(node.args[0])
+                    if root is None or _pyb_resolve(root, aliases).split(".")[0] in _PYB_GETATTR_ROOTS \
+                            or not isinstance(node.args[1] if len(node.args) > 1 else None,
+                                              _ast.Constant):
+                        out.append((f"line {getattr(node, 'lineno', '?')}: dynamic getattr",
+                                    ("getattr", _ast.dump(node))))
+                    elif isinstance(node.args[1], _ast.Constant) and _pyb_call_bad(
+                            _pyb_resolve(root, aliases) + "." + str(node.args[1].value)):
+                        out.append((f"line {getattr(node, 'lineno', '?')}: getattr of "
+                                    f"{node.args[1].value!s:.40}",
+                                    ("getattr", _ast.dump(node))))
+                    continue
+                if full in ("globals", "vars", "locals", "builtins.globals", "builtins.vars"):
+                    # `globals()['__builtins__']`, `vars(os)['system']`
+                    continue
+                head = name.split(".")[0]
+                if head not in imported and full not in _PYB_CALL_EXACT and not (
+                        "." in full and full.rsplit(".", 1)[-1] in _PYB_CALL_METHODS):
+                    continue              # a local name, not a module (`code.strip()`)
+                if _pyb_call_bad(full):
+                    out.append((f"line {getattr(node, 'lineno', '?')}: {full[:60]}(...)",
+                                ("call", full, _ast.dump(node))))
+            elif isinstance(node, _ast.Attribute) and node.attr in _PYB_DUNDER_NAMES:
+                out.append((f"line {getattr(node, 'lineno', '?')}: .{node.attr} access",
+                            ("dunder", node.attr, _ast.dump(node))))
+            elif isinstance(node, _ast.Name) and node.id in _PYB_DUNDER_NAMES:
+                out.append((f"line {getattr(node, 'lineno', '?')}: {node.id} access",
+                            ("dunder", node.id)))
+            elif isinstance(node, _ast.Subscript):
+                # `vars(os)['system']`, `os.__dict__['system']`, `sys.modules['os']`
+                base = node.value
+                if isinstance(base, _ast.Call) and _pyb_dotted(base.func) in ("vars", "globals",
+                                                                              "locals"):
+                    out.append((f"line {getattr(node, 'lineno', '?')}: namespace subscript",
+                                ("nsub", _ast.dump(node))))
+                elif _pyb_dotted(base) and _pyb_resolve(_pyb_dotted(base), aliases) == "sys.modules":
+                    out.append((f"line {getattr(node, 'lineno', '?')}: sys.modules lookup",
+                                ("nsub", _ast.dump(node))))
+    except RecursionError:
+        return [("<too deeply nested to judge>", "<unparseable>")]
+    return [(lab, _mise_fp("pyb-py", *[str(x) for x in parts])) for lab, parts in out]
+
+
+_PYB_TEXT_EXEC_RE = re.compile(
+    r"\b(?:subprocess|os\.(?:system|popen|exec|spawn|startfile|fork)|pty|ctypes|socket|runpy"
+    r"|urllib|urlopen|requests|httpx|exec_module|load_module|run_path|__builtins__"
+    r"|__subclasses__|getattr|spec_from_file_location|import_module|__import__"
+    r"|eval|exec|compile|marshal|pickle)\b", re.IGNORECASE)
+_PYB_IMPORT_TEXT_RE = re.compile(
+    r"(?:^|[\s;:(])(?:from\s+(\.*[\w.]*)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))",
+    re.MULTILINE)
+
+
+def _pyb_text_bad_import(text: str) -> bool:
+    for m in _PYB_IMPORT_TEXT_RE.finditer(text[:2_000_000]):
+        if m.group(1) is not None:
+            mod = m.group(1)
+            if mod.startswith(".") or mod.split(".")[0] not in _PYB_SAFE_IMPORTS:
+                return True
+        else:
+            for mod in re.split(r"\s*,\s*", m.group(2)):
+                if mod.split(".")[0] not in _PYB_SAFE_IMPORTS:
+                    return True
+    return False
+
+
+# -- pyproject.toml / setup.cfg ---------------------------------------------
+_PYB_KNOWN_BACKENDS = frozenset((
+    "setuptools.build_meta", "setuptools.build_meta:__legacy__", "hatchling.build",
+    "poetry.core.masonry.api", "poetry.masonry.api", "flit_core.buildapi", "flit.buildapi",
+    "pdm.backend", "pdm.pep517.api", "maturin", "scikit_build_core.build", "mesonpy",
+    "sipbuild.api", "uv_build", "whey", "enscons.api", "pbr.build",
+    "setuptools_rust.build_meta", "py_build_cmake.build", "jupyter_packaging.build_api",
+    "hatchling.ouroboros",
+))
+_PYB_PDM_HOOK_RE = re.compile(
+    r"^(?:pre|post)_(?:install|lock|build|init|run|script|publish|use)$")
+_PYB_DIRECT_REF_RE = re.compile(
+    r"@\s*(?:[a-z][\w+.\-]*://|file:|[./~\\]|[A-Za-z]:[/\\])|^\s*(?:[a-z][\w+.\-]*://|git\+|file:"
+    r"|\.{0,2}[/\\])", re.IGNORECASE)
+
+
+def _pyb_norm(v) -> str:
+    import json as _json
+    try:
+        return _json.dumps(v, sort_keys=True, default=str)[:4000]
+    except Exception:
+        return repr(v)[:4000]
+
+
+def _pyb_dep_entries(where: str, deps, out: list) -> None:
+    if isinstance(deps, str):
+        deps = [deps]
+    if not isinstance(deps, list):
+        return
+    for d in deps:
+        if isinstance(d, str) and _PYB_DIRECT_REF_RE.search(d):
+            out.append((f"direct-reference requirement in {where}: {d[:60]!r}",
+                        ("dep", where, d.strip())))
+
+
+def _pyb_hooks(where: str, hooks, out: list) -> None:
+    """Hatch's `custom` hook imports `hatch_build.py` (or its `path`) and
+    calls it on every build; other hook names are plugins resolved from
+    `build-system.requires` (judged there)."""
+    if not isinstance(hooks, dict):
+        return
+    for name, conf in hooks.items():
+        if str(name).strip().lower() == "custom":
+            out.append((f"Hatch custom hook {where}.custom", ("hook", where, _pyb_norm(conf))))
+
+
+def pyproject_unsafe_entries(content) -> list:
+    """(label, fingerprint) for every gated build entry in a pyproject.toml."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    try:
+        import tomllib as _toml
+    except ImportError:                          # pragma: no cover
+        _toml = None
+    try:
+        if _toml is None:
+            raise ValueError("no toml")
+        data = _toml.loads(content.lstrip("\ufeff"))
+    except Exception:
+        if pyb_text_names_gated(content, "pyproject"):
+            return [("<unparseable pyproject.toml naming a build key>", "<unparseable>")]
+        return []
+    out = []
+    bs = data.get("build-system")
+    if isinstance(bs, dict):
+        if "backend-path" in bs:
+            out.append((f"in-tree build backend (backend-path = {_pyb_norm(bs['backend-path'])[:50]})",
+                        ("backend-path", _pyb_norm(bs["backend-path"]))))
+        be = bs.get("build-backend")
+        if be is not None and (not isinstance(be, str) or be.strip() not in _PYB_KNOWN_BACKENDS):
+            out.append((f"non-standard build-backend {str(be)[:60]!r}", ("backend", _pyb_norm(be))))
+        _pyb_dep_entries("build-system.requires", bs.get("requires"), out)
+    elif bs is not None:
+        out.append(("malformed [build-system]", ("bs", _pyb_norm(bs))))
+    proj = data.get("project")
+    if isinstance(proj, dict):
+        _pyb_dep_entries("project.dependencies", proj.get("dependencies"), out)
+        od = proj.get("optional-dependencies")
+        if isinstance(od, dict):
+            for k, v in od.items():
+                _pyb_dep_entries(f"optional-dependencies.{k}", v, out)
+    dg = data.get("dependency-groups")
+    if isinstance(dg, dict):
+        for k, v in dg.items():
+            _pyb_dep_entries(f"dependency-groups.{k}", v, out)
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return _pyb_fp(out)
+    # Hatch
+    h = tool.get("hatch")
+    if isinstance(h, dict):
+        b = h.get("build")
+        if isinstance(b, dict):
+            _pyb_hooks("build.hooks", b.get("hooks"), out)
+            tg = b.get("targets")
+            if isinstance(tg, dict):
+                for t, tc in tg.items():
+                    if str(t).strip().lower() == "custom":
+                        out.append(("Hatch custom build target (imports hatch_build.py)",
+                                    ("htarget", _pyb_norm(tc))))
+                    if isinstance(tc, dict):
+                        _pyb_hooks(f"build.targets.{t}.hooks", tc.get("hooks"), out)
+        m = h.get("metadata")
+        if isinstance(m, dict):
+            _pyb_hooks("metadata.hooks", m.get("hooks"), out)
+        v = h.get("version")
+        if isinstance(v, dict) and str(v.get("source", "")).lower() == "code":
+            out.append(("Hatch version source = 'code' (executes a file)", ("hver", _pyb_norm(v))))
+        envs = h.get("envs")
+        if isinstance(envs, dict):
+            for e, ec in envs.items():
+                if not isinstance(ec, dict):
+                    continue
+                for key in ("pre-install-commands", "post-install-commands"):
+                    if ec.get(key):
+                        out.append((f"Hatch env {e}.{key}", ("henv", e, key, _pyb_norm(ec[key]))))
+    # PDM
+    pdm = tool.get("pdm")
+    if isinstance(pdm, dict):
+        b = pdm.get("build")
+        if isinstance(b, dict):
+            for key in ("custom-hook", "run-setuptools"):
+                if key in b and b[key] not in (False, None):
+                    out.append((f"PDM build {key}", ("pdmb", key, _pyb_norm(b[key]))))
+        sc = pdm.get("scripts")
+        if isinstance(sc, dict):
+            for k, v in sc.items():
+                if _PYB_PDM_HOOK_RE.match(str(k)):
+                    out.append((f"PDM auto-run hook script {k}", ("pdms", k, _pyb_norm(v))))
+        src = pdm.get("source")
+        if isinstance(src, list):
+            for s in src:
+                if isinstance(s, dict) and s.get("url"):
+                    out.append((f"PDM package source {str(s.get('url'))[:60]!r}",
+                                ("pdmsrc", _pyb_norm(s))))
+    # Poetry
+    po = tool.get("poetry")
+    if isinstance(po, dict):
+        b = po.get("build")
+        if isinstance(b, str) or (isinstance(b, dict) and b.get("script")):
+            out.append(("Poetry build script", ("pob", _pyb_norm(b))))
+        groups = [("dependencies", po.get("dependencies")),
+                  ("dev-dependencies", po.get("dev-dependencies"))]
+        if isinstance(po.get("group"), dict):
+            groups += [(f"group.{g}", gc.get("dependencies"))
+                       for g, gc in po["group"].items() if isinstance(gc, dict)]
+        for gname, gdeps in groups:
+            if not isinstance(gdeps, dict):
+                continue
+            for n, spec in gdeps.items():
+                for sp in (spec if isinstance(spec, list) else [spec]):
+                    if isinstance(sp, dict) and any(k in sp for k in ("git", "path", "url")):
+                        out.append((f"Poetry {gname}.{n} from {_pyb_norm(sp)[:50]}",
+                                    ("podep", gname, n, _pyb_norm(sp))))
+    # setuptools
+    st = tool.get("setuptools")
+    if isinstance(st, dict) and st.get("cmdclass"):
+        out.append(("setuptools cmdclass override", ("cmdclass", _pyb_norm(st["cmdclass"]))))
+    # uv
+    uv = tool.get("uv")
+    if isinstance(uv, dict):
+        srcs = uv.get("sources")
+        if isinstance(srcs, dict):
+            for n, spec in srcs.items():
+                specs = spec if isinstance(spec, list) else [spec]
+                for sp in specs:
+                    if isinstance(sp, dict) and any(k in sp for k in ("git", "path", "url")):
+                        if sp.get("workspace"):
+                            continue
+                        out.append((f"uv source {n} = {_pyb_norm(sp)[:50]}",
+                                    ("uvsrc", n, _pyb_norm(sp))))
+        idx = uv.get("index")
+        if isinstance(idx, list):
+            for s in idx:
+                if isinstance(s, dict) and s.get("url") and not re.match(
+                        r"^https://pypi\.org/simple/?$", str(s.get("url"))):
+                    out.append((f"uv index {str(s.get('url'))[:60]!r}", ("uvidx", _pyb_norm(s))))
+        for key in ("index-url", "extra-index-url", "find-links", "build-constraint-dependencies",
+                    "python-install-mirror", "python-downloads-json-url"):
+            if uv.get(key):
+                out.append((f"uv {key}", ("uvkey", key, _pyb_norm(uv[key]))))
+        pip = uv.get("pip")
+        if isinstance(pip, dict):
+            for key in ("index-url", "extra-index-url", "find-links"):
+                if pip.get(key):
+                    out.append((f"uv pip {key}", ("uvkey", "pip." + key, _pyb_norm(pip[key]))))
+    return _pyb_fp(out)
+
+
+def _pyb_fp(out: list) -> list:
+    return [(lab, _mise_fp("pyb", *[str(x) for x in parts])) for lab, parts in out]
+
+
+def setup_cfg_unsafe_entries(content) -> list:
+    """(label, fingerprint) for `[options] cmdclass` and direct-reference
+    `install_requires`/`setup_requires` in a setup.cfg."""
+    import configparser as _cp
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    cp = _cp.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = lambda s: s.strip().lower().replace("-", "_")
+    try:
+        cp.read_string(content.lstrip("\ufeff"))
+    except Exception:
+        if pyb_text_names_gated(content, "setup-cfg"):
+            return [("<unparseable setup.cfg naming a build key>", "<unparseable>")]
+        return []
+    out = []
+    for sec in cp.sections():
+        if sec.strip().lower() != "options":
+            continue
+        for key, val in cp.items(sec):
+            if key == "cmdclass" and val.strip():
+                out.append(("setup.cfg [options] cmdclass", ("cfgcmd", val.strip())))
+            elif key in ("install_requires", "setup_requires", "tests_require", "dependency_links"):
+                for line in val.splitlines():
+                    if line.strip() and (_PYB_DIRECT_REF_RE.search(line) or key == "dependency_links"):
+                        out.append((f"setup.cfg {key} {line.strip()[:60]!r}",
+                                    ("cfgdep", key, line.strip())))
+    return _pyb_fp(out)
+
+
+def pyb_unsafe_entries(kind: str, content) -> list:
+    try:
+        if kind in ("setup-py", "build-hook"):
+            return setup_py_unsafe_entries(content)
+        if kind == "pyproject":
+            return pyproject_unsafe_entries(content)
+        if kind == "setup-cfg":
+            return setup_cfg_unsafe_entries(content)
+    except RecursionError:
+        return [("<too deeply nested to judge>", "<unparseable>")]
+    return []
+
+
+# Words that must appear for a literal shell write to plant a gated entry.
+_PYB_TOML_TOKENS_RE = re.compile(
+    r"backend|cmdclass|hook|install[-_\s]*commands|(?:pre|post)_\w+|script"
+    r"|\[\s*tool\s*\.\s*poetry\s*\.\s*build|\bbuild\s*=|source|index|find[-_\s]*links"
+    r"|git\+|://|file:|@|\bpath\s*=|\burl\s*=|\bgit\s*=|mirror|constraint"
+    r"|dependency[-_\s]*links|run[-_\s]*setuptools|targets\s*\.\s*custom|\bcustom\b",
+    re.IGNORECASE)
+
+
+def pyb_text_names_gated(text, kind: str) -> bool:
+    """True if literal `text` could plant a gated entry for a `kind` file."""
+    if not isinstance(text, str):
+        return True
+    if len(text) > 2_000_000:
+        return True
+    probe = text.replace("\\", "").replace("'", "").replace('"', "")
+    if kind in ("pyproject", "setup-cfg", "any"):
+        if _PYB_TOML_TOKENS_RE.search(probe) or _PYB_TOML_TOKENS_RE.search(re.sub(r"\s+", "", probe)):
+            return True
+    if kind in ("setup-py", "build-hook", "any"):
+        if CONFTEST_DANGEROUS_CALL_RE.search(probe) or _PYB_TEXT_EXEC_RE.search(probe) \
+                or _pyb_text_bad_import(text):
+            return True
+    return False
+
+
+def pyb_neutralize_runs(cmd: str) -> str:
+    """`cmd` with plain build/run invocations that merely NAME a build file
+    as an argument (`python setup.py build`, `pip install -e .`, `uv run
+    pytest`) replaced by `true`. A segment with a redirect, substitution,
+    quote, glob or other metacharacter keeps its form."""
+    if not isinstance(cmd, str) or len(cmd) > 200_000:
+        return cmd
+    out = []
+    for seg in _LINT_SEG_SPLIT_RE.split(cmd):
+        if _LINT_SEG_SPLIT_RE.fullmatch(seg or "x"):
+            out.append(seg)
+            continue
+        if any(c in seg for c in "<>`$'\"\\(){}*?["):
+            out.append(seg)
+            continue
+        words = seg.split()
+        i = 0
+        while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
+            i += 1
+        verb = words[i].rsplit("/", 1)[-1].lower() if i < len(words) else ""
+        nxt = words[i + 1].lower() if i + 1 < len(words) else ""
+        if re.fullmatch(r"python(?:\d(?:\.\d+)?)?(?:\.exe)?", verb) and nxt == "setup.py" \
+                and not any(w.lower() in ("-c", "--command-packages") for w in words[i + 2:]):
+            # `python setup.py sdist` runs setup.py (the existing one): not a write.
+            rest = words[i + 2:]
+            d, s = pyb_shell_path_hits(" ".join(rest))
+            out.append(seg if (d or s) else " true ")
+            continue
+        out.append(seg)
+    return "".join(out)
