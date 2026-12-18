@@ -30478,7 +30478,7 @@ def _pyb_wired_shell_hit(ev: Event, raw: str) -> bool:
             bases.append(os.path.normpath(os.path.join(bases[0], t)))
         else:
             unknown_cd = True
-    unquoted = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", raw)
+    unquoted = re.sub(r"'[^']*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\"", " ", raw[:262_144])
     if _pyb_inner_shell(raw):
         unknown_cd = True                   # inner shell / eval / sourced stdin
     if len(_PYB_CD_ANY_RE.findall(unquoted)) > parsed:
@@ -31133,6 +31133,11 @@ def _pyb_shell_precise(ev: Event, raw: str):
     # `make`, `chmod`) are fine.
     if _pyb_rest_may_redefine(rest):
         return None
+    # An EXTERNAL program cannot change the shell's state, but it can put a
+    # `cat` / `tee` into a PATH directory ahead of /usr/bin (QA round 16).
+    if re.search(r"(?:^|[\s/'\"=])(?:cat|tee)(?=$|[\s'\";&|)])|\bbin/", re.sub(
+            r"(?m)^\s*(?:cat|tee)\b", " ", rest).replace("true", "")):
+        return None
     nrest = patterns.pyb_neutralize_runs(rest, strict=True)
     d, s_ = patterns.pyb_shell_path_hits(nrest)
     if (d or s_) and not patterns.mise_shell_only_reads(nrest):
@@ -31688,17 +31693,26 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     Round 15 (bypass FAIL; design PASS-WITH-SHOULD-FIXES): ``find`` / awk /
     sed read detection was fooled by an expansion injecting an option
     (``X=-exec; find evil.py $X cp {} setup.py \\;``) -- on the raw command
-    any unquoted ``$`` now disqualifies a read (the de-quoted scan view is
+    any ``$`` outside single quotes (double-quoted ones included) now
+    disqualifies a read (the de-quoted scan view is
     judged leniently; both must be clean); the replay's verb whitelist was
     both bypassable (``printf -vPATH``, ``$((PATH = 0))``,
     ``${BASH_CMDS[cat]:=x}``, ``for PATH in``) and noisy (``set -e``,
     ``make``, ``chmod``) -- replaced by ``_pyb_rest_may_redefine``, which
-    refuses only builtins / expansions / assignments that can change
-    command resolution (external programs cannot); ``git push``/``fetch``
+    refuses builtins / expansions / assignments that can change command
+    resolution, plus (round 16) any other segment that names ``cat``/
+    ``tee`` as an argument or touches a ``bin/`` path (an external program
+    can plant one in a PATH directory); a build tool run in the same
+    command that installs a ``cat``/``tee`` without naming it is not seen; ``git push``/``fetch``
     and ``gh pr|issue|release create|comment|...`` messages are read-only
     (``git commit -m "...setup.py" && git push``); this guard's own
     neutralizer no longer trusts path-qualified tools (``./cat``) except a
     ``venv``/``.venv``/``env`` ``bin/`` tool.
+    Round 16 (both FAIL): round 15's read-only ``git push``/``fetch`` ran
+    their program options (``--receive-pack``/``--upload-pack``/``--exec``,
+    any unique prefix, ``fetch -u``) -- ``git_runs_remote_program`` now
+    refuses them in the shared helpers (all sibling guards); the replay
+    refuses a command that may plant a ``cat``/``tee`` in a PATH dir.
     """
     cfg = getattr(policy, "py_build_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")

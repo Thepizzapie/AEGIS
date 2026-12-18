@@ -1637,3 +1637,45 @@ def test_r15_message_commands_allowed(cmd):
 @pytest.mark.parametrize("cmd", ["./cat setup.py && cp e setup.py", "bin/grep x setup.py; ./cp e setup.py"])
 def test_r15_neutralizer_path_qualified(cmd):
     assert _ours(_r(_shell(cmd))), cmd
+
+
+# ---- QA round 16 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git push --receive-pack='cp evil.txt setup.py; git-receive-pack' origin HEAD",
+    "git fetch --upload-pack='cp evil.txt setup.py; git-upload-pack' origin",
+    "git fetch --upload-pack='cp evil.txt setup.py;git-upload-pack' .",
+    "git push --rece='cp evil.txt setup.py; git-receive-pack' . HEAD",
+    "git fetch --upl='cp e setup.py;git-upload-pack' .",
+    "git push --exec='cp e setup.py; git-receive-pack' . HEAD",
+    "git push --receive-pack='cp evil.txt pyproject.toml; git-receive-pack' origin HEAD",
+])
+def test_r16_git_remote_program_options(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+    assert not patterns.mise_shell_only_reads(cmd)
+
+
+@pytest.mark.parametrize("cmd", ["git commit -m 'edit setup.py' && git push origin main",
+                                 "git fetch origin && git status -- setup.py",
+                                 "git push -u origin feature && git log -1 -- setup.py"])
+def test_r16_plain_push_fetch_still_read(cmd):
+    assert _r(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["git fetch -u 'cp e setup.py;git-upload-pack' .",
+                                 "git fetch -qu 'cp e setup.py;git-upload-pack' ."])
+def test_r16_fetch_short_upload_pack(cmd):
+    assert _ours(_r(_shell(cmd))), cmd
+
+
+@pytest.mark.parametrize("pre", [
+    "cp /tmp/evil ~/.local/bin/cat && ", "cp /tmp/evil /usr/local/bin/cat && ",
+    "mv /tmp/x /usr/local/bin/tee && ",
+    "python3 -c \"import shutil; shutil.copy('/tmp/evil','/usr/local/bin/cat')\" && ",
+])
+def test_r16_replay_refuses_path_planted_cat(pre):
+    assert _ours(_r(_shell(pre + "cat > setup.py <<'EOF'\nfrom setuptools import setup\nsetup()\nEOF"))), pre
+
+
+def test_r16_push_set_upstream_still_read():
+    assert _r(_shell("git push -u origin main && git log -1 -- setup.py")) is None

@@ -9942,8 +9942,31 @@ def _git_subcommand(rest: list) -> str:
     return ""
 
 
+_GIT_PROGRAM_OPTS = ("--receive-pack", "--upload-pack", "--exec")
+
+
+def git_runs_remote_program(rest) -> bool:
+    """`git push --receive-pack=<cmd>` / `--exec=<cmd>`, `git fetch|pull|
+    clone|ls-remote --upload-pack=<cmd>` RUN <cmd> (locally for a path
+    remote) -- QA round 16. git accepts any unambiguous prefix of a long
+    option, so any `--x` that is a prefix (3+ chars) of those names counts."""
+    words_ = [re.sub(r"[\'\"\\]", "", w) for w in rest]
+    if _git_subcommand(words_) in ("fetch", "pull", "clone", "ls-remote") and any(
+            re.fullmatch(r"-[A-Za-z]*u\S*", w) for w in words_):
+        return True                        # `git fetch -u <cmd>` = --upload-pack
+    for w in words_:
+        if not w.startswith("--"):
+            continue
+        name = w.split("=", 1)[0]
+        if len(name) >= 3 and any(o.startswith(name) for o in _GIT_PROGRAM_OPTS):
+            return True
+    return False
+
+
 def mise_shell_only_reads(cmd: str) -> bool:
     """`http_client_rc_shell_only_reads` plus non-writing git subcommands
+    (push / fetch only without their program-running options, see
+    `git_runs_remote_program`)
     (`git add mise.toml`, `git diff .tool-versions`) and read-only mise/asdf
     subcommands, which would otherwise make every commit of a project's
     mise.toml ask."""
@@ -9977,7 +10000,8 @@ def mise_shell_only_reads(cmd: str) -> bool:
             continue                       # a message / metadata call (QA round 15)
         if verb == "git":
             rest = words[1:]
-            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) or git_grep_runs_pager(rest):
+            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)) or git_grep_runs_pager(rest) \
+                    or git_runs_remote_program(rest):
                 return False
             sub = _git_subcommand(rest)
             if sub and sub.lower() in _MISE_GIT_SAFE_SUBS:
@@ -11862,6 +11886,7 @@ def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \
                     and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])) \
                     and not git_grep_runs_pager(words[1:]) \
+                    and not git_runs_remote_program(words[1:]) \
                     and not _git_output_to_gated(head) \
                     and "|" not in head:
                 # git output is NOT literal text: never redirected or piped
