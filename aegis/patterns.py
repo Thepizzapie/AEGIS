@@ -7519,8 +7519,9 @@ HTTP_RC_SAFE_VERBS = frozenset((
 # Safe verbs that become unsafe with a flag: `sort -o FILE` writes; `rg
 # --pre CMD` / `bat --pager CMD` run a program (QA round 2).
 _HTTP_RC_VERB_BAD_FLAGS = {
-    "rg": re.compile(r"--pre\b"),
-    "bat": re.compile(r"--pager\b"),
+    # matched on de-quoted words too (see `http_client_rc_shell_only_reads`)
+    "rg": re.compile(r"--pre\b|--hostname-bin\b|--search-zip\b|(?:^|\s)-[A-Za-z]*z"),
+    "bat": re.compile(r"--pager\b|--config-file\b"),
 }
 # Shell keywords whose segment runs nothing by itself (`for f in a b`,
 # `case x in`, `fi`, `done`).
@@ -7652,6 +7653,16 @@ def _shell_segments_slow(cmd: str):
     return out
 
 
+# Environment prefixes that make a "read" run something or load other
+# config: pagers / preprocessors (LESSOPEN, *PAGER, BAT_*, RIPGREP_CONFIG_PATH
+# -- an rg config can add --pre), editors, git env, the loader, PATH, shell
+# startup and Python hooks (QA round 18 of py-build-exec-protect).
+_READ_ENV_BAD_RE = re.compile(
+    r"^(?:LESSOPEN|LESSCLOSE|LESSKEY\w*|\w*PAGER|EDITOR|VISUAL|BAT_\w+|RIPGREP_CONFIG_PATH"
+    r"|GREP_OPTIONS|GIT_\w+|LD_\w+|DYLD_\w+|PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PYTHON\w*"
+    r"|PS4|PROMPT_COMMAND|IFS|CDPATH|SHELL|TMPDIR)=", re.IGNORECASE)
+
+
 def http_client_rc_shell_only_reads(cmd: str) -> bool:
     """True if every simple command in `cmd` is a read-only/delete verb and
     nothing is redirected into a file."""
@@ -7667,6 +7678,8 @@ def http_client_rc_shell_only_reads(cmd: str) -> bool:
         words = seg.split()
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
+            if _READ_ENV_BAD_RE.match(words[0].strip("'\"")):
+                return False
             words.pop(0)
         if not words:
             continue
@@ -7680,7 +7693,8 @@ def http_client_rc_shell_only_reads(cmd: str) -> bool:
         if verb not in HTTP_RC_SAFE_VERBS:
             return False
         bad = _HTTP_RC_VERB_BAD_FLAGS.get(verb)
-        if bad and bad.search(" ".join(words[1:])):
+        if bad and (bad.search(" ".join(words[1:])) or bad.search(
+                " ".join(re.sub(r"[\'\"\\]", "", w) for w in words[1:]))):
             return False
     return True
 
@@ -9993,7 +10007,8 @@ def mise_shell_only_reads(cmd: str) -> bool:
         words = seg.split()
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
-            if _HTTP_RC_ASSIGN_RE.match(words[0]) and _MISE_GIT_BAD_RE.search(words[0]):
+            if _HTTP_RC_ASSIGN_RE.match(words[0]) and (
+                    _MISE_GIT_BAD_RE.search(words[0]) or _READ_ENV_BAD_RE.match(words[0])):
                 return False
             words.pop(0)
         if not words:
@@ -10021,7 +10036,8 @@ def mise_shell_only_reads(cmd: str) -> bool:
         if verb not in HTTP_RC_SAFE_VERBS:
             return False
         bad = _HTTP_RC_VERB_BAD_FLAGS.get(verb)
-        if bad and bad.search(" ".join(words[1:])):
+        if bad and (bad.search(" ".join(words[1:])) or bad.search(
+                " ".join(re.sub(r"[\'\"\\]", "", w) for w in words[1:]))):
             return False
     return True
 

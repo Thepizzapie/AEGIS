@@ -1718,3 +1718,20 @@ def test_r17_cd_then_quote_split_cat_plant():
     cmd = ("cd /usr/local/bin && cp /tmp/evil c''at && cd /tmp/p && "
            "cat > setup.py <<'EOF'\nfrom setuptools import setup\nEOF")
     assert ev_(_shell(cmd), EMPTY).action != Action.ALLOW
+
+
+# ---- QA round 18 ---------------------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "LESSOPEN='|cp x setup.py' less setup.py", "RIPGREP_CONFIG_PATH=evil.rc rg x setup.py",
+    "BAT_PAGER='cp x setup.py' bat setup.py", "PATH=/tmp/x:$PATH cat setup.py",
+    "rg --hostname-bin='cp x setup.py' x setup.py", "rg '--pre=cp x setup.py' x setup.py",
+])
+def test_r18_read_helpers_refuse_exec_env_and_options(cmd):
+    assert not patterns.http_client_rc_shell_only_reads(cmd), cmd
+    assert not patterns.mise_shell_only_reads(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", ["LC_ALL=C grep -n x setup.py", "NO_COLOR=1 rg -n x setup.py"])
+def test_r18_harmless_env_reads_allowed(cmd):
+    assert patterns.mise_shell_only_reads(cmd), cmd
