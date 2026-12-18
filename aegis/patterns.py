@@ -2341,6 +2341,9 @@ _PATH_HIJACK_CMD_NAMES = (
     r"|aegis"
     r"|java|javac|mvn|gradle"
     r"|gpg|gpg2"
+    # tools py-build-exec-protect's exact heredoc / sed replay trusts to be
+    # the system binaries (QA round 17 of that guard)
+    r"|cat|tee|sed"
 )
 _PATH_HIJACK_LEAD = r"(?:^|[\s'\"/\\=])"
 # Windows executable-resolution suffixes (PATHEXT) — a `.exe`/`.bat`/`.cmd`
@@ -7516,8 +7519,9 @@ HTTP_RC_SAFE_VERBS = frozenset((
 # Safe verbs that become unsafe with a flag: `sort -o FILE` writes; `rg
 # --pre CMD` / `bat --pager CMD` run a program (QA round 2).
 _HTTP_RC_VERB_BAD_FLAGS = {
-    "rg": re.compile(r"--pre\b"),
-    "bat": re.compile(r"--pager\b"),
+    # matched on de-quoted words too (see `http_client_rc_shell_only_reads`)
+    "rg": re.compile(r"--pre\b|--hostname-bin\b|--search-zip\b|(?:^|\s)-[A-Za-z]*z"),
+    "bat": re.compile(r"--pager\b|--config-file\b"),
 }
 # Shell keywords whose segment runs nothing by itself (`for f in a b`,
 # `case x in`, `fi`, `done`).
@@ -7535,19 +7539,152 @@ _HTTP_RC_HARMLESS_REDIR_RE = re.compile(
     r"\d*>{1,2}\s*(?:/dev/null|&\d|&-)|&>\s*/dev/null|\d*<&?\d?")
 
 
+def _path_qualified_verb(word: str) -> bool:
+    w = word.strip("'\"").replace("\\", "/")
+    return "/" in w and not re.match(r"^/(?:usr/)?(?:local/)?s?bin/[\w.+-]+$", w)
+
+
+_SHELL_SEG_FAST_RE = re.compile(r"&&|\|\||[;&|\n(){}]")
+
+
+def shell_segments(cmd: str):
+    """Split a shell command into simple-command segments on UNQUOTED,
+    UNESCAPED `; & | ( ) { }` and newlines (quotes kept in the pieces).
+
+    Comments are modelled like bash: a `#` starts one only at the start of
+    a WORD -- after an unescaped blank / operator or at the start of a line
+    that is not a continuation; an escaped character (`a\\ #`, `a\\;#`,
+    `\\<newline>#`) or a quote before it keeps it inside the word (QA rounds
+    11-13). None -- callers fail closed -- on an unbalanced quote, `$'...'`
+    / `$"..."` quoting, or any command substitution (`$(`, backtick)
+    outside single quotes. QA round 10: the old regex split cut
+    `X=';:' cp evil setup.py` inside the quotes."""
+    if not isinstance(cmd, str):
+        return None
+    if not any(ch in cmd for ch in "'\"\\#$`"):
+        # nothing quote / escape / comment / expansion-shaped: a flat split
+        # is exact (and much faster on long commands -- QA round 14)
+        out = _SHELL_SEG_FAST_RE.split(cmd)
+    else:
+        out = _shell_segments_slow(cmd)
+        if out is None:
+            return None
+    res = []
+    for piece in out:
+        k = min([piece.find(c) for c in "'\"\\" if c in piece] or [len(piece)])
+        head_, tail_ = piece[:k], piece[k:]
+        parts = re.split(r"(?<!\S)(?:do|then|else|elif)(?!\S)", head_)
+        parts[-1] += tail_
+        res.extend(parts)
+    return res
+
+
+def _shell_segments_slow(cmd: str):
+    out, cur, q, i, n = [], [], None, 0, len(cmd)
+    word_start = True
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            cur.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if q == '"':
+            if c == "\\" and i + 1 < n:
+                cur.append(cmd[i:i + 2])
+                i += 2
+                continue
+            if c == "`" or cmd.startswith("$(", i):
+                return None
+            cur.append(c)
+            if c == '"':
+                q = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            cur.append(cmd[i:i + 2])
+            # `\<newline>` joins lines: the next char continues the word
+            # state; any other escaped char is part of a word
+            word_start = word_start if cmd[i + 1] == "\n" else False
+            i += 2
+            continue
+        if c == "`" or cmd.startswith("$(", i):
+            return None
+        if c == "$" and i + 1 < n and cmd[i + 1] in "'\"":
+            return None                    # $'...' / $"..." quoting: fail closed
+        if c == "#" and word_start:
+            nl = cmd.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if cmd.startswith("${", i):
+            close = cmd.find("}", i)
+            if close < 0:
+                return None
+            body_ = cmd[i:close + 1]
+            if any(ch in body_ for ch in "'\"`") or "$(" in body_[1:]:
+                return None
+            cur.append(body_)
+            i = close + 1
+            word_start = False
+            continue
+        if c in "'\"":
+            q = c
+            cur.append(c)
+            i += 1
+            word_start = False
+            continue
+        if c in ";&|(){}\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            # `{`/`}` glued to a word are ordinary characters in bash:
+            # `x}#` keeps `#` in the word (QA round 14)
+            word_start = c not in "{}" or (i >= n or cmd[i] in " \t\n")
+            continue
+        cur.append(c)
+        word_start = c in " \t"
+        i += 1
+    if q:
+        return None
+    out.append("".join(cur))
+    return out
+
+
+# Environment prefixes that make a "read" run something or load other
+# config: pagers / preprocessors (LESSOPEN, *PAGER, BAT_*, RIPGREP_CONFIG_PATH
+# -- an rg config can add --pre), editors, git env, the loader, PATH, shell
+# startup and Python hooks (QA round 18 of py-build-exec-protect).
+_READ_ENV_BAD_RE = re.compile(
+    r"^(?:LESSOPEN|LESSCLOSE|LESSKEY\w*|\w*PAGER|EDITOR|VISUAL|BAT_\w+|RIPGREP_CONFIG_PATH"
+    r"|GREP_OPTIONS|GIT_\w+|LD_\w+|DYLD_\w+|PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PYTHON\w*"
+    r"|PS4|PROMPT_COMMAND|IFS|CDPATH|SHELL|TMPDIR|HOME|XDG_\w+)=", re.IGNORECASE)
+
+
 def http_client_rc_shell_only_reads(cmd: str) -> bool:
     """True if every simple command in `cmd` is a read-only/delete verb and
     nothing is redirected into a file."""
+    if not isinstance(cmd, str):
+        return False
     stripped = _HTTP_RC_HARMLESS_REDIR_RE.sub(" ", cmd)
     if ">" in stripped:
         return False
-    for seg in _HTTP_RC_SEG_SPLIT_RE.split(stripped):
+    segs = shell_segments(stripped)
+    if segs is None:
+        return False
+    for seg in segs:
         words = seg.split()
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
+            if _READ_ENV_BAD_RE.match(words[0].strip("'\"")):
+                return False
             words.pop(0)
         if not words:
             continue
+        if _path_qualified_verb(words[0]):
+            return False                   # `./cat`, `bin/cat`: not the real tool (QA r14)
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb.endswith(".exe"):
             verb = verb[:-4]
@@ -7556,7 +7693,8 @@ def http_client_rc_shell_only_reads(cmd: str) -> bool:
         if verb not in HTTP_RC_SAFE_VERBS:
             return False
         bad = _HTTP_RC_VERB_BAD_FLAGS.get(verb)
-        if bad and bad.search(" ".join(words[1:])):
+        if bad and (bad.search(" ".join(words[1:])) or bad.search(
+                " ".join(re.sub(r"[\'\"\\]", "", w) for w in words[1:]))):
             return False
     return True
 
@@ -9769,14 +9907,91 @@ def mise_shell_path_hit(cmd) -> bool:
 # program from config the agent controls (`-c`/`--exec-path`/an
 # exec-bearing env prefix void the exemption).
 _MISE_GIT_SAFE_SUBS = frozenset(("status", "diff", "log", "show", "add", "commit",
-                                 "blame", "ls-files", "grep", "check-ignore", "rm"))
+                                 "blame", "ls-files", "grep", "check-ignore", "rm", "tag",
+                                 "push", "fetch"))
 _MISE_GIT_BAD_RE = re.compile(
-    r"(?:^|\s)(?:-c\b|--exec-path|--output\b|-o\b|--ext-diff|--textconv)"
-    r"|GIT_\w+=|PAGER=|LESSOPEN=", re.IGNORECASE)
+    # `-c` is case-SENSITIVE: `git -C <dir>` is a plain chdir (QA round 11)
+    r"(?:^|\s)(?:-c\b|(?i:--config-env|--exec-path|--output\b|-o\b|--ext-diff|--textconv))"
+    r"|(?i:GIT_\w+=|PAGER=|LESSOPEN=|EDITOR=|VISUAL=)")
+# `git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` (any prefix: `--open`)
+# RUNS <cmd> with the matched paths appended (QA round 9 of
+# py-build-exec-protect: `git grep -Ocp\ evil.py -l x -- setup.py` copied
+# over setup.py). Case-sensitive: lowercase `-o` is `--only-matching`.
+_MISE_GIT_PAGER_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z0-9]*O|--op(?:e(?:n(?:-[\w-]*)?)?)?(?:=|\s|$))")
+
+
+def git_grep_runs_pager(rest) -> bool:
+    """`git grep` with -O<cmd> / --open-files-in-pager in any spelling:
+    quotes and backslashes removed first (`'-Ocp x'`, `\\-O`, `-l''O`),
+    digits allowed in the bundle (`-2O`) -- QA round 10."""
+    words = [re.sub(r"[\'\"\\]", "", w) for w in rest]
+    if _git_subcommand(words) != "grep":
+        return False
+    return bool(_MISE_GIT_PAGER_RE.search(" " + " ".join(words)))
+
+
+_GIT_GLOBAL_VALUE_OPTS = frozenset(("-C", "--git-dir", "--work-tree", "--namespace",
+                                    "--attr-source", "--super-prefix", "--list-cmds",
+                                    "--exec-path", "--config-env", "-c"))
+_GIT_GLOBAL_FLAG_OPTS = frozenset(("--no-pager", "-P", "--paginate", "-p", "--bare",
+                                   "--no-replace-objects", "--literal-pathspecs",
+                                   "--glob-pathspecs", "--noglob-pathspecs",
+                                   "--icase-pathspecs", "--no-optional-locks", "--no-lazy-fetch"))
+
+
+def _git_subcommand(rest: list) -> str:
+    """git's subcommand after its GLOBAL options (QA round 10: `git
+    --namespace status mv -f x setup.py` took `status` for the subcommand).
+    '' when an unknown leading option makes it ambiguous."""
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        if not w.startswith("-"):
+            return w
+        name = w.split("=", 1)[0]
+        if name in _GIT_GLOBAL_VALUE_OPTS:
+            i += 1 if "=" in w else 2
+            continue
+        if w in _GIT_GLOBAL_FLAG_OPTS:
+            i += 1
+            continue
+        return ""
+    return ""
+
+
+_GIT_PROGRAM_OPTS = ("--receive-pack", "--upload-pack", "--exec")
+
+
+def _git_bad_options(rest) -> bool:
+    """`_MISE_GIT_BAD_RE` on DE-QUOTED words (QA round 17: `'--output=x'`,
+    `\\--output=x`, `--out''put=x` hid the option from the raw scan)."""
+    deq = [re.sub(r"[\'\"\\]", "", w) for w in rest]
+    return bool(_MISE_GIT_BAD_RE.search(" " + " ".join(rest))
+                or _MISE_GIT_BAD_RE.search(" " + " ".join(deq)))
+
+
+def git_runs_remote_program(rest) -> bool:
+    """`git push --receive-pack=<cmd>` / `--exec=<cmd>`, `git fetch|pull|
+    clone|ls-remote --upload-pack=<cmd>` RUN <cmd> (locally for a path
+    remote) -- QA round 16. git accepts any unambiguous prefix of a long
+    option, so any `--x` that is a prefix (3+ chars) of those names counts."""
+    words_ = [re.sub(r"[\'\"\\]", "", w) for w in rest]
+    if _git_subcommand(words_) in ("fetch", "pull", "clone", "ls-remote") and any(
+            re.fullmatch(r"-[A-Za-z]*u\S*", w) for w in words_):
+        return True                        # `git fetch -u <cmd>` = --upload-pack
+    for w in words_:
+        if not w.startswith("--"):
+            continue
+        name = w.split("=", 1)[0]
+        if len(name) >= 3 and any(o.startswith(name) for o in _GIT_PROGRAM_OPTS):
+            return True
+    return False
 
 
 def mise_shell_only_reads(cmd: str) -> bool:
     """`http_client_rc_shell_only_reads` plus non-writing git subcommands
+    (push / fetch only without their program-running options, see
+    `git_runs_remote_program`)
     (`git add mise.toml`, `git diff .tool-versions`) and read-only mise/asdf
     subcommands, which would otherwise make every commit of a project's
     mise.toml ask."""
@@ -9785,32 +10000,44 @@ def mise_shell_only_reads(cmd: str) -> bool:
     stripped = _HTTP_RC_HARMLESS_REDIR_RE.sub(" ", cmd)
     if ">" in stripped:
         return False
-    for seg in _HTTP_RC_SEG_SPLIT_RE.split(stripped):
+    segs = shell_segments(stripped)
+    if segs is None:
+        return False
+    for seg in segs:
         words = seg.split()
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
-            if _HTTP_RC_ASSIGN_RE.match(words[0]) and _MISE_GIT_BAD_RE.search(words[0]):
+            if _HTTP_RC_ASSIGN_RE.match(words[0]) and (
+                    _MISE_GIT_BAD_RE.search(words[0]) or _READ_ENV_BAD_RE.match(words[0])):
                 return False
             words.pop(0)
         if not words:
             continue
+        if _path_qualified_verb(words[0]):
+            return False                   # `./cat`, `bin/cat`: not the real tool (QA r14)
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb.endswith(".exe"):
             verb = verb[:-4]
         if verb in _HTTP_RC_NOOP_KEYWORDS:
             continue
+        if verb == "gh" and len(words) > 2 and words[1] in ("pr", "issue", "release") \
+                and words[2] in ("create", "comment", "edit", "view", "list", "close", "review") \
+                and not any(w.startswith(("--body-file", "-F", "--editor", "-e")) for w in words[3:]):
+            continue                       # a message / metadata call (QA round 15)
         if verb == "git":
             rest = words[1:]
-            if _MISE_GIT_BAD_RE.search(" " + " ".join(rest)):
+            if _git_bad_options(rest) or git_grep_runs_pager(rest) \
+                    or git_runs_remote_program(rest):
                 return False
-            sub = next((w for w in rest if not w.startswith("-")), "")
-            if sub.lower() in _MISE_GIT_SAFE_SUBS:
+            sub = _git_subcommand(rest)
+            if sub and sub.lower() in _MISE_GIT_SAFE_SUBS:
                 continue
             return False
         if verb not in HTTP_RC_SAFE_VERBS:
             return False
         bad = _HTTP_RC_VERB_BAD_FLAGS.get(verb)
-        if bad and bad.search(" ".join(words[1:])):
+        if bad and (bad.search(" ".join(words[1:])) or bad.search(
+                " ".join(re.sub(r"[\'\"\\]", "", w) for w in words[1:]))):
             return False
     return True
 
@@ -11411,25 +11638,256 @@ def lint_text_names_gated_key(text) -> bool:
                 or _LINT_SHARED_TOKENS_RE.search(re.sub(r"\s+", "", probe)))
 
 
-def lint_shared_literal_write_ok(cmd: str) -> bool:
+_HEREDOC_WORD_RE = re.compile(r"""\s*((?:[^\s;&|<>()'"\\]|\\.|'[^'\n]*'|"(?:[^"\\\n]|\\.)*")+)""")
+
+
+def heredoc_scan(text: str):
+    """Cached `_heredoc_scan` (the shell branch of py-build-exec-protect and
+    the shared literal-write check scan the same command several times)."""
+    if not isinstance(text, str):
+        return "", ()
+    if "<<" not in text:
+        return text, ()
+    return _heredoc_scan_cached(text)
+
+
+@functools.lru_cache(maxsize=8)
+def _heredoc_scan_cached(text: str):
+    skel, docs = _heredoc_scan(text)
+    return skel, tuple(docs)
+
+
+def _heredoc_scan(text: str):
+    """Bash-faithful heredoc scan: (skeleton, docs). `skeleton` is `text`
+    with every heredoc BODY (and its terminator line) removed; `docs` is a
+    list of (skeleton_line_index, delimiter, quoted, tab_strip, body) in
+    order; a delimiter of None marks an opener this scanner cannot judge
+    (callers fail closed).
+
+    Tracks, like bash: '...', "...", $'...' (backslash escapes), `$(...)`
+    nested inside double quotes (its `<<` IS a heredoc -- QA round 4),
+    backslash escapes, line continuations (a backslash-newline joins the
+    next physical line into the same word), and comments -- a `#` starts a
+    comment only at the start of a WORD (after unescaped whitespace or a
+    metacharacter, or at the start of a line that is not a continuation;
+    QA round 4: `a\\ #<<x` is an opener). A comment that itself contains
+    `<<` is reported as ambiguous (fail closed). `<<<` is a here-string. A
+    heredoc with no terminator runs to the end, as in bash."""
+    lines = text.split("\n")
+    skel, docs = [], []
+    stack = []                         # contexts: "'", '"', "$'", "(" (subst inside ""), "A" (arith)
+    adepth = []
+    ws_meta = " \t;&|()<>"
+    cont_ws = True                     # word-start state carried over a continuation
+    i = 0
+    pending = []
+    while i < len(lines):
+        line = lines[i]
+        skel.append(line)
+        i += 1
+        j, n = 0, len(line)
+        word_start = cont_ws
+        continued = False
+        while j < n:
+            c = line[j]
+            q = stack[-1] if stack else ""
+            if q == "'":
+                if c == "'":
+                    stack.pop()
+                j += 1
+                continue
+            if q == "$'":
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'":
+                    stack.pop()
+                j += 1
+                continue
+            if q == "A":                       # $(( )) / (( )): `<<` is a shift
+                if c == "(":
+                    adepth[-1] += 1
+                elif c == ")":
+                    adepth[-1] -= 1
+                    if adepth[-1] <= 0:
+                        stack.pop()
+                        adepth.pop()
+                j += 1
+                continue
+            if q == '"':
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == '"':
+                    stack.pop()
+                elif line.startswith("$((", j):
+                    stack.append("A")
+                    adepth.append(2)
+                    j += 3
+                    continue
+                elif line.startswith("$(", j):
+                    stack.append("(")
+                    j += 2
+                    word_start = True
+                    continue
+                j += 1
+                continue
+            # unquoted, or inside a $( ) nested in double quotes
+            if c == "\\":
+                if j == n - 1:
+                    continued = True
+                    cont_ws = word_start
+                    j += 1
+                    continue
+                j += 2
+                word_start = False
+                continue
+            if c == "'":
+                if j > 0 and line[j - 1] == "$" and (j < 2 or line[j - 2] != "\\"):
+                    stack.append("$'")
+                else:
+                    stack.append("'")
+                j += 1
+                word_start = False
+                continue
+            if c == '"':
+                stack.append('"')
+                j += 1
+                word_start = False
+                continue
+            if q == "(" and c == ")":
+                stack.pop()
+                j += 1
+                word_start = False
+                continue
+            if line.startswith("$((", j) or (line.startswith("((", j) and word_start):
+                # arithmetic expansion / command (QA round 4: `$((x << 1))`
+                # opened a phantom heredoc)
+                stack.append("A")
+                adepth.append(2)
+                j += 3 if c == "$" else 2
+                continue
+            if c == "#" and word_start:
+                if "<<" in line[j:]:
+                    docs.append((len(skel) - 1, None, False, False, ""))
+                break                            # comment to end of line
+            if line.startswith("<<<", j):
+                j += 3
+                word_start = True
+                continue
+            if line.startswith("<<", j):
+                k = j + 2
+                tabs = k < n and line[k] == "-"
+                if tabs:
+                    k += 1
+                m = _HEREDOC_WORD_RE.match(line, k)
+                if m:
+                    # bash: the delimiter is the word after quote removal;
+                    # any quoting makes the body literal (QA round 3:
+                    # `<<E"OF"` is EOF, not E).
+                    word = m.group(1)
+                    delim = re.sub(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)""",
+                                   lambda mm: mm.group(1) if mm.group(1) is not None else (
+                                       re.sub(r"\\(.)", r"\1", mm.group(2))
+                                       if mm.group(2) is not None else mm.group(3)), word)
+                    quoted = any(ch in word for ch in "'\"\\")
+                    if "$" in word or "`" in word or word.endswith("\\"):
+                        pending.append((len(skel) - 1, None, quoted, tabs))
+                    else:
+                        pending.append((len(skel) - 1, delim, quoted, tabs))
+                    j = m.end()
+                    word_start = False
+                    continue
+                pending.append((len(skel) - 1, None, False, tabs))
+                j += 2
+                continue
+            word_start = c in ws_meta
+            j += 1
+        if not continued:
+            cont_ws = True
+        if stack and stack[-1] in ("'", '"', "$'", "A"):
+            continue                             # quote spans the newline: no bodies yet
+        if continued:
+            continue                             # logical line continues
+        for idx, delim, quoted, tabs in pending:
+            if delim is None:
+                docs.append((idx, None, quoted, tabs, ""))
+                continue                         # ambiguous: keep following lines as commands
+            body = []
+            while i < len(lines):
+                bl = lines[i]
+                i += 1
+                cmp_ = bl.lstrip("\t") if tabs else bl
+                if cmp_ == delim:
+                    break
+                body.append(cmp_ if tabs else bl)
+            docs.append((idx, delim, quoted, tabs, "\n".join(body)))
+        pending = []
+    for idx, delim, quoted, tabs in pending:
+        docs.append((idx, None, quoted, tabs, ""))
+    return "\n".join(skel), docs
+
+
+def strip_heredoc_bodies(text: str) -> str:
+    """`text` with every heredoc BODY removed (see `heredoc_scan`)."""
+    return heredoc_scan(text)[0]
+
+
+def heredoc_ambiguous(text: str) -> bool:
+    """True if a heredoc opener's delimiter could not be determined."""
+    return any(d[1] is None for d in heredoc_scan(text)[1])
+
+
+def _git_output_to_gated(seg: str) -> bool:
+    """A git segment whose output is redirected into a config / build file
+    (or a dynamic name) -- not into an unrelated file like /tmp/old.toml
+    (QA round 10 false positives)."""
+    for m in re.finditer(r"(?:\d*|&)>>?\|?\s*(\S+)", seg):
+        t = re.sub(r"[\\'\"]", "", m.group(1))
+        if t in ("/dev/null", "/dev/stdout", "/dev/stderr") or t.startswith("&"):
+            continue
+        if LINT_CONFIG_PATH_RE.search(" " + t) or PYB_PATH_RE.search(" " + t):
+            return True
+        if re.search(r"[$`*?\[{]", t):
+            # dynamic: gated only if it can expand to a gated NAME (QA r12)
+            pat = re.sub(r"\$\{[^}]*\}|\$\w+|\$[@*#?$!0-9-]|\$\([^)]*\)|`[^`]*`|\{[^}]*\}", "*",
+                         t).rsplit("/", 1)[-1].lower()
+            names = _LINT_DEDICATED_NAMES + _LINT_SHARED_NAMES + tuple(_PYB_NAMES)
+            if pat in ("*", "") or any(fnmatch.fnmatchcase(nm, pat) for nm in names):
+                return True
+    return False
+
+
+def lint_shared_literal_write_ok(cmd: str, gated=None) -> bool:
     """True if `cmd` (raw) writes the shared file only with literal text
-    that names no gated key."""
+    that names no gated key. `gated`, when given, is a predicate on the
+    command text that replaces this guard's own token check (reused by
+    `rules.rule_py_build_exec_protect`)."""
     if not isinstance(cmd, str) or len(cmd) > 200_000:
         return False
     flat = cmd.replace("\\\n", "")
     if _LINT_OBFUSCATION_RE.search(flat):
         return False
+    if heredoc_ambiguous(cmd):
+        return False
     probe = flat.replace("\\", "").replace("'", "").replace('"', "")
-    if _LINT_SHARED_TOKENS_RE.search(probe) or _LINT_SHARED_TOKENS_RE.search(
+    if gated is not None:
+        if gated(flat):
+            return False
+    elif _LINT_SHARED_TOKENS_RE.search(probe) or _LINT_SHARED_TOKENS_RE.search(
             re.sub(r"\s+", "", probe)):
         return False
-    # Heredoc bodies are content, not commands: judge only the lines up to
-    # the first heredoc opener's line.
-    head = flat
-    m = re.search(r"<<-?\s*['\"]?\w+['\"]?", flat)
-    if m:
-        nl = flat.find("\n", m.end())
-        head = flat if nl < 0 else flat[:nl]
+    # Heredoc bodies are content, not commands: drop each body up to its
+    # terminator line and keep judging every command AFTER it (QA round 2
+    # of py-build-exec-protect: truncating at the first opener let
+    # `cat > README <<'EOF' ... EOF` + `cp staged pyproject.toml` through).
+    # Bodies are stripped from the RAW command: bash keeps a backslash-
+    # newline literally inside a quoted heredoc body, so joining first
+    # would hide the terminator (QA round 3).
+    head = strip_heredoc_bodies(cmd)
+    segs = shell_segments(head)            # split BEFORE joining `\<newline>`:
+    if segs is None:                       # bash never continues a comment line
+        return False
     if re.search(r"(?<![<\d])<(?![<&(])", head):
         return False                              # `cat < other > setup.cfg`
     q = ""
@@ -11440,17 +11898,27 @@ def lint_shared_literal_write_ok(cmd: str) -> bool:
             q = ch
         elif ch in "*?[{":
             return False
-    for seg in _HTTP_RC_SEG_SPLIT_RE.split(head):
+    for seg in segs:
+        seg = seg.replace("\\\n", "")
         words = [w for w in re.split(r"\s+", re.sub(r"\d*>>?\s*\S+|<<-?\s*\S+", " ", seg)) if w]
         while words and (_HTTP_RC_ASSIGN_RE.match(words[0])
                          or words[0].lower() in ("then", "do", "else", "{", "!")):
             words.pop(0)
         if not words:
             continue
+        if _path_qualified_verb(words[0]):
+            return False                   # `./cat`, `bin/cat`: not the real tool (QA r14)
         verb = words[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
         if verb not in _LINT_LITERAL_VERBS:
             if verb == "git" and len(words) > 1 and words[1].lower() in _MISE_GIT_SAFE_SUBS \
-                    and not _MISE_GIT_BAD_RE.search(" " + " ".join(words[1:])):
+                    and not _git_bad_options(words[1:]) \
+                    and not git_grep_runs_pager(words[1:]) \
+                    and not git_runs_remote_program(words[1:]) \
+                    and not _git_output_to_gated(head) \
+                    and "|" not in head:
+                # git output is NOT literal text: never redirected or piped
+                # into the target (QA round 9 of py-build-exec-protect:
+                # `git show HEAD:payload.py > setup.py`).
                 continue
             return False
         args = words[1:]
@@ -20396,3 +20864,1287 @@ def _dotnet_unsafe_entries(kind: str, text) -> list:
     if kind == "runtimeconfig":
         return runtimeconfig_unsafe_entries(text)
     return []
+
+
+# ---- Python build-backend exec hijack (`rules.rule_py_build_exec_protect`) --
+# Every PEP 517 front end -- `pip install .`/`pip install -e .`, `uv sync`
+# and EVERY `uv run` of a packaged project (uv rebuilds the editable install
+# whenever pyproject.toml/setup.py/setup.cfg change), `poetry install`,
+# `pdm install`, `hatch run`/`hatch env create`, `tox`, `python -m build`,
+# `pipx install .` -- imports the project's build backend and runs it with
+# no prompt. `setup.py` is executed top to bottom; `[build-system]
+# backend-path` puts an in-tree module on the path AS the backend; Hatch
+# custom build/metadata hooks (`hatch_build.py`), the PDM build hook
+# (`pdm_build.py`, auto-loaded when present) and Poetry's `build.script` are
+# imported and called; `[tool.setuptools] cmdclass` / setup.cfg `cmdclass`
+# swap in in-tree command classes; PDM `pre_/post_install|lock|build`
+# scripts and Hatch env `pre-/post-install-commands` run as shell on the
+# next install/env creation. A direct-reference dependency (`pkg @ git+...`,
+# `{path = "../x"}` in `[tool.uv.sources]`, a `[[tool.uv.index]]`) makes the
+# same front end build -- i.e. execute -- code from a source of the
+# writer's choosing.
+PYB_SETUP_PY_RE = re.compile(_HTTP_RC_B + r"setup\.py" + _LINT_END, re.IGNORECASE)
+PYB_HOOK_PY_RE = re.compile(_HTTP_RC_B + r"(?:hatch_build|pdm_build)\.py" + _LINT_END,
+                            re.IGNORECASE)
+PYB_PYPROJECT_RE = re.compile(_HTTP_RC_B + r"pyproject\.toml" + _LINT_END, re.IGNORECASE)
+PYB_SETUP_CFG_RE = re.compile(_HTTP_RC_B + r"setup\.cfg" + _LINT_END, re.IGNORECASE)
+PYB_HATCH_TOML_RE = re.compile(_HTTP_RC_B + r"(?:hatch|uv)\.toml" + _LINT_END, re.IGNORECASE)
+PYB_PATH_RE = re.compile(
+    _HTTP_RC_B + r"(?:setup\.py|hatch_build\.py|pdm_build\.py|pyproject\.toml|setup\.cfg"
+    r"|hatch\.toml|uv\.toml)" + _LINT_END, re.IGNORECASE)
+_PYB_NAMES = {"setup.py": "setup-py", "hatch_build.py": "build-hook",
+              "pdm_build.py": "build-hook", "pyproject.toml": "pyproject",
+              "setup.cfg": "setup-cfg", "hatch.toml": "hatch-toml", "uv.toml": "uv-toml"}
+_PYB_STEM_RE = re.compile(r"setup\.(?:py|cfg)|hatch_build|pdm_build|pyproject|(?:hatch|uv)\.toml")
+
+
+def pyb_kind(path) -> str:
+    """'setup-py' | 'build-hook' | 'pyproject' | 'setup-cfg' | 'hatch-toml' |
+    'uv-toml' for a path whose
+    final component is one of the build-entry files (raw, URL-decoded or
+    `..`-normalized; NTFS ` .`/`::$DATA` trims tolerated), else ''."""
+    if not isinstance(path, str) or not path or "\n" in path or len(path) > 4096:
+        return ""
+    cands = [path]
+    try:
+        import urllib.parse as _up
+        if "%" in path or path.lower().startswith("file://"):
+            cands.append(_up.unquote(path[7:] if path.lower().startswith("file://") else path))
+    except Exception:
+        pass
+    for c in list(cands):
+        cands.append(_ed_dotdot_normalize(c.replace("\\", "/")))
+    for c in cands:
+        m = None
+        for m in PYB_PATH_RE.finditer(c):
+            pass
+        if m and re.fullmatch(r"[ .]*(?::[^\s/\\]*)?[/\\]?", c[m.end():]):
+            t = c[:m.end()].replace("\\", "/").rstrip(" .")
+            base = t.rsplit("/", 1)[-1].lower().lstrip("'\"=:<>|&;(`{,")
+            k = _PYB_NAMES.get(base)
+            if k:
+                return k
+    return ""
+
+
+def pyb_shell_path_hits(cmd) -> tuple:
+    """(dedicated, shared) for a shell command: whether it names a dedicated
+    build-hook file (hatch_build.py / pdm_build.py) / a shared build entry
+    (setup.py, pyproject.toml, setup.cfg) -- literally, through backslash
+    escapes or quote splits, or through a glob/brace word."""
+    if not isinstance(cmd, str) or not cmd:
+        return (False, False)
+    squeezed = cmd.lower().replace("\\", "").replace("'", "").replace('"', "")
+    if not any(c in cmd for c in "*?[{") and not _PYB_STEM_RE.search(squeezed):
+        return (False, False)
+    ded = shr = False
+    unesc = cmd.replace("\\", "")
+    views = [cmd, unesc] + [unesc.replace(q, "") for q in ("'", '"') if q in unesc]
+    for v in views:
+        if not ded and PYB_HOOK_PY_RE.search(v):
+            ded = True
+        if not shr and (PYB_SETUP_PY_RE.search(v) or PYB_PYPROJECT_RE.search(v)
+                        or PYB_SETUP_CFG_RE.search(v) or PYB_HATCH_TOML_RE.search(v)):
+            shr = True
+    if ded and shr:
+        return (True, True)
+    budget = 0
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc.replace("'", "").replace('"', ""))):
+        if i > 8000:
+            return (True, True)
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        base = w.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if not base:
+            continue
+        if len(base) > 200:
+            return (True, True)
+        for cand in _brace_expand(base):
+            budget += 1
+            if budget > 4000:
+                return (True, True)
+            lc = cand.lower()
+            k = _PYB_NAMES.get(lc)
+            if k:
+                ded, shr = ded or k == "build-hook", shr or k != "build-hook"
+                continue
+            if not any(c in lc for c in "*?["):
+                continue
+            # A bare extension glob (`*.py`, `*.toml`, `*`) is too generic.
+            if re.fullmatch(r"[*?]*(?:\.[*?]*(?:py|toml|cfg)?)?", lc):
+                continue
+            for name, k in _PYB_NAMES.items():
+                if fnmatch.fnmatchcase(name, lc):
+                    ded, shr = ded or k == "build-hook", shr or k != "build-hook"
+    return (ded, shr)
+
+
+def pyb_patch_hit(text) -> bool:
+    if not isinstance(text, str) or "\n" not in text:
+        return False
+    for m in _MISE_PATCH_HDR_RE.finditer(text[:2_000_000]):
+        if PYB_PATH_RE.search(m.group(0)):
+            return True
+    return False
+
+
+# -- setup.py: executed top to bottom by every build ------------------------
+# Imports whose mere import is routine in a setup.py (every REFERENCE into
+# them is still judged below). Anything else imported -- including the
+# project's own package (`from mypkg import __version__` runs
+# mypkg/__init__.py) or a sibling helper module -- is a gated entry: it
+# moves code into the build.
+_PYB_SAFE_IMPORTS = frozenset((
+    "__future__", "setuptools", "distutils", "pkg_resources", "os", "sys", "io", "re",
+    "pathlib", "codecs", "glob", "json", "platform", "sysconfig", "shutil", "subprocess",
+    "typing", "textwrap", "warnings", "itertools", "collections", "functools", "tomllib",
+    "tomli", "configparser", "datetime", "time", "string", "ast", "fnmatch", "contextlib",
+    "tempfile", "stat", "struct", "logging", "copy", "math", "enum", "dataclasses",
+    "abc", "importlib", "operator", "site", "setuptools_scm", "setuptools_rust",
+    "Cython", "pybind11", "numpy", "wheel", "packaging", "cffi", "mypyc",
+    "setuptools_git_versioning", "typing_extensions", "skbuild", "torch", "versioneer",
+    "multiprocessing", "concurrent",
+))
+# Fully-resolved dotted names that run a program, load/evaluate code, open a
+# network connection, or hand a string to something that imports/evals it.
+# Matched against every REFERENCE (and every dotted prefix of it), not only
+# direct calls: `f = os.system; f(...)`, `map(os.system, ...)`,
+# `functools.partial(os.system, ...)`, `os.system.__call__(...)` all name it.
+_PYB_CALL_EXACT = frozenset((
+    "os.system", "os.popen", "os.startfile", "os.fork", "os.forkpty", "os.posix_spawn",
+    "os.posix_spawnp", "os.putenv", "os.execv", "eval", "exec", "compile", "__import__",
+    "execfile", "breakpoint",
+    "importlib.import_module", "importlib.__import__", "importlib.reload",
+    "importlib.util.spec_from_file_location", "importlib.util.spec_from_loader",
+    "importlib.util.module_from_spec", "importlib.machinery.SourceFileLoader",
+    "importlib.machinery.SourcelessFileLoader", "importlib.machinery.ExtensionFileLoader",
+    "imp.load_source", "imp.load_module",
+    "urllib.urlopen", "urllib.urlretrieve", "urllib2.urlopen",
+    "setuptools.sandbox.run_setup", "distutils.core.run_setup", "distutils.spawn.spawn",
+    "builtins.eval", "builtins.exec", "builtins.compile", "builtins.__import__",
+    "builtins.getattr", "marshal.loads", "pickle.loads", "pickle.load", "code.interact",
+    "sys.settrace", "sys.setprofile", "sys.addaudithook", "sys.modules", "sys.path_hooks",
+    "sys.meta_path",
+    # code-running functions inside otherwise-routine modules (QA round 1)
+    "logging.config.dictConfig", "logging.config.fileConfig", "logging.config.listen",
+    "typing.get_type_hints", "inspect.get_annotations", "site.addsitedir",
+    "site.addpackage", "site.main", "operator.methodcaller", "operator.attrgetter",
+    "Cython.inline", "Cython.Build.Inline", "numpy.load", "shutil.unpack_archive",
+    "pkg_resources.load_entry_point", "pkg_resources.EntryPoint",
+    "importlib.metadata.entry_points", "setuptools.command.easy_install",
+    "distutils.ccompiler.spawn",
+))
+_PYB_CALL_PREFIX = (
+    "os.exec", "os.spawn", "subprocess.", "pty.", "ctypes.", "socket.", "urllib.request.",
+    "urllib3.", "http.client.", "requests.", "httpx.", "aiohttp.", "runpy.", "pip.",
+    "webbrowser.", "asyncio.create_subprocess", "commands.", "ftplib.", "telnetlib.",
+    "smtplib.", "paramiko.", "fabric.", "pexpect.", "sh.", "plumbum.", "code.", "codeop.", "zipimport.", "_posixsubprocess.",
+    "_winapi.", "nt.system", "posix.system", "posix.exec", "posix.spawn",
+    "distutils.spawn.", "setuptools.sandbox.", "logging.config.", "Cython.Build.Inline",
+    "importlib.util.", "importlib.machinery.", "marshal.", "pickle.", "shelve.",
+    "builtins.", "__builtins__.", "imp.", "gc.get_referrers", "gc.get_objects",
+)
+# Whole modules: any reference to the module object itself (`sp =
+# subprocess`) is an entry -- there is no routine reason to pass these around.
+_PYB_BAD_MODULES = frozenset(p.rstrip(".") for p in _PYB_CALL_PREFIX if p.endswith(".")) \
+    | {"os.exec", "os.spawn"}
+# Method names that run/load code whatever object they are called on
+# (`self.spawn(cmd)` in a distutils Command, `spec.loader.exec_module(m)`).
+_PYB_CALL_METHODS = frozenset((
+    "exec_module", "load_module", "run_path", "run_module", "system", "popen",
+    "check_output", "check_call", "Popen", "spawn", "spawnv", "spawnve", "execv",
+    "execve", "execvp", "execvpe", "urlopen", "urlretrieve", "create_subprocess_exec",
+    "create_subprocess_shell", "run_setup", "getoutput", "getstatusoutput",
+    "load_source", "exec_", "execute", "methodcaller", "dictConfig", "fileConfig",
+    "addsitedir", "get_type_hints",
+))
+# Modules whose attributes must not be fetched dynamically
+# (`getattr(os, 'sys' + 'tem')`).
+_PYB_GETATTR_ROOTS = frozenset((
+    "os", "subprocess", "builtins", "__builtins__", "importlib", "pty", "ctypes",
+    "socket", "sys", "posix", "nt", "runpy", "imp", "urllib", "shutil", "pickle", "marshal",
+    "operator", "logging", "site", "typing", "inspect", "functools",
+))
+_PYB_DUNDER_NAMES = frozenset(("__builtins__", "__loader__", "__spec__", "__globals__",
+                               "__code__", "__subclasses__", "__dict__", "__getattribute__",
+                               "__reduce__", "__reduce_ex__", "__closure__", "__self__",
+                               "__func__", "__mro__", "__bases__", "__base__", "__class__"))
+_PYB_BUILTIN_BAD = frozenset(("eval", "exec", "compile", "__import__", "execfile",
+                              "breakpoint", "getattr", "vars", "globals", "locals",
+                              "setattr", "delattr"))
+# Keyword arguments of setup() (or any call) that name packages the build
+# front end installs -- a direct reference there builds code from anywhere.
+_PYB_SETUP_DEP_KWARGS = frozenset(("install_requires", "setup_requires", "tests_require",
+                                   "extras_require", "dependency_links"))
+
+
+def _pyb_dotted(node):
+    import ast as _ast
+    parts = []
+    while isinstance(node, _ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, _ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _pyb_resolve(name: str, aliases: dict) -> str:
+    head, _, rest = name.partition(".")
+    seen = 0
+    while head in aliases and seen < 16:
+        tgt = aliases[head]
+        h2, _, r2 = tgt.partition(".")
+        if h2 == head and not r2:
+            break
+        head, rest = h2, (r2 + ("." + rest if rest else "")) if r2 else rest
+        seen += 1
+    return head + ("." + rest if rest else "")
+
+
+def _pyb_call_bad(full: str) -> bool:
+    """True if dotted `full` (or any dotted prefix of it) is a gated name."""
+    parts = full.split(".")
+    for i in range(1, len(parts) + 1):
+        pre = ".".join(parts[:i])
+        if pre in _PYB_CALL_EXACT or pre in _PYB_BAD_MODULES:
+            return True
+        if i >= 2 and any(pre.startswith(p) and not p.endswith(".") for p in _PYB_CALL_PREFIX):
+            return True
+        if any((pre + ".").startswith(p) for p in _PYB_CALL_PREFIX if p.endswith(".")) \
+                and i >= 2:
+            return True
+    return False
+
+
+def _pyb_hash(node) -> str:
+    import ast as _ast
+    import hashlib as _hl
+    try:
+        d = _ast.dump(node)
+    except Exception:
+        d = repr(node)
+    return _hl.sha1(d[:20000].encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def _pyb_env_name_bad(node) -> bool:
+    """`os.environ[<key>] = ...`: a non-constant key, or a variable that
+    changes what a later step executes (CC, LDSHARED, PATH, LD_*, ...)."""
+    import ast as _ast
+    if not isinstance(node, _ast.Constant) or not isinstance(node.value, str):
+        return True
+    n = node.value.strip().upper()
+    return (mise_env_name_dangerous(n) or n.startswith(("LD", "CC", "CXX", "CPP", "AR",
+                                                        "DYLD_", "PYTHON", "GIT_", "SETUPTOOLS_USE",
+                                                        "DISTUTILS", "PIP_", "UV_", "ARCHFLAGS"))
+            or n in ("SHELL", "BASH_ENV", "ENV", "MAKE", "CMAKE", "NINJA", "PKG_CONFIG"))
+
+
+# A real setup.py / build hook is a few KB; larger inputs fail closed
+# rather than spend seconds in ast.walk (QA round 3).
+_PYB_PY_MAX = 400_000
+
+
+def setup_py_unsafe_entries(content) -> list:
+    """(label, fingerprint) for every gated construct in a setup.py (or any
+    Python file a build executes):
+
+    * a REFERENCE (called or not) that resolves -- through `import x as y`,
+      `from x import y as z` and plain `name = <dotted>` rebinding -- to a
+      name that runs a program, loads/evaluates code or opens a connection,
+      including code-running helpers in routine modules
+      (`logging.config.dictConfig`, `site.addsitedir`, `typing.get_type_
+      hints`, `operator.methodcaller`); a bare reference to a whole exec
+      module (`sp = subprocess`);
+    * a method named like an exec primitive on any non-module object
+      (`self.spawn(cmd)`, `self.execute(...)`, `loader.exec_module(m)`);
+    * a dynamic `getattr`/`vars()`/`globals()`, a dunder escape
+      (`__builtins__`, `__subclasses__`, `__globals__`), `sys.modules`;
+    * a star import from os/subprocess/...; an import of any module outside
+      a small routine set;
+    * a write to `os.environ` (subscript store, `update`/`setdefault`/
+      `__setitem__`, `putenv`) of a variable that changes what a later build
+      step executes (CC, LDSHARED, PATH, LD_*, MAKEFLAGS, ...);
+    * a direct-reference requirement in `install_requires`/`setup_requires`/
+      `tests_require`/`extras_require`, or any `dependency_links`.
+
+    Fingerprints hash the node's AST (no line numbers), so moving code does
+    not re-ask; one entry per distinct node."""
+    import ast as _ast
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _PYB_PY_MAX:
+        return [("<setup.py too large to judge>", "<oversized>")]
+    txt = content.lstrip("\ufeff")
+    try:
+        import warnings as _warnings
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore")
+            tree = _ast.parse(txt)
+    except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError):
+        # Unparseable: gate only if it names something we would gate.
+        if CONFTEST_DANGEROUS_CALL_RE.search(txt) or _PYB_TEXT_EXEC_RE.search(txt) \
+                or _pyb_text_bad_import(txt):
+            return [("<unparseable Python naming an exec / import>", "<unparseable>")]
+        return []
+    out = []
+    try:
+        aliases, imported = {}, set()
+        nodes = list(_ast.walk(tree))
+        if len(nodes) > 400_000:
+            return [("<too large to judge>", "<oversized>")]
+        for node in nodes:
+            if isinstance(node, _ast.Import):
+                for a in node.names:
+                    if a.asname:
+                        aliases[a.asname] = a.name
+                        imported.add(a.asname)
+                    else:
+                        imported.add(a.name.split(".")[0])
+                    top = a.name.split(".")[0]
+                    if top not in _PYB_SAFE_IMPORTS:
+                        out.append((f"import of {a.name[:60]!r}", ("imp", a.name)))
+            elif isinstance(node, _ast.ImportFrom):
+                mod = ("." * (node.level or 0)) + (node.module or "")
+                top = (node.module or "").split(".")[0]
+                for a in node.names:
+                    if a.name == "*":
+                        if node.level or _pyb_call_bad((node.module or "") + ".system") or \
+                                top in _PYB_GETATTR_ROOTS or (node.module or "") in _PYB_BAD_MODULES:
+                            out.append((f"star import from {mod[:60]!r}", ("star", mod)))
+                        continue
+                    aliases[a.asname or a.name] = (node.module or "") + "." + a.name \
+                        if not node.level else mod + "." + a.name
+                    imported.add(a.asname or a.name)
+                if node.level or top not in _PYB_SAFE_IMPORTS:
+                    out.append((f"import from {mod[:60]!r}", ("imp", mod,
+                                tuple(sorted(a.name for a in node.names)))))
+        # Plain rebinding `x = os.system` / `sp = subprocess` (iterated so a
+        # chain `a = os; b = a.system` resolves).
+        for _ in range(4):
+            changed = False
+            for node in nodes:
+                if isinstance(node, (_ast.Assign, _ast.AnnAssign, _ast.NamedExpr)):
+                    tgts = node.targets if isinstance(node, _ast.Assign) else [node.target]
+                    val = node.value
+                    dn = _pyb_dotted(val) if val is not None else None
+                    if dn is None or dn.split(".")[0] not in imported:
+                        continue
+                    for t in tgts:
+                        if isinstance(t, _ast.Name) and t.id not in aliases:
+                            aliases[t.id] = _pyb_resolve(dn, aliases)
+                            imported.add(t.id)
+                            changed = True
+            if not changed:
+                break
+        inner = set()                          # Attribute/Name nodes inside a longer chain
+        call_of = {}                           # func node -> its Call (fingerprint the call)
+        for node in nodes:
+            if isinstance(node, _ast.Attribute):
+                inner.add(id(node.value))
+            elif isinstance(node, _ast.Call):
+                call_of[id(node.func)] = node
+        for node in nodes:
+            ln = getattr(node, "lineno", "?")
+            if isinstance(node, (_ast.Attribute, _ast.Name)) and id(node) not in inner:
+                name = _pyb_dotted(node)
+                if name is None:
+                    if isinstance(node, _ast.Attribute):
+                        if node.attr in _PYB_CALL_METHODS:
+                            out.append((f"line {ln}: .{node.attr} reference",
+                                        ("meth", node.attr, _pyb_hash(node))))
+                        elif node.attr in _PYB_DUNDER_NAMES:
+                            out.append((f"line {ln}: .{node.attr} access",
+                                        ("dunder", node.attr, _pyb_hash(node))))
+                    continue
+                parts = name.split(".")
+                if any(x in _PYB_DUNDER_NAMES for x in parts):
+                    out.append((f"line {ln}: {name[:60]} access", ("dunder", name)))
+                    continue
+                head = parts[0]
+                if head in imported:
+                    full = _pyb_resolve(name, aliases)
+                    if _pyb_call_bad(full):
+                        out.append((f"line {ln}: {full[:60]}",
+                                    ("ref", full, _pyb_hash(call_of.get(id(node), node)))))
+                    elif full in ("os.environ.update", "os.environ.setdefault",
+                                  "os.environ.__setitem__", "os.environ.pop"):
+                        out.append((f"line {ln}: {full}",
+                                    ("env", _pyb_hash(call_of.get(id(node), node)))))
+                    continue
+                if len(parts) == 1 and head in _PYB_BUILTIN_BAD and isinstance(node, _ast.Name) \
+                        and isinstance(node.ctx, _ast.Load):
+                    if head == "getattr":
+                        continue                   # judged at the call below
+                    out.append((f"line {ln}: {head}",
+                                ("builtin", head, _pyb_hash(call_of.get(id(node), node)))))
+                    continue
+                if len(parts) > 1 and parts[-1] in _PYB_CALL_METHODS:
+                    # a method on a local object (`self.spawn`, `spec.loader.exec_module`)
+                    out.append((f"line {ln}: .{parts[-1]} reference",
+                                ("meth", parts[-1], _pyb_hash(call_of.get(id(node), node)))))
+                continue
+            if isinstance(node, _ast.Call):
+                fn = _pyb_dotted(node.func)
+                full = _pyb_resolve(fn, aliases) if fn else None
+                if full in ("getattr", "builtins.getattr"):
+                    root = _pyb_dotted(node.args[0]) if node.args else None
+                    rfull = _pyb_resolve(root, aliases) if root else None
+                    cst = node.args[1] if len(node.args) > 1 else None
+                    if rfull is None or rfull.split(".")[0] in _PYB_GETATTR_ROOTS \
+                            or not isinstance(cst, _ast.Constant) or (
+                                isinstance(cst, _ast.Constant) and (
+                                    str(cst.value) in _PYB_CALL_METHODS
+                                    or str(cst.value) in _PYB_DUNDER_NAMES
+                                    or _pyb_call_bad(rfull + "." + str(cst.value)))):
+                        out.append((f"line {ln}: dynamic getattr", ("getattr", _pyb_hash(node))))
+                for kw in node.keywords or []:
+                    if kw.arg in _PYB_SETUP_DEP_KWARGS:
+                        for sub in _ast.walk(kw.value):
+                            if isinstance(sub, _ast.Constant) and isinstance(sub.value, str) and (
+                                    kw.arg == "dependency_links" or _PYB_DIRECT_REF_RE.search(sub.value)):
+                                out.append((f"line {ln}: {kw.arg} {sub.value[:50]!r}",
+                                            ("dep", kw.arg, sub.value.strip())))
+            elif isinstance(node, _ast.Subscript) and isinstance(node.ctx, (_ast.Store, _ast.Del)):
+                bn = _pyb_dotted(node.value)
+                if bn and bn.split(".")[0] in imported and \
+                        _pyb_resolve(bn, aliases) == "os.environ" and _pyb_env_name_bad(node.slice):
+                    out.append((f"line {ln}: os.environ write", ("env", _pyb_hash(node))))
+            elif isinstance(node, _ast.Subscript):
+                base = node.value
+                if isinstance(base, _ast.Call) and _pyb_dotted(base.func) in ("vars", "globals",
+                                                                              "locals"):
+                    out.append((f"line {ln}: namespace subscript", ("nsub", _pyb_hash(node))))
+    except RecursionError:
+        return [("<too deeply nested to judge>", "<unparseable>")]
+    return [(lab, _mise_fp("pyb-py", *[str(x) for x in parts])) for lab, parts in out]
+
+
+_PYB_TEXT_EXEC_RE = re.compile(
+    r"\b(?:subprocess|os\.(?:system|popen|exec|spawn|startfile|fork)|pty|ctypes|socket|runpy"
+    r"|urllib|urlopen|requests|httpx|exec_module|load_module|run_path|__builtins__"
+    r"|__subclasses__|getattr|spec_from_file_location|import_module|__import__"
+    r"|(?<!\.)eval|(?<!\.)exec|(?<![.\w])compile|marshal|pickle|dictConfig|fileConfig"
+    r"|addsitedir|get_type_hints|methodcaller|attrgetter|environ|putenv|sys\.modules"
+    r"|dependency_links|_requires?\b)\b", re.IGNORECASE)
+_PYB_IMPORT_TEXT_RE = re.compile(
+    r"(?:^|[\s;:('\"=])(?:from\s+(\.*[\w.]*)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))",
+    re.MULTILINE)
+
+
+def _pyb_text_bad_import(text: str) -> bool:
+    for m in _PYB_IMPORT_TEXT_RE.finditer(text[:2_000_000]):
+        if m.group(1) is not None:
+            mod = m.group(1)
+            if mod.startswith(".") or mod.split(".")[0] not in _PYB_SAFE_IMPORTS:
+                return True
+        else:
+            for mod in re.split(r"\s*,\s*", m.group(2)):
+                if mod.split(".")[0] not in _PYB_SAFE_IMPORTS:
+                    return True
+    return False
+
+
+# -- pyproject.toml / setup.cfg ---------------------------------------------
+_PYB_KNOWN_BACKENDS = frozenset((
+    "setuptools.build_meta", "setuptools.build_meta:__legacy__", "hatchling.build",
+    "poetry.core.masonry.api", "poetry.masonry.api", "flit_core.buildapi", "flit.buildapi",
+    "pdm.backend", "pdm.pep517.api", "maturin", "scikit_build_core.build", "mesonpy",
+    "sipbuild.api", "uv_build", "whey", "enscons.api", "pbr.build",
+    "setuptools_rust.build_meta", "py_build_cmake.build", "jupyter_packaging.build_api",
+    "hatchling.ouroboros", "poetry_dynamic_versioning.backend", "flit_scm:buildapi",
+    "scikit_build_core.setuptools.build_meta", "setuptools_scm._integration.build_meta",
+    "pdm.backend.intree", "cmeel.build", "pyproject_hooks", "meson_python",
+))
+_PYB_KNOWN_INDEXES = re.compile(
+    r"^https://(?:pypi\.org/simple|download\.pytorch\.org/whl(?:/[\w.+\-]+)?"
+    r"|test\.pypi\.org/simple)/?$", re.IGNORECASE)
+# Keys whose value is a list/table of requirements a front end installs
+# (and so builds) -- searched at any depth under the tool tables below.
+_PYB_DEP_KEYS = frozenset((
+    "dependencies", "extra-dependencies", "requires", "dev-dependencies",
+    "override-dependencies", "constraint-dependencies", "build-constraint-dependencies",
+    "extra-build-dependencies", "requires-plugins", "overrides", "dev",
+    "optional-dependencies", "build-requires",
+))
+_PYB_DEP_TOOLS = ("hatch", "pdm", "uv", "poetry", "tox", "scikit-build", "flit", "maturin",
+                  "setuptools", "cibuildwheel", "pixi", "rye")
+# Keys (any depth under the tool tables) whose value is a command line run
+# automatically, or a file path the backend imports.
+_PYB_EXEC_KEYS = frozenset((
+    "pre-install-commands", "post-install-commands", "git_describe_command",
+    "describe_command", "provider-path", "custom-hook", "build-script", "getter",
+))
+_PYB_PDM_HOOK_RE = re.compile(
+    r"^(?:pre|post)_(?:install|lock|build|init|run|script|publish|use)$")
+_PYB_DIRECT_REF_RE = re.compile(
+    r"^\s*-e\s|@\s*\{|@\s*(?:[a-z][\w+.\-]*://|file:|[./~\\]|[A-Za-z]:[/\\])|^\s*(?:[a-z][\w+.\-]*://|git\+|file:"
+    r"|\.{0,2}[/\\])", re.IGNORECASE)
+
+
+def _pyb_norm(v) -> str:
+    import json as _json
+    try:
+        return _json.dumps(v, sort_keys=True, default=str)[:4000]
+    except Exception:
+        return repr(v)[:4000]
+
+
+def _pyb_dep_entries(where: str, deps, out: list) -> None:
+    if isinstance(deps, str):
+        deps = [deps]
+    if not isinstance(deps, list):
+        return
+    for d in deps:
+        if isinstance(d, str) and _PYB_DIRECT_REF_RE.search(d):
+            out.append((f"direct-reference requirement in {where}: {d[:60]!r}",
+                        ("dep", where, d.strip())))
+
+
+def _pyb_hooks(where: str, hooks, out: list) -> None:
+    """Hatch's `custom` hook imports `hatch_build.py` (or its `path`) and
+    calls it on every build; other hook names are plugins resolved from
+    `build-system.requires` (judged there)."""
+    if not isinstance(hooks, dict):
+        return
+    for name, conf in hooks.items():
+        if str(name).strip().lower() == "custom":
+            out.append((f"Hatch custom hook {where}.custom", ("hook", where, _pyb_norm(conf))))
+
+
+def _pyb_dep_value(where: str, v, out: list) -> None:
+    """Judge a dependency-ish value: a PEP 508 string list, a Poetry/uv
+    style `{git|path|url = ...}` table, a name->spec mapping, or a nested
+    group mapping (`[tool.pdm.dev-dependencies] dev = [...]`)."""
+    if isinstance(v, str):
+        _pyb_dep_entries(where, v, out)
+    elif isinstance(v, list):
+        for x in v:
+            _pyb_dep_value(where, x, out)
+    elif isinstance(v, dict):
+        loc = {k: v[k] for k in ("git", "path", "url", "file") if k in v}
+        if loc:
+            loc.update({k: v[k] for k in ("rev", "tag", "branch", "subdirectory") if k in v})
+            if not v.get("workspace"):
+                out.append((f"{where} from {_pyb_norm(loc)[:50]}", ("loc", where, _pyb_norm(loc))))
+            return
+        for k, x in v.items():
+            if isinstance(x, str) and re.match(r"^\s*(?:git\+|[a-z][\w+.\-]*://|file:|-e\s|\.{0,2}[/\\])",
+                                               x, re.IGNORECASE):
+                out.append((f"{where}.{k} = {x[:50]!r}", ("loc", where, k, x.strip())))
+            else:
+                _pyb_dep_value(f"{where}.{k}", x, out)
+
+
+def _pyb_tool_walk(where: str, v, out: list, depth: int = 0) -> None:
+    if depth > 12 or not isinstance(v, dict):
+        return
+    for k, x in v.items():
+        kl = str(k).strip().lower()
+        w = f"{where}.{k}"
+        if kl in _PYB_DEP_KEYS:
+            _pyb_dep_value(w, x, out)
+        if kl in _PYB_EXEC_KEYS and x not in (None, "", [], False):
+            out.append((f"{w} (runs / imports code)", ("exec", w, _pyb_norm(x))))
+        if isinstance(x, dict):
+            _pyb_tool_walk(w, x, out, depth + 1)
+        elif isinstance(x, list):
+            for y in x:
+                if isinstance(y, dict):
+                    _pyb_tool_walk(w, y, out, depth + 1)
+
+
+def pyproject_unsafe_entries(content, wrap: str = "") -> list:
+    """(label, fingerprint) for every gated build entry in a pyproject.toml
+    (or, with `wrap`, a hatch.toml / uv.toml, whose keys are those of
+    `[tool.hatch]` / `[tool.uv]`)."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    try:
+        if _mise_toml is None:
+            raise ValueError("no toml parser")
+        data = _mise_toml.loads(content.lstrip("\ufeff"))
+    except Exception:
+        if pyb_text_names_gated(content, "pyproject"):
+            return [("<unparseable TOML naming a build key>", "<unparseable>")]
+        return []
+    if wrap == "hatch":
+        data = {"tool": {"hatch": data}}
+    elif wrap == "uv":
+        data = {"tool": {"uv": data}}
+    out = []
+    bs = data.get("build-system")
+    if isinstance(bs, dict):
+        if "backend-path" in bs:
+            out.append((f"in-tree build backend (backend-path = {_pyb_norm(bs['backend-path'])[:50]})",
+                        ("backend-path", _pyb_norm(bs["backend-path"]))))
+        be = bs.get("build-backend")
+        if be is not None and (not isinstance(be, str) or be.strip() not in _PYB_KNOWN_BACKENDS):
+            out.append((f"non-standard build-backend {str(be)[:60]!r}", ("backend", _pyb_norm(be))))
+        _pyb_dep_entries("build-system.requires", bs.get("requires"), out)
+    elif bs is not None:
+        out.append(("malformed [build-system]", ("bs", _pyb_norm(bs))))
+    proj = data.get("project")
+    if isinstance(proj, dict):
+        _pyb_dep_entries("project.dependencies", proj.get("dependencies"), out)
+        od = proj.get("optional-dependencies")
+        if isinstance(od, dict):
+            for k, v in od.items():
+                _pyb_dep_entries(f"optional-dependencies.{k}", v, out)
+    dg = data.get("dependency-groups")
+    if isinstance(dg, dict):
+        for k, v in dg.items():
+            _pyb_dep_entries(f"dependency-groups.{k}", v, out)
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return _pyb_fp(out)
+    # Hatch
+    h = tool.get("hatch")
+    if isinstance(h, dict):
+        b = h.get("build")
+        if isinstance(b, dict):
+            _pyb_hooks("build.hooks", b.get("hooks"), out)
+            tg = b.get("targets")
+            if isinstance(tg, dict):
+                for t, tc in tg.items():
+                    if str(t).strip().lower() == "custom":
+                        out.append(("Hatch custom build target (imports hatch_build.py)",
+                                    ("htarget", _pyb_norm(tc))))
+                    if isinstance(tc, dict):
+                        _pyb_hooks(f"build.targets.{t}.hooks", tc.get("hooks"), out)
+        m = h.get("metadata")
+        if isinstance(m, dict):
+            _pyb_hooks("metadata.hooks", m.get("hooks"), out)
+        v = h.get("version")
+        if isinstance(v, dict) and str(v.get("source", "")).lower() == "code":
+            out.append(("Hatch version source = 'code' (executes a file)", ("hver", _pyb_norm(v))))
+        env = h.get("env")
+        if isinstance(env, dict) and isinstance(env.get("collectors"), dict) \
+                and "custom" in env["collectors"]:
+            out.append(("Hatch custom env collector (imports hatch_plugins.py)",
+                        ("hcoll", _pyb_norm(env["collectors"]["custom"]))))
+    # PDM
+    pdm = tool.get("pdm")
+    if isinstance(pdm, dict):
+        b = pdm.get("build")
+        if isinstance(b, dict) and b.get("run-setuptools") not in (False, None):
+            out.append(("PDM build run-setuptools", ("pdmb", _pyb_norm(b["run-setuptools"]))))
+        ver = pdm.get("version")
+        if isinstance(ver, dict) and str(ver.get("source", "")).lower() == "call":
+            out.append(("PDM version source = 'call' (imports and calls a getter)",
+                        ("pdmv", _pyb_norm(ver))))
+        sc = pdm.get("scripts")
+        if isinstance(sc, dict):
+            for k, v in sc.items():
+                if _PYB_PDM_HOOK_RE.match(str(k)):
+                    out.append((f"PDM auto-run hook script {k}", ("pdms", k, _pyb_norm(v))))
+        src = pdm.get("source")
+        if isinstance(src, list):
+            for s in src:
+                if isinstance(s, dict) and s.get("url"):
+                    out.append((f"PDM package source {str(s.get('url'))[:60]!r}",
+                                ("pdmsrc", _pyb_norm(s))))
+    # Poetry
+    po = tool.get("poetry")
+    if isinstance(po, dict):
+        b = po.get("build")
+        if isinstance(b, str) or (isinstance(b, dict) and b.get("script")):
+            out.append(("Poetry build script", ("pob", _pyb_norm(b))))
+    # setuptools
+    st = tool.get("setuptools")
+    if isinstance(st, dict) and st.get("cmdclass"):
+        out.append(("setuptools cmdclass override", ("cmdclass", _pyb_norm(st["cmdclass"]))))
+    # uv
+    uv = tool.get("uv")
+    if isinstance(uv, dict):
+        ws = uv.get("workspace")
+        if isinstance(ws, dict) and isinstance(ws.get("members"), list):
+            for mem in ws["members"]:
+                if isinstance(mem, str) and (
+                        re.match(r"^\s*(?:[/\\~$]|[A-Za-z]:)", mem)
+                        or ".." in re.split(r"[/\\]", mem.strip())):
+                    # outside the project: `uv sync` builds it (QA round 7)
+                    out.append((f"uv workspace member outside the project {mem[:50]!r}",
+                                ("uvws", mem.strip())))
+        srcs = uv.get("sources")
+        if isinstance(srcs, dict):
+            for n, spec in srcs.items():
+                _pyb_dep_value(f"uv source {n}", spec, out)
+        idx = uv.get("index")
+        if isinstance(idx, list):
+            for s in idx:
+                if isinstance(s, dict) and s.get("url") and not _PYB_KNOWN_INDEXES.match(
+                        str(s.get("url")).strip()):
+                    out.append((f"uv index {str(s.get('url'))[:60]!r}", ("uvidx", _pyb_norm(s))))
+        def _idx_ok(v):
+            vals = v if isinstance(v, list) else [v]
+            return all(isinstance(x, str) and _PYB_KNOWN_INDEXES.match(x.strip()) for x in vals)
+        for key in ("index-url", "extra-index-url", "find-links",
+                    "python-install-mirror", "python-downloads-json-url", "pypy-install-mirror"):
+            if uv.get(key) and not (key in ("index-url", "extra-index-url") and _idx_ok(uv[key])):
+                out.append((f"uv {key}", ("uvkey", key, _pyb_norm(uv[key]))))
+        pip = uv.get("pip")
+        if isinstance(pip, dict):
+            for key in ("index-url", "extra-index-url", "find-links"):
+                if pip.get(key) and not (key != "find-links" and _idx_ok(pip[key])):
+                    out.append((f"uv pip {key}", ("uvkey", "pip." + key, _pyb_norm(pip[key]))))
+    for t in _PYB_DEP_TOOLS:
+        if isinstance(tool.get(t), dict):
+            _pyb_tool_walk(f"tool.{t}", tool[t], out)
+    if isinstance(tool.get("setuptools_scm"), dict):
+        _pyb_tool_walk("tool.setuptools_scm", tool["setuptools_scm"], out)
+    return _pyb_fp(_pyb_dedup(out))
+
+
+def _pyb_dedup(out: list) -> list:
+    seen, res = set(), []
+    for lab, parts in out:
+        if parts in seen:
+            continue
+        seen.add(parts)
+        res.append((lab, parts))
+    return res
+
+
+def _pyb_fp(out: list) -> list:
+    return [(lab, _mise_fp("pyb", *[str(x) for x in parts])) for lab, parts in out]
+
+
+def setup_cfg_unsafe_entries(content) -> list:
+    """(label, fingerprint) for `[options] cmdclass` and direct-reference
+    `install_requires`/`setup_requires` in a setup.cfg."""
+    import configparser as _cp
+    if not isinstance(content, str) or not content.strip():
+        return []
+    if len(content) > _MISE_MAX_TEXT:
+        return [("<oversized>", "<oversized>")]
+    cp = _cp.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = lambda s: s.strip().lower().replace("-", "_")
+    try:
+        cp.read_string(content.lstrip("\ufeff"))
+    except Exception:
+        if pyb_text_names_gated(content, "setup-cfg"):
+            return [("<unparseable setup.cfg naming a build key>", "<unparseable>")]
+        return []
+    out = []
+    for sec in cp.sections():
+        sl = sec.strip().lower()
+        if sl == "easy_install":
+            for key, val in cp.items(sec):
+                if key in ("index_url", "find_links", "allow_hosts") and val.strip():
+                    out.append((f"setup.cfg [easy_install] {key}", ("cfgei", key, val.strip())))
+            continue
+        if not (sl == "options" or sl.startswith("options.")):
+            continue
+        for key, val in cp.items(sec):
+            if sl == "options" and key == "cmdclass" and val.strip():
+                out.append(("setup.cfg [options] cmdclass", ("cfgcmd", val.strip())))
+            elif sl == "options.extras_require" or key in (
+                    "install_requires", "setup_requires", "tests_require", "dependency_links"):
+                for line in val.splitlines():
+                    if line.strip() and (_PYB_DIRECT_REF_RE.search(line) or key == "dependency_links"):
+                        out.append((f"setup.cfg {key} {line.strip()[:60]!r}",
+                                    ("cfgdep", sl, key, line.strip())))
+    return _pyb_fp(out)
+
+
+def pyb_unsafe_entries(kind: str, content) -> list:
+    try:
+        if kind in ("setup-py", "build-hook"):
+            return setup_py_unsafe_entries(content)
+        if kind == "pyproject":
+            return pyproject_unsafe_entries(content)
+        if kind == "hatch-toml":
+            return pyproject_unsafe_entries(content, wrap="hatch")
+        if kind == "uv-toml":
+            return pyproject_unsafe_entries(content, wrap="uv")
+        if kind == "setup-cfg":
+            return setup_cfg_unsafe_entries(content)
+    except RecursionError:
+        return [("<too deeply nested to judge>", "<unparseable>")]
+    return []
+
+
+# Words that must appear for a literal shell write to plant a gated entry.
+_PYB_TOML_TOKENS_RE = re.compile(
+    r"backend|cmdclass|hook|install[-_\s]*commands|(?:pre|post)_\w+|script"
+    r"|\[\s*tool\s*\.\s*poetry\s*\.\s*build|\bbuild\s*=|source|index|find[-_\s]*links"
+    r"|git\+|://|file:|@|\bpath\s*=|\burl\s*=|\bgit\s*=|mirror|constraint"
+    r"|dependency[-_\s]*links|run[-_\s]*setuptools|targets\s*\.\s*custom|\bcustom\b",
+    re.IGNORECASE)
+
+
+def pyb_text_names_gated(text, kind: str) -> bool:
+    """True if literal `text` could plant a gated entry for a `kind` file."""
+    if not isinstance(text, str):
+        return True
+    if len(text) > 2_000_000:
+        return True
+    probe = text.replace("\\", "").replace("'", "").replace('"', "")
+    if kind in ("pyproject", "setup-cfg", "hatch-toml", "uv-toml", "any"):
+        if _PYB_TOML_TOKENS_RE.search(probe) or _PYB_TOML_TOKENS_RE.search(re.sub(r"\s+", "", probe)):
+            return True
+    if kind in ("setup-py", "build-hook", "any"):
+        if CONFTEST_DANGEROUS_CALL_RE.search(probe) or _PYB_TEXT_EXEC_RE.search(probe) \
+                or _pyb_text_bad_import(probe) or _pyb_text_bad_import(text):
+            return True
+    return False
+
+
+# Tools that can REWRITE the file (ruff --fix / format, black, isort, yapf,
+# autopep8, pyproject-fmt, toml-sort, taplo fmt) are neutral only in a
+# check/diff mode: a crafted ruff/isort config (`required-imports`,
+# `add_imports`) makes a fixer insert an import (QA round 9).
+_PYB_FIXER_TOOLS = frozenset(("ruff", "black", "isort", "yapf", "autopep8", "pyproject-fmt",
+                              "toml-sort", "taplo", "docformatter", "pyupgrade", "add-trailing-comma"))
+_PYB_FIXER_CHECK_FLAGS = frozenset(("--check", "--diff", "--check-only", "--dry-run"))
+_PYB_CHECK_TOOLS = frozenset((
+    "ruff", "black", "isort", "flake8", "pylint", "mypy", "dmypy", "pyright", "basedpyright",
+    "validate-pyproject", "taplo", "pyproject-fmt", "toml-sort", "yapf", "autopep8",
+    "pycodestyle", "pydocstyle", "bandit", "vulture", "codespell", "check-manifest",
+    "pytest", "py.test", "tox", "nox", "py_compile", "compileall", "tabnanny",
+    "pre-commit", "twine", "pip-audit", "safety", "cat", "less", "head", "tail", "wc",
+    "grep", "rg", "file", "stat", "diff", "md5sum", "sha256sum", "bat",
+))
+_PYB_RUNNERS = {"uv": "run", "poetry": "run", "pdm": "run", "hatch": "run", "pipx": "run",
+                "rye": "run", "pixi": "run", "conda": "run"}
+_PYB_RUNNER_VALUE_FLAGS = frozenset(("--project", "--directory", "--with", "--python", "-p",
+                                     "--env", "-e", "--group", "--extra", "-n", "--name",
+                                     "--package", "--spec"))
+# Per-runner option tables (value-taking, flag) -- QA round 10: a single
+# table took uv's `-n` (--no-cache) as value-taking and skipped the verb.
+_PYB_RUNNER_FLAGS = {
+    "uv": ({"--project", "--directory", "--with", "--python", "-p", "--group", "--extra",
+            "--package", "--with-requirements", "--env-file", "--index", "--index-url"},
+           {"--no-project", "--no-sync", "--frozen", "--locked", "-q", "--quiet", "-v",
+            "--verbose", "--isolated", "--active", "--no-dev", "--all-extras", "-n",
+            "--no-cache", "--offline", "--all-packages", "--exact"}),
+    "poetry": ({"--directory", "-C", "--project", "-P"},
+               {"-q", "--quiet", "-v", "-vv", "-vvv", "--no-interaction", "-n", "--ansi",
+                "--no-ansi", "--no-plugins", "--no-cache"}),
+    "pdm": ({"-p", "--project", "-r"}, {"-q", "-v", "--verbose", "-g", "--global", "-s",
+                                        "--site-packages", "--venv"}),
+    "hatch": ({"-e", "--env"}, {"-q", "-v"}),
+    "pipx": ({"--spec", "--python"}, {"--no-cache", "-q", "-v"}),
+    "rye": ({"--pyproject"}, {"-q", "-v"}),
+    "pixi": ({"-e", "--environment", "--manifest-path"}, {"--frozen", "--locked", "-q", "-v"}),
+    "conda": ({"-n", "--name", "-p", "--prefix"}, {"--no-capture-output", "--live-stream"}),
+}
+_PYB_PY_RE = re.compile(r"python(?:\d(?:\.\d+)?)?(?:\.exe)?|pypy3?")
+_PYB_HARMLESS_REDIR_RE = re.compile(r"\d*>&\d+|&>\s*/dev/null|\d*>\s*/dev/null|<\s*/dev/null")
+
+
+def _pyb_strip_redirects(seg: str):
+    """`seg` with fd-dup and /dev/null redirects dropped, and with output
+    redirects to a NON-build file dropped (`> build.log`). None if it
+    redirects into a build file."""
+    seg = _PYB_HARMLESS_REDIR_RE.sub(" ", seg)
+    out = []
+    for m in re.finditer(r"(\d*>>?|\d*>\|)\s*(\S+)", seg):
+        out.append(m.group(2))
+    for t in out:
+        if pyb_kind(t) or PYB_PATH_RE.search(" " + t):
+            return None
+    return re.sub(r"\d*>>?\|?\s*\S+", " ", seg)
+
+
+_PYB_FIND_BAD = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
+                           "-fprint0", "-fprintf", "-fls"))
+
+
+def _pyb_sed_skip_re(sc: str, i: int, d: str) -> int:
+    """Index just past the closing delimiter `d` of a regex starting at i."""
+    while i < len(sc):
+        if sc[i] == "\\":
+            i += 2
+            continue
+        if sc[i] == d:
+            return i + 1
+        i += 1
+    return -1
+
+
+def _pyb_sed_script_readonly(sc: str) -> bool:
+    r"""Left-to-right parse of a sed script: only addresses (numbers, `$`,
+    /re/, \cREc), `!`, `{}`, `;` and print-ish commands (p P l n N q Q =
+    d D), plus `s///` whose flags are only g p i I m M / digits. No w, W,
+    e, r, R, or s///w|e (QA round 3)."""
+    i, n = 0, len(sc)
+    while i < n:
+        c = sc[i]
+        if c in " \t\n;{}!,0123456789$~+":
+            i += 1
+        elif c == "/":
+            i = _pyb_sed_skip_re(sc, i + 1, "/")
+            if i < 0:
+                return False
+            while i < n and sc[i] in "IM":
+                i += 1
+        elif c == "\\" and i + 1 < n:
+            i = _pyb_sed_skip_re(sc, i + 2, sc[i + 1])
+            if i < 0:
+                return False
+        elif c in "pPlnNqQ=dDgGhHxz":
+            i += 1
+        elif c == "s" and i + 1 < n and sc[i + 1] not in "\n\\":
+            d = sc[i + 1]
+            j = _pyb_sed_skip_re(sc, i + 2, d)
+            if j < 0:
+                return False
+            j = _pyb_sed_skip_re(sc, j, d)
+            if j < 0:
+                return False
+            while j < n and sc[j] in "gpiImM0123456789":
+                j += 1
+            if j < n and sc[j] not in " \t\n;}":
+                return False
+            i = j
+        else:
+            return False
+    return True
+
+
+def _pyb_readonly_seg(seg: str, strict: bool = False) -> bool:
+    """`find` without exec/delete/fprint actions, `awk` without output or
+    `system`/pipes, `sed -n` without `w`/`e`/`-i`, `jq`/`yq`/`tomlq`
+    without `-i` -- reads, whatever file they name (QA round 2). No
+    redirects, substitutions or backticks anywhere in the segment."""
+    if len(seg) > 20_000:
+        return False                       # shlex is quadratic on one huge token
+    unq = re.sub(r"'[^']*'", "", seg)
+    if strict and "$" in unq:
+        # `X=-exec; find . $X cp {} setup.py \;` / `awk $X` / `sed $X`: an
+        # expansion can inject an option (QA round 15). Strict on the RAW
+        # command only -- the de-quoted scan surface turns `'{print $1}'`
+        # into a bare `$`; the rule requires both views to be clean.
+        return False
+    if any(c in seg for c in "`>") or any(c in unq for c in "<") or "$(" in seg or "\n" in seg:
+        return False
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    i = 0
+    while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
+        i += 1
+    if i >= len(words):
+        return False
+    verb = words[i].rsplit("/", 1)[-1].lower()
+    rest = words[i + 1:]
+    if verb == "find":
+        return not any(w.lower() in _PYB_FIND_BAD or w.lower().startswith("-fprint") for w in rest)
+    if verb in ("awk", "gawk", "mawk", "nawk"):
+        # Only -F / -v options; the program is the first operand (QA round
+        # 3: `--source=`, `-e`, `-o`, `--exec`, `-W exec` all ran or wrote).
+        k, prog = 0, None
+        while k < len(rest):
+            w = rest[k]
+            if w in ("-F", "-v"):
+                k += 2
+                continue
+            if re.match(r"^-(?:F|v)\S", w):
+                k += 1
+                continue
+            if w == "--":
+                k += 1
+                break
+            if w.startswith("-"):
+                return False
+            break
+        if k < len(rest):
+            prog = rest[k]
+        if prog is None:
+            return False
+        return not any(re.search(r"system|getline|\||>|fflush|close|@|ENVIRON", w)
+                       for w in rest)
+    if verb == "sed":
+        if not any(w in ("-n", "--quiet", "--silent") for w in rest):
+            return False
+        if any(w.startswith("-") and w not in ("-n", "--quiet", "--silent", "-E", "-r",
+                                                "--regexp-extended", "--posix")
+               for w in rest):
+            return False                 # -e / --expression / -f / -i / -s ...
+        scripts = [w for w in rest if not w.startswith("-")]
+        if not scripts:
+            return False
+        return _pyb_sed_script_readonly(scripts[0])
+    if verb in ("jq", "yq", "tomlq", "xq", "dasel"):
+        return not any(w in ("put", "-w") or w.startswith("--in")
+                       or re.fullmatch(r"-[A-Za-z]*i[A-Za-z]*", w) for w in rest)
+    return False
+
+
+def pyb_neutralize_runs(cmd: str, strict: bool = False) -> str:
+    """`cmd` with plain invocations that only READ or RUN a build file
+    replaced by `true`: `python [-X dev] setup.py build_ext -i`, the same
+    under `uv run`/`poetry run`/`pdm run`/`hatch run`, check-only tools
+    (`ruff check setup.py`, `validate-pyproject pyproject.toml`, `python -m
+    py_compile setup.py`), output to a log (`2>&1 | tail`, `> build.log`),
+    and `cp`/`mv` of a build file to a non-build name. A segment with a
+    substitution, quote, glob, or a redirect INTO a build file keeps its
+    form."""
+    if not isinstance(cmd, str) or len(cmd) > 200_000:
+        return cmd
+    out = []
+    for seg in _LINT_SEG_SPLIT_RE.split(_PYB_HARMLESS_REDIR_RE.sub(" ", cmd)):
+        if _LINT_SEG_SPLIT_RE.fullmatch(seg or "x"):
+            out.append(seg)
+            continue
+        _w0 = next((w for w in seg.split() if not _BUNFIG_ASSIGN_RE.match(w)), "")
+        if _path_qualified_verb(_w0) and not re.match(r"^\.?/?(?:\.?venv|env)/bin/", _w0.strip("'\"")):
+            out.append(seg)                # `./cat`, `bin/grep`: not the real tool (QA r15)
+            continue
+        if _pyb_readonly_seg(seg, strict):
+            out.append(" true ")
+            continue
+        body = _pyb_strip_redirects(seg)
+        if body is None or any(c in body for c in "<>`$'\"\\(){}*?["):
+            out.append(seg)
+            continue
+        words = body.split()
+        i = 0
+        while i < len(words) and _BUNFIG_ASSIGN_RE.match(words[i]):
+            i += 1
+
+        def _v(j):
+            return words[j].replace("\\", "/").rsplit("/", 1)[-1].lower() if j < len(words) else ""
+        if _v(i) in _PYB_RUNNERS and _v(i + 1) == _PYB_RUNNERS[_v(i)]:
+            runner = _v(i)
+            i += 2
+            known = _PYB_RUNNER_FLAGS.get(runner, ({}, set()))
+            bad = False
+            while i < len(words) and words[i].startswith("-"):
+                f = words[i].split("=", 1)[0]
+                if f in known[0]:
+                    i += 1 if "=" in words[i] else 2
+                elif f in known[1]:
+                    i += 1
+                else:
+                    bad = True             # unknown runner option: no neutralizing
+                    break
+            if bad:
+                out.append(seg)
+                continue
+        elif _v(i) in ("npx", "pipx", "uvx"):
+            i += 1
+        verb = _v(i)
+        rest = words[i + 1:]
+        if _PYB_PY_RE.fullmatch(verb):
+            j = 0
+            while j < len(rest) and rest[j].startswith("-") and rest[j] not in ("-c", "-m", "-"):
+                j += 2 if rest[j] in ("-X", "-W") else 1
+            rest = rest[j:]
+            if rest and rest[0] == "-m" and len(rest) > 1:
+                verb, rest = rest[1].lower(), rest[2:]
+            elif rest and pyb_kind(rest[0]) == "setup-py":
+                d, s_ = pyb_shell_path_hits(" ".join(rest[1:]))
+                out.append(seg if (d or s_) else " true ")
+                continue
+            else:
+                out.append(seg)
+                continue
+        if verb in _PYB_FIXER_TOOLS and not (
+                # `ruff check` fixes when the config says `fix = true` or
+                # `--config fix=true` is passed (QA round 10): only an
+                # explicit --no-fix / --diff run is neutral.
+                (verb == "ruff" and rest[:1] == ["check"]
+                 and any(w in ("--no-fix", "--diff") for w in rest)
+                 and not any(w.startswith(("--fix", "--unsafe-fixes", "--add-noqa", "--config"))
+                             for w in rest))
+                or (verb != "ruff" and any(w in _PYB_FIXER_CHECK_FLAGS for w in rest))
+                or (verb == "ruff" and any(w in ("--check", "--diff") for w in rest)
+                    and not any(w.startswith("--config") for w in rest))
+                or (verb == "isort" and "-c" in rest)):
+            out.append(seg)                   # may rewrite the file
+            continue
+        if verb in _PYB_CHECK_TOOLS and not any(
+                w.startswith(("-o", "--o", "--write", "--junit", "--cov-report", "--log-file",
+                              "--report", "--resultlog", "--basetemp", "--rootdir"))
+                or w in ("-i", "--inplace", "-w") for w in rest):
+            out.append(" true ")
+            continue
+        if verb in ("cp", "mv") and not any(w.startswith("-") and w not in ("-f", "-v", "-p", "-n")
+                                            for w in rest):
+            # Only `cp|mv <buildfile> <buildfile>.<suffix>` (a backup / a
+            # move-aside) is neutral; a bare directory destination is a
+            # plant (QA round 2).
+            args = [w for w in rest if not w.startswith("-")]
+            if len(args) == 2 and pyb_kind(args[0]) and not pyb_kind(args[1]):
+                sb = args[0].replace("\\", "/").rsplit("/", 1)[-1]
+                db = args[1].replace("\\", "/").rsplit("/", 1)[-1]
+                if db.lower().startswith(sb.lower() + ".") and "/" not in args[1].rstrip("/")[-1:]:
+                    out.append(" true ")
+                    continue
+        out.append(seg)
+    return "".join(out)
+
+
+_PYB_HEREDOC_RE = re.compile(
+    r"\A\s*cat\s+(?:(?P<op1>>>?)\s*(?P<t1>[^\s<>;&|]+)\s+<<-?\s*(?P<q1>['\"]?)(?P<d1>\w+)(?P=q1)"
+    r"|<<-?\s*(?P<q2>['\"]?)(?P<d2>\w+)(?P=q2)\s+(?P<op2>>>?)\s*(?P<t2>[^\s<>;&|]+))[ \t]*\n"
+    r"(?P<body>.*?)\n?^(?P=d1)?(?P=d2)?[ \t]*\s*\Z", re.DOTALL | re.MULTILINE)
+_PYB_SED_RE = re.compile(
+    r"\A\s*sed\s+(?:-E\s+|-r\s+)?-i(?:\.\w+)?\s+(?:-e\s+)?(?P<q>['\"])s(?P<d>[/|#,:])"
+    r"(?P<a>(?:(?!(?P=d)).)*)(?P=d)(?P<b>(?:(?!(?P=d)).)*)(?P=d)(?P<f>g?)(?P=q)\s+(?P<t>[^\s;&|<>]+)\s*\Z",
+    re.DOTALL)
+
+
+def pyb_shell_simple_write(raw: str):
+    """(target, mode, payload) for the two shell write shapes whose result
+    can be computed exactly: a whole-command `cat > T <<'EOF' ... EOF`
+    heredoc (mode '>' / '>>', payload = body) and a single `sed -i
+    's/A/B/[g]' T` with literal A/B (mode 'sed', payload = (A, B, g)). None
+    for anything else."""
+    if not isinstance(raw, str) or len(raw) > 2_000_000:
+        return None
+    m = _PYB_HEREDOC_RE.match(raw)
+    if m and re.search(r"<<-", raw.split("\n", 1)[0]):
+        return None                             # tab-stripping heredoc: not modeled
+    if m:
+        d = m.group("d1") or m.group("d2")
+        q = m.group("q1") if m.group("d1") else m.group("q2")
+        if m.group("d1") and m.group("d2"):
+            return None
+        body = m.group("body")
+        if not q and re.search(r"[$`\\]", body):
+            return None                         # expansions in an unquoted heredoc
+        if re.search(r"^" + re.escape(d) + r"[ \t]*$", body, re.M):
+            return None                         # a second command after the heredoc
+        t = m.group("t1") or m.group("t2")
+        op = m.group("op1") or m.group("op2")
+        if not re.fullmatch(r"[\w./\-~]+", t):
+            return None
+        return (t, op, body + "\n")
+    m = _PYB_SED_RE.match(raw)
+    if m:
+        a, b = m.group("a"), m.group("b")
+        # A small BRE subset is modeled exactly: literal chars, `.`, `.*`,
+        # `\.`, `^` at the start, `$` at the end; the replacement is literal
+        # (QA round 4: `s/0\.1\.0/0.2.0/`, `s/^version = .*/.../`).
+        if not _PYB_SED_BRE_RE.fullmatch(a) or not re.fullmatch(r"[^\\&\n]*", b) or not a:
+            return None
+        if m.group("q") == '"' and re.search(r"[`$\\!]", a.rstrip("$") + b):
+            return None                         # double quotes: substitutions
+        t = m.group("t")
+        if not re.fullmatch(r"[\w./\-~]+", t):
+            return None
+        return (t, "sed", (a, b, bool(m.group("f"))))
+    return None
+
+
+_PYB_SED_BRE_RE = re.compile(r"\^?(?:[^\\*\[\]^$&+?{}()|.\n]|\\\.|\.\*?)*\$?")
+
+
+def _pyb_bre_to_re(a: str) -> str:
+    out, i = [], 0
+    if a.startswith("^"):
+        out.append("^")
+        i = 1
+    end = ""
+    body = a[i:]
+    if body.endswith("$") and not body.endswith("\\$"):
+        body, end = body[:-1], "$"
+    k = 0
+    while k < len(body):
+        c = body[k]
+        if c == "\\" and k + 1 < len(body):
+            out.append(re.escape(body[k + 1]))
+            k += 2
+        elif c == "." and body[k + 1:k + 2] == "*":
+            out.append("[^\\n]*")
+            k += 2
+        elif c == ".":
+            out.append("[^\\n]")
+            k += 1
+        else:
+            out.append(re.escape(c))
+            k += 1
+    return "".join(out) + end
+
+
+def pyb_apply_sed(text: str, a: str, b: str, glob: bool) -> str:
+    """GNU sed `s/A/B/[g]` with literal A (`.` = any char) and B, applied per
+    `\n`-delimited line -- sed's line model, NOT str.splitlines(), which
+    also splits on form feed / vertical tab / U+2028 (QA round 2)."""
+    rx = re.compile(_pyb_bre_to_re(a))
+
+    def _line(line):
+        # GNU sed skips an empty match right after a previous match
+        # (`s/.*/Y/g` on "abc" is "Y"; Python's re.sub gives "YY").
+        out, pos, last_end, done = [], 0, -1, False
+        for m in rx.finditer(line):
+            if done:
+                break
+            if m.start() == m.end() and m.start() == last_end:
+                continue
+            out.append(line[pos:m.start()])
+            out.append(b)
+            pos = last_end = m.end()
+            done = not glob
+        out.append(line[pos:])
+        return "".join(out)
+    return "\n".join(_line(line) for line in text.split("\n"))
+
+
+class _PybDynTarget:
+    """A redirect / ``tee`` target whose BASENAME is built at run time
+    (``$var``, ``${..}``, ``$(..)``, backticks) and ends in
+    ``.py``/``.toml``/``.cfg``.
+
+    This used to be one regex. QA round 18 found it was quadratic on runs of
+    ``>``: 48k of them took 68 s, which is past the hook timeout, and a
+    timed-out hook fails open. The target is now read by a linear scanner.
+    Each scan stops at the next ``<``/``>``, so no character is visited from
+    more than one start."""
+
+    _START = re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*")
+    _END = re.compile(r"\.(?:py|toml|cfg)$")
+
+    @classmethod
+    def search(cls, text):
+        if not isinstance(text, str) or ("$" not in text and "`" not in text):
+            return None
+        starts = list(cls._START.finditer(text))
+        for k, m in enumerate(starts):
+            # a scan never runs past the next start (QA r19: `(tee ` x N was
+            # quadratic), so every character is visited at most once
+            n = starts[k + 1].start() if k + 1 < len(starts) else len(text)
+            i, depth, q, base = m.end(), 0, None, []
+            while i < n:
+                c = text[i]
+                if c in "<>":
+                    break
+                if c == "/" and depth == 0 and q != "`":
+                    base = [q] if q else []    # only the basename matters
+                elif q:
+                    if c == q:
+                        q = None
+                    base.append(c)
+                elif c in "\"'`":
+                    q = c
+                    base.append(c)
+                elif c in "{(":
+                    depth += 1
+                    base.append(c)
+                elif c in "})":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                    base.append(c)
+                elif depth == 0 and (c.isspace() or c in ";&|"):
+                    break
+                else:
+                    base.append(c)
+                i += 1
+            tok = "".join(base)
+            if ("$" in tok or "`" in tok) and cls._END.search(
+                    tok.replace("'", "").replace('"', "")):
+                return True
+        return None
+
+
+_PYB_DYN_TARGET_RE = _PybDynTarget
