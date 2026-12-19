@@ -22221,5 +22221,5 @@ def hg_config_shell_path_hit(cmd) -> bool:
 # opens the user/repo config in $HGEDITOR / $EDITOR -- scriptable.
 HG_CONFIG_EDIT_RE = re.compile(
     r"(?:^|[\s;&|(`'\"/\\])hg(?:\.exe)?\b[^\n;&|]{0,400}?\b(?:config|showconfig|debugconfig)\b"
-    r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--edit\b)",
+    r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--edi?t?\b)",
     re.IGNORECASE)

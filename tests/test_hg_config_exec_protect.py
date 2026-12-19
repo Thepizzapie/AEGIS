@@ -322,3 +322,47 @@ def test_registered_with_fetch_to_file_backstop():
 
 def test_registered_in_core_rules():
     assert rules.rule_hg_config_exec_protect in rules._CORE_RULES
+
+
+# --- QA round 1 (bypass hunt) -------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    "[hooks]\ncommit=touch MARK\n[HOOKS]\ncommit=\n",          # section case
+    "[hooks]\ncommit=touch MARK\nCOMMIT=\n",                   # key case
+    "[hooks]\ncommit=touch MARK\n[ hooks ]\ncommit=\n",        # section whitespace
+    "[hooks]\ncommit=touch MARK\n[Hooks]\n%unset commit\n",    # %unset in other section
+    "[extensions]\nevil = /tmp/e.py\n[Extensions]\nevil = !\n",
+])
+def test_qa1_case_whitespace_masking_gated(content):
+    """hg section/key names are case-sensitive and whitespace-significant:
+    a differently-spelled later line never overrides the live plant."""
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+@pytest.mark.parametrize("content", [
+    "[merge-tools]\n/abs/path/evil.priority=100\n",
+    "[merge-tools]\n/abs/path/evil.gui=True\n",
+    "[merge-tools]\n./evil.priority=1\n",
+    "[diff-tools]\nC:\\\\x\\\\evil.priority=1\n",
+])
+def test_qa1_path_named_merge_tool_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+def test_qa1_named_merge_tool_with_benign_executable_allowed():
+    c = "[merge-tools]\nmytool.executable = kdiff3\nmytool.priority = 10\nmytool.gui = True\n"
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", c)) is None
+
+
+@pytest.mark.parametrize("cmd", ["hg config --edi", "hg config --ed --local"])
+def test_qa1_edit_flag_abbreviations_gated(cmd):
+    assert _rule(_shell(cmd)) is not None
+
+
+def test_qa1_real_override_still_respected(tmp_path):
+    """Exact-spelling override removal still diffed correctly."""
+    f = tmp_path / ".hg" / "hgrc"
+    f.parent.mkdir()
+    f.write_text("[hooks]\ncommit = ./ci.sh\n")
+    assert _rule(_edit(str(f), "commit = ./ci.sh\n[paths]\ndefault = x",
+                       "commit = ./ci.sh")) is None

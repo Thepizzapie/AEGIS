@@ -32061,10 +32061,15 @@ def _hg_parse(text: str, unknown_section: bool = False):
 
 
 def _hg_effective(text: str, unknown_section: bool = False) -> dict:
+    """Last-wins value per EXACT (section, key): Mercurial's section and
+    key names are case-sensitive and whitespace-significant, and `%unset`
+    is scoped to the exact section, so `[HOOKS] commit =` / `COMMIT =` /
+    `[ hooks ]` never override `[hooks] commit` (QA round 1). Exec checks
+    still normalize the names (an over-approximation)."""
     eff = {}
     entries, _ = _hg_parse(text, unknown_section)
     for op, sec, key, val in entries:
-        k = (sec.strip().lower(), key.strip().lower())
+        k = (sec, key)
         if op == "unset":
             eff.pop(k, None)
         else:
@@ -32089,6 +32094,15 @@ def _hg_prog_safe(val: str, progs: dict) -> bool:
     if rx is None:
         return False
     return all(rx.match(t) for t in rest.split())
+
+
+_HG_MERGE_TOOL_LEAVES = frozenset((
+    "executable", "args", "diffargs", "dirdiffargs", "merge3args", "priority",
+    "premerge", "binary", "symlink", "symlinks", "gui", "check", "checkconflicts",
+    "checkchanged", "fixeol", "mergemarkers", "mergemarkertemplate", "regkey",
+    "regkeyalt", "regname", "regappend", "diff3args", "dirdiff", "capabilities",
+    "disabled", "omitregfile", "trustexitcode",
+))
 
 
 def _hg_merge_tool_safe(val: str) -> bool:
@@ -32163,7 +32177,14 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
     if sec == "fsmonitor":
         return key == "watchman_exe" and not _hg_prog_safe(v, _HG_WATCHMAN_PROGS)
     if sec in ("merge-tools", "diff-tools"):
-        leaf = key.rsplit(".", 1)[-1]
+        tool, _, leaf = key.rpartition(".")
+        if leaf not in _HG_MERGE_TOOL_LEAVES:
+            tool, leaf = key, ""
+        # With no `.executable`, the TOOL NAME is the program hg runs: a
+        # path-shaped name (`/tmp/evil.priority = 100`) is a program path
+        # (QA round 1).
+        if re.search(r"[/\\]|^~|^\.|^[a-z]:", tool) or _GITPK_SHELL_META_RE.search(tool):
+            return True
         if leaf == "executable":
             return not _hg_prog_safe(v, _HG_MERGE_PROGS)
         if leaf in ("args", "diffargs", "dirdiffargs", "merge3args"):
@@ -32194,7 +32215,7 @@ def _hg_findings(text: str, unknown_section: bool = False) -> list:
     out = []
     for (sec, key), val in _hg_effective(text, unknown_section).items():
         if _hg_entry_unsafe(sec, key, val):
-            out.append((f"{sec}.{key}" if sec != _HG_UNKNOWN_SECTION.lower() else f"?.{key}", val))
+            out.append((f"{sec}.{key}" if sec != _HG_UNKNOWN_SECTION else f"?.{key}", val))
     _, includes = _hg_parse(text, unknown_section)
     out.extend(("%include", inc) for inc in includes)
     return out
