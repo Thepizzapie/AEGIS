@@ -63,7 +63,7 @@ def load_policy(path) -> Policy:
         "path_hijack": {}, "claude_hooks": {}, "statusline": {}, "permission_bypass": {},
         "claude_env": {}, "claude_cred_helper": {}, "claude_file_suggestion": {}, "claude_mcp_autoapprove": {}, "claude_api_redirect": {},
         "conftest": {}, "pysite": {},
-        "ipython_startup": {}, "repl_rc_exec": {}, "cloud_cred_exec": {}, "docker_cred_helper": {}, "http_client_config": {}, "editor_startup": {}, "mise_exec": {}, "bunfig_exec": {}, "lint_config_exec": {}, "login_autostart": {}, "hooks_disable": {}, "claude_plugin": {}, "permission_grant": {}, "git_template": {}, "rust_toolchain": {}, "gh_cli_config": {},
+        "ipython_startup": {}, "repl_rc_exec": {}, "cloud_cred_exec": {}, "docker_cred_helper": {}, "http_client_config": {}, "hg_config_exec": {}, "editor_startup": {}, "mise_exec": {}, "bunfig_exec": {}, "lint_config_exec": {}, "login_autostart": {}, "hooks_disable": {}, "claude_plugin": {}, "permission_grant": {}, "git_template": {}, "rust_toolchain": {}, "gh_cli_config": {},
         "terraform_exec": {}, "build_tool_exec": {}, "bazel_exec": {}, "js_config_exec": {}, "ansible_exec": {}, "jupyter_config_exec": {}, "dotnet_build_exec": {}, "py_build_exec": {}, "fetch_to_file": {},
         "inject": {}, "failures": {},
         "completion": {},
@@ -131,6 +131,7 @@ def load_policy(path) -> Policy:
                   cloud_cred_exec=st["cloud_cred_exec"],
                   docker_cred_helper=st["docker_cred_helper"],
                   http_client_config=st["http_client_config"],
+                  hg_config_exec=st["hg_config_exec"],
                   editor_startup=st["editor_startup"],
                   mise_exec=st["mise_exec"],
                   bunfig_exec=st["bunfig_exec"],
@@ -188,7 +189,7 @@ def _merge_file(data: dict, fname: str, st: dict) -> None:
                 "vscode_tasks_exec", "vscode_settings_exec", "jetbrains_watcher_exec", "jetbrains_run_config",
                 "path_hijack", "claude_hooks", "statusline",
                 "permission_bypass", "claude_env", "claude_cred_helper", "claude_file_suggestion", "claude_mcp_autoapprove", "claude_api_redirect", "conftest", "pysite",
-                "ipython_startup", "repl_rc_exec", "cloud_cred_exec", "docker_cred_helper", "http_client_config", "editor_startup", "mise_exec", "bunfig_exec", "lint_config_exec", "login_autostart", "hooks_disable", "claude_plugin", "permission_grant", "git_template", "rust_toolchain", "gh_cli_config", "terraform_exec", "build_tool_exec", "bazel_exec", "js_config_exec", "ansible_exec", "jupyter_config_exec", "dotnet_build_exec", "py_build_exec",
+                "ipython_startup", "repl_rc_exec", "cloud_cred_exec", "docker_cred_helper", "http_client_config", "hg_config_exec", "editor_startup", "mise_exec", "bunfig_exec", "lint_config_exec", "login_autostart", "hooks_disable", "claude_plugin", "permission_grant", "git_template", "rust_toolchain", "gh_cli_config", "terraform_exec", "build_tool_exec", "bazel_exec", "js_config_exec", "ansible_exec", "jupyter_config_exec", "dotnet_build_exec", "py_build_exec",
                 "fetch_to_file",
                 "inject", "failures", "completion"):
         if isinstance(data.get(key), dict):

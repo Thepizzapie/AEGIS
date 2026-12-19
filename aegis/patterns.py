@@ -22148,3 +22148,102 @@ class _PybDynTarget:
 
 
 _PYB_DYN_TARGET_RE = _PybDynTarget
+
+
+# ---------------------------------------------------------------------------
+# Mercurial config exec hijack (`rules.rule_hg_config_exec_protect`).
+# ---------------------------------------------------------------------------
+# Every file Mercurial reads as config: a repo's `.hg/hgrc` (and the share
+# extension's `.hg/hgrc-not-shared`), `~/.hgrc`, `~/.config/hg/hgrc`
+# (`$XDG_CONFIG_HOME/hg/hgrc`), `/etc/mercurial/hgrc` and
+# `/etc/mercurial/hgrc.d/*.rc`, Windows `Mercurial.ini` / `%USERPROFILE%\.hgrc`
+# / `<install>\hgrc.d\*.rc`, plus `*.hgrc` -- the usual name of a file
+# spliced in with `%include`.
+_HG_B = r"(?:^|[\s'\"/\\=:<>|&;(`{,])"
+# A FILE name never continues with `/` (QA round 1: `src/hgrc/__init__.py`
+# is a package, not a config).
+_HG_END = _WIN_TRIM + r"(?=[;&|)<>`}:,]|\s|['\"]|$)"
+# A bare `hgrc` counts only as a path component (`.hg/hgrc`, `hg/hgrc`,
+# `/etc/mercurial/hgrc`) or a redirect target -- not prose (`man hgrc`,
+# `commit -m 'fix hgrc parsing'`; QA round 1).
+HG_CONFIG_PATH_RE = re.compile(
+    r"(?:" + _HG_B + r"(?:"
+    r"[._]hgrc(?:-not-shared)?"
+    r"|[\w.+-]{1,200}\.hgrc"
+    r"|mercurial\.ini"
+    r")|(?:[/\\]|>{1,2}[ \t]*['\"]?)hgrc(?:-not-shared)?"
+    r"|(?:hgrc\.d|mercurial" + _SEP + r"defaultrc)" + _SEP + r"[^\s/\\'\"<>|&;`]{1,200}\.rc"
+    r")" + _HG_END,
+    re.IGNORECASE,
+)
+_HG_CD_DIR_RE = re.compile(
+    r"(?:^|[\s;&|(`])(?:cd|pushd|chdir)\s+['\"]?[^\s;&|'\"]*(?:\.hg|[/\\]hg|mercurial)[/\\]?['\"]?(?=[\s;&|)]|$)",
+    re.IGNORECASE)
+_HG_NAMES = (".hgrc", "hgrc", "_hgrc", "hgrc-not-shared", "mercurial.ini")
+
+
+def hg_config_kind(path) -> bool:
+    return isinstance(path, str) and bool(path) and bool(HG_CONFIG_PATH_RE.search(path))
+
+
+def hg_config_shell_path_hit(cmd) -> bool:
+    """True if a shell command names a Mercurial config file -- literally,
+    through backslash escapes (`.h\\grc`), or through a glob/brace word bash
+    would expand to one (`~/.hg{rc,}`, `.hg/hgr?`, `hgrc.d/*.rc`)."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    if HG_CONFIG_PATH_RE.search(cmd):
+        return True
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd and HG_CONFIG_PATH_RE.search(unesc):
+        return True
+    # `cd .hg && tee hgrc` / `cd ~/.config/hg; cp x hgrc`: a bare `hgrc`
+    # word after a cd into a Mercurial config directory.
+    if _HG_CD_DIR_RE.search(unesc) and re.search(r"(?<![\w.-])hgrc(?:-not-shared)?(?![\w.-])", unesc):
+        return True
+    globs = 0
+    for m in _HTTP_RC_WORD_RE.finditer(unesc):
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        globs += 1
+        if globs > 4000:
+            return True                       # fail closed on absurd input (glob words only: QA r1)
+        if len(w) > 400:
+            continue
+        for cand in _brace_expand(w):
+            if HG_CONFIG_PATH_RE.search("/" + cand):
+                return True
+            if not any(c in cand for c in "*?["):
+                continue
+            parts = cand.replace("\\", "/").split("/")
+            base = parts[-1].lower()
+            if "hgrc.d" in cand.lower() or "defaultrc" in cand.lower() or (
+                    len(parts) > 1 and (fnmatch.fnmatchcase("hgrc.d", parts[-2].lower())
+                                        or fnmatch.fnmatchcase("defaultrc", parts[-2].lower()))):
+                if fnmatch.fnmatchcase("x.rc", "x" + base[1:]) or base.endswith(".rc") \
+                        or base in ("*", "*.*", "*rc", "*.r?"):
+                    return True
+            if base[:1] in "._hm[?*" and (base[:1] != "*" or "rc" in base or "ini" in base):
+                for name in _HG_NAMES:
+                    if fnmatch.fnmatchcase(name, base):
+                        return True
+                if base.startswith("*") and fnmatch.fnmatchcase("x.hgrc", base):
+                    return True
+    return False
+
+
+# `hg config --edit` / `hg config -e` (also `showconfig`/`debugconfig`)
+# opens the user/repo config in $HGEDITOR / $EDITOR -- scriptable.
+# The subcommand is a standalone word (not `--config`, not `{config}`), in
+# any unambiguous prefix hg accepts (`conf`, `confi`), via hg or chg; the
+# flag as `-e`/a cluster or `--ed`/`--edi`/`--edit` (QA round 1).
+HG_CONFIG_EDIT_RE = re.compile(
+    # only global options (and their arguments) may sit between `hg` and the
+    # subcommand -- `hg files config -e` is not `hg config -e` (QA round 2)
+    r"(?:^|[\s;&|(`'\"/\\])c?hg(?:\.exe)?['\"]?"
+    r"(?:\s+(?:-[RyqvI]\s+(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)|--(?:repository|repo|cwd|config|encoding|encodingmode|color|pager"
+    r"|time|traceback|debug|verbose|quiet|noninteractive|hidden|profile|version)(?:[=\s]+(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s-]\S*))?|-\S+)){0,20}"
+    r"\s+['\"]?(?:conf(?:ig?)?|showconfig|debugconfig)(?=[\s'\"]|$)"
+    r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--ed(?:it?)?\b)",
+    re.IGNORECASE)

@@ -13255,6 +13255,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.JS_TOOL_CONFIG_PATH_RE, "a JS/TS tool config Node executes (eslint/vite/jest/webpack/babel/... .config.*, .eslintrc.js, gulpfile, .pnp.cjs)"),
     (patterns.LINT_CONFIG_PATH_RE, "a linter/test-runner config (.pylintrc/mypy.ini/pytest.ini/.rubocop.yml/.prettierrc/pyproject.toml)"),
     (patterns.PYB_PATH_RE, "a Python build-entry file (setup.py, pyproject.toml, setup.cfg, hatch_build.py, pdm_build.py)"),
+    (patterns.HG_CONFIG_PATH_RE, "a Mercurial config file (.hg/hgrc, ~/.hgrc, Mercurial.ini, hgrc.d/*.rc)"),
 )
 
 
@@ -31933,6 +31934,843 @@ def rule_py_build_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 
+# ---- Mercurial config exec hijack (hgrc hooks/extensions/aliases) ----------
+#
+# Mercurial's own config parser (mercurial/config.py), mirrored here on
+# text: lines end at LF, CR or CRLF (bytes.splitlines); a leading BOM on line
+# 1 is skipped; while the previous line was an item, `;`/`#` comment lines
+# are skipped and an indented line CONTINUES the value (joined with "\n");
+# `%include <path>` splices a file; blank/comment lines; `[section]` (the
+# rest of the line is ignored); `key = value` (key may hold spaces and dots,
+# value runs raw to end of line -- no quotes, no inline comments);
+# `%unset key`. Anything else is a hard parse error (hg aborts), so it is
+# not a bypass. re.ASCII mirrors the bytes regexes' `\s`.
+_HG_SECTION_RE = re.compile(r"\[([^\[]+)\]", re.ASCII)
+_HG_ITEM_RE = re.compile(r"([^=\s][^=]*?)\s*=\s*((.*\S)?)", re.ASCII)
+_HG_CONT_RE = re.compile(r"\s+(\S|\S.*\S)\s*$", re.ASCII)
+_HG_INCLUDE_RE = re.compile(r"%include\s+(\S|\S.*\S)\s*$", re.ASCII)
+_HG_UNSET_RE = re.compile(r"%unset\s+(\S+)", re.ASCII)
+_HG_EMPTY_RE = re.compile(r"(?:;|#|\s*$)", re.ASCII)
+_HG_COMMENT_RE = re.compile(r"[;#]")
+_HG_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
+_HG_MAX_TEXT = 1 << 20
+_HG_TOO_LARGE = ("<config too large to judge>", None)
+_HG_UNKNOWN_SECTION = "<unknown-section>"
+
+# Extensions shipped with Mercurial (hgext.*) plus the common pip-installed
+# ones. Enabling one with an EMPTY value imports that module from the
+# install; a value is a filesystem path to a .py file/package to import
+# (arbitrary code), and an unlisted name imports whatever module of that
+# name is on sys.path -- both gated. `name = !` disables.
+_HG_SAFE_EXTENSIONS = frozenset((
+    "absorb", "acl", "amend", "automv", "beautifygraph", "blackbox", "bugzilla",
+    "censor", "children", "churn", "clonebundles", "closehead", "color",
+    "commitextras", "convert", "eol", "extdiff", "factotum", "fastannotate",
+    "fastexport", "fetch", "fix", "fsmonitor", "git", "githelp", "gpg",
+    "graphlog", "hgk", "highlight", "histedit", "infinitepush", "journal",
+    "keyword", "largefiles", "lfs", "logtoprocess", "mq", "narrow", "notify",
+    "pager", "patchbomb", "phabricator", "progress", "purge", "rebase",
+    "record", "releasenotes", "relink", "remotefilelog", "remotenames",
+    "schemes", "share", "shelve", "show", "sparse", "split", "sqlitestore",
+    "strip", "transplant", "uncommit", "win32mbcs", "win32text", "zeroconf",
+    "evolve", "topic", "hggit", "mercurial_keyring", "hgsubversion",
+    # legacy names hg now ignores (QA round 1)
+    "bookmarks", "hbisect", "parentrevspec", "interhg", "inotify", "hgcia",
+))
+# Merge/diff tool programs that are a plain merge UI (named bare or under a
+# system bin dir) for `ui.merge`, `merge-patterns`, `*.executable`.
+_HG_SAFE_MERGE_TOOLS = frozenset((
+    "kdiff3", "meld", "vimdiff", "gvimdiff", "nvimdiff", "vim", "gvim", "nvim",
+    "diffmerge", "p4merge", "p4v", "bcompare", "bcomp", "bc", "bc3", "bc4",
+    "beyondcompare", "beyondcompare3", "beyondcompare4", "opendiff", "filemerge",
+    "araxis", "araxisp4diff", "compare", "tortoisemerge", "tortoisegitmerge",
+    "winmerge", "winmergeu", "kompare", "xxdiff", "diffuse", "tkdiff",
+    "ecmerge", "emerge", "gpyfm", "code", "idea", "smerge", "sublime_merge",
+    "difft", "difftastic", "deltawalker", "guiffy", "examdiff", "ksdiff",
+    # remaining tool names in Mercurial's own mergetools.rc (QA round 4)
+    "ultracompare", "uc", "codecompare", "rripdiff", "merge", "beyondcompare3",
+    "p4mergeosx", "tkdiff", "araxis_merge", "diffmerge3",
+))
+_HG_MERGE_PROGS = {t: re.compile(r"^$") for t in _HG_SAFE_MERGE_TOOLS}
+_HG_SSH_PROGS = {
+    "ssh": re.compile(r"^-[CqTx246]{1,6}$"),
+    "plink": re.compile(r"^-(?:ssh|batch|agent|noagent|C|v|2|4|6)$"),
+    "tortoiseplink": re.compile(r"^-(?:ssh|batch|agent|noagent|C|v|2|4|6)$"),
+}
+_HG_HG_PROGS = {"hg": re.compile(r"^$")}
+_HG_WATCHMAN_PROGS = {"watchman": re.compile(r"^$")}
+_HG_SAFE_CODECS = frozenset(("cleverencode:", "cleverdecode:", "dumbencode:",
+                             "dumbdecode:", "macencode:", "macdecode:"))
+_HG_SAFE_EMAIL_METHODS = frozenset(("smtp", "sendmail", "/usr/sbin/sendmail",
+                                    "/usr/lib/sendmail"))
+# Merge-tool argument tokens: hg runs `<executable> <args>` through the
+# shell, so args must be plain flags / `$base`-style placeholders / words.
+_HG_ARG_VAR = r"\$[A-Za-z]+\d?"
+_HG_ARG_WORD = r"(?:" + _HG_ARG_VAR + r"|[\w.:,-]{0,60})"
+# QA round 1: Mercurial's own mergetools.rc spellings -- winmerge/
+# tortoisemerge `/x`/`/base:$base`, bcompare `/mergeoutput=$output`,
+# `$plabel1`, meld `--label='local'`, vimdiff `+close`.
+_HG_ARG_TOKEN_RE = re.compile(
+    r"^(?:([\"']?)" + _HG_ARG_VAR + r"\1"
+    r"|--?[A-Za-z][\w-]{0,40}(?:=([\"']?)" + _HG_ARG_WORD + r"\2)?"
+    r"|/[A-Za-z][\w-]{0,40}(?:[:=]" + _HG_ARG_WORD + r")?"
+    r"|\+[A-Za-z]\w{0,30}"
+    r"|([\"']?)[\w.:,-]{1,60}\3)$")
+# Options that run code or load config/code, matched by PREFIX for single-
+# dash forms (vim accepts `-c{cmd}` glued: `-cmake` runs :make -- QA round 2):
+# vim/nvim `-c`/`-S`/`-u`/`-U`/`-T`/`--cmd`, emacs `-l`/`-e`/`--eval`/`--load`,
+# kdiff3 `--cs`/`-cs` (PreProcessorCmd), VS Code extension/profile options.
+_HG_ARG_BAD_RE = re.compile(
+    r"^(?:-[cSuUTlexi]|--(?:cmd|eval|load|init-file|cs|config|install-extension"
+    r"|extensions-dir|user-data-dir|enable-proposed-api|profile|exec|pre|command)\b)"
+    r"|preprocessorcmd|linematchingpreprocessorcmd", re.IGNORECASE)
+# Alias tokens that make an alias load other config/code: `--config k=v`
+# (e.g. a hook), `-R`/`--repository` (another repo's .hg/hgrc), `--cwd`,
+# `--debugger`.
+_HG_ALIAS_BAD_RE = re.compile(
+    r"(?:^|\s)(?:--config\b|--conf\b|--confi\b|--con\b|-R|--repository\b|--repo\b"
+    r"|--cwd\b|--debugger\b|--traceback\b)")
+
+
+def _hg_parse(text: str, unknown_section: bool = False):
+    """(entries, includes): ``entries`` is every ``(op, section, key, value)``
+    in file order (op ``set``/``unset``), ``includes`` every ``%include``
+    target. ``unknown_section`` files keys seen before any header under
+    ``_HG_UNKNOWN_SECTION`` (an Edit fragment) instead of hg's ``""``."""
+    entries, includes = [], []
+    if not isinstance(text, str):
+        return entries, includes
+    # Continuation pieces are collected per entry and joined once at the end
+    # (QA round 1: rebuilding the string per line was quadratic).
+    section = _HG_UNKNOWN_SECTION if unknown_section else ""
+    cont, item = False, None
+    for ln, line in enumerate(_HG_LINE_SPLIT_RE.split(text)):
+        if ln == 0 and line.startswith("\ufeff"):
+            line = line[1:]
+        if cont:
+            if _HG_COMMENT_RE.match(line):
+                continue
+            m = _HG_CONT_RE.match(line)
+            if m:
+                entries[-1][3].append(m.group(1))
+                continue
+            cont, item = False, None
+        m = _HG_INCLUDE_RE.match(line)
+        if m:
+            includes.append(m.group(1))
+            continue
+        if _HG_EMPTY_RE.match(line):
+            continue
+        m = _HG_SECTION_RE.match(line)
+        if m:
+            section = m.group(1)
+            continue
+        m = _HG_ITEM_RE.match(line)
+        if m:
+            item = m.group(1)
+            cont = True
+            entries.append(["set", section, item, [m.group(2) or ""]])
+            continue
+        m = _HG_UNSET_RE.match(line)
+        if m:
+            entries.append(["unset", section, m.group(1), None])
+            continue
+        # hg raises ConfigError here and refuses to run at all.
+    return ([(op, sc, k, "\n".join(v) if v is not None else None) for op, sc, k, v in entries],
+            includes)
+
+
+def _hg_effective(text, unknown_section: bool = False, parsed=None) -> dict:
+    """Last-wins value per EXACT (section, key): Mercurial's section and
+    key names are case-sensitive and whitespace-significant, and `%unset`
+    is scoped to the exact section, so `[HOOKS] commit =` / `COMMIT =` /
+    `[ hooks ]` never override `[hooks] commit` (QA round 1). Exec checks
+    still normalize the names (an over-approximation)."""
+    eff = {}
+    entries, _ = parsed if parsed is not None else _hg_parse(text, unknown_section)
+    for op, sec, key, val in entries:
+        k = (sec, key)
+        if op == "unset":
+            eff.pop(k, None)
+        else:
+            eff[k] = val
+    return eff
+
+
+def _hg_prog_safe(val: str, progs: dict) -> bool:
+    """A bare program from ``progs`` (bare name or under a system bin dir),
+    followed only by that program's inert flags, no shell metacharacter."""
+    v = (val or "").strip()
+    m = re.match(r"^'([^']{1,300})'(.*)$", v) or re.match(r'^"([^"]{1,300})"(.*)$', v)
+    if m:
+        head, rest = m.group(1), m.group(2)
+    else:
+        head, _, rest = v.partition(" ")
+    if (_GITPK_SHELL_META_RE.search(head.replace("\\", "/"))
+            or _GITPK_SHELL_META_RE.search(rest) or "'" in rest or '"' in rest
+            or "=" in head or "\n" in v):
+        return False
+    rx = _gitpk_program_ok(head, progs)
+    if rx is None:
+        return False
+    return all(rx.match(t) for t in rest.split())
+
+
+_HG_MERGE_TOOL_LEAVES = frozenset((
+    "executable", "args", "diffargs", "dirdiffargs", "merge3args", "priority",
+    "premerge", "binary", "symlink", "symlinks", "gui", "check", "checkconflicts",
+    "checkchanged", "fixeol", "mergemarkers", "mergemarkertemplate", "regkey",
+    "regkeyalt", "regname", "regappend", "diff3args", "dirdiff", "capabilities",
+    "disabled", "omitregfile", "trustexitcode",
+))
+
+
+_HG_SSH_ARG_FLAGS = frozenset(("-p", "-l", "-i", "-P"))
+
+
+def _hg_ssh_safe(val: str) -> bool:
+    """`ssh`/`plink`/`TortoisePlink` with inert flags; `-p N`/`-l user`/
+    `-i keyfile` take an argument; `-o`/`-F` (ProxyCommand) never pass."""
+    v = (val or "").strip()
+    m = re.match(r'^("[^"]{1,300}"|\'[^\']{1,300}\'|\S+)(.*)$', v)
+    if not m:
+        return False
+    head, rest = m.group(1), m.group(2)
+    toks = rest.split()
+    plain, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in _HG_SSH_ARG_FLAGS and i + 1 < len(toks):
+            arg = toks[i + 1]
+            if _GITPK_SHELL_META_RE.search(arg.lstrip("~")) or "'" in arg or '"' in arg \
+                    or arg.startswith("-"):
+                return False
+            i += 2
+            continue
+        plain.append(t)
+        i += 1
+    return _hg_prog_safe(" ".join([head] + plain), _HG_SSH_PROGS)
+
+
+def _hg_merge_tool_safe(val: str) -> bool:
+    v = (val or "").strip()
+    if v.lower().startswith("internal:") or v.startswith(":"):
+        return re.fullmatch(r":?(?:internal:)?[\w-]{1,40}", v.lower()) is not None
+    return _hg_prog_safe(v, _HG_MERGE_PROGS)
+
+
+_HG_VIM_FAMILY = frozenset(("vim", "gvim", "nvim", "vimdiff", "gvimdiff", "nvimdiff", "vi",
+                             "view", "mvim", "mvimdiff", "rvim", "nvim-qt"))
+_HG_EMACS_FAMILY = frozenset(("emacs", "emacsclient", "emerge", "ediff", "xemacs"))
+# Long options that run/load code or config, any tool (QA rounds 2-3): vim
+# `--cmd`/`--remote-send`/`--remote-expr`, emacs `--eval`/`--funcall`/
+# `--load`/`--script`/`--batch`, kdiff3 `--cs` (PreProcessorCmd), VS Code
+# extension/profile/inspector options.
+_HG_BAD_LONG = frozenset((
+    "cmd", "eval", "load", "script", "funcall", "batch", "exec", "execute", "config",
+    "cs", "profile", "pre", "command", "init-file", "install-extension", "extensions-dir",
+    "user-data-dir", "enable-proposed-api", "extensiondevelopmentpath",
+    "extensiontestspath", "locate-extension", "directory", "chdir", "init-directory",
+    "installplugins",
+))
+_HG_BAD_LONG_PREFIX = ("inspect", "remote", "extension")
+# Single-dash option NAMES gated for a non-vim/emacs tool (word-style options
+# such as bcompare `-lefttitle=`, deltawalker `-merged=` pass).
+_HG_BAD_SHORT_GENERIC = frozenset((
+    "c", "e", "x", "l", "f", "s", "u", "cs", "cmd", "eval", "exec", "execute", "load",
+    "script", "funcall", "batch", "config", "profile", "pre", "command", "run",
+    "init", "rc", "plugin", "plugins", "extension", "extensions", "installplugins",
+))
+_HG_BAD_SHORT_EMACS = frozenset(("l", "L", "f", "e", "x", "eval", "funcall", "load",
+                                 "script", "batch", "execute", "chdir"))
+# vim parses `-Nc make`/`-dcmake`/`-ycmake` as option clusters: any of these
+# letters (command, source, scriptin/out, vimrc, tag, quickfix, viminfo,
+# term) anywhere in a single-dash word can run code (QA round 3).
+_HG_VIM_BAD_LETTERS_RE = re.compile(r"[cSsuUTtqwWi]")
+_HG_VIM_PLUS_OK = frozenset(("close", "diffupdate", "only", "wincmd"))
+_HG_ARG_VALUE_RE = re.compile(r"(?:\$[A-Za-z]+\d?|[\w.:,@+ -]{0,80})")
+_HG_ARG_META_RE = re.compile(r"[;&|<>`$(){}\\!*?~\[\]#\n\r]")
+
+
+def _hg_tool_family(prog) -> str:
+    if not prog:
+        return "strict"
+    p = str(prog).strip().strip("'\"").split()[0] if str(prog).strip() else ""
+    b = p.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if b.endswith(".exe"):
+        b = b[:-4]
+    if b in _HG_VIM_FAMILY:
+        return "vim"
+    if b in _HG_EMACS_FAMILY:
+        return "emacs"
+    return "generic"
+
+
+def _hg_args_family(ctx, tool: str) -> str:
+    """Family of every program an args string for ``tool`` can reach (QA
+    round 4): extdiff `cmd.<tool>` / `<tool> = prog` shorthand, merge-tools /
+    diff-tools `<tool>.executable`, else the tool name itself. Several
+    families -> strict. Nothing resolved in this file and a tool name that is
+    not a known merge tool -> strict (the executable may be set in another
+    hgrc)."""
+    if ctx is None:
+        return "strict"
+    progs = [ctx.get(("extdiff", "cmd." + tool)), ctx.get(("extdiff", tool)),
+             ctx.get(("merge-tools", tool + ".executable")),
+             ctx.get(("diff-tools", tool + ".executable"))]
+    progs = [p for p in progs if p]
+    if not progs:
+        if _hg_tool_family(tool) == "generic" and tool.lower() not in _HG_SAFE_MERGE_TOOLS:
+            return "strict"
+        progs = [tool]
+    fams = {_hg_tool_family(p) for p in progs}
+    return fams.pop() if len(fams) == 1 else "strict"
+
+
+# hg core commands an `[extdiff] cmd.<name>` would silently replace.
+_HG_CORE_CMDS = frozenset((
+    "add", "addremove", "annotate", "blame", "bookmark", "bookmarks", "branch", "cat",
+    "clone", "commit", "ci", "config", "diff", "export", "files", "forget", "graft",
+    "grep", "heads", "help", "identify", "id", "import", "incoming", "init", "log",
+    "manifest", "merge", "outgoing", "parents", "paths", "phase", "pull", "push",
+    "remove", "rm", "rename", "mv", "resolve", "revert", "root", "serve", "status",
+    "st", "summary", "sum", "tag", "tags", "update", "up", "checkout", "co", "verify",
+    "version", "rebase", "histedit", "amend", "shelve", "unshelve", "strip",
+))
+
+
+def _hg_bad_long(name: str) -> bool:
+    n = name.lower()
+    return n in _HG_BAD_LONG or n.startswith(_HG_BAD_LONG_PREFIX)
+
+
+def _hg_args_safe(val: str, family: str = "strict") -> bool:
+    """Merge/diff-tool argument string hg runs as `<exe> <args>` through the
+    shell. Family-aware (QA round 3): vim rejects any single-dash word
+    containing a code-running letter (clusters, glued args); emacs its
+    load/eval/funcall options; others word-style options except a code-
+    running set. ``strict`` (executable unknown) applies every family's
+    rules. Shell quotes are removed first, as the shell concatenates them
+    (`'-c'make` is `-cmake`)."""
+    v = val or ""
+    if "preprocessorcmd" in v.lower():
+        return False
+    if _HG_ARG_META_RE.search(re.sub(r"\$[A-Za-z]+\d?", "", v)):
+        return False
+    vim = family in ("vim", "strict")
+    emacs = family in ("emacs", "strict")
+    generic = family in ("generic", "strict")
+    for t in v.replace('"', "").replace("'", "").split():
+        if re.fullmatch(r"\$[A-Za-z]+\d?", t) or t in ("-", "--"):
+            continue
+        if t.startswith("--"):
+            m = re.fullmatch(r"--([A-Za-z][\w-]{0,60})(?:=(.*))?", t)
+            if not m or _hg_bad_long(m.group(1)):
+                return False
+            if m.group(2) is not None and not _HG_ARG_VALUE_RE.fullmatch(m.group(2)):
+                return False
+            continue
+        if t.startswith("-"):
+            m = re.fullmatch(r"-([A-Za-z][\w-]{0,60})(?:[=:](.*))?", t)
+            if not m:
+                return False
+            name = m.group(1)
+            if m.group(2) is not None and not _HG_ARG_VALUE_RE.fullmatch(m.group(2)):
+                return False
+            if vim and _HG_VIM_BAD_LETTERS_RE.search(name):
+                return False
+            if emacs and (name in _HG_BAD_SHORT_EMACS or name.lower() in _HG_BAD_SHORT_EMACS):
+                return False
+            if generic and name.lower() in _HG_BAD_SHORT_GENERIC:
+                return False
+            continue
+        if t.startswith("/"):
+            m = re.fullmatch(r"/([A-Za-z0-9][\w-]{0,40})(?:[:=](.*))?", t)
+            if not m or (m.group(2) is not None and not _HG_ARG_VALUE_RE.fullmatch(m.group(2))):
+                return False
+            continue
+        if t.startswith("+"):
+            if not (family == "vim" and t[1:].lower() in _HG_VIM_PLUS_OK):
+                return False
+            continue
+        # `@file` response/script files (Beyond Compare @script) -- QA r3 note
+        if (not re.fullmatch(r"[\w.:,@-]{1,60}", t) or t.startswith("@")
+                or t.lower() in ("installplugins",)):
+            return False
+    return True
+
+
+def _hg_entry_unsafe(sec: str, key: str, val, ctx=None) -> bool:
+    """True if ``[sec] key = val`` makes Mercurial run or import code.
+    ``ctx`` is the file's normalized effective config, used to find the
+    program a merge-tool/extdiff argument string is passed to (None: the
+    program is unknown -- strictest rules)."""
+    sec, key = sec.strip().lower(), key.strip().lower()
+    v = "" if val is None else str(val).strip()
+    if sec == _HG_UNKNOWN_SECTION.lower():
+        # Fragment whose section can't be known: any assignment that would
+        # be unsafe under SOME exec-bearing section counts.
+        return any(_hg_entry_unsafe(s, key, val) for s in (
+            "hooks", "extensions", "alias", "extdiff", "logtoprocess", "extdata",
+            "encode", "decode", "ui", "pager", "gpg", "email", "fsmonitor",
+            "merge-tools", "diff-tools", "merge-patterns", "fix", "hgk",
+            "bugzilla", "defaults", "tortoisehg", "subrepos", "trusted"))
+    if sec == "hooks":
+        if not v:
+            return False
+        if key.startswith("priority.") and re.fullmatch(r"-?\d{1,6}", v):
+            return False
+        return True
+    if sec == "extensions":
+        if v.startswith("!"):
+            return False
+        if v:
+            return True        # a path to a .py file / package: imported
+        name = re.sub(r"^hgext(?:3rd)?\.", "", key)
+        return name not in _HG_SAFE_EXTENSIONS
+    if sec == "alias":
+        return v.startswith("!") or bool(_HG_ALIAS_BAD_RE.search(" " + v))
+    if sec == "defaults":
+        return bool(_HG_ALIAS_BAD_RE.search(" " + v))
+    if sec == "extdiff":
+        if not v:
+            return False
+        if key.startswith("cmd."):
+            # also: a name that replaces a core command (`cmd.diff`) -- QA r4
+            name = key[4:]
+            fam = _hg_tool_family(v)
+            # vim/emacs behind a name not of that family: args set in another
+            # hgrc would be judged as the named tool's (QA round 5)
+            if fam in ("vim", "emacs") and _hg_tool_family(name) != fam:
+                return True
+            return name in _HG_CORE_CMDS or not _hg_prog_safe(v, _HG_MERGE_PROGS)
+        if key.startswith("opts."):
+            return not _hg_args_safe(v, _hg_args_family(ctx, key[5:]))
+        return True             # `name = prog args` shorthand: a program
+    if sec == "logtoprocess":
+        return bool(v)
+    if sec == "extdata":
+        return v.lower().startswith("shell:")
+    if sec in ("encode", "decode"):
+        return bool(v) and v.lower() not in _HG_SAFE_CODECS
+    if not v:
+        return False
+    if sec == "ui":
+        if key == "editor":
+            return not _gitpk_value_safe(_GITPK_EDITOR, v)
+        if key == "ssh":
+            return not _hg_ssh_safe(v)
+        if key == "remotecmd":
+            return not _hg_prog_safe(v, _HG_HG_PROGS)
+        if key == "patch":
+            return True
+        if key == "merge":
+            return not _hg_merge_tool_safe(v)
+        return False
+    if sec == "pager":
+        return key == "pager" and not _gitpk_value_safe(_GITPK_PAGER, v)
+    if sec == "gpg":
+        return key == "cmd" and not _gitpk_value_safe(_GITPK_GPG, v)
+    if sec == "email":
+        return key == "method" and v.lower() not in _HG_SAFE_EMAIL_METHODS
+    if sec == "fsmonitor":
+        return key == "watchman_exe" and not _hg_prog_safe(v, _HG_WATCHMAN_PROGS)
+    if sec in ("merge-tools", "diff-tools"):
+        tool, _, leaf = key.rpartition(".")
+        if leaf not in _HG_MERGE_TOOL_LEAVES:
+            tool, leaf = key, ""
+        # With no `.executable`, the TOOL NAME is the program hg runs: a
+        # path-shaped name (`/tmp/evil.priority = 100`) is a program path
+        # (QA round 1).
+        if re.search(r"[/\\]|^~|^\.|^[a-z]:", tool) or _GITPK_SHELL_META_RE.search(tool):
+            return True
+        if leaf == "executable":
+            # vim/emacs as the executable of a tool NOT named for that family
+            # lets args written elsewhere (another hgrc) be judged as a
+            # generic tool's -- gated (QA round 4).
+            fam = _hg_tool_family(v)
+            if fam in ("vim", "emacs") and _hg_tool_family(tool) != fam:
+                return True
+            return not _hg_prog_safe(v, _HG_MERGE_PROGS)
+        if leaf in ("args", "diffargs", "dirdiffargs", "merge3args"):
+            return not _hg_args_safe(v, _hg_args_family(ctx, tool))
+        if leaf == "regappend":
+            # appended to a registry-resolved path: `\..\..\evil.exe`
+            # retargets the executable (QA round 2, Windows)
+            return not re.fullmatch(r"[\\/]?[\w .-]{1,80}\.exe", v) or ".." in v
+        return False
+    if sec == "merge-patterns":
+        return not _hg_merge_tool_safe(v)
+    if sec == "fix":
+        return key.endswith((":command", ":linerange", ".command", ".linerange"))
+    if sec == "hgk":
+        return key in ("path", "vdiff")
+    if sec == "bugzilla":
+        return key == "notify"
+    if sec == "tortoisehg":
+        if key == "editor":
+            return not _gitpk_value_safe(_GITPK_EDITOR, v)
+        if key == "vdiff":
+            return not _hg_merge_tool_safe(v)
+        return key in ("shell", "terminal")
+    if sec == "trusted":
+        # `users = *`/`groups = *` makes hg honour every other user's repo
+        # hgrc hooks (QA round 1).
+        return key in ("users", "groups") and "*" in v
+    if sec == "subrepos":
+        return key in ("git:allowed", "svn:allowed") and v.lower() in _GITPK_BOOL_VALUES - {
+            "false", "no", "off", "0"}
+    return False
+
+
+def _hg_findings(text: str, unknown_section: bool = False) -> list:
+    """[(name, value)] for each unsafe effective entry and every %include."""
+    if isinstance(text, str) and len(text) > _HG_MAX_TEXT:
+        return [_HG_TOO_LARGE]
+    out = []
+    parsed = _hg_parse(text, unknown_section)
+    eff = _hg_effective(text, parsed=parsed)
+    ctx = None
+    if not unknown_section:
+        ctx = {}
+        for (sc, k), vv in eff.items():
+            ctx[(sc.strip().lower(), k.strip().lower())] = (vv or "").strip()
+    for (sec, key), val in eff.items():
+        if _hg_entry_unsafe(sec, key, val, ctx):
+            out.append((f"{sec}.{key}" if sec != _HG_UNKNOWN_SECTION else f"?.{key}", val))
+    _, includes = parsed
+    out.extend(("%include", inc) for inc in includes)
+    return out
+
+
+def _hg_new_findings_text(before, after: str, fragment: bool = False) -> list:
+    """Findings ``after`` ADDS relative to ``before``: an unsafe effective
+    entry whose value changed (or appeared, or was uncovered by removing a
+    later override / %unset), and %include lines beyond those on disk."""
+    if isinstance(after, str) and len(after) > _HG_MAX_TEXT:
+        return [_HG_TOO_LARGE]
+    if before is None:
+        return _hg_findings(after, unknown_section=fragment)
+    # Multiset difference of whole-file findings: a value judged in context
+    # (an args string re-judged after `.executable` changes to vim -- QA
+    # round 3) or uncovered by removing an override counts as added.
+    old = list(_hg_findings(before))
+    out = []
+    for f in _hg_findings(after):
+        if f in old:
+            old.remove(f)
+        else:
+            out.append(f)
+    return out
+
+
+def _hg_new_findings(ev: Event, p: str) -> list:
+    a = ev.args or {}
+    if ev.action == ActionClass.MCP:
+        if _http_rc_mcp_read_only(ev):
+            return []
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return [("<copied/moved from another file>", None)]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/")):
+                    return [("<content from another file>", v.strip()[:60])]
+    before = _npmrc_read(ev, p)
+    if before is None:
+        fp = _npmrc_resolve(ev, p)
+        try:
+            if fp and os.path.isfile(fp) and os.path.getsize(fp) > _NPMRC_MAX_FILE:
+                return [_HG_TOO_LARGE]
+        except Exception:
+            pass
+    edits, unreplayable = _http_rc_edit_list(a)
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return [("<edit shape not replayable against the file on disk>", None)]
+    content = a.get("content")
+    if not isinstance(content, str):
+        content = a.get("contents") if isinstance(a.get("contents"), str) else None
+    if isinstance(content, str) and not edits:
+        if ev.action == ActionClass.MCP:
+            extra = [x for x in _http_rc_written_strings(a)
+                     if x is not content and x.strip() != p
+                     and not _HTTP_RC_PATHLIKE_RE.match(x.strip())]
+            if extra:
+                content = content + "\n" + "\n".join(extra)
+        return _hg_new_findings_text(before, content)
+    if edits:
+        after = _npmrc_apply_edits(before, edits) if before is not None else None
+        if after is not None:
+            return _hg_new_findings_text(before, after)
+        # Not replayable: the new text alone, section unknown; any removal
+        # could uncover an earlier entry, so it fails closed.
+        frag = "\n".join(n for _, n, _ in edits)
+        found = _hg_findings(frag, unknown_section=True)
+        if found:
+            return found
+        if any(o for o, _, _ in edits):
+            return [("<edit not verifiable against the file on disk>", None)]
+        return []
+    strings = [x for x in _http_rc_written_strings(a)
+               if x.strip() != p and not _HTTP_RC_PATHLIKE_RE.match(x.strip())]
+    return _hg_findings("\n".join(strings), unknown_section=True)
+
+
+def _hg_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or not _HTTP_RC_PATH_SHAPE_RE.match(t):
+        return False
+    m = None
+    for m in patterns.HG_CONFIG_PATH_RE.finditer(t):
+        pass
+    return bool(m) and re.fullmatch(r"[ .]*(?::[^\s/\\]*)?", t[m.end():]) is not None
+
+
+def _hg_config_allowed_by_policy(cfg: dict, text: str) -> bool:
+    allow = cfg.get("allow") or []
+    if isinstance(allow, str):
+        allow = [allow]          # a bare string is one regex, not characters (QA r1)
+    elif not isinstance(allow, (list, tuple)):
+        return False
+    for pat in allow:
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _hg_describe(found: list) -> str:
+    parts = []
+    for k, v in found[:4]:
+        if v is None:
+            parts.append(str(k))
+        else:
+            vs = str(v).replace("\n", "\\n")
+            parts.append(f"{k} = {vs[:60] + ('…' if len(vs) > 60 else '')}"
+                         if k != "%include" else f"%include {vs[:60]}")
+    more = f" (+{len(found) - 4} more)" if len(found) > 4 else ""
+    return "; ".join(parts) + more
+
+
+def rule_hg_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    r"""Ask before an agent plants code-running config in a Mercurial config
+    file: a repo's ``.hg/hgrc`` (and ``.hg/hgrc-not-shared``), ``~/.hgrc``,
+    ``~/.config/hg/hgrc``, ``/etc/mercurial/hgrc`` + ``hgrc.d/*.rc``,
+    Windows ``Mercurial.ini``, and ``*.hgrc`` include targets.
+
+    THREAT MODEL: Mercurial runs a lot of config as code, unattended, on
+    ordinary commands. ``[hooks]`` entries are shell commands (or
+    ``python:file.py:fn`` callables) run on ``commit``/``update``/``pull``/
+    ``push``/every command (``pre-<cmd>``/``post-<cmd>``); ``[extensions]
+    name = /path/x.py`` imports arbitrary Python into every ``hg`` process;
+    ``[alias] st = !curl ...|sh`` is a shell alias; ``[encode]``/``[decode]``
+    ``pipe:``/``tempfile:`` filters run a command on every checkout/commit;
+    and a long tail of keys names a program hg spawns (``ui.editor``/
+    ``ui.ssh``/``ui.remotecmd``/``ui.patch``/``ui.merge``, ``pager.pager``,
+    ``gpg.cmd``, ``email.method``, ``merge-tools.*.executable``/``args``,
+    ``merge-patterns``, ``extdiff``, ``fix.<tool>:command``,
+    ``logtoprocess``, ``extdata`` ``shell:`` sources, ``hgk.path``,
+    ``bugzilla.notify``, ``fsmonitor.watchman_exe``), while ``%include``
+    splices in a file never seen at plant time. ``.hg/hgrc`` is UNTRACKED
+    -- no diff, review or CI ever shows it -- and the next ``hg commit`` by
+    the human runs the hook with their full privileges. This is the
+    Mercurial twin of git-hooks / git-config / git-program-key, none of
+    which knows Mercurial's paths or syntax: every one of these plants was
+    ALLOWed.
+
+    Content check: the file is parsed with Mercurial's own grammar
+    (``\r``/``\n``/CRLF line ends, indented continuation lines, raw
+    values, ``%include``/``%unset``), and an entry is gated when it is
+    exec-bearing: any non-empty ``[hooks]`` value (``priority.*`` numbers
+    excepted); an ``[extensions]`` value that is a path, or an empty value
+    naming a module outside the bundled/common set (``name = !`` disables
+    and passes); a ``!`` alias, or an alias/``[defaults]`` value injecting
+    ``--config``/``-R``/``--repository``/``--cwd``; any ``[extdiff]``/
+    ``[logtoprocess]`` value; ``[encode]``/``[decode]`` filters other than
+    win32text's built-ins; program keys whose value is not a known-benign
+    program (vim/less/gpg/ssh/kdiff3/meld... bare or under a system bin
+    dir, inert flags only, no shell metacharacter). Edit/MultiEdit/MCP
+    edits are REPLAYED on the file on disk and only what the change ADDS
+    counts -- by last-wins effective value, so removing a later
+    ``name = !``/``%unset`` override that masked an earlier plant counts;
+    editing ``[paths]`` in a repo whose hgrc already has a human-set hook
+    does not. An edit the hook cannot replay is judged on its new text
+    with the section unknown, and gated if it removes anything.
+
+    Shell form is INVERTED (as http-client-config-protect): a command
+    naming one of these paths -- literally, through ``\`` escapes, or via a
+    glob/brace word that expands to one -- is gated unless every simple
+    command in it only reads or deletes and nothing is redirected into a
+    file. ``hg config --edit``/``-e`` (opens the config in a scriptable
+    ``$HGEDITOR``) is gated too. Shell-type MCP tools are judged as shell.
+    The path regex is registered with the fetch-to-file backstop.
+
+    Config (``policy.hg_config_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command). Escapable only by
+    a human: a trailing ``# aegis-allow`` on the shell form, or
+    ``AEGIS_ALLOW_HG_CONFIG_EXEC=1`` set before launch.
+
+    Honest scope: ``HGRCPATH``/``HGEDITOR``/``HGPLAIN`` environment
+    variables (persisting them is a shell-rc/direnv/Claude-env write, each
+    its own guard), a one-shot ``hg --config hooks.x=...`` (runs now, in the
+    agent's own command, like any other command it may run -- not a plant),
+    ``[paths]``/``[schemes]`` remote redirects and TLS settings (not code
+    execution), ``.hgsub`` subrepo sources, the content of a file spliced in
+    by an EXISTING ``%include``, the module an already-enabled extension
+    imports, and a path assembled indirectly (variable concatenation, ``cd
+    .hg && cp x "$n"``) are out of scope. Accepted false ASKs on the shell
+    form: any non-read verb in a command that merely mentions the path
+    (``cp .hg/hgrc /tmp/bak``), ``mkdir`` of a directory named ``hgrc``,
+    stock araxis title quoting and merge tools under app install paths.
+
+    QA history (two independent agents, bypass-hunt with real hg 7.2 + vim,
+    and design/false-positive, in parallel): round 1 found case/whitespace
+    masking (hg section and key names are case-sensitive and whitespace-
+    significant; ``%unset`` is section-scoped -- effective values now key on
+    the exact spelling), a path-shaped merge-tool NAME used as the
+    executable, ``--ed``/``--edi`` abbreviations, bare ``hgrc`` prose
+    false positives, a quadratic continuation-line parse, a string
+    ``allow`` matching everything, stock mergetools.rc/ssh/extdiff false
+    positives, ``[trusted] users = *`` and ``defaultrc/*.rc``. Rounds 2-5
+    hardened merge-tool/extdiff arguments: vim ``-s`` scriptin and option
+    clusters (``-Nc make``, ``-dcmake``, quoted ``'-cmake'``) proven to run
+    code, kdiff3 ``--cs PreProcessorCmd``, VS Code extension options,
+    emacs eval/load -- now judged per program family resolved from the
+    file (extdiff ``cmd.``, ``.executable``, tool name; strict when unknown
+    or mixed), with a vim/emacs program behind a differently-named tool
+    gated to close cross-file splits, and edits diffed as a multiset of
+    whole-file findings; plus Windows ``regappend`` traversal, extdiff
+    ``cmd.<core command>``, ``hg files config -e`` false positives and a
+    cwd-relative bare ``hgrc``. Bypass review round 3: PASS."""
+    cfg = getattr(policy, "hg_config_exec", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "hg-config-exec-protect-monitor")
+            return None
+        return would
+
+    tail = ("Mercurial runs these on ordinary hg commands (commit/update/pull/"
+            "push/log) -- by the human, CI or the agent -- with no prompt, and "
+            ".hg/hgrc is untracked, so no diff ever shows it. ")
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                             args={"command": shell_cmd}, cwd=ev.cwd)
+            d = rule_hg_config_exec_protect(sub, policy)
+            if d is not None:
+                return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                "command that writes a Mercurial config file. " + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        a = ev.args or {}
+        found = None
+        if not patterns.hg_config_kind(p):
+            if ev.action != ActionClass.MCP:
+                return None
+            p = ""
+            for s_ in _flatten_strings(a):
+                if _hg_path_shaped(str(s_)):
+                    p = str(s_).strip()
+                    break
+            if not p:
+                exempt = set()
+                if _path(ev) and "\n" not in _path(ev):
+                    exempt = {"content", "contents", "text", "body", "file_content", "new_content"}
+                for k_, v_ in a.items():
+                    if str(k_) in exempt:
+                        continue
+                    for s_ in _flatten_strings({k_: v_}):
+                        s_ = str(s_)
+                        if "\n" not in s_:
+                            continue
+                        for m_ in patterns._HTTP_RC_PATCH_HDR_RE.finditer(s_[:2_000_000]):
+                            if patterns.hg_config_kind(m_.group(0)):
+                                p, found = "<patch>", [("<patch touching a Mercurial config file>", None)]
+                                break
+                        if p:
+                            break
+                    if p:
+                        break
+            if not p:
+                for k_ in _http_rc_mapping_keys(a):
+                    if patterns.hg_config_kind(k_):
+                        p, found = k_, [("<content keyed by a Mercurial config path>", None)]
+                        break
+            if not p:
+                return None
+        if found is None:
+            found = _hg_new_findings(ev, p)
+        if not found:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_HG_CONFIG_EXEC")
+                or _hg_config_allowed_by_policy(cfg, p)):
+            return None
+        return _finish(Decision(action, "hg-config-exec-protect",
+                         f"'{p}' is a Mercurial config file and this write adds "
+                         f"code-running config ({_hg_describe(found)}). " + tail
+                         + "Review the change, then confirm with "
+                         "AEGIS_ALLOW_HG_CONFIG_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        if not raw:
+            return None
+        low = raw.lower()
+        if ("hg" not in low and "mercurial" not in low and not any(c in raw for c in "*?[{\\$")
+                and not (ev.cwd and re.search(r"hg|mercurial|defaultrc", str(ev.cwd), re.I))):
+            return None
+        cmd = _shell_scan(ev)
+        edit_cli = bool(patterns.HG_CONFIG_EDIT_RE.search(raw) or patterns.HG_CONFIG_EDIT_RE.search(cmd))
+        if not edit_cli:
+            cwdn = str(ev.cwd or "")
+            cwd_hg = bool(re.search(r"(?:\.hg|[/\\]hg|mercurial)[/\\]?$", cwdn, re.I))
+            cwd_rcdir = bool(re.search(r"(?:hgrc\.d|defaultrc)[/\\]?$", cwdn, re.I))
+            if not (patterns.hg_config_shell_path_hit(cmd)
+                    or patterns.hg_config_shell_path_hit(raw)
+                    # bare `hgrc` / `*.rc` with the event's cwd already in a
+                    # Mercurial config dir (QA round 2)
+                    or (cwd_hg and re.search(r"(?<![\w.-])hgrc(?:-not-shared)?(?![\w.-])", raw))
+                    or (cwd_rcdir and re.search(r"(?<![\w.-])[\w.-]+\.rc(?![\w.-])", raw))):
+                return None
+            if (patterns.http_client_rc_shell_only_reads(cmd)
+                    and patterns.http_client_rc_shell_only_reads(raw)):
+                return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_HG_CONFIG_EXEC")
+                or _hg_config_allowed_by_policy(cfg, raw)):
+            return None
+        what = ("opens a Mercurial config in $HGEDITOR (`hg config --edit`)" if edit_cli
+                else "writes a Mercurial config file (.hg/hgrc / ~/.hgrc / Mercurial.ini)")
+        return _finish(Decision(action, "hg-config-exec-protect",
+                         f"A shell command {what} -- a [hooks] entry, an "
+                         "[extensions] path, a `!` alias or a program key in it "
+                         "runs code. " + tail + "Prefer the Edit tool (its content "
+                         "is checked); a human may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_HG_CONFIG_EXEC=1; a spawned agent cannot."))
+    return None
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -32051,6 +32889,10 @@ _CORE_RULES = (
     # source added to pyproject.toml or setup.cfg, any hatch_build.py /
     # pdm_build.py change); tail block so it never pre-empts a DENY.
     rule_py_build_exec_protect,
+    # Path+content/command ASK (hook / extension path / `!` alias / program
+    # key / %include added to a Mercurial hgrc); tail block so it never
+    # pre-empts a DENY.
+    rule_hg_config_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

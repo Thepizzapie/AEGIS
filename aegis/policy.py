@@ -471,6 +471,13 @@ class Policy:
     # TLS-off, credential logging, file-attaching exfil). See
     # rules.rule_http_client_config_protect.
     http_client_config: dict = field(default_factory=dict)
+    # Mercurial config exec-hijack protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
+    # `.hg/hgrc`, `~/.hgrc`, `~/.config/hg/hgrc`, `Mercurial.ini`,
+    # `/etc/mercurial/hgrc(.d)` -- [hooks], [extensions] paths, `!` aliases,
+    # encode/decode filters, program keys and %include. See
+    # rules.rule_hg_config_exec_protect.
+    hg_config_exec: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs
