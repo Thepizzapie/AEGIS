@@ -32627,7 +32627,28 @@ def rule_hg_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     imports, and a path assembled indirectly (variable concatenation, ``cd
     .hg && cp x "$n"``) are out of scope. Accepted false ASKs on the shell
     form: any non-read verb in a command that merely mentions the path
-    (``cp .hg/hgrc /tmp/bak``)."""
+    (``cp .hg/hgrc /tmp/bak``), ``mkdir`` of a directory named ``hgrc``,
+    stock araxis title quoting and merge tools under app install paths.
+
+    QA history (two independent agents, bypass-hunt with real hg 7.2 + vim,
+    and design/false-positive, in parallel): round 1 found case/whitespace
+    masking (hg section and key names are case-sensitive and whitespace-
+    significant; ``%unset`` is section-scoped -- effective values now key on
+    the exact spelling), a path-shaped merge-tool NAME used as the
+    executable, ``--ed``/``--edi`` abbreviations, bare ``hgrc`` prose
+    false positives, a quadratic continuation-line parse, a string
+    ``allow`` matching everything, stock mergetools.rc/ssh/extdiff false
+    positives, ``[trusted] users = *`` and ``defaultrc/*.rc``. Rounds 2-5
+    hardened merge-tool/extdiff arguments: vim ``-s`` scriptin and option
+    clusters (``-Nc make``, ``-dcmake``, quoted ``'-cmake'``) proven to run
+    code, kdiff3 ``--cs PreProcessorCmd``, VS Code extension options,
+    emacs eval/load -- now judged per program family resolved from the
+    file (extdiff ``cmd.``, ``.executable``, tool name; strict when unknown
+    or mixed), with a vim/emacs program behind a differently-named tool
+    gated to close cross-file splits, and edits diffed as a multiset of
+    whole-file findings; plus Windows ``regappend`` traversal, extdiff
+    ``cmd.<core command>``, ``hg files config -e`` false positives and a
+    cwd-relative bare ``hgrc``. Bypass review round 3: PASS."""
     cfg = getattr(policy, "hg_config_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
