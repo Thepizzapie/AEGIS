@@ -481,3 +481,82 @@ def test_qa2_bare_hgrc_with_hg_cwd_gated():
     ev2 = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", cwd="/r/src",
                      args={"command": "cp /tmp/x hgrc"})
     assert _rule(ev2) is None
+
+
+@pytest.mark.parametrize("content", [
+    "[merge-tools]\nvim.args=-s evil.keys\nvim.priority=100\n",
+    "[merge-tools]\nvimdiff.merge3args=-sevil.keys $local\n",
+    "[diff-tools]\nnvim.diffargs=-s k $parent $child\n",
+    "[merge-tools]\nfoo.regkey=HKEY_X\nfoo.regappend=\\..\\..\\evil.exe\nfoo.priority=100\n",
+])
+def test_qa2_bypass_round_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+def test_qa2_regappend_benign():
+    c = "[merge-tools]\nkdiff3.regkey=Software\\KDiff3\nkdiff3.regappend=\\kdiff3.exe\n"
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", c)) is None
+
+
+# --- QA round 3 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    "[ui]\nmerge = vimdiff\n[merge-tools]\nvimdiff.args = -Nc make $local $other $base $output\n",
+    "[merge-tools]\nvimdiff.args = '-cmake' $local $other\n",
+    "[merge-tools]\nvimdiff.args = \"-cmake\" $local\n",
+    "[merge-tools]\nvimdiff.args = -d '-cmake' $local\n",
+    "[merge-tools]\nvimdiff.args = -dcmake $local\n",
+    "[merge-tools]\nvimdiff.args = -ycmake $local\n",
+    "[merge-tools]\nvimdiff.args = -'c'make $local\n",
+    "[merge-tools]\nfoo.executable = vim\nfoo.args = -dcmake $local\n",
+    "[merge-tools]\nfoo.executable = /usr/bin/nvim\nfoo.args = -Nc make\n",
+    "[merge-tools]\ncode.args = --extensionDevelopmentPath=evilext --wait $output\n",
+    "[merge-tools]\ncode.args = --inspect-extensions=9229 $output\n",
+    "[merge-tools]\nemerge.args = --funcall=x $local\n",
+    "[merge-tools]\nemerge.args = -f x $local\n",
+    "[merge-tools]\nemacs.args = --script=x\n",
+    "[extdiff]\ncmd.d = vim\nopts.d = -Nc make\n",
+])
+def test_qa3_code_running_args_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+@pytest.mark.parametrize("content", [
+    # Mercurial's own shipped mergetools.rc entries
+    "[merge-tools]\nbcompare.args = $local $other $base -mergeoutput=$output -ro -lefttitle=$labellocal -centertitle=$labelbase -righttitle=$labelother -outputtitle=merged -automerge -reviewconflicts -solo\n",
+    "[merge-tools]\nbcompare.diffargs = -lro -lefttitle=$plabel1 -righttitle=$clabel -solo -expandall $parent $child\n",
+    "[merge-tools]\ndiffmerge.args = -nosplash -merge -title1=\"$labellocal\" -title2=\"$labelbase\" -title3=\"$labelother\" -caption=$output -result=$output $local $base $other\n",
+    "[merge-tools]\naraxis.args = /3 /a2 /wait /merge /title1:\"Other\" /title2:\"Base\" /title3:\"Local\" $other $base $local $output\n",
+    "[merge-tools]\nUltraCompare.args = $base $local $other -title1 base -title3 other -i\n",
+    "[merge-tools]\ndeltawalker.args = $local $other $base -merged=$output -ipl=$labellocal -ipr=$labelother -ipa=$labelbase\n",
+    "[merge-tools]\ngvimdiff.args = --nofork -d -g -O $local $other $base\n",
+    "[merge-tools]\nkdiff3.args = --auto --L1 $labelbase --L2 $labellocal --L3 $labelother $base $local $other -o $output\n",
+])
+def test_qa3_stock_mergetools_allowed(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is None, content
+
+
+def test_qa3_executable_change_rejudges_existing_args(tmp_path):
+    f = tmp_path / ".hg" / "hgrc"
+    f.parent.mkdir()
+    f.write_text("[merge-tools]\nfoo.executable = kdiff3\nfoo.args = -diff-lefttitle $local\n")
+    ev = _edit(str(f), "foo.executable = vim", "foo.executable = kdiff3")
+    assert _rule(ev) is not None
+
+
+@pytest.mark.parametrize("cmd", ["cp build.rc out.rc", "echo x > config.rc",
+                                 "sed -i s/a/b/ windows.rc"])
+def test_qa3_rc_files_in_hg_source_clone_allowed(cmd):
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", cwd="/home/u/src/hg",
+                    args={"command": cmd})
+    assert _rule(ev) is None
+
+
+def test_qa3_rc_in_hgrc_d_cwd_gated():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", cwd="/etc/mercurial/hgrc.d",
+                    args={"command": "cp /tmp/x evil.rc"})
+    assert _rule(ev) is not None
+
+
+def test_qa3_quoted_cwd_edit():
+    assert patterns.HG_CONFIG_EDIT_RE.search('hg --cwd "my dir" config -e')

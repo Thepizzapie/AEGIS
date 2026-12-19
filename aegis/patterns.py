@@ -22242,8 +22242,8 @@ HG_CONFIG_EDIT_RE = re.compile(
     # only global options (and their arguments) may sit between `hg` and the
     # subcommand -- `hg files config -e` is not `hg config -e` (QA round 2)
     r"(?:^|[\s;&|(`'\"/\\])c?hg(?:\.exe)?['\"]?"
-    r"(?:\s+(?:-[RyqvI]\s+\S+|--(?:repository|repo|cwd|config|encoding|encodingmode|color|pager"
-    r"|time|traceback|debug|verbose|quiet|noninteractive|hidden|profile|version)(?:[=\s]+[^\s-]\S*)?|-\S+)){0,20}"
+    r"(?:\s+(?:-[RyqvI]\s+(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)|--(?:repository|repo|cwd|config|encoding|encodingmode|color|pager"
+    r"|time|traceback|debug|verbose|quiet|noninteractive|hidden|profile|version)(?:[=\s]+(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s-]\S*))?|-\S+)){0,20}"
     r"\s+['\"]?(?:conf(?:ig?)?|showconfig|debugconfig)(?=[\s'\"]|$)"
     r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--ed(?:it?)?\b)",
     re.IGNORECASE)

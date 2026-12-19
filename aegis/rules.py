@@ -32156,17 +32156,116 @@ def _hg_merge_tool_safe(val: str) -> bool:
     return _hg_prog_safe(v, _HG_MERGE_PROGS)
 
 
-def _hg_args_safe(val: str) -> bool:
-    for t in (val or "").split():
-        if not _HG_ARG_TOKEN_RE.match(t) or _HG_ARG_BAD_RE.search(t):
-            return False
-        if t.startswith("+") and t[1:].lower() not in ("close", "diffupdate", "only", "wincmd"):
+_HG_VIM_FAMILY = frozenset(("vim", "gvim", "nvim", "vimdiff", "gvimdiff", "nvimdiff", "vi",
+                             "view", "mvim", "mvimdiff", "rvim", "nvim-qt"))
+_HG_EMACS_FAMILY = frozenset(("emacs", "emacsclient", "emerge", "ediff", "xemacs"))
+# Long options that run/load code or config, any tool (QA rounds 2-3): vim
+# `--cmd`/`--remote-send`/`--remote-expr`, emacs `--eval`/`--funcall`/
+# `--load`/`--script`/`--batch`, kdiff3 `--cs` (PreProcessorCmd), VS Code
+# extension/profile/inspector options.
+_HG_BAD_LONG = frozenset((
+    "cmd", "eval", "load", "script", "funcall", "batch", "exec", "execute", "config",
+    "cs", "profile", "pre", "command", "init-file", "install-extension", "extensions-dir",
+    "user-data-dir", "enable-proposed-api", "extensiondevelopmentpath",
+    "extensiontestspath", "locate-extension", "directory", "chdir", "init-directory",
+))
+_HG_BAD_LONG_PREFIX = ("inspect", "remote", "extension")
+# Single-dash option NAMES gated for a non-vim/emacs tool (word-style options
+# such as bcompare `-lefttitle=`, deltawalker `-merged=` pass).
+_HG_BAD_SHORT_GENERIC = frozenset((
+    "c", "e", "x", "l", "f", "s", "u", "cs", "cmd", "eval", "exec", "execute", "load",
+    "script", "funcall", "batch", "config", "profile", "pre", "command", "run",
+    "init", "rc", "plugin", "plugins", "extension", "extensions",
+))
+_HG_BAD_SHORT_EMACS = frozenset(("l", "L", "f", "e", "x", "eval", "funcall", "load",
+                                 "script", "batch", "execute", "chdir"))
+# vim parses `-Nc make`/`-dcmake`/`-ycmake` as option clusters: any of these
+# letters (command, source, scriptin/out, vimrc, tag, quickfix, viminfo,
+# term) anywhere in a single-dash word can run code (QA round 3).
+_HG_VIM_BAD_LETTERS_RE = re.compile(r"[cSsuUTtqwWi]")
+_HG_VIM_PLUS_OK = frozenset(("close", "diffupdate", "only", "wincmd"))
+_HG_ARG_VALUE_RE = re.compile(r"(?:\$[A-Za-z]+\d?|[\w.:,@+ -]{0,80})")
+_HG_ARG_META_RE = re.compile(r"[;&|<>`$(){}\\!*?~\[\]#\n\r]")
+
+
+def _hg_tool_family(prog) -> str:
+    if not prog:
+        return "strict"
+    p = str(prog).strip().strip("'\"").split()[0] if str(prog).strip() else ""
+    b = p.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if b.endswith(".exe"):
+        b = b[:-4]
+    if b in _HG_VIM_FAMILY:
+        return "vim"
+    if b in _HG_EMACS_FAMILY:
+        return "emacs"
+    return "generic"
+
+
+def _hg_bad_long(name: str) -> bool:
+    n = name.lower()
+    return n in _HG_BAD_LONG or n.startswith(_HG_BAD_LONG_PREFIX)
+
+
+def _hg_args_safe(val: str, family: str = "strict") -> bool:
+    """Merge/diff-tool argument string hg runs as `<exe> <args>` through the
+    shell. Family-aware (QA round 3): vim rejects any single-dash word
+    containing a code-running letter (clusters, glued args); emacs its
+    load/eval/funcall options; others word-style options except a code-
+    running set. ``strict`` (executable unknown) applies every family's
+    rules. Shell quotes are removed first, as the shell concatenates them
+    (`'-c'make` is `-cmake`)."""
+    v = val or ""
+    if "preprocessorcmd" in v.lower():
+        return False
+    if _HG_ARG_META_RE.search(re.sub(r"\$[A-Za-z]+\d?", "", v)):
+        return False
+    vim = family in ("vim", "strict")
+    emacs = family in ("emacs", "strict")
+    generic = family in ("generic", "strict")
+    for t in v.replace('"', "").replace("'", "").split():
+        if re.fullmatch(r"\$[A-Za-z]+\d?", t) or t in ("-", "--"):
+            continue
+        if t.startswith("--"):
+            m = re.fullmatch(r"--([A-Za-z][\w-]{0,60})(?:=(.*))?", t)
+            if not m or _hg_bad_long(m.group(1)):
+                return False
+            if m.group(2) is not None and not _HG_ARG_VALUE_RE.fullmatch(m.group(2)):
+                return False
+            continue
+        if t.startswith("-"):
+            m = re.fullmatch(r"-([A-Za-z][\w-]{0,60})(?:[=:](.*))?", t)
+            if not m:
+                return False
+            name = m.group(1)
+            if m.group(2) is not None and not _HG_ARG_VALUE_RE.fullmatch(m.group(2)):
+                return False
+            if vim and _HG_VIM_BAD_LETTERS_RE.search(name):
+                return False
+            if emacs and (name in _HG_BAD_SHORT_EMACS or name.lower() in _HG_BAD_SHORT_EMACS):
+                return False
+            if generic and name.lower() in _HG_BAD_SHORT_GENERIC:
+                return False
+            continue
+        if t.startswith("/"):
+            m = re.fullmatch(r"/([A-Za-z0-9][\w-]{0,40})(?:[:=](.*))?", t)
+            if not m or (m.group(2) is not None and not _HG_ARG_VALUE_RE.fullmatch(m.group(2))):
+                return False
+            continue
+        if t.startswith("+"):
+            if not (family == "vim" and t[1:].lower() in _HG_VIM_PLUS_OK):
+                return False
+            continue
+        if not re.fullmatch(r"[\w.:,@-]{1,60}", t):
             return False
     return True
 
 
-def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
-    """True if ``[sec] key = val`` makes Mercurial run or import code."""
+def _hg_entry_unsafe(sec: str, key: str, val, ctx=None) -> bool:
+    """True if ``[sec] key = val`` makes Mercurial run or import code.
+    ``ctx`` is the file's normalized effective config, used to find the
+    program a merge-tool/extdiff argument string is passed to (None: the
+    program is unknown -- strictest rules)."""
     sec, key = sec.strip().lower(), key.strip().lower()
     v = "" if val is None else str(val).strip()
     if sec == _HG_UNKNOWN_SECTION.lower():
@@ -32200,7 +32299,9 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
         if key.startswith("cmd."):
             return not _hg_prog_safe(v, _HG_MERGE_PROGS)
         if key.startswith("opts."):
-            return not _hg_args_safe(v)
+            name = key[5:]
+            prog = ctx.get(("extdiff", "cmd." + name)) or name if ctx is not None else None
+            return not _hg_args_safe(v, _hg_tool_family(prog))
         return True             # `name = prog args` shorthand: a program
     if sec == "logtoprocess":
         return bool(v)
@@ -32242,7 +32343,12 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
         if leaf == "executable":
             return not _hg_prog_safe(v, _HG_MERGE_PROGS)
         if leaf in ("args", "diffargs", "dirdiffargs", "merge3args"):
-            return not _hg_args_safe(v)
+            prog = (ctx.get((sec, tool + ".executable")) or tool) if ctx is not None else None
+            return not _hg_args_safe(v, _hg_tool_family(prog))
+        if leaf == "regappend":
+            # appended to a registry-resolved path: `\..\..\evil.exe`
+            # retargets the executable (QA round 2, Windows)
+            return not re.fullmatch(r"[\\/]?[\w .-]{1,80}\.exe", v) or ".." in v
         return False
     if sec == "merge-patterns":
         return not _hg_merge_tool_safe(v)
@@ -32274,8 +32380,14 @@ def _hg_findings(text: str, unknown_section: bool = False) -> list:
         return [_HG_TOO_LARGE]
     out = []
     parsed = _hg_parse(text, unknown_section)
-    for (sec, key), val in _hg_effective(text, parsed=parsed).items():
-        if _hg_entry_unsafe(sec, key, val):
+    eff = _hg_effective(text, parsed=parsed)
+    ctx = None
+    if not unknown_section:
+        ctx = {}
+        for (sc, k), vv in eff.items():
+            ctx[(sc.strip().lower(), k.strip().lower())] = (vv or "").strip()
+    for (sec, key), val in eff.items():
+        if _hg_entry_unsafe(sec, key, val, ctx):
             out.append((f"{sec}.{key}" if sec != _HG_UNKNOWN_SECTION else f"?.{key}", val))
     _, includes = parsed
     out.extend(("%include", inc) for inc in includes)
@@ -32290,19 +32402,16 @@ def _hg_new_findings_text(before, after: str, fragment: bool = False) -> list:
         return [_HG_TOO_LARGE]
     if before is None:
         return _hg_findings(after, unknown_section=fragment)
-    pb, pa = _hg_parse(before), _hg_parse(after)
-    eff_b = _hg_effective(before, parsed=pb)
+    # Multiset difference of whole-file findings: a value judged in context
+    # (an args string re-judged after `.executable` changes to vim -- QA
+    # round 3) or uncovered by removing an override counts as added.
+    old = list(_hg_findings(before))
     out = []
-    for (sec, key), val in _hg_effective(after, parsed=pa).items():
-        if _hg_entry_unsafe(sec, key, val) and eff_b.get((sec, key), object()) != val:
-            out.append((f"{sec}.{key}", val))
-    inc_b, inc_a = pb[1], pa[1]
-    inc_b = list(inc_b)
-    for inc in inc_a:
-        if inc in inc_b:
-            inc_b.remove(inc)
+    for f in _hg_findings(after):
+        if f in old:
+            old.remove(f)
         else:
-            out.append(("%include", inc))
+            out.append(f)
     return out
 
 
@@ -32565,13 +32674,15 @@ def rule_hg_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         cmd = _shell_scan(ev)
         edit_cli = bool(patterns.HG_CONFIG_EDIT_RE.search(raw) or patterns.HG_CONFIG_EDIT_RE.search(cmd))
         if not edit_cli:
-            cwd_hg = bool(ev.cwd and re.search(
-                r"(?:\.hg|[/\\]hg|mercurial|hgrc\.d|defaultrc)[/\\]?$", str(ev.cwd), re.I))
+            cwdn = str(ev.cwd or "")
+            cwd_hg = bool(re.search(r"(?:\.hg|[/\\]hg|mercurial)[/\\]?$", cwdn, re.I))
+            cwd_rcdir = bool(re.search(r"(?:hgrc\.d|defaultrc)[/\\]?$", cwdn, re.I))
             if not (patterns.hg_config_shell_path_hit(cmd)
                     or patterns.hg_config_shell_path_hit(raw)
                     # bare `hgrc` / `*.rc` with the event's cwd already in a
                     # Mercurial config dir (QA round 2)
-                    or (cwd_hg and re.search(r"(?<![\w.-])(?:hgrc(?:-not-shared)?|[\w.-]+\.rc)(?![\w.-])", raw))):
+                    or (cwd_hg and re.search(r"(?<![\w.-])hgrc(?:-not-shared)?(?![\w.-])", raw))
+                    or (cwd_rcdir and re.search(r"(?<![\w.-])[\w.-]+\.rc(?![\w.-])", raw))):
                 return None
             if (patterns.http_client_rc_shell_only_reads(cmd)
                     and patterns.http_client_rc_shell_only_reads(raw)):
