@@ -591,3 +591,11 @@ def test_qa4_allowed(content):
 def test_qa5_extdiff_cmd_family_mismatch_gated():
     assert _rule(_write("/nonexistent-hg/.hgrc", "[extdiff]\ncmd.kdiff3 = vim\n")) is not None
     assert _rule(_write("/nonexistent-hg/.hgrc", "[extdiff]\ncmd.vimdiff = vim\n")) is None
+
+
+@pytest.mark.parametrize("content", [
+    "[merge-tools]\nbcompare.args = @script.txt $local\n",
+    "[merge-tools]\nidea.args = --installPlugins=evil\n",
+])
+def test_qa_hardening_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None

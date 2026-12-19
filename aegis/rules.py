@@ -32171,6 +32171,7 @@ _HG_BAD_LONG = frozenset((
     "cs", "profile", "pre", "command", "init-file", "install-extension", "extensions-dir",
     "user-data-dir", "enable-proposed-api", "extensiondevelopmentpath",
     "extensiontestspath", "locate-extension", "directory", "chdir", "init-directory",
+    "installplugins",
 ))
 _HG_BAD_LONG_PREFIX = ("inspect", "remote", "extension")
 # Single-dash option NAMES gated for a non-vim/emacs tool (word-style options
@@ -32292,7 +32293,9 @@ def _hg_args_safe(val: str, family: str = "strict") -> bool:
             if not (family == "vim" and t[1:].lower() in _HG_VIM_PLUS_OK):
                 return False
             continue
-        if not re.fullmatch(r"[\w.:,@-]{1,60}", t) or t.lower() in ("installplugins",):
+        # `@file` response/script files (Beyond Compare @script) -- QA r3 note
+        if (not re.fullmatch(r"[\w.:,@-]{1,60}", t) or t.startswith("@")
+                or t.lower() in ("installplugins",)):
             return False
     return True
 
