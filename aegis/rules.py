@@ -31974,6 +31974,8 @@ _HG_SAFE_EXTENSIONS = frozenset((
     "schemes", "share", "shelve", "show", "sparse", "split", "sqlitestore",
     "strip", "transplant", "uncommit", "win32mbcs", "win32text", "zeroconf",
     "evolve", "topic", "hggit", "mercurial_keyring", "hgsubversion",
+    # legacy names hg now ignores (QA round 1)
+    "bookmarks", "hbisect", "parentrevspec", "interhg", "inotify", "hgcia",
 ))
 # Merge/diff tool programs that are a plain merge UI (named bare or under a
 # system bin dir) for `ui.merge`, `merge-patterns`, `*.executable`.
@@ -31988,9 +31990,9 @@ _HG_SAFE_MERGE_TOOLS = frozenset((
 ))
 _HG_MERGE_PROGS = {t: re.compile(r"^$") for t in _HG_SAFE_MERGE_TOOLS}
 _HG_SSH_PROGS = {
-    "ssh": re.compile(r"^-[CqTx46]{1,6}$"),
-    "plink": re.compile(r"^-(?:ssh|batch|agent|noagent|C|v)$"),
-    "tortoiseplink": re.compile(r"^-(?:ssh|batch|agent|noagent|C|v)$"),
+    "ssh": re.compile(r"^-[CqTx246]{1,6}$"),
+    "plink": re.compile(r"^-(?:ssh|batch|agent|noagent|C|v|2|4|6)$"),
+    "tortoiseplink": re.compile(r"^-(?:ssh|batch|agent|noagent|C|v|2|4|6)$"),
 }
 _HG_HG_PROGS = {"hg": re.compile(r"^$")}
 _HG_WATCHMAN_PROGS = {"watchman": re.compile(r"^$")}
@@ -32000,10 +32002,17 @@ _HG_SAFE_EMAIL_METHODS = frozenset(("smtp", "sendmail", "/usr/sbin/sendmail",
                                     "/usr/lib/sendmail"))
 # Merge-tool argument tokens: hg runs `<executable> <args>` through the
 # shell, so args must be plain flags / `$base`-style placeholders / words.
+_HG_ARG_VAR = r"\$[A-Za-z]+\d?"
+_HG_ARG_WORD = r"(?:" + _HG_ARG_VAR + r"|[\w.:,-]{0,60})"
+# QA round 1: Mercurial's own mergetools.rc spellings -- winmerge/
+# tortoisemerge `/x`/`/base:$base`, bcompare `/mergeoutput=$output`,
+# `$plabel1`, meld `--label='local'`, vimdiff `+close`.
 _HG_ARG_TOKEN_RE = re.compile(
-    r"^(?:\$[A-Za-z]+|\"\$[A-Za-z]+\"|'\$[A-Za-z]+'"
-    r"|--?[A-Za-z][\w-]{0,40}(?:=(?:\$[A-Za-z]+|[\w.:-]{0,60}))?"
-    r"|[\w.:,=-]{1,60})$")
+    r"^(?:([\"']?)" + _HG_ARG_VAR + r"\1"
+    r"|--?[A-Za-z][\w-]{0,40}(?:=([\"']?)" + _HG_ARG_WORD + r"\2)?"
+    r"|/[A-Za-z][\w-]{0,40}(?:[:=]" + _HG_ARG_WORD + r")?"
+    r"|\+[A-Za-z]\w{0,30}"
+    r"|([\"']?)[\w.:,=-]{1,60}\3)$")
 # vim/nvim `-c`/`--cmd`/`-S`/`-u`, emacs `--eval`/`-l`, generic `-e`/`-x`.
 _HG_ARG_BAD_RE = re.compile(r"^(?:-c|--cmd|-S|-u|-U|--eval|-l|--load|-e|-x|-i|--init-file)(?:=|$)")
 # Alias tokens that make an alias load other config/code: `--config k=v`
@@ -32022,6 +32031,8 @@ def _hg_parse(text: str, unknown_section: bool = False):
     entries, includes = [], []
     if not isinstance(text, str):
         return entries, includes
+    # Continuation pieces are collected per entry and joined once at the end
+    # (QA round 1: rebuilding the string per line was quadratic).
     section = _HG_UNKNOWN_SECTION if unknown_section else ""
     cont, item = False, None
     for ln, line in enumerate(_HG_LINE_SPLIT_RE.split(text)):
@@ -32032,8 +32043,7 @@ def _hg_parse(text: str, unknown_section: bool = False):
                 continue
             m = _HG_CONT_RE.match(line)
             if m:
-                op, s, k, v = entries[-1]
-                entries[-1] = (op, s, k, (v or "") + "\n" + m.group(1))
+                entries[-1][3].append(m.group(1))
                 continue
             cont, item = False, None
         m = _HG_INCLUDE_RE.match(line)
@@ -32050,24 +32060,25 @@ def _hg_parse(text: str, unknown_section: bool = False):
         if m:
             item = m.group(1)
             cont = True
-            entries.append(("set", section, item, m.group(2) or ""))
+            entries.append(["set", section, item, [m.group(2) or ""]])
             continue
         m = _HG_UNSET_RE.match(line)
         if m:
-            entries.append(("unset", section, m.group(1), None))
+            entries.append(["unset", section, m.group(1), None])
             continue
         # hg raises ConfigError here and refuses to run at all.
-    return entries, includes
+    return ([(op, sc, k, "\n".join(v) if v is not None else None) for op, sc, k, v in entries],
+            includes)
 
 
-def _hg_effective(text: str, unknown_section: bool = False) -> dict:
+def _hg_effective(text, unknown_section: bool = False, parsed=None) -> dict:
     """Last-wins value per EXACT (section, key): Mercurial's section and
     key names are case-sensitive and whitespace-significant, and `%unset`
     is scoped to the exact section, so `[HOOKS] commit =` / `COMMIT =` /
     `[ hooks ]` never override `[hooks] commit` (QA round 1). Exec checks
     still normalize the names (an over-approximation)."""
     eff = {}
-    entries, _ = _hg_parse(text, unknown_section)
+    entries, _ = parsed if parsed is not None else _hg_parse(text, unknown_section)
     for op, sec, key, val in entries:
         k = (sec, key)
         if op == "unset":
@@ -32105,6 +32116,33 @@ _HG_MERGE_TOOL_LEAVES = frozenset((
 ))
 
 
+_HG_SSH_ARG_FLAGS = frozenset(("-p", "-l", "-i", "-P"))
+
+
+def _hg_ssh_safe(val: str) -> bool:
+    """`ssh`/`plink`/`TortoisePlink` with inert flags; `-p N`/`-l user`/
+    `-i keyfile` take an argument; `-o`/`-F` (ProxyCommand) never pass."""
+    v = (val or "").strip()
+    m = re.match(r'^("[^"]{1,300}"|\'[^\']{1,300}\'|\S+)(.*)$', v)
+    if not m:
+        return False
+    head, rest = m.group(1), m.group(2)
+    toks = rest.split()
+    plain, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in _HG_SSH_ARG_FLAGS and i + 1 < len(toks):
+            arg = toks[i + 1]
+            if _GITPK_SHELL_META_RE.search(arg.lstrip("~")) or "'" in arg or '"' in arg \
+                    or arg.startswith("-"):
+                return False
+            i += 2
+            continue
+        plain.append(t)
+        i += 1
+    return _hg_prog_safe(" ".join([head] + plain), _HG_SSH_PROGS)
+
+
 def _hg_merge_tool_safe(val: str) -> bool:
     v = (val or "").strip()
     if v.lower().startswith("internal:") or v.startswith(":"):
@@ -32115,6 +32153,8 @@ def _hg_merge_tool_safe(val: str) -> bool:
 def _hg_args_safe(val: str) -> bool:
     for t in (val or "").split():
         if not _HG_ARG_TOKEN_RE.match(t) or _HG_ARG_BAD_RE.match(t):
+            return False
+        if t.startswith("+") and t[1:].lower() not in ("close", "diffupdate", "only", "wincmd"):
             return False
     return True
 
@@ -32130,7 +32170,7 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
             "hooks", "extensions", "alias", "extdiff", "logtoprocess", "extdata",
             "encode", "decode", "ui", "pager", "gpg", "email", "fsmonitor",
             "merge-tools", "diff-tools", "merge-patterns", "fix", "hgk",
-            "bugzilla", "defaults", "tortoisehg", "subrepos"))
+            "bugzilla", "defaults", "tortoisehg", "subrepos", "trusted"))
     if sec == "hooks":
         if not v:
             return False
@@ -32142,13 +32182,21 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
             return False
         if v:
             return True        # a path to a .py file / package: imported
-        name = key[6:] if key.startswith("hgext.") else key
+        name = re.sub(r"^hgext(?:3rd)?\.", "", key)
         return name not in _HG_SAFE_EXTENSIONS
     if sec == "alias":
         return v.startswith("!") or bool(_HG_ALIAS_BAD_RE.search(" " + v))
     if sec == "defaults":
         return bool(_HG_ALIAS_BAD_RE.search(" " + v))
-    if sec in ("extdiff", "logtoprocess"):
+    if sec == "extdiff":
+        if not v:
+            return False
+        if key.startswith("cmd."):
+            return not _hg_prog_safe(v, _HG_MERGE_PROGS)
+        if key.startswith("opts."):
+            return not _hg_args_safe(v)
+        return True             # `name = prog args` shorthand: a program
+    if sec == "logtoprocess":
         return bool(v)
     if sec == "extdata":
         return v.lower().startswith("shell:")
@@ -32160,7 +32208,7 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
         if key == "editor":
             return not _gitpk_value_safe(_GITPK_EDITOR, v)
         if key == "ssh":
-            return not _hg_prog_safe(v, _HG_SSH_PROGS)
+            return not _hg_ssh_safe(v)
         if key == "remotecmd":
             return not _hg_prog_safe(v, _HG_HG_PROGS)
         if key == "patch":
@@ -32201,7 +32249,13 @@ def _hg_entry_unsafe(sec: str, key: str, val) -> bool:
     if sec == "tortoisehg":
         if key == "editor":
             return not _gitpk_value_safe(_GITPK_EDITOR, v)
-        return key in ("shell", "vdiff", "terminal")
+        if key == "vdiff":
+            return not _hg_merge_tool_safe(v)
+        return key in ("shell", "terminal")
+    if sec == "trusted":
+        # `users = *`/`groups = *` makes hg honour every other user's repo
+        # hgrc hooks (QA round 1).
+        return key in ("users", "groups") and "*" in v
     if sec == "subrepos":
         return key in ("git:allowed", "svn:allowed") and v.lower() in _GITPK_BOOL_VALUES - {
             "false", "no", "off", "0"}
@@ -32213,10 +32267,11 @@ def _hg_findings(text: str, unknown_section: bool = False) -> list:
     if isinstance(text, str) and len(text) > _HG_MAX_TEXT:
         return [_HG_TOO_LARGE]
     out = []
-    for (sec, key), val in _hg_effective(text, unknown_section).items():
+    parsed = _hg_parse(text, unknown_section)
+    for (sec, key), val in _hg_effective(text, parsed=parsed).items():
         if _hg_entry_unsafe(sec, key, val):
             out.append((f"{sec}.{key}" if sec != _HG_UNKNOWN_SECTION else f"?.{key}", val))
-    _, includes = _hg_parse(text, unknown_section)
+    _, includes = parsed
     out.extend(("%include", inc) for inc in includes)
     return out
 
@@ -32229,13 +32284,13 @@ def _hg_new_findings_text(before, after: str, fragment: bool = False) -> list:
         return [_HG_TOO_LARGE]
     if before is None:
         return _hg_findings(after, unknown_section=fragment)
-    eff_b = _hg_effective(before)
+    pb, pa = _hg_parse(before), _hg_parse(after)
+    eff_b = _hg_effective(before, parsed=pb)
     out = []
-    for (sec, key), val in _hg_effective(after).items():
+    for (sec, key), val in _hg_effective(after, parsed=pa).items():
         if _hg_entry_unsafe(sec, key, val) and eff_b.get((sec, key), object()) != val:
             out.append((f"{sec}.{key}", val))
-    _, inc_b = _hg_parse(before)
-    _, inc_a = _hg_parse(after)
+    inc_b, inc_a = pb[1], pa[1]
     inc_b = list(inc_b)
     for inc in inc_a:
         if inc in inc_b:
@@ -32313,7 +32368,12 @@ def _hg_path_shaped(v) -> bool:
 
 
 def _hg_config_allowed_by_policy(cfg: dict, text: str) -> bool:
-    for pat in (cfg.get("allow") or []):
+    allow = cfg.get("allow") or []
+    if isinstance(allow, str):
+        allow = [allow]          # a bare string is one regex, not characters (QA r1)
+    elif not isinstance(allow, (list, tuple)):
+        return False
+    for pat in allow:
         try:
             if re.search(str(pat), text, re.IGNORECASE):
                 return True
@@ -32405,6 +32465,8 @@ def rule_hg_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     form: any non-read verb in a command that merely mentions the path
     (``cp .hg/hgrc /tmp/bak``)."""
     cfg = getattr(policy, "hg_config_exec", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
     if mode in ("off", "false") or raw_mode is False:

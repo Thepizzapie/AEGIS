@@ -366,3 +366,78 @@ def test_qa1_real_override_still_respected(tmp_path):
     f.write_text("[hooks]\ncommit = ./ci.sh\n")
     assert _rule(_edit(str(f), "commit = ./ci.sh\n[paths]\ndefault = x",
                        "commit = ./ci.sh")) is None
+
+
+# --- QA round 1 (design / false-positive review) -------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "hg commit -m 'fix hgrc parsing'", "git commit -m 'update hgrc docs'",
+    "man hgrc", "man 5 hgrc", "hg help hgrc", "hg grep hgrc", "git log --grep hgrc",
+    "echo x > src/hgrc/__init__.py",
+    "hg --config extensions.rebase= pull -e ssh", "hg help --config -e",
+    "hg log --template '{config}' -e",
+    "hg add " + " ".join(f"f{i}" for i in range(4100)),
+])
+def test_qa1_shell_false_positives_allowed(cmd):
+    assert _rule(_shell(cmd)) is None, cmd[:80]
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd .hg && tee hgrc < /tmp/x", "cd ~/.config/hg; cp /tmp/x hgrc",
+    "echo x > hgrc", "hg conf -e", "hg confi --edit", "chg config --edit",
+    "cp x /venv/lib/python3.12/site-packages/mercurial/defaultrc/mergetools.rc",
+])
+def test_qa1_shell_gated(cmd):
+    assert _rule(_shell(cmd)) is not None, cmd
+
+
+def test_qa1_dir_named_hgrc_not_a_config():
+    assert not patterns.hg_config_kind("/proj/src/hgrc/__init__.py")
+
+
+@pytest.mark.parametrize("content", [
+    "[merge-tools]\nwinmerge.args = /e /x /ub /wl /dl $plabel1 /dr $plabel2 $local $other\n",
+    "[merge-tools]\ntortoisemerge.args = /base:$base /mine:$local /theirs:$other /merged:$output\n",
+    "[merge-tools]\nbcompare.args = $local $other $base /mergeoutput=$output /ro\n",
+    "[merge-tools]\nkdiff3.diffargs = --L1 $plabel1 --L2 $clabel $parent $child\n",
+    "[merge-tools]\nmeld.args = --label='local' $local $base $other -o $output\n",
+    "[merge-tools]\nvimdiff.args = $local $other $base +close\n",
+    "[ui]\nssh = ssh -p 2222\n", "[ui]\nssh = ssh -l hg\n", "[ui]\nssh = ssh -i ~/.ssh/key -C\n",
+    "[ui]\nssh = \"TortoisePlink.exe\" -ssh -2\n",
+    "[tortoisehg]\nvdiff = kdiff3\n",
+    "[extdiff]\ncmd.vdiff = kdiff3\nopts.meld = --diff\n",
+    "[extensions]\nhgext3rd.evolve =\nbookmarks =\nhbisect =\n",
+])
+def test_qa1_realistic_hgrc_allowed(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is None, content
+
+
+@pytest.mark.parametrize("content", [
+    "[ui]\nssh = ssh -o ProxyCommand=evil\n", "[ui]\nssh = ssh -F /tmp/cfg\n",
+    "[ui]\nssh = ssh -i $(evil)\n",
+    "[merge-tools]\nvimdiff.args = +!evil $local\n",
+    "[extdiff]\ncmd.x = /tmp/evil\n", "[extdiff]\nevil = /tmp/x -a\n",
+    "[tortoisehg]\nvdiff = /tmp/evil\n",
+    "[trusted]\nusers = *\n",
+])
+def test_qa1_still_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+def test_qa1_string_allow_is_one_regex():
+    pol = Policy(hg_config_exec={"allow": ".hg-other"})
+    assert _rule(_write("/r/.hg/hgrc", "[hooks]\ncommit = x\n"), pol) is not None
+
+
+def test_qa1_non_dict_config_does_not_crash():
+    pol = Policy()
+    pol.hg_config_exec = ["weird"]
+    assert _rule(_write("/r/.hg/hgrc", "[hooks]\ncommit = x\n"), pol) is not None
+
+
+def test_qa1_continuation_lines_linear():
+    import time
+    c = "[ui]\nusername = x\n" + " y\n" * 300000
+    t = time.monotonic()
+    _rule(_write("/nonexistent-hg/.hg/hgrc", c))
+    assert time.monotonic() - t < 2.5
