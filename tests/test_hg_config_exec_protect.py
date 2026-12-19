@@ -586,3 +586,8 @@ def test_qa4_gated(content):
 ])
 def test_qa4_allowed(content):
     assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is None, content
+
+
+def test_qa5_extdiff_cmd_family_mismatch_gated():
+    assert _rule(_write("/nonexistent-hg/.hgrc", "[extdiff]\ncmd.kdiff3 = vim\n")) is not None
+    assert _rule(_write("/nonexistent-hg/.hgrc", "[extdiff]\ncmd.vimdiff = vim\n")) is None

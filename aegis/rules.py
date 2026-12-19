@@ -32334,7 +32334,13 @@ def _hg_entry_unsafe(sec: str, key: str, val, ctx=None) -> bool:
             return False
         if key.startswith("cmd."):
             # also: a name that replaces a core command (`cmd.diff`) -- QA r4
-            return key[4:] in _HG_CORE_CMDS or not _hg_prog_safe(v, _HG_MERGE_PROGS)
+            name = key[4:]
+            fam = _hg_tool_family(v)
+            # vim/emacs behind a name not of that family: args set in another
+            # hgrc would be judged as the named tool's (QA round 5)
+            if fam in ("vim", "emacs") and _hg_tool_family(name) != fam:
+                return True
+            return name in _HG_CORE_CMDS or not _hg_prog_safe(v, _HG_MERGE_PROGS)
         if key.startswith("opts."):
             return not _hg_args_safe(v, _hg_args_family(ctx, key[5:]))
         return True             # `name = prog args` shorthand: a program
