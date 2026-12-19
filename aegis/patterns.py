@@ -22239,7 +22239,11 @@ def hg_config_shell_path_hit(cmd) -> bool:
 # any unambiguous prefix hg accepts (`conf`, `confi`), via hg or chg; the
 # flag as `-e`/a cluster or `--ed`/`--edi`/`--edit` (QA round 1).
 HG_CONFIG_EDIT_RE = re.compile(
-    r"(?:^|[\s;&|(`'\"/\\])c?hg(?:\.exe)?['\"]?(?=\s)[^\n;&|]{0,400}?"
-    r"(?<![-\w{.=])(?:conf(?:ig?)?|showconfig|debugconfig)(?=[\s'\"]|$)"
+    # only global options (and their arguments) may sit between `hg` and the
+    # subcommand -- `hg files config -e` is not `hg config -e` (QA round 2)
+    r"(?:^|[\s;&|(`'\"/\\])c?hg(?:\.exe)?['\"]?"
+    r"(?:\s+(?:-[RyqvI]\s+\S+|--(?:repository|repo|cwd|config|encoding|encodingmode|color|pager"
+    r"|time|traceback|debug|verbose|quiet|noninteractive|hidden|profile|version)(?:[=\s]+[^\s-]\S*)?|-\S+)){0,20}"
+    r"\s+['\"]?(?:conf(?:ig?)?|showconfig|debugconfig)(?=[\s'\"]|$)"
     r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--ed(?:it?)?\b)",
     re.IGNORECASE)

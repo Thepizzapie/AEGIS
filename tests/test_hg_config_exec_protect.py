@@ -441,3 +441,43 @@ def test_qa1_continuation_lines_linear():
     t = time.monotonic()
     _rule(_write("/nonexistent-hg/.hg/hgrc", c))
     assert time.monotonic() - t < 2.5
+
+
+# --- QA round 2 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    "[ui]\nmerge = vimdiff\n[merge-tools]\nvimdiff.args = -cmake $local $other $base $output\n",
+    "[extdiff]\ncmd.vimdiff = vim\nopts.vimdiff = -d -cmake\n",
+    "[merge-tools]\nkdiff3.args = --cs PreProcessorCmd=bash $base $local $other -o $output\n",
+    "[merge-tools]\nkdiff3.args = $base PreProcessorCmd=bash\n",
+    "[merge-tools]\ncode.args = --install-extension=evil.vsix --wait $output\n",
+    "[merge-tools]\nvimdiff.args = -Sx.vim $local\n",
+    "[merge-tools]\nx.args = --cmd=evil $local\n",
+])
+def test_qa2_code_running_args_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+@pytest.mark.parametrize("cmd", [
+    "hg files config -e", "hg cat -r . config -e", "hg status conf -e",
+    "hg commit conf -e", "hg log -r 'file(\"config\")' -e",
+])
+def test_qa2_config_as_positional_not_edit(cmd):
+    assert not patterns.HG_CONFIG_EDIT_RE.search(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "hg config -e", "hg -R x config -e", "hg --cwd /r config --edit",
+    "hg --config ui.editor=vim config -e", "sudo hg config -e", "hg 'config' -e",
+])
+def test_qa2_edit_still_caught(cmd):
+    assert patterns.HG_CONFIG_EDIT_RE.search(cmd), cmd
+
+
+def test_qa2_bare_hgrc_with_hg_cwd_gated():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", cwd="/r/.hg",
+                    args={"command": "cp /tmp/x hgrc"})
+    assert _rule(ev) is not None
+    ev2 = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", cwd="/r/src",
+                     args={"command": "cp /tmp/x hgrc"})
+    assert _rule(ev2) is None

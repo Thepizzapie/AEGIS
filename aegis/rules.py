@@ -32012,9 +32012,15 @@ _HG_ARG_TOKEN_RE = re.compile(
     r"|--?[A-Za-z][\w-]{0,40}(?:=([\"']?)" + _HG_ARG_WORD + r"\2)?"
     r"|/[A-Za-z][\w-]{0,40}(?:[:=]" + _HG_ARG_WORD + r")?"
     r"|\+[A-Za-z]\w{0,30}"
-    r"|([\"']?)[\w.:,=-]{1,60}\3)$")
-# vim/nvim `-c`/`--cmd`/`-S`/`-u`, emacs `--eval`/`-l`, generic `-e`/`-x`.
-_HG_ARG_BAD_RE = re.compile(r"^(?:-c|--cmd|-S|-u|-U|--eval|-l|--load|-e|-x|-i|--init-file)(?:=|$)")
+    r"|([\"']?)[\w.:,-]{1,60}\3)$")
+# Options that run code or load config/code, matched by PREFIX for single-
+# dash forms (vim accepts `-c{cmd}` glued: `-cmake` runs :make -- QA round 2):
+# vim/nvim `-c`/`-S`/`-u`/`-U`/`-T`/`--cmd`, emacs `-l`/`-e`/`--eval`/`--load`,
+# kdiff3 `--cs`/`-cs` (PreProcessorCmd), VS Code extension/profile options.
+_HG_ARG_BAD_RE = re.compile(
+    r"^(?:-[cSuUTlexi]|--(?:cmd|eval|load|init-file|cs|config|install-extension"
+    r"|extensions-dir|user-data-dir|enable-proposed-api|profile|exec|pre|command)\b)"
+    r"|preprocessorcmd|linematchingpreprocessorcmd", re.IGNORECASE)
 # Alias tokens that make an alias load other config/code: `--config k=v`
 # (e.g. a hook), `-R`/`--repository` (another repo's .hg/hgrc), `--cwd`,
 # `--debugger`.
@@ -32152,7 +32158,7 @@ def _hg_merge_tool_safe(val: str) -> bool:
 
 def _hg_args_safe(val: str) -> bool:
     for t in (val or "").split():
-        if not _HG_ARG_TOKEN_RE.match(t) or _HG_ARG_BAD_RE.match(t):
+        if not _HG_ARG_TOKEN_RE.match(t) or _HG_ARG_BAD_RE.search(t):
             return False
         if t.startswith("+") and t[1:].lower() not in ("close", "diffupdate", "only", "wincmd"):
             return False
@@ -32553,13 +32559,19 @@ def rule_hg_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         if not raw:
             return None
         low = raw.lower()
-        if "hg" not in low and "mercurial" not in low and not any(c in raw for c in "*?[{\\$"):
+        if ("hg" not in low and "mercurial" not in low and not any(c in raw for c in "*?[{\\$")
+                and not (ev.cwd and re.search(r"hg|mercurial|defaultrc", str(ev.cwd), re.I))):
             return None
         cmd = _shell_scan(ev)
         edit_cli = bool(patterns.HG_CONFIG_EDIT_RE.search(raw) or patterns.HG_CONFIG_EDIT_RE.search(cmd))
         if not edit_cli:
+            cwd_hg = bool(ev.cwd and re.search(
+                r"(?:\.hg|[/\\]hg|mercurial|hgrc\.d|defaultrc)[/\\]?$", str(ev.cwd), re.I))
             if not (patterns.hg_config_shell_path_hit(cmd)
-                    or patterns.hg_config_shell_path_hit(raw)):
+                    or patterns.hg_config_shell_path_hit(raw)
+                    # bare `hgrc` / `*.rc` with the event's cwd already in a
+                    # Mercurial config dir (QA round 2)
+                    or (cwd_hg and re.search(r"(?<![\w.-])(?:hgrc(?:-not-shared)?|[\w.-]+\.rc)(?![\w.-])", raw))):
                 return None
             if (patterns.http_client_rc_shell_only_reads(cmd)
                     and patterns.http_client_rc_shell_only_reads(raw)):
