@@ -31987,6 +31987,9 @@ _HG_SAFE_MERGE_TOOLS = frozenset((
     "winmerge", "winmergeu", "kompare", "xxdiff", "diffuse", "tkdiff",
     "ecmerge", "emerge", "gpyfm", "code", "idea", "smerge", "sublime_merge",
     "difft", "difftastic", "deltawalker", "guiffy", "examdiff", "ksdiff",
+    # remaining tool names in Mercurial's own mergetools.rc (QA round 4)
+    "ultracompare", "uc", "codecompare", "rripdiff", "merge", "beyondcompare3",
+    "p4mergeosx", "tkdiff", "araxis_merge", "diffmerge3",
 ))
 _HG_MERGE_PROGS = {t: re.compile(r"^$") for t in _HG_SAFE_MERGE_TOOLS}
 _HG_SSH_PROGS = {
@@ -32175,7 +32178,7 @@ _HG_BAD_LONG_PREFIX = ("inspect", "remote", "extension")
 _HG_BAD_SHORT_GENERIC = frozenset((
     "c", "e", "x", "l", "f", "s", "u", "cs", "cmd", "eval", "exec", "execute", "load",
     "script", "funcall", "batch", "config", "profile", "pre", "command", "run",
-    "init", "rc", "plugin", "plugins", "extension", "extensions",
+    "init", "rc", "plugin", "plugins", "extension", "extensions", "installplugins",
 ))
 _HG_BAD_SHORT_EMACS = frozenset(("l", "L", "f", "e", "x", "eval", "funcall", "load",
                                  "script", "batch", "execute", "chdir"))
@@ -32200,6 +32203,39 @@ def _hg_tool_family(prog) -> str:
     if b in _HG_EMACS_FAMILY:
         return "emacs"
     return "generic"
+
+
+def _hg_args_family(ctx, tool: str) -> str:
+    """Family of every program an args string for ``tool`` can reach (QA
+    round 4): extdiff `cmd.<tool>` / `<tool> = prog` shorthand, merge-tools /
+    diff-tools `<tool>.executable`, else the tool name itself. Several
+    families -> strict. Nothing resolved in this file and a tool name that is
+    not a known merge tool -> strict (the executable may be set in another
+    hgrc)."""
+    if ctx is None:
+        return "strict"
+    progs = [ctx.get(("extdiff", "cmd." + tool)), ctx.get(("extdiff", tool)),
+             ctx.get(("merge-tools", tool + ".executable")),
+             ctx.get(("diff-tools", tool + ".executable"))]
+    progs = [p for p in progs if p]
+    if not progs:
+        if _hg_tool_family(tool) == "generic" and tool.lower() not in _HG_SAFE_MERGE_TOOLS:
+            return "strict"
+        progs = [tool]
+    fams = {_hg_tool_family(p) for p in progs}
+    return fams.pop() if len(fams) == 1 else "strict"
+
+
+# hg core commands an `[extdiff] cmd.<name>` would silently replace.
+_HG_CORE_CMDS = frozenset((
+    "add", "addremove", "annotate", "blame", "bookmark", "bookmarks", "branch", "cat",
+    "clone", "commit", "ci", "config", "diff", "export", "files", "forget", "graft",
+    "grep", "heads", "help", "identify", "id", "import", "incoming", "init", "log",
+    "manifest", "merge", "outgoing", "parents", "paths", "phase", "pull", "push",
+    "remove", "rm", "rename", "mv", "resolve", "revert", "root", "serve", "status",
+    "st", "summary", "sum", "tag", "tags", "update", "up", "checkout", "co", "verify",
+    "version", "rebase", "histedit", "amend", "shelve", "unshelve", "strip",
+))
 
 
 def _hg_bad_long(name: str) -> bool:
@@ -32256,7 +32292,7 @@ def _hg_args_safe(val: str, family: str = "strict") -> bool:
             if not (family == "vim" and t[1:].lower() in _HG_VIM_PLUS_OK):
                 return False
             continue
-        if not re.fullmatch(r"[\w.:,@-]{1,60}", t):
+        if not re.fullmatch(r"[\w.:,@-]{1,60}", t) or t.lower() in ("installplugins",):
             return False
     return True
 
@@ -32297,11 +32333,10 @@ def _hg_entry_unsafe(sec: str, key: str, val, ctx=None) -> bool:
         if not v:
             return False
         if key.startswith("cmd."):
-            return not _hg_prog_safe(v, _HG_MERGE_PROGS)
+            # also: a name that replaces a core command (`cmd.diff`) -- QA r4
+            return key[4:] in _HG_CORE_CMDS or not _hg_prog_safe(v, _HG_MERGE_PROGS)
         if key.startswith("opts."):
-            name = key[5:]
-            prog = ctx.get(("extdiff", "cmd." + name)) or name if ctx is not None else None
-            return not _hg_args_safe(v, _hg_tool_family(prog))
+            return not _hg_args_safe(v, _hg_args_family(ctx, key[5:]))
         return True             # `name = prog args` shorthand: a program
     if sec == "logtoprocess":
         return bool(v)
@@ -32341,10 +32376,15 @@ def _hg_entry_unsafe(sec: str, key: str, val, ctx=None) -> bool:
         if re.search(r"[/\\]|^~|^\.|^[a-z]:", tool) or _GITPK_SHELL_META_RE.search(tool):
             return True
         if leaf == "executable":
+            # vim/emacs as the executable of a tool NOT named for that family
+            # lets args written elsewhere (another hgrc) be judged as a
+            # generic tool's -- gated (QA round 4).
+            fam = _hg_tool_family(v)
+            if fam in ("vim", "emacs") and _hg_tool_family(tool) != fam:
+                return True
             return not _hg_prog_safe(v, _HG_MERGE_PROGS)
         if leaf in ("args", "diffargs", "dirdiffargs", "merge3args"):
-            prog = (ctx.get((sec, tool + ".executable")) or tool) if ctx is not None else None
-            return not _hg_args_safe(v, _hg_tool_family(prog))
+            return not _hg_args_safe(v, _hg_args_family(ctx, tool))
         if leaf == "regappend":
             # appended to a registry-resolved path: `\..\..\evil.exe`
             # retargets the executable (QA round 2, Windows)

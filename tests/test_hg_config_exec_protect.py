@@ -560,3 +560,29 @@ def test_qa3_rc_in_hgrc_d_cwd_gated():
 
 def test_qa3_quoted_cwd_edit():
     assert patterns.HG_CONFIG_EDIT_RE.search('hg --cwd "my dir" config -e')
+
+
+# --- QA round 4 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    "[extdiff]\ncmd.kd = vim\n[diff-tools]\nkd.diffargs = -Nc make $parent $child\n",
+    "[extdiff]\ncmd.kd = vim\n[merge-tools]\nkd.diffargs = -dcmake $parent $child\n",
+    "[extensions]\nextdiff =\n[extdiff]\ncmd.diff = vim\n[diff-tools]\ndiff.diffargs = -Nc make\n",
+    "[extdiff]\ncmd.diff = kdiff3\n",
+    "[merge-tools]\nmytool.args = -Nc make $local\n",
+    "[merge-tools]\nkdiff3.executable = vim\n",
+    "[merge-tools]\nmytool.executable = vim\n",
+    "[extdiff]\nopts.vd = -Nc make\n",
+    "[merge-tools]\nidea.args = installPlugins evil\n",
+])
+def test_qa4_gated(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is not None, content
+
+
+@pytest.mark.parametrize("content", [
+    "[merge-tools]\nvimdiff.executable = vim\nvimdiff.args = -d $local $other\n",
+    "[merge-tools]\nkdiff3.args = $base $local $other -o $output\n",
+    "[extdiff]\ncmd.kdiff3 =\ncmd.vdiff = kdiff3\nopts.vdiff = --auto\n",
+])
+def test_qa4_allowed(content):
+    assert _rule(_write("/nonexistent-hg/.hg/hgrc", content)) is None, content
