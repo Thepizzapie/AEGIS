@@ -280,6 +280,18 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/repo/setup\.py$']
 
+# Mercurial config exec hijack (optional tuning). Built in and ON by default
+# (mode: ask): adding a [hooks] entry, an [extensions] path/unknown module,
+# a `!` alias, an encode/decode filter, a non-benign program key (ui.editor,
+# ui.ssh, pager.pager, merge-tools.*.executable, ...) or a %include to
+# .hg/hgrc, ~/.hgrc, ~/.config/hg/hgrc, Mercurial.ini or
+# /etc/mercurial/hgrc(.d) -- hg runs it on the next commit/update/pull.
+# Diff-aware. Human escapes: AEGIS_ALLOW_HG_CONFIG_EXEC=1 or a trailing
+# '# aegis-allow'.
+#   hg_config_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/dotfiles/\.hgrc$']
+
 default_action: allow
 on_error: allow
 
