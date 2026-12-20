@@ -33483,12 +33483,18 @@ def _cide_redirect_hits(t: str) -> bool:
 
 
 def _cide_seg_reads(seg: str) -> bool:
-    if patterns.http_client_rc_shell_only_reads(seg):
-        return True
     try:
         words = shlex.split(seg, comments=False, posix=True)
     except ValueError:
         return False
+    # `less -o/-O/--log-file=F` copies its input to F (QA round 6); the
+    # shared read-verb list treats less/more as pure reads.
+    for w in words:
+        if re.match(r"(?i)^(?:.*[/\\])?(?:less|more)(?:\.exe)?$", w):
+            if any(re.match(r"^(?:-[A-Za-z]*[oO]|--log|--LOG)", x) for x in words):
+                return False
+    if patterns.http_client_rc_shell_only_reads(seg):
+        return True
     if not words:
         return True
     if "=" in words[0] or "/" in words[0] or "\\" in words[0]:
@@ -33559,7 +33565,7 @@ def _cide_seg_reads(seg: str) -> bool:
     return False
 
 
-def _cide_surface_benign(surface: str, raw: str) -> bool:
+def _cide_surface_benign(surface: str, raw: str, strict: bool = False) -> bool:
     """The de-obfuscated scan surface is the raw command followed by any
     decoded/unwrapped variants, space-joined; judge the appended part on its
     own so it isn't read as more arguments of raw's last command."""
@@ -33569,15 +33575,17 @@ def _cide_surface_benign(surface: str, raw: str) -> bool:
     rest = surface.strip()
     while r and rest.startswith(r):
         rest = rest[len(r):].strip()
-    return not rest or _cide_shell_benign(rest)
+    return not rest or _cide_shell_benign(rest, strict=strict)
 
 
-def _cide_shell_benign(cmd: str) -> bool:
+def _cide_shell_benign(cmd: str, strict: bool = False) -> bool:
     if not isinstance(cmd, str):
         return False
 
     def _strip(m):
         t = next((g for g in m.groups() if g is not None), "")
+        if strict and t not in ("/dev/null", "nul", "NUL", "$null"):
+            return m.group(0)
         return m.group(0) if _cide_redirect_hits(t) else " "
     s2 = _CIDE_REDIR_RE.sub(_strip, cmd)
     if ">" in patterns._HTTP_RC_HARMLESS_REDIR_RE.sub(" ", s2):
@@ -33727,7 +33735,11 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     git value-skip swallowed ``-O`` (``git grep -n -O'cmd'``) -- jq/yq
     options are now allowlisted too, git values are never skipped, and
     ``gh`` is limited to pr/issue view/list/create/diff/status/comment/
-    checks (``gh pr checkout`` rewrites the worktree)."""
+    checks (``gh pr checkout`` rewrites the worktree). Round 6: a ``..``
+    component hid the target (``.idx/x/../dev.nix``) -- paths and shell
+    words are normalised; ``cd .idx && printf ... > dev.nix`` redirected to
+    a bare basename -- a ``cd``/``pushd`` into a required dir makes every
+    redirect count; ``less -o FILE`` (log file) is not a read."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -33844,12 +33856,16 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         if not any(h in low for h in _CIDE_SHELL_HINT) and not any(c in raw for c in "*?[{\\$`"):
             return None
         cmd = _shell_scan(ev)
-        if not (patterns.cloud_ide_shell_path_hit(cmd)
+        cd_in = bool(patterns.CLOUD_IDE_CD_RE.search(cmd) or patterns.CLOUD_IDE_CD_RE.search(raw))
+        if not (cd_in
+                or patterns.cloud_ide_shell_path_hit(cmd)
                 or patterns.cloud_ide_shell_path_hit(raw)
                 or patterns.cloud_ide_shell_dir_hit(cmd)
                 or patterns.cloud_ide_shell_dir_hit(raw)):
             return None
-        if _cide_shell_benign(raw) and _cide_surface_benign(cmd, raw):
+        # After a `cd` into a required dir, a bare relative redirect target
+        # (`> dev.nix`) IS the config: every redirect counts (QA round 6).
+        if _cide_shell_benign(raw, strict=cd_in) and _cide_surface_benign(cmd, raw, strict=cd_in):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
                 or _cide_allowed_by_policy(cfg, raw)):

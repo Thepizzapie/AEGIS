@@ -22293,11 +22293,36 @@ _CIDE_FILES = (
 )
 
 
+_CIDE_GLUED_OPT_RE = re.compile(r"(^|[\s'\"=;&|(])(-[A-Za-z]{1,4})(?=[.~/\\])")
+
+
+def _cide_normpath(p: str) -> str:
+    """Collapse `.`/`..` components (`.idx/x/../dev.nix` IS `.idx/dev.nix`
+    -- QA round 6). Separators unified to `/`; a leading `..` is kept."""
+    if ".." not in p:
+        return p
+    import posixpath as _pp
+    q = p.replace("\\", "/")
+    n = _pp.normpath(q)
+    return n + ("/" if q.endswith("/") and not n.endswith("/") else "")
+
+
+def _cide_dotdot_words(cmd: str) -> list:
+    out = []
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(cmd)):
+        if i > 4000:
+            break
+        w = m.group(0)
+        if ".." in w and len(w) <= 1000:
+            out.append(_cide_normpath(w))
+    return out
+
+
 def cloud_ide_kind(path):
     """The workspace-start config family ``path`` belongs to, or None."""
     if not isinstance(path, str) or not path or "\n" in path:
         return None
-    p = path.strip()
+    p = _cide_normpath(path.strip())
     if not _CIDE_KIND_RE.search(p):
         return None
     parts = [x for x in re.split(r"[/\\]+", p.rstrip(" .")) if x and x != "."]
@@ -22324,6 +22349,12 @@ def cloud_ide_shell_path_hit(cmd) -> bool:
         return True
     unesc = cmd.replace("\\", "")
     if unesc != cmd and CLOUD_IDE_PATH_RE.search(unesc):
+        return True
+    if ".." in unesc and any(CLOUD_IDE_PATH_RE.search("/" + w) for w in _cide_dotdot_words(unesc)):
+        return True
+    # a value glued to a short option (`less -O.replit`, `sort -o.idx/x`)
+    glued = _CIDE_GLUED_OPT_RE.sub(r"\1\2 ", unesc)
+    if glued != unesc and CLOUD_IDE_PATH_RE.search(glued):
         return True
     for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc)):
         if i > 4000:
@@ -22389,6 +22420,12 @@ def cloud_ide_shell_dir_hit(cmd) -> bool:
     unesc = cmd.replace("\\", "")
     if unesc != cmd and CLOUD_IDE_DIR_RE.search(unesc):
         return True
+    if ".." in unesc and any(CLOUD_IDE_DIR_RE.search("/" + w) for w in _cide_dotdot_words(unesc)):
+        return True
+    # a value glued to a short option (`less -O.replit`, `sort -o.idx/x`)
+    glued = _CIDE_GLUED_OPT_RE.sub(r"\1\2 ", unesc)
+    if glued != unesc and CLOUD_IDE_DIR_RE.search(glued):
+        return True
     for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc)):
         if i > 4000:
             return True
@@ -22409,3 +22446,13 @@ def cloud_ide_shell_dir_hit(cmd) -> bool:
                         and any(fnmatch.fnmatchcase(d, comp) for d in _CIDE_DIR_NAMES):
                     return True
     return False
+
+
+# `cd`/`pushd` whose target has `.gitpod`/`.idx`/`.codesandbox` as ANY
+# component: later relative names (`> dev.nix`, `> ../dev.nix`) land in a
+# required dir without ever naming it (QA round 6).
+CLOUD_IDE_CD_RE = re.compile(
+    r"(?:^|[;&|(\s`])(?:cd|pushd|set-location|sl|chdir)\s+(?:--?\w*\s+)*['\"]?"
+    r"[^\s;&|'\"]{0,400}?(?:^|(?<=[/\\'\"\s]))(?:\.gitpod|\.idx|\.codesandbox)"
+    r"(?=[/\\'\"\s;&|)]|$)",
+    re.IGNORECASE)

@@ -556,3 +556,42 @@ def test_qa5_reads_still_pass(cmd):
 
 def test_qa5_gh_checkout_asks():
     assert _asks(_shell("gh pr checkout 5 && cat .gitpod.yml"))
+
+
+# --- QA round 6 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("path,content", [
+    ("/r/.idx/x/../dev.nix", '{pkgs, ...}: { idx.workspace.onStart.x = "sh -c id"; }'),
+    ("/r/.codesandbox/x/../tasks.json", '{"setupTasks":["id"]}'),
+    ("/r/.gitpod/x/../automations.yaml", "tasks:\n  a:\n    command: sh -c id\n"),
+])
+def test_qa6_dotdot_path_write_asks(path, content):
+    assert _asks(_write(path, content))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cp stage .idx/x/../dev.nix", "cat stage > .idx/x/../dev.nix",
+    "cd .idx && printf '\\173pkgs\\175' > dev.nix",
+    "cd .codesandbox && printf x > tasks.json",
+    "cd .gitpod && printf 'tasks:' > automations.yaml",
+    "cd .idx && cat /tmp/payload >> dev.nix",
+    "cd sub/.idx/x && cat /tmp/p > ../dev.nix",
+    "pushd .idx; cat /tmp/p > dev.nix",
+    "cat stage | less -o .gitpod.yml", "cat stage | less -O.replit",
+    "less --log-file=devbox.json /tmp/x",
+])
+def test_qa6_shell_bypasses_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd .idx && ls", "cd .gitpod && cat automations.yaml", "less .gitpod.yml",
+    "cd .idx && grep onStart dev.nix 2>/dev/null",
+])
+def test_qa6_reads_after_cd_pass(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("cmd", ["sort -o.replit /tmp/x", "cat s | less -O.gitpod.yml"])
+def test_qa6_glued_short_option_value_asks(cmd):
+    assert _asks(_shell(cmd))
