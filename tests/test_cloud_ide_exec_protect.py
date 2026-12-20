@@ -528,7 +528,31 @@ def test_qa4_git_option_abbreviations_ask(cmd):
     "git log --oneline -n 5 -- .gitpod.yml", "git diff --cached --stat .replit",
     "git commit -am 'tweak .gitpod.yml'", "git grep -n init .gitpod.yml",
     "git log --format='%h %s' -- devbox.json", "git status --porcelain .replit",
-    "git commit -m '-x in .gitpod.yml'",
 ])
 def test_qa4_common_git_reads_still_pass(cmd):
     assert _rule(_shell(cmd)) is None
+
+
+# --- QA round 5 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "yq -yi '.tasks[0].init=\"bash /tmp/p\"' .gitpod.yml", "yq -Yi '.a=1' .gitpod.yml",
+    "yq -ySi '.a=1' .gitpod.yml", "jq -ri '.a' .gitpod.yml", "gojq -yi '.a=1' devbox.json",
+    "yq -s '.a' .gitpod.yml", "yq --inplace '.a=1' .replit", "jq -f /tmp/x devbox.json",
+    "git grep -n -O'cp /tmp/x devbox.json;:' foo", "git grep -m -O'cp /tmp/x .gitpod.yml;:' foo",
+    "git log -n --output=.gitpod.yml", "git grep -e -O'x' n .replit",
+])
+def test_qa5_bundled_flags_and_value_skip_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "jq -r .packages devbox.json", "yq -y '.tasks' .gitpod.yml", "jq -c . devbox.json",
+    "git log -n 5 -- .replit", "git commit -m 'fix .gitpod.yml'", "git grep -n -e init .gitpod.yml",
+])
+def test_qa5_reads_still_pass(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa5_gh_checkout_asks():
+    assert _asks(_shell("gh pr checkout 5 && cat .gitpod.yml"))

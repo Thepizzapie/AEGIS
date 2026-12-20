@@ -33467,6 +33467,12 @@ _CIDE_GIT_SAFE_LONG = frozenset((
     "no-renames", "find-renames", "relative", "date", "show-signature", "no-pager",
 ))
 _CIDE_GIT_SAFE_SHORT_RE = re.compile(r"[amnpsuAvilwEeFqLNhrRSUz0-9]{1,8}")
+_CIDE_JQ_SAFE_LONG = frozenset((
+    "raw-output", "compact-output", "sort-keys", "monochrome-output", "color-output",
+    "yaml-output", "yaml-roundtrip", "exit-status", "tab", "join-output", "ascii-output",
+    "null-input", "no-colors", "colors", "unwrapScalar",
+))
+_CIDE_JQ_SAFE_SHORT_RE = re.compile(r"[rcSMCjaYyeP]{1,8}")
 _CIDE_FIND_BAD = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
                             "-fprint0", "-fprintf", "-fls"))
 
@@ -33523,16 +33529,31 @@ def _cide_seg_reads(seg: str) -> bool:
             elif o.startswith("-") and len(o) > 1:
                 if not _CIDE_GIT_SAFE_SHORT_RE.fullmatch(o[1:]):
                     return False
-                if o[-1] in "meFn" and "=" not in o and i + 1 < len(rest):
-                    i += 1                     # its value word (`-m 'msg'`)
+            # No value-skipping: a word after `-m`/`-e`/`-n` that itself
+            # starts with `-` is judged as an option (QA round 5: `git grep
+            # -n -O'cmd'` hid -O behind a skipped "value"). A commit
+            # message starting with `-` asks (accepted).
             i += 1
         return True
     if verb in ("jq", "yq", "gojq", "jaq"):
-        return not any(a.startswith(("-i", "-s", "--split")) or "inplace" in a.lower()
-                       or "in-place" in a.lower() or a.startswith("--from-file")
-                       for a in args if a.startswith("-"))
+        # Options ALLOWLISTED (QA round 5: bundled `yq -yi` hid in-place
+        # mode from a `-i` prefix check). Output-format flags only; no
+        # value-taking options, no -i/-s/-f/--split/--in-place.
+        for a in args:
+            if a == "--":
+                break
+            if a.startswith("--"):
+                if a[2:].split("=", 1)[0].lower() not in _CIDE_JQ_SAFE_LONG:
+                    return False
+            elif a.startswith("-") and len(a) > 1:
+                if not _CIDE_JQ_SAFE_SHORT_RE.fullmatch(a[1:]):
+                    return False
+        return True
     if verb == "gh":
-        return bool(args) and args[0].lower() in ("pr", "issue")
+        # `gh pr checkout` rewrites the worktree: only remote/read actions.
+        return (len(args) >= 2 and args[0].lower() in ("pr", "issue")
+                and args[1].lower() in ("view", "list", "create", "diff", "status",
+                                        "comment", "checks"))
     if verb == "find":
         return not any(a.lower() in _CIDE_FIND_BAD for a in args)
     return False
@@ -33701,7 +33722,12 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     devbox.json;:'`` (= ``--open-files-in-pager``, run via the shell) slipped
     the option blocklist -- git options after a read subcommand are now
     ALLOWLISTED; the scan surface's appended copy is judged separately so
-    it isn't read as more git arguments."""
+    it isn't read as more git arguments. Round 5: bundled short flags hid
+    in-place mode (``yq -yi ...`` really rewrites ``.gitpod.yml``) and a
+    git value-skip swallowed ``-O`` (``git grep -n -O'cmd'``) -- jq/yq
+    options are now allowlisted too, git values are never skipped, and
+    ``gh`` is limited to pr/issue view/list/create/diff/status/comment/
+    checks (``gh pr checkout`` rewrites the worktree)."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
