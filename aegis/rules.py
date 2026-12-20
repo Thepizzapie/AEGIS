@@ -32809,9 +32809,6 @@ _CIDE_REPLIT_RX = re.compile(r"(?<![\w-])[\"']?(run|onBoot|compile|build|command
                              re.IGNORECASE)
 _CIDE_NIX_EXEC_SEGS = frozenset(("oncreate", "onstart", "command", "shellhook",
                                  "extensions", "imports"))
-_CIDE_NIX_ATTR_RE = re.compile(
-    r"(?<![\w'\".-])((?:[A-Za-z_][\w'-]*|\"[^\"\n]{0,200}\")"
-    r"(?:\s*\.\s*(?:[A-Za-z_][\w'-]*|\"[^\"\n]{0,200}\"))*)\s*=(?![=>])")
 _CIDE_ENV_ASSIGN_RE = re.compile(r"[\"']?([A-Za-z_]\w{0,80})[\"']?\s*[=:]")
 
 
@@ -32888,12 +32885,31 @@ def _cide_yaml(text: str):
 
     _Loader.add_constructor("tag:yaml.org,2002:map", _mapping)
     try:
-        return _y.load(text, Loader=_Loader)
+        data = _y.load(text, Loader=_Loader)
     except Exception:
         return _CIDE_PARSE_FAIL
+    # Aliases make a small file a huge (shared-reference) tree; walking or
+    # serialising it expanded is exponential (QA round 2: a 417-byte alias
+    # bomb took 18 s). Count nodes as an EXPANDED walk would, with a budget.
+    seen, stack = 0, [data]
+    while stack:
+        x = stack.pop()
+        seen += 1
+        if seen > _CIDE_YAML_MAX_NODES:
+            return _CIDE_TOO_COMPLEX
+        if isinstance(x, dict):
+            stack.extend(x.keys())
+            stack.extend(x.values())
+        elif isinstance(x, (list, tuple)):
+            stack.extend(x)
+        elif isinstance(x, str) and len(x) > _CIDE_MAX_TEXT:
+            return _CIDE_TOO_COMPLEX
+    return data
 
 
 _CIDE_PARSE_FAIL = object()
+_CIDE_TOO_COMPLEX = object()
+_CIDE_YAML_MAX_NODES = 50_000
 
 
 def _cide_json(text: str):
@@ -32940,6 +32956,8 @@ def _cide_json(text: str):
 
 def _cide_gitpod(text: str) -> list:
     data = _cide_yaml(text)
+    if data is _CIDE_TOO_COMPLEX:
+        return [("<YAML too large/complex to judge (alias expansion)>", None)]
     if data is _CIDE_PARSE_FAIL or not isinstance(data, (dict, type(None))):
         return _cide_line_fallback(text, _CIDE_GITPOD_RX)
     if data is None:
@@ -32995,6 +33013,8 @@ def _cide_gitpod(text: str) -> list:
 
 def _cide_gitpod_auto(text: str) -> list:
     data = _cide_yaml(text)
+    if data is _CIDE_TOO_COMPLEX:
+        return [("<YAML too large/complex to judge (alias expansion)>", None)]
     if data is _CIDE_PARSE_FAIL or not isinstance(data, (dict, list, type(None))):
         return _cide_line_fallback(text, _CIDE_AUTO_RX)
     out = []
@@ -33046,29 +33066,26 @@ def _cide_replit(text: str) -> list:
     return out
 
 
-def _cide_nix_value_end(text: str, i: int) -> int:
-    """Index of the `;` ending the Nix value that starts at ``i`` (depth 0,
-    outside strings/comments), or len(text)."""
-    n, depth = len(text), 0
+_CIDE_NIX_MAX_TOKENS = 200_000
+_CIDE_NIX_MAX_FINDINGS = 200
+_CIDE_NIX_MAX_VALUE_TOKENS = 4000
+_CIDE_NIX_MAX_WORK = 400_000
+_CIDE_NIX_IDENT_RE = re.compile(r"[A-Za-z_][\w'-]*")
+_CIDE_NIX_TOO_COMPLEX = ("<dev.nix too complex to judge>", None)
+
+
+def _cide_nix_tokens(text: str):
+    """One linear pass over Nix text: (kind, text) tokens with comments
+    dropped and each string literal ("..." / ''...'', including `${...}`
+    interpolation) kept as ONE token. Kinds: id, str, op (`.`, `=`, `;`,
+    `==`, ...), open, close. None past the token cap."""
+    toks, i, n = [], 0, len(text)
     while i < n:
+        if len(toks) > _CIDE_NIX_MAX_TOKENS:
+            return None
         c = text[i]
-        if c == '"':
+        if c.isspace():
             i += 1
-            while i < n and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-            i += 1
-            continue
-        if text.startswith("''", i):
-            i += 2
-            while i < n:
-                if text.startswith("'''", i) or text.startswith("''$", i) \
-                        or text.startswith("''\\", i):
-                    i += 3
-                    continue
-                if text.startswith("''", i):
-                    i += 2
-                    break
-                i += 1
             continue
         if c == "#":
             j = text.find("\n", i)
@@ -33078,42 +33095,142 @@ def _cide_nix_value_end(text: str, i: int) -> int:
             j = text.find("*/", i + 2)
             i = n if j < 0 else j + 2
             continue
+        if c == '"' or text.startswith("''", i):
+            ind = c != '"'
+            j = i + (2 if ind else 1)
+            depth = 0
+            while j < n:
+                if depth == 0:
+                    if ind:
+                        if text.startswith("'''", j) or text.startswith("''$", j) \
+                                or text.startswith("''\\", j):
+                            j += 3
+                            continue
+                        if text.startswith("''", j):
+                            j += 2
+                            break
+                    else:
+                        if text[j] == "\\":
+                            j += 2
+                            continue
+                        if text[j] == '"':
+                            j += 1
+                            break
+                if text.startswith("${", j):
+                    depth += 1
+                    j += 2
+                    continue
+                if depth and text[j] == "{":
+                    depth += 1
+                elif depth and text[j] == "}":
+                    depth -= 1
+                j += 1
+            toks.append(("str", text[i:j]))
+            i = j
+            continue
+        m = _CIDE_NIX_IDENT_RE.match(text, i)
+        if m:
+            toks.append(("id", m.group(0)))
+            i = m.end()
+            continue
         if c in "{[(":
-            depth += 1
-        elif c in "}])":
-            if depth == 0:
-                return i
-            depth -= 1
-        elif c == ";" and depth == 0:
-            return i
+            toks.append(("open", c))
+            i += 1
+            continue
+        if c in "}])":
+            toks.append(("close", c))
+            i += 1
+            continue
+        two = text[i:i + 2]
+        if two in ("==", "=>", "!=", "<=", ">=", "//", "++", "&&", "||", "->"):
+            toks.append(("op", two))
+            i += 2
+            continue
+        toks.append(("op", c))
         i += 1
-    return n
+    return toks
 
 
 def _cide_nix(text: str) -> list:
     """`.idx/dev.nix`: every attribute assignment whose path names a
     lifecycle hook (`onCreate`/`onStart`), a preview `command`, a
     `shellHook`, `extensions` or `imports`, and every dangerous variable in
-    an `env` set. Text-level (Nix is not parsed); over-reports nested
-    assignments, which only matters for what a change ADDS."""
+    an `env` set. Tokenised in one linear pass (comments dropped, strings
+    atomic); the value is the token run up to the `;` / closing bracket at
+    the assignment's own depth, found by a single backward sweep -- so a
+    comment-only change inside a hook block is not a new finding, and
+    adversarial nesting stays linear (QA round 2)."""
+    toks = _cide_nix_tokens(text)
+    if toks is None:
+        return [_CIDE_NIX_TOO_COMPLEX]
+    n = len(toks)
+    level = [0] * n
+    d = 0
+    for i, (k, _v) in enumerate(toks):
+        if k == "close":
+            level[i] = d               # inner level of the block it closes
+            d = max(0, d - 1)
+        else:
+            level[i] = d
+            if k == "open":
+                d += 1
+    end = [n] * n
+    nxt = {}
+    for i in range(n - 1, -1, -1):
+        k, v = toks[i]
+        if k == "close" or (k == "op" and v == ";"):
+            nxt[level[i]] = i
+        end[i] = nxt.get(level[i], n)
     out = []
-    for m in _CIDE_NIX_ATTR_RE.finditer(text):
-        segs = [s.strip().strip('"').lower() for s in re.split(r"\s*\.\s*", m.group(1))]
-        start = m.end()
-        end = _cide_nix_value_end(text, start)
-        val = re.sub(r"\s+", " ", text[start:end]).strip()
-        name = ".".join(re.split(r"\s*\.\s*", m.group(1).strip()))
-        if any(s in _CIDE_NIX_EXEC_SEGS for s in segs):
+    work = 0
+    i = 0
+    while i < n:
+        k, v = toks[i]
+        if not (k == "op" and v == "="):
+            i += 1
+            continue
+        # attrpath immediately before `=`: (id|str) ("." (id|str))*
+        j = i - 1
+        segs = []
+        while j >= 0 and toks[j][0] in ("id", "str"):
+            segs.append(toks[j][1])
+            if j - 1 >= 0 and toks[j - 1] == ("op", "."):
+                j -= 2
+                continue
+            break
+        if not segs:
+            i += 1
+            continue
+        segs.reverse()
+        norm = [s.strip('"').lower() for s in segs]
+        exec_seg = any(s in _CIDE_NIX_EXEC_SEGS for s in norm)
+        if not exec_seg and "env" not in norm:
+            i += 1
+            continue
+        stop = end[i]
+        work += min(stop - i, _CIDE_NIX_MAX_VALUE_TOKENS)
+        if work > _CIDE_NIX_MAX_WORK:
+            return [_CIDE_NIX_TOO_COMPLEX]
+        span = toks[i + 1:min(stop, i + 1 + _CIDE_NIX_MAX_VALUE_TOKENS)]
+        val = " ".join(t for _k, t in span)
+        if stop - i - 1 > _CIDE_NIX_MAX_VALUE_TOKENS:
+            val += " <truncated>"
+        name = ".".join(s.strip('"') for s in segs)
+        if exec_seg:
             out.append((name, val))
-        elif "env" in segs:
-            i = segs.index("env")
-            if i + 1 < len(segs):
-                if _cide_dangerous_env(re.split(r"\s*\.\s*", m.group(1))[i + 1].strip('" ')):
+        elif "env" in norm:
+            e = norm.index("env")
+            if e + 1 < len(segs):
+                if _cide_dangerous_env(segs[e + 1].strip('"')):
                     out.append((name, val))
             else:
-                for m2 in _CIDE_ENV_ASSIGN_RE.finditer(val):
-                    if _cide_dangerous_env(m2.group(1)):
-                        out.append((f"{name}.{m2.group(1)}", val))
+                for a, b in zip(span, span[1:]):
+                    if a[0] in ("id", "str") and b == ("op", "=") \
+                            and _cide_dangerous_env(a[1].strip('"')):
+                        out.append((f"{name}.{a[1].strip(chr(34))}", val))
+        if len(out) > _CIDE_NIX_MAX_FINDINGS:
+            return [_CIDE_NIX_TOO_COMPLEX]
+        i += 1
     return out
 
 
@@ -33214,6 +33331,11 @@ def _cide_new_findings_text(kind: str, before, after) -> list:
     now = _cide_findings(kind, after)
     if before is None:
         return now
+    # A "could not judge" marker is never diffed away against the file on
+    # disk: an already-unjudgeable file must not wave every rewrite through.
+    blind = [f for f in now if f[1] is None and str(f[0]).startswith("<")]
+    if blind:
+        return blind
     return list((collections.Counter(now) - collections.Counter(_cide_findings(kind, before))).elements())
 
 
@@ -33320,6 +33442,85 @@ _CIDE_SHELL_HINT = ("gitpod", "replit", "dev.nix", ".idx", "devbox", "codesandbo
                     "stackblitz", "customize_environment")
 
 
+# Shell commands that name a workspace-start config but cannot write it --
+# ordinary git/jq/yq/gh/find handling of a TRACKED repo file (QA round 2:
+# `git add .gitpod.yml`, `jq .packages devbox.json`, `git commit -m
+# '... .gitpod.yml'`, `echo 'see .replit' > NOTES.md` all asked).
+_CIDE_REDIR_RE = re.compile(
+    r"(?:\d*|&)>>?\|?\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s;&|<>()`'\"]+))")
+_CIDE_GIT_READ_SUBS = frozenset(("add", "diff", "log", "status", "show", "blame",
+                                 "ls-files", "grep", "commit", "rm", "shortlog"))
+_CIDE_FIND_BAD = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
+                            "-fprint0", "-fprintf", "-fls"))
+
+
+def _cide_redirect_hits(t: str) -> bool:
+    return (not t or "$" in t or "`" in t
+            or patterns.cloud_ide_shell_path_hit(t) or patterns.cloud_ide_shell_dir_hit(t))
+
+
+def _cide_seg_reads(seg: str) -> bool:
+    if patterns.http_client_rc_shell_only_reads(seg):
+        return True
+    try:
+        words = shlex.split(seg, comments=False, posix=True)
+    except ValueError:
+        return False
+    if not words:
+        return True
+    if "=" in words[0] or "/" in words[0] or "\\" in words[0]:
+        return False
+    verb, args = words[0].lower(), words[1:]
+    if verb == "git":
+        if not args or args[0].lower() not in _CIDE_GIT_READ_SUBS:
+            return False
+        return not any(a.startswith(("--output", "-O", "--open-files-in-pager", "--ext-diff",
+                                     "-c", "--exec"))
+                       for a in args[1:])
+    if verb in ("jq", "yq", "gojq", "jaq"):
+        return not any(a.startswith(("-i", "-s", "--split")) or "inplace" in a.lower()
+                       or "in-place" in a.lower() or a.startswith("--from-file")
+                       for a in args if a.startswith("-"))
+    if verb == "gh":
+        return bool(args) and args[0].lower() in ("pr", "issue")
+    if verb == "find":
+        return not any(a.lower() in _CIDE_FIND_BAD for a in args)
+    return False
+
+
+def _cide_shell_benign(cmd: str) -> bool:
+    if not isinstance(cmd, str):
+        return False
+
+    def _strip(m):
+        t = next((g for g in m.groups() if g is not None), "")
+        return m.group(0) if _cide_redirect_hits(t) else " "
+    s2 = _CIDE_REDIR_RE.sub(_strip, cmd)
+    if ">" in patterns._HTTP_RC_HARMLESS_REDIR_RE.sub(" ", s2):
+        return False
+    segs = patterns.shell_segments(s2)
+    if segs is None:
+        return False
+    return all(_cide_seg_reads(seg) for seg in segs)
+
+
+
+_CIDE_DEST_KEY_WORDS = frozenset(("destination", "dest", "dst", "target", "to", "output",
+                                  "out", "new", "outdir", "into"))
+
+
+def _cide_dest_strings(a, _depth: int = 0) -> list:
+    out = []
+    if _depth > 8 or not isinstance(a, dict):
+        return out
+    for k, v in a.items():
+        if isinstance(v, dict):
+            out.extend(_cide_dest_strings(v, _depth + 1))
+        elif _http_rc_words(k) & _CIDE_DEST_KEY_WORDS:
+            out.extend(str(x) for x in _flatten_strings(v))
+    return out
+
+
 def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     r"""Ask before an agent plants a command that a cloud / hosted dev
     environment runs automatically when a workspace is created, started or
@@ -33414,7 +33615,17 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     path -- the directory check above closes it; (b) a valid YAML complex
     key (``? [a]``) made PyYAML fail and the anchored line-scan fallback
     missed a flow-style ``tasks: [{init: x}]`` -- complex keys now load,
-    and every fallback scan finds a key anywhere on a line."""
+    and every fallback scan finds a key anywhere on a line. Round 2
+    (independent FP/integration review): a 417-byte YAML alias bomb took
+    18 s (expanded-node budget, fails closed); the Nix regex scanner was
+    quadratic (replaced by a linear tokenizer that also drops comments and
+    strings, so comment-only hook edits pass); ordinary ``git add/diff/log/
+    commit``, ``jq``/``yq`` reads, ``gh pr`` and redirects into unrelated
+    files asked (narrow read allowlist); the directory check asked on any
+    file under ``.idx/`` and on MCP moves OUT of it (now bare dir / glob
+    tail, destination keys only); a doc quoting a diff asked (hg's content
+    exemption); an unjudgeable marker could be diffed away against an
+    already-unjudgeable file (never diffed now)."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -33459,8 +33670,9 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             # required parent dirs lands a staged file there (QA round 1).
             if (_http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS
                     and not _http_rc_mcp_read_only(ev)):
-                for s_ in _flatten_strings(a):
-                    s_ = str(s_)
+                # Only DESTINATION-shaped keys: moving a file OUT of `.idx`
+                # is not a plant (QA round 2).
+                for s_ in _cide_dest_strings(a):
                     if "\n" not in s_ and patterns.CLOUD_IDE_DIR_RE.search(s_.strip()):
                         p, kind = s_.strip(), None
                         found = [("<file copied/moved into a workspace-config directory>", None)]
@@ -33473,7 +33685,15 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                         kind = patterns.cloud_ide_kind(p)
                         break
                 if not p:
+                    # A doc being written that merely QUOTES a diff of one of
+                    # these files is not a patch to it (as hg; QA round 2).
+                    exempt = set()
+                    if _path(ev) and "\n" not in _path(ev):
+                        exempt = {"content", "contents", "text", "body", "file_content",
+                                  "new_content"}
                     for k_, v_ in a.items():
+                        if str(k_) in exempt:
+                            continue
                         for s_ in _flatten_strings({k_: v_}):
                             s_ = str(s_)
                             if "\n" not in s_:
@@ -33501,10 +33721,12 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         if (os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
                 or _cide_allowed_by_policy(cfg, p)):
             return None
-        who = _CIDE_TOOL_NAMES.get(kind or "", "a cloud dev environment")
+        what = (f"'{p}' is a {_CIDE_TOOL_NAMES[kind]} workspace-start config and "
+                "this write adds something it runs" if kind in _CIDE_TOOL_NAMES
+                else f"This call writes into a cloud dev-environment workspace-start "
+                     f"config location ('{p}') and its content can't be judged here")
         return _finish(Decision(action, "cloud-ide-exec-protect",
-                         f"'{p}' is a {who} workspace-start config and this write "
-                         f"adds something it runs ({_cide_describe(found)}). " + tail
+                         f"{what} ({_cide_describe(found)}). " + tail
                          + "Review the change, then confirm with "
                          "AEGIS_ALLOW_CLOUD_IDE_EXEC=1; a spawned agent cannot."))
 
@@ -33521,8 +33743,7 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                 or patterns.cloud_ide_shell_dir_hit(cmd)
                 or patterns.cloud_ide_shell_dir_hit(raw)):
             return None
-        if (patterns.http_client_rc_shell_only_reads(cmd)
-                and patterns.http_client_rc_shell_only_reads(raw)):
+        if _cide_shell_benign(cmd) and _cide_shell_benign(raw):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
                 or _cide_allowed_by_policy(cfg, raw)):

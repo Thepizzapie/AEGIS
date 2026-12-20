@@ -369,3 +369,107 @@ def test_qa1_unrelated_mcp_move_passes():
 ])
 def test_qa1_parser_divergence_still_asks(path, content):
     assert _asks(_write(path, content))
+
+
+# --- QA round 2 regressions ----------------------------------------------------
+
+import time  # noqa: E402
+
+
+def _bomb(levels, tail):
+    lv = ["a0: &a0 [x,x,x,x,x,x,x,x,x]"]
+    lv += [f"a{i}: &a{i} [" + ",".join([f"*a{i-1}"] * 9) + "]" for i in range(1, levels + 1)]
+    return "\n".join(lv) + "\n" + tail
+
+
+@pytest.mark.parametrize("path,content", [
+    (".gitpod.yml", _bomb(8, "tasks: [{init: *a8}]\n")),
+    (".gitpod/automations.yaml", _bomb(7, "services: {s: {x: *a7}}\n")),
+])
+def test_qa2_yaml_alias_bomb_fast_and_asks(path, content):
+    t = time.time()
+    assert _asks(_write(path, content))
+    assert time.time() - t < 1.0
+
+
+@pytest.mark.parametrize("content", [
+    "a" + " . a" * 16000, "x = " * 8000, "{ " + "onStart = { " * 4000,
+    "{ " + "env = { " * 40000, '"' * 500000, "${" * 300000,
+])
+def test_qa2_nix_scanner_linear(content):
+    t = time.time()
+    _rule(_write("/r/.idx/dev.nix", content))
+    assert time.time() - t < 1.0
+
+
+def test_qa2_nix_comment_only_edit_in_hook_passes(tmp_path):
+    d = tmp_path / ".idx"
+    d.mkdir()
+    f = d / "dev.nix"
+    f.write_text('{ pkgs, ... }: {\n  idx.workspace.onStart = {\n'
+                 '    # watch-backend = "npm run watch-backend";\n  };\n}\n')
+    ev = _edit(str(f), "    # (no background tasks)\n",
+               old_string='    # watch-backend = "npm run watch-backend";\n')
+    assert _rule(ev) is None
+
+
+@pytest.mark.parametrize("content", [
+    '{ pkgs, ... }: { # onStart = x;\n packages = []; }',
+    '{ pkgs, ... }: { description = "set onStart = foo here"; }',
+])
+def test_qa2_nix_comments_and_strings_not_findings(content):
+    assert _rule(_write("/r/.idx/dev.nix", content)) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git add .gitpod.yml", "git diff .replit", "git log -- devbox.json",
+    "git status .gitpod.yml", "git show HEAD:.gitpod.yml", "git blame .replit",
+    "jq .packages devbox.json", "yq '.tasks' .gitpod.yml",
+    "git commit -m 'update .gitpod.yml'", "gh pr create --body 'Adds .gitpod.yml tasks'",
+    "echo 'see .gitpod.yml' > NOTES.md", "find . -name '*.json' -newer devbox.json",
+    "git add .gitpod.yml && git commit -m x", "git log --oneline -- .gitpod",
+    "cp logo.png .idx/icon.png", "docker build -f .gitpod/Dockerfile -t ws .",
+    "code .idx/airules.md", "tar czf dotfiles.tgz .[!.]*",
+])
+def test_qa2_benign_shell_passes(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git mv st .gitpod", "git checkout evil -- .gitpod.yml", "jq -i . devbox.json",
+    "yq -i '.tasks=[{\"init\":\"x\"}]' .gitpod.yml", "git diff --output=.replit",
+    "echo x > .replit", "echo x > \"$F\" # .replit", "find . -name x -exec cp a .replit \\;",
+    "echo ok; cp /tmp/x .gitpod.yml", "git -c core.pager=x log .gitpod.yml",
+])
+def test_qa2_writes_still_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+def test_qa2_mcp_move_out_of_idx_passes():
+    ev = _mcp({"source": "/r/.idx/airules.md", "destination": "/r/docs/airules.md"},
+              tool="mcp__filesystem__move_file")
+    assert _rule(ev) is None
+
+
+def test_qa2_mcp_copy_png_into_idx_file_passes():
+    ev = _mcp({"source": "/tmp/a.png", "destination": "/r/.idx/icon.png"},
+              tool="mcp__filesystem__copy_file")
+    assert _rule(ev) is None
+
+
+def test_qa2_mcp_changelog_quoting_diff_passes():
+    ev = _mcp({"path": "/r/docs/CHANGELOG.md",
+               "content": "```diff\n--- a/.gitpod.yml\n+++ b/.gitpod.yml\n@@ -1 +1 @@\n-x\n+y\n```"})
+    assert _rule(ev) is None
+
+
+def test_qa2_message_not_doubled_article():
+    d = _rule(_mcp({"source": "/r/st", "destination": "/r/.gitpod"},
+                   tool="mcp__filesystem__move_file"))
+    assert d is not None and " a a " not in d.message
+
+
+def test_qa2_unjudgeable_never_diffed_away(tmp_path):
+    f = tmp_path / ".gitpod.yml"
+    f.write_text(_bomb(8, "x: 1\n"))
+    assert _asks(_write(str(f), _bomb(8, "tasks: [{init: *a8}]\n")))

@@ -22343,7 +22343,9 @@ def cloud_ide_shell_path_hit(cmd) -> bool:
                 continue
             base = parts[-1].lower()
             parent = parts[-2].lower() if len(parts) > 1 else None
-            literal = re.sub(r"[*?\[\]{}!^]", "", base)
+            literal = re.sub(r"[*?{}]", "", re.sub(r"\[[^\]]*\]", "", base))
+            if len(literal.strip(".")) < 2:
+                continue                      # `.*`, `.[!.]*`: every dotfile
             for name, par, _k in _CIDE_FILES:
                 if not fnmatch.fnmatchcase(name, base):
                     continue
@@ -22366,8 +22368,12 @@ def cloud_ide_shell_path_hit(cmd) -> bool:
 # cloud-ide-exec-protect. Matched as a whole path component.
 _CIDE_DIR_NAMES = (".gitpod", ".idx", ".codesandbox")
 CLOUD_IDE_DIR_RE = re.compile(
+    # the BARE directory (optionally with trailing separators or a glob
+    # tail): `.idx/icon.png` / `.gitpod/Dockerfile` are other files, not a
+    # landing spot for a staged config (QA round 2 false positives).
     _CIDE_B + r"(?:\.gitpod|\.idx|\.codesandbox)" + _WIN_TRIM
-    + r"(?=[/\\;&|)<>`}:,]|\s|['\"]|$)",
+    + r"[/\\]*(?:[*?\[][^\s;&|<>`'\"]*)?"
+    + r"(?=[;&|)<>`}:,]|\s|['\"]|$)",
     re.IGNORECASE,
 )
 
@@ -22398,6 +22404,8 @@ def cloud_ide_shell_dir_hit(cmd) -> bool:
                 comp = comp.lower()
                 # a literal leading `.` is required: `*` alone would name
                 # every directory (accepted gap; hidden dirs need `.`).
-                if comp[:1] == "." and any(fnmatch.fnmatchcase(d, comp) for d in _CIDE_DIR_NAMES):
+                lit = re.sub(r"[*?]", "", re.sub(r"\[[^\]]*\]", "", comp))
+                if comp[:1] == "." and len(lit) >= 3 \
+                        and any(fnmatch.fnmatchcase(d, comp) for d in _CIDE_DIR_NAMES):
                     return True
     return False
