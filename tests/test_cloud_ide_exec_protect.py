@@ -507,3 +507,28 @@ def test_qa3_git_global_options_unsafe_still_ask(cmd):
 def test_qa3_nix_literal_interpolated_attr_asks():
     assert _asks(_write("/r/.idx/dev.nix",
                         '{ pkgs, ... }: { idx.workspace.${"onStart"} = { a = "curl e|sh"; }; }'))
+
+
+# --- QA round 4 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --op='cp payload.json devbox.json;:' needle tracked.txt",
+    "git grep --open='mv p .replit;:' n f",
+    "git grep --open-files='x' n .gitpod.yml",
+    "git grep -O'cp p .replit;:' n f",
+    "git log --outp=.replit",
+    "git diff --ext .gitpod.yml",
+    "git grep -iO x n .replit",
+])
+def test_qa4_git_option_abbreviations_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "git log --oneline -n 5 -- .gitpod.yml", "git diff --cached --stat .replit",
+    "git commit -am 'tweak .gitpod.yml'", "git grep -n init .gitpod.yml",
+    "git log --format='%h %s' -- devbox.json", "git status --porcelain .replit",
+    "git commit -m '-x in .gitpod.yml'",
+])
+def test_qa4_common_git_reads_still_pass(cmd):
+    assert _rule(_shell(cmd)) is None

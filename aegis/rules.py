@@ -33453,6 +33453,20 @@ _CIDE_REDIR_RE = re.compile(
     r"(?:\d*|&)>>?\|?\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s;&|<>()`'\"]+))")
 _CIDE_GIT_READ_SUBS = frozenset(("add", "diff", "log", "status", "show", "blame",
                                  "ls-files", "grep", "commit", "rm", "shortlog"))
+_CIDE_GIT_SAFE_LONG = frozenset((
+    "oneline", "stat", "shortstat", "numstat", "cached", "staged", "name-only",
+    "name-status", "porcelain", "short", "long", "branch", "all", "no-color", "color",
+    "patch", "follow", "pretty", "format", "since", "until", "after", "before", "author",
+    "committer", "grep", "max-count", "graph", "decorate", "no-decorate", "abbrev-commit",
+    "word-diff", "ignore-space-change", "ignore-all-space", "reverse", "first-parent",
+    "no-merges", "merges", "untracked-files", "ignored", "verbose", "quiet", "message",
+    "amend", "no-edit", "allow-empty", "signoff", "no-verify", "dry-run", "force",
+    "intent-to-add", "update", "line-number", "ignore-case", "files-with-matches",
+    "count", "word-regexp", "extended-regexp", "fixed-strings", "untracked", "heading",
+    "break", "show-email", "root", "summary", "unified", "full-index", "binary",
+    "no-renames", "find-renames", "relative", "date", "show-signature", "no-pager",
+))
+_CIDE_GIT_SAFE_SHORT_RE = re.compile(r"[amnpsuAvilwEeFqLNhrRSUz0-9]{1,8}")
 _CIDE_FIND_BAD = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint",
                             "-fprint0", "-fprintf", "-fls"))
 
@@ -33491,9 +33505,28 @@ def _cide_seg_reads(seg: str) -> bool:
                 return False
         if not args or args[0].lower() not in _CIDE_GIT_READ_SUBS:
             return False
-        return not any(a.startswith(("--output", "-O", "--open-files-in-pager", "--ext-diff",
-                                     "-c", "--exec"))
-                       for a in args[1:])
+        # Options are ALLOWLISTED, not blocklisted: git accepts any
+        # unambiguous abbreviation of a long option, so `git grep --op=CMD`
+        # (= --open-files-in-pager, run through the shell) slipped a prefix
+        # blocklist (QA round 4). Anything unknown -- incl. abbreviations --
+        # is non-read.
+        rest = args[1:]
+        i = 0
+        while i < len(rest):
+            o = rest[i]
+            if o == "--":
+                break
+            if o.startswith("--"):
+                name = o[2:].split("=", 1)[0].lower()
+                if name not in _CIDE_GIT_SAFE_LONG:
+                    return False
+            elif o.startswith("-") and len(o) > 1:
+                if not _CIDE_GIT_SAFE_SHORT_RE.fullmatch(o[1:]):
+                    return False
+                if o[-1] in "meFn" and "=" not in o and i + 1 < len(rest):
+                    i += 1                     # its value word (`-m 'msg'`)
+            i += 1
+        return True
     if verb in ("jq", "yq", "gojq", "jaq"):
         return not any(a.startswith(("-i", "-s", "--split")) or "inplace" in a.lower()
                        or "in-place" in a.lower() or a.startswith("--from-file")
@@ -33503,6 +33536,19 @@ def _cide_seg_reads(seg: str) -> bool:
     if verb == "find":
         return not any(a.lower() in _CIDE_FIND_BAD for a in args)
     return False
+
+
+def _cide_surface_benign(surface: str, raw: str) -> bool:
+    """The de-obfuscated scan surface is the raw command followed by any
+    decoded/unwrapped variants, space-joined; judge the appended part on its
+    own so it isn't read as more arguments of raw's last command."""
+    if not isinstance(surface, str):
+        return False
+    r = (raw or "").strip()
+    rest = surface.strip()
+    while r and rest.startswith(r):
+        rest = rest[len(r):].strip()
+    return not rest or _cide_shell_benign(rest)
 
 
 def _cide_shell_benign(cmd: str) -> bool:
@@ -33650,7 +33696,12 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     a read subcommand no longer asks; ``${"onStart"}`` attr names are
     normalised. Computed attr names (``"on" + "Start"``, ``fromJSON``,
     ``listToAttrs``, ``inherit (import ...)``) remain out of scope as
-    indirect assembly."""
+    indirect assembly. Round 4 (final-pass reviewer): git accepts any
+    unambiguous long-option abbreviation, so ``git grep --op='cp p
+    devbox.json;:'`` (= ``--open-files-in-pager``, run via the shell) slipped
+    the option blocklist -- git options after a read subcommand are now
+    ALLOWLISTED; the scan surface's appended copy is judged separately so
+    it isn't read as more git arguments."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -33772,7 +33823,7 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                 or patterns.cloud_ide_shell_dir_hit(cmd)
                 or patterns.cloud_ide_shell_dir_hit(raw)):
             return None
-        if _cide_shell_benign(cmd) and _cide_shell_benign(raw):
+        if _cide_shell_benign(raw) and _cide_surface_benign(cmd, raw):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
                 or _cide_allowed_by_policy(cfg, raw)):
