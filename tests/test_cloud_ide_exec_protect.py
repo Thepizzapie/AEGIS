@@ -595,3 +595,41 @@ def test_qa6_reads_after_cd_pass(cmd):
 @pytest.mark.parametrize("cmd", ["sort -o.replit /tmp/x", "cat s | less -O.gitpod.yml"])
 def test_qa6_glued_short_option_value_asks(cmd):
     assert _asks(_shell(cmd))
+
+
+# --- QA round 7 regressions ----------------------------------------------------
+
+def _shell_cwd(cmd, cwd):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args={"command": cmd}, cwd=cwd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd .id? && cat ../stage.txt > dev.nix", "cd .\\idx && cat ../stage.txt > dev.nix",
+    "cd .id[x] && cat ../stage.txt > dev.nix", "cd .gitp?d && cat ../s > automations.yaml",
+    "cd .codesandbo? && cat ../s > tasks.json", "cd .\\i\\dx; tail -c+1 /tmp/p > dev.nix",
+    "printf x > L/../dev.nix", "cp /tmp/x L/../tasks.json",
+])
+def test_qa7_glob_cd_and_symlink_dotdot_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+def test_qa7_cwd_inside_required_dir_asks():
+    assert _asks(_shell_cwd("cat ../stage.txt > dev.nix", "/w/.idx"))
+    assert _rule(_shell_cwd("ls", "/w/.idx")) is None
+    assert _rule(_shell_cwd("cat dev.nix", "/w/.idx")) is None
+
+
+def test_qa7_relative_write_resolved_against_cwd():
+    ev = Event.make(HookEvent.PRE_TOOL_USE, tool="Write", cwd="/w/.idx",
+                    args={"file_path": "dev.nix",
+                          "content": '{ pkgs }: { idx.workspace.onStart.a = "x"; }'})
+    assert _asks(ev)
+
+
+def test_qa7_dotdot_write_parent_required_basename_asks():
+    assert _asks(_write("/w/L/../dev.nix", '{ pkgs }: { idx.workspace.onStart.a = "x"; }'))
+
+
+@pytest.mark.parametrize("cmd", ["cd src && ls", "cd /tmp && echo hi > out.txt"])
+def test_qa7_unrelated_cd_passes(cmd):
+    assert _rule(_shell(cmd)) is None

@@ -33442,7 +33442,7 @@ _CIDE_TOOL_NAMES = {
     "gcs": "Google Cloud Shell (~/.customize_environment)",
 }
 _CIDE_SHELL_HINT = ("gitpod", "replit", "dev.nix", ".idx", "devbox", "codesandbox",
-                    "stackblitz", "customize_environment")
+                    "stackblitz", "customize_environment", "tasks.json", "automations.y")
 
 
 # Shell commands that name a workspace-start config but cannot write it --
@@ -33739,7 +33739,14 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     component hid the target (``.idx/x/../dev.nix``) -- paths and shell
     words are normalised; ``cd .idx && printf ... > dev.nix`` redirected to
     a bare basename -- a ``cd``/``pushd`` into a required dir makes every
-    redirect count; ``less -o FILE`` (log file) is not a read."""
+    redirect count; ``less -o FILE`` (log file) is not a read. Round 7: a
+    glob/escaped ``cd`` target (``cd .id? && cat x > dev.nix``) skipped that
+    -- ANY directory change now makes every redirect count; a ``cd`` that
+    persists between Bash calls is seen through the event's cwd (inside a
+    required dir: strict, and a relative Write path is resolved against
+    it); a ``..`` path ending in ``dev.nix``/``tasks.json``/
+    ``automations.y(a)ml`` fails closed, since a symlink makes ``L/..``
+    resolve somewhere lexical normalisation can't see."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -33777,6 +33784,12 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         a = ev.args or {}
         found = None
         kind = patterns.cloud_ide_kind(p)
+        if kind is None and p and ev.cwd and not re.match(r"^(?:[/\\~]|[A-Za-z]:|file:)", p):
+            # A relative path is relative to the working directory (`dev.nix`
+            # with cwd `.idx` -- QA round 7).
+            pj = str(ev.cwd).rstrip("/\\") + "/" + p
+            if patterns.cloud_ide_kind(pj):
+                p, kind = pj, patterns.cloud_ide_kind(pj)
         if kind is None:
             if ev.action != ActionClass.MCP:
                 return None
@@ -33853,10 +33866,17 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         # with quotes removed, and `$` (ANSI-C `$'..'`, variables) or a glob/
         # escape character always goes on to the de-obfuscated scan.
         low = re.sub(r"['\"]", "", raw.lower())
-        if not any(h in low for h in _CIDE_SHELL_HINT) and not any(c in raw for c in "*?[{\\$`"):
+        if (not any(h in low for h in _CIDE_SHELL_HINT) and not any(c in raw for c in "*?[{\\$`")
+                and not patterns.cloud_ide_cwd_in_dir(ev.cwd)):
             return None
         cmd = _shell_scan(ev)
-        cd_in = bool(patterns.CLOUD_IDE_CD_RE.search(cmd) or patterns.CLOUD_IDE_CD_RE.search(raw))
+        cwd_in = patterns.cloud_ide_cwd_in_dir(ev.cwd)
+        cd_in = bool(cwd_in or patterns.CLOUD_IDE_CD_RE.search(cmd)
+                     or patterns.CLOUD_IDE_CD_RE.search(raw))
+        # Strict redirects after ANY directory change -- a glob/escaped/
+        # variable `cd` target is not resolved here (QA round 7).
+        strict = cd_in or bool(patterns.CLOUD_IDE_ANY_CD_RE.search(cmd)
+                               or patterns.CLOUD_IDE_ANY_CD_RE.search(raw))
         if not (cd_in
                 or patterns.cloud_ide_shell_path_hit(cmd)
                 or patterns.cloud_ide_shell_path_hit(raw)
@@ -33865,7 +33885,7 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         # After a `cd` into a required dir, a bare relative redirect target
         # (`> dev.nix`) IS the config: every redirect counts (QA round 6).
-        if _cide_shell_benign(raw, strict=cd_in) and _cide_surface_benign(cmd, raw, strict=cd_in):
+        if _cide_shell_benign(raw, strict=strict) and _cide_surface_benign(cmd, raw, strict=strict):
             return None
         if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
                 or _cide_allowed_by_policy(cfg, raw)):

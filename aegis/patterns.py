@@ -22307,6 +22307,16 @@ def _cide_normpath(p: str) -> str:
     return n + ("/" if q.endswith("/") and not n.endswith("/") else "")
 
 
+def _cide_dotdot_parent_kind(p: str):
+    if ".." not in p:
+        return None
+    base = re.split(r"[/\\]+", p.rstrip(" ."))[-1].lower()
+    for name, par, kind in _CIDE_FILES:
+        if par is not None and base == name:
+            return kind
+    return None
+
+
 def _cide_dotdot_words(cmd: str) -> list:
     out = []
     for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(cmd)):
@@ -22322,7 +22332,15 @@ def cloud_ide_kind(path):
     """The workspace-start config family ``path`` belongs to, or None."""
     if not isinstance(path, str) or not path or "\n" in path:
         return None
-    p = _cide_normpath(path.strip())
+    raw_p = path.strip()
+    p = _cide_normpath(raw_p)
+    if ".." in raw_p:
+        # Lexical `..` is not what the kernel does through a symlink
+        # (`L/../dev.nix` with L -> .idx/x lands in .idx) -- QA round 7:
+        # a parent-required basename reached through `..` fails closed.
+        k = _cide_dotdot_parent_kind(raw_p)
+        if k and not _CIDE_KIND_RE.search(p):
+            return k
     if not _CIDE_KIND_RE.search(p):
         return None
     parts = [x for x in re.split(r"[/\\]+", p.rstrip(" .")) if x and x != "."]
@@ -22350,8 +22368,14 @@ def cloud_ide_shell_path_hit(cmd) -> bool:
     unesc = cmd.replace("\\", "")
     if unesc != cmd and CLOUD_IDE_PATH_RE.search(unesc):
         return True
-    if ".." in unesc and any(CLOUD_IDE_PATH_RE.search("/" + w) for w in _cide_dotdot_words(unesc)):
-        return True
+    if ".." in unesc:
+        for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc)):
+            if i > 4000:
+                return True
+            w = m.group(0)
+            if ".." in w and (_cide_dotdot_parent_kind(w)
+                              or CLOUD_IDE_PATH_RE.search("/" + _cide_normpath(w))):
+                return True
     # a value glued to a short option (`less -O.replit`, `sort -o.idx/x`)
     glued = _CIDE_GLUED_OPT_RE.sub(r"\1\2 ", unesc)
     if glued != unesc and CLOUD_IDE_PATH_RE.search(glued):
@@ -22456,3 +22480,19 @@ CLOUD_IDE_CD_RE = re.compile(
     r"[^\s;&|'\"]{0,400}?(?:^|(?<=[/\\'\"\s]))(?:\.gitpod|\.idx|\.codesandbox)"
     r"(?=[/\\'\"\s;&|)]|$)",
     re.IGNORECASE)
+
+
+# Any change of directory at all (literal, glob, escape, variable): after it,
+# a bare relative name may be a required-dir config (QA round 7).
+CLOUD_IDE_ANY_CD_RE = re.compile(
+    r"(?:^|[;&|(\s`{])(?:builtin\s+|command\s+)?(?:cd|pushd|popd|chdir|set-location|sl|push-location)"
+    r"(?=[\s;&|)]|$)",
+    re.IGNORECASE)
+
+
+def cloud_ide_cwd_in_dir(cwd) -> bool:
+    """True if a working directory is inside `.gitpod`/`.idx`/`.codesandbox`."""
+    if not isinstance(cwd, str) or not cwd:
+        return False
+    parts = [x.lower().rstrip(" .") or x for x in re.split(r"[/\\]+", _cide_normpath(cwd))]
+    return any(x in _CIDE_DIR_NAMES for x in parts)
