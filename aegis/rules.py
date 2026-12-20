@@ -33070,6 +33070,7 @@ _CIDE_NIX_MAX_TOKENS = 200_000
 _CIDE_NIX_MAX_FINDINGS = 200
 _CIDE_NIX_MAX_VALUE_TOKENS = 4000
 _CIDE_NIX_MAX_WORK = 400_000
+_CIDE_NIX_LIT_INTERP_RE = re.compile(r'\$\{\s*("[^"$\\\n]{0,200}")\s*\}')
 _CIDE_NIX_IDENT_RE = re.compile(r"[A-Za-z_][\w'-]*")
 _CIDE_NIX_TOO_COMPLEX = ("<dev.nix too complex to judge>", None)
 
@@ -33160,6 +33161,8 @@ def _cide_nix(text: str) -> list:
     the assignment's own depth, found by a single backward sweep -- so a
     comment-only change inside a hook block is not a new finding, and
     adversarial nesting stays linear (QA round 2)."""
+    # `${"onStart"}` in an attribute path is the literal name (QA round 3).
+    text = _CIDE_NIX_LIT_INTERP_RE.sub(r"\1", text)
     toks = _cide_nix_tokens(text)
     if toks is None:
         return [_CIDE_NIX_TOO_COMPLEX]
@@ -33472,6 +33475,20 @@ def _cide_seg_reads(seg: str) -> bool:
         return False
     verb, args = words[0].lower(), words[1:]
     if verb == "git":
+        # Inert global options before the subcommand (QA round 3: `git
+        # --no-pager diff`, `git -C sub log`); `-c`/`--exec-path`/`--config-env`
+        # and anything unknown stay non-read.
+        while args and args[0].startswith("-"):
+            o = args[0]
+            if o in ("--no-pager", "-P", "--paginate", "-p", "--no-optional-locks",
+                     "--literal-pathspecs", "--no-replace-objects"):
+                args = args[1:]
+            elif o == "-C" and len(args) > 1:
+                args = args[2:]
+            elif o.startswith(("--git-dir=", "--work-tree=")):
+                args = args[1:]
+            else:
+                return False
         if not args or args[0].lower() not in _CIDE_GIT_READ_SUBS:
             return False
         return not any(a.startswith(("--output", "-O", "--open-files-in-pager", "--ext-diff",
@@ -33625,7 +33642,15 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     file under ``.idx/`` and on MCP moves OUT of it (now bare dir / glob
     tail, destination keys only); a doc quoting a diff asked (hg's content
     exemption); an unjudgeable marker could be diffed away against an
-    already-unjudgeable file (never diffed now)."""
+    already-unjudgeable file (never diffed now). Round 3 (fresh reviewer):
+    the raw-text keyword pre-filter ran before de-obfuscation, so an
+    empty-quote split (``cp x dev''box.json``, ``.git'p'od.yml``) skipped the
+    whole shell check -- hints are now matched with quotes removed and any
+    ``$``/backtick goes to the scan; ``git --no-pager``/``-C``/``-P`` before
+    a read subcommand no longer asks; ``${"onStart"}`` attr names are
+    normalised. Computed attr names (``"on" + "Start"``, ``fromJSON``,
+    ``listToAttrs``, ``inherit (import ...)``) remain out of scope as
+    indirect assembly."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -33734,8 +33759,12 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         raw = _cmd(ev)
         if not raw:
             return None
-        low = raw.lower()
-        if not any(h in low for h in _CIDE_SHELL_HINT) and not any(c in raw for c in "*?[{\\"):
+        # The cheap pre-filter must not be defeated by quote splitting
+        # (`dev''box.json`, `.git'p'od.yml` -- QA round 3): hints are matched
+        # with quotes removed, and `$` (ANSI-C `$'..'`, variables) or a glob/
+        # escape character always goes on to the de-obfuscated scan.
+        low = re.sub(r"['\"]", "", raw.lower())
+        if not any(h in low for h in _CIDE_SHELL_HINT) and not any(c in raw for c in "*?[{\\$`"):
             return None
         cmd = _shell_scan(ev)
         if not (patterns.cloud_ide_shell_path_hit(cmd)

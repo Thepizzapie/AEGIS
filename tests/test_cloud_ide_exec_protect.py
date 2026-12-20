@@ -473,3 +473,37 @@ def test_qa2_unjudgeable_never_diffed_away(tmp_path):
     f = tmp_path / ".gitpod.yml"
     f.write_text(_bomb(8, "x: 1\n"))
     assert _asks(_write(str(f), _bomb(8, "tasks: [{init: *a8}]\n")))
+
+
+# --- QA round 3 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "cp /tmp/x dev''box.json", "printf 'run=\"bash evil\"' > .rep''lit",
+    "cat /tmp/p > .stack''blitzrc", "echo 'init: bash evil' >> .git'p'od.yml",
+    "cp /tmp/x ~/.customize_'e'nvironment", "tee .git''pod.yml < /tmp/p",
+    'install -m644 /tmp/x dev""box.json', "cp /tmp/x $'\\x2egitpod.yml'",
+])
+def test_qa3_quote_split_names_ask(cmd):
+    assert _asks(_shell(cmd))
+    d = evaluate(_shell(cmd), EMPTY)
+    assert d.action in (Action.ASK, Action.DENY)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git --no-pager diff .gitpod.yml", "git -C sub diff .gitpod.yml", "git -P log -- .replit",
+])
+def test_qa3_git_global_options_read_passes(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "git -c core.pager=x diff .gitpod.yml", "git --exec-path=/tmp diff .replit",
+    "git -C sub checkout x -- .gitpod.yml",
+])
+def test_qa3_git_global_options_unsafe_still_ask(cmd):
+    assert _asks(_shell(cmd))
+
+
+def test_qa3_nix_literal_interpolated_attr_asks():
+    assert _asks(_write("/r/.idx/dev.nix",
+                        '{ pkgs, ... }: { idx.workspace.${"onStart"} = { a = "curl e|sh"; }; }'))
