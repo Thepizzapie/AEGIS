@@ -13256,6 +13256,7 @@ _FETCH_HUMAN_ESCAPABLE = (
     (patterns.LINT_CONFIG_PATH_RE, "a linter/test-runner config (.pylintrc/mypy.ini/pytest.ini/.rubocop.yml/.prettierrc/pyproject.toml)"),
     (patterns.PYB_PATH_RE, "a Python build-entry file (setup.py, pyproject.toml, setup.cfg, hatch_build.py, pdm_build.py)"),
     (patterns.HG_CONFIG_PATH_RE, "a Mercurial config file (.hg/hgrc, ~/.hgrc, Mercurial.ini, hgrc.d/*.rc)"),
+    (patterns.CLOUD_IDE_PATH_RE, "a cloud dev-environment workspace-start config (.gitpod.yml, .replit, .idx/dev.nix, devbox.json, .codesandbox/tasks.json, .stackblitzrc, ~/.customize_environment)"),
 )
 
 
@@ -32771,6 +32772,723 @@ def rule_hg_config_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- Cloud dev-environment workspace-start exec hijack ---------------------
+#
+# Gitpod / Replit / Firebase Studio (IDX) / devbox / CodeSandbox / StackBlitz
+# / Google Cloud Shell each read a repo (or home) file that says what to RUN
+# when a workspace is created, started or opened. See
+# rule_cloud_ide_exec_protect for the threat model.
+_CIDE_MAX_TEXT = 1 << 20
+_CIDE_TOO_LARGE = ("<config too large to judge>", None)
+# Images Gitpod publishes for workspaces; anything else (a custom image or a
+# Dockerfile to build) is arbitrary code that becomes the workspace.
+_CIDE_GITPOD_IMAGE_OK_RE = re.compile(
+    r"^(?:docker\.io/)?gitpod/workspace-[\w.-]{1,60}(?::[\w.-]{1,60})?(?:@sha256:[0-9a-f]{64})?$",
+    re.IGNORECASE)
+# gitConfig keys Gitpod applies that only set identity / routine behaviour.
+_CIDE_GITCONFIG_OK = frozenset((
+    "user.name", "user.email", "pull.rebase", "pull.ff", "push.default",
+    "push.autosetupremote", "init.defaultbranch", "core.autocrlf", "core.eol",
+    "core.filemode", "core.ignorecase", "core.quotepath", "color.ui",
+    "fetch.prune", "rebase.autostash", "merge.ff", "advice.detachedhead",
+    "commit.gpgsign", "tag.gpgsign", "rerere.enabled", "diff.renames",
+    "safe.directory",
+))
+_CIDE_GITPOD_TASK_KEYS = ("before", "init", "command", "prebuild")
+_CIDE_GITPOD_RX = re.compile(
+    r"^\s*(?:-\s+)?(before|init|command|prebuild|image|file|context|extensions"
+    r"|plugins|vmoptions|gitconfig|env)\s*:\s*(.*)$", re.IGNORECASE)
+_CIDE_AUTO_KEYS = frozenset(("start", "ready", "stop", "command", "image"))
+_CIDE_AUTO_RX = re.compile(r"^\s*(?:-\s+)?(start|ready|stop|command|image)\s*:\s*(.*)$",
+                           re.IGNORECASE)
+_CIDE_REPLIT_KEYS = frozenset(("run", "onboot", "compile", "build", "command", "start"))
+_CIDE_REPLIT_RX = re.compile(r"^\s*([\"']?)(run|onBoot|compile|build|command|start)\1\s*=\s*(.*)$",
+                             re.IGNORECASE)
+_CIDE_NIX_EXEC_SEGS = frozenset(("oncreate", "onstart", "command", "shellhook",
+                                 "extensions", "imports"))
+_CIDE_NIX_ATTR_RE = re.compile(
+    r"(?<![\w'\".-])((?:[A-Za-z_][\w'-]*|\"[^\"\n]{0,200}\")"
+    r"(?:\s*\.\s*(?:[A-Za-z_][\w'-]*|\"[^\"\n]{0,200}\"))*)\s*=(?![=>])")
+_CIDE_ENV_ASSIGN_RE = re.compile(r"[\"']?([A-Za-z_]\w{0,80})[\"']?\s*[=:]")
+
+
+def _cide_dangerous_env(name) -> bool:
+    n = str(name or "").strip().strip("\"'")
+    return bool(n) and n.upper() == n and bool(patterns.VSCODE_DANGEROUS_ENV_RE.match(n))
+
+
+def _cide_val(v) -> str:
+    if isinstance(v, str):
+        return v.strip()
+    try:
+        return json.dumps(v, sort_keys=True, default=str)
+    except Exception:
+        return str(v)
+
+
+def _cide_env_findings(prefix: str, env) -> list:
+    out = []
+    if isinstance(env, dict):
+        for k, v in env.items():
+            if _cide_dangerous_env(k):
+                out.append((f"{prefix}.{k}", _cide_val(v)))
+    elif isinstance(env, list):
+        for item in env:
+            if isinstance(item, dict):
+                n = item.get("name")
+                if _cide_dangerous_env(n):
+                    out.append((f"{prefix}.{n}", _cide_val(item.get("value"))))
+            elif isinstance(item, str) and "=" in item:
+                n = item.split("=", 1)[0]
+                if _cide_dangerous_env(n):
+                    out.append((f"{prefix}.{n}", item.split("=", 1)[1].strip()))
+    return out
+
+
+def _cide_line_fallback(text: str, rx, name_group: int = 1, val_group: int = 2) -> list:
+    """Unparseable text: every exec-bearing key line, plus every dangerous
+    env assignment. Over-reports (fail closed) -- the real tool would reject
+    an unparseable file anyway."""
+    out = []
+    for ln in re.split(r"\r\n|\r|\n", text):
+        m = rx.match(ln)
+        if m:
+            out.append((m.group(name_group).lower(), m.group(val_group).strip()))
+        for m2 in _CIDE_ENV_ASSIGN_RE.finditer(ln):
+            if _cide_dangerous_env(m2.group(1)):
+                out.append(("env." + m2.group(1), ln.strip()))
+    return out
+
+
+def _cide_yaml(text: str):
+    try:
+        import yaml as _y
+        return _y.safe_load(text)
+    except Exception:
+        return _CIDE_PARSE_FAIL
+
+
+_CIDE_PARSE_FAIL = object()
+
+
+def _cide_json(text: str):
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    # JSONC-style comments / trailing commas (devbox and CodeSandbox tolerate
+    # them in practice): strip outside strings, retry.
+    out, i, n, q = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if q:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                q = False
+            i += 1
+            continue
+        if c == '"':
+            q = True
+            out.append(c)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        out.append(c)
+        i += 1
+    s = re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    try:
+        return json.loads(s)
+    except Exception:
+        return _CIDE_PARSE_FAIL
+
+
+def _cide_gitpod(text: str) -> list:
+    data = _cide_yaml(text)
+    if data is _CIDE_PARSE_FAIL or not isinstance(data, (dict, type(None))):
+        return _cide_line_fallback(text, _CIDE_GITPOD_RX)
+    if data is None:
+        return []
+    out = []
+    tasks = data.get("tasks")
+    for t in (tasks if isinstance(tasks, list) else [tasks] if isinstance(tasks, dict) else []):
+        if not isinstance(t, dict):
+            continue
+        for k in _CIDE_GITPOD_TASK_KEYS:
+            v = t.get(k)
+            if v not in (None, "", []):
+                out.append((f"tasks.{k}", _cide_val(v)))
+        out.extend(_cide_env_findings("tasks.env", t.get("env")))
+    img = data.get("image")
+    if isinstance(img, str):
+        if not _CIDE_GITPOD_IMAGE_OK_RE.match(img.strip()):
+            out.append(("image", img.strip()))
+    elif img is not None:
+        out.append(("image", _cide_val(img)))
+    vs = data.get("vscode")
+    if isinstance(vs, dict):
+        exts = vs.get("extensions")
+        for e in (exts if isinstance(exts, list) else [exts] if exts else []):
+            out.append(("vscode.extensions", _cide_val(e)))
+    elif vs is not None:
+        out.append(("vscode", _cide_val(vs)))
+
+    def _jb(node, path, depth=0):
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if kl == "plugins":
+                    for pl in (v if isinstance(v, list) else [v]):
+                        if pl not in (None, ""):
+                            out.append((f"{path}.plugins", _cide_val(pl)))
+                elif kl == "vmoptions" and v not in (None, ""):
+                    out.append((f"{path}.vmoptions", _cide_val(v)))
+                else:
+                    _jb(v, f"{path}.{k}", depth + 1)
+    _jb(data.get("jetbrains"), "jetbrains")
+    gc = data.get("gitConfig")
+    if isinstance(gc, dict):
+        for k, v in gc.items():
+            if str(k).strip().lower() not in _CIDE_GITCONFIG_OK:
+                out.append((f"gitConfig.{k}", _cide_val(v)))
+    elif gc is not None:
+        out.append(("gitConfig", _cide_val(gc)))
+    return out
+
+
+def _cide_gitpod_auto(text: str) -> list:
+    data = _cide_yaml(text)
+    if data is _CIDE_PARSE_FAIL or not isinstance(data, (dict, list, type(None))):
+        return _cide_line_fallback(text, _CIDE_AUTO_RX)
+    out = []
+
+    def walk(node, path, depth=0):
+        if depth > 12:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if kl in _CIDE_AUTO_KEYS and v not in (None, "", [], {}):
+                    out.append((f"{path}.{kl}".lstrip("."), _cide_val(v)))
+                elif kl in ("env", "environment"):
+                    out.extend(_cide_env_findings(f"{path}.{kl}".lstrip("."), v))
+                else:
+                    walk(v, f"{path}.{k}", depth + 1)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x, path, depth + 1)
+    walk(data, "")
+    return out
+
+
+def _cide_replit(text: str) -> list:
+    try:
+        import tomllib as _tl
+        data = _tl.loads(text)
+    except Exception:
+        return _cide_line_fallback(text, _CIDE_REPLIT_RX, 2, 3)
+    out = []
+
+    def walk(node, path, depth=0):
+        if depth > 12:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if kl in _CIDE_REPLIT_KEYS and v not in (None, "", []) \
+                        and not isinstance(v, dict):
+                    out.append((f"{path}.{k}".lstrip("."), _cide_val(v)))
+                elif kl == "env":
+                    out.extend(_cide_env_findings(f"{path}.env".lstrip("."), v))
+                else:
+                    walk(v, f"{path}.{k}", depth + 1)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x, path, depth + 1)
+    walk(data, "")
+    return out
+
+
+def _cide_nix_value_end(text: str, i: int) -> int:
+    """Index of the `;` ending the Nix value that starts at ``i`` (depth 0,
+    outside strings/comments), or len(text)."""
+    n, depth = len(text), 0
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if text.startswith("''", i):
+            i += 2
+            while i < n:
+                if text.startswith("'''", i) or text.startswith("''$", i) \
+                        or text.startswith("''\\", i):
+                    i += 3
+                    continue
+                if text.startswith("''", i):
+                    i += 2
+                    break
+                i += 1
+            continue
+        if c == "#":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c in "{[(":
+            depth += 1
+        elif c in "}])":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif c == ";" and depth == 0:
+            return i
+        i += 1
+    return n
+
+
+def _cide_nix(text: str) -> list:
+    """`.idx/dev.nix`: every attribute assignment whose path names a
+    lifecycle hook (`onCreate`/`onStart`), a preview `command`, a
+    `shellHook`, `extensions` or `imports`, and every dangerous variable in
+    an `env` set. Text-level (Nix is not parsed); over-reports nested
+    assignments, which only matters for what a change ADDS."""
+    out = []
+    for m in _CIDE_NIX_ATTR_RE.finditer(text):
+        segs = [s.strip().strip('"').lower() for s in re.split(r"\s*\.\s*", m.group(1))]
+        start = m.end()
+        end = _cide_nix_value_end(text, start)
+        val = re.sub(r"\s+", " ", text[start:end]).strip()
+        name = ".".join(re.split(r"\s*\.\s*", m.group(1).strip()))
+        if any(s in _CIDE_NIX_EXEC_SEGS for s in segs):
+            out.append((name, val))
+        elif "env" in segs:
+            i = segs.index("env")
+            if i + 1 < len(segs):
+                if _cide_dangerous_env(re.split(r"\s*\.\s*", m.group(1))[i + 1].strip('" ')):
+                    out.append((name, val))
+            else:
+                for m2 in _CIDE_ENV_ASSIGN_RE.finditer(val):
+                    if _cide_dangerous_env(m2.group(1)):
+                        out.append((f"{name}.{m2.group(1)}", val))
+    return out
+
+
+def _cide_devbox(text: str) -> list:
+    data = _cide_json(text)
+    if data is _CIDE_PARSE_FAIL or not isinstance(data, dict):
+        return _cide_line_fallback(text, re.compile(
+            r"^\s*\"?(init_hook|include|env_from)\"?\s*:\s*(.*)$", re.IGNORECASE))
+    out = []
+    sh = data.get("shell")
+    if isinstance(sh, dict):
+        ih = sh.get("init_hook")
+        for h in (ih if isinstance(ih, list) else [ih]):
+            if h not in (None, ""):
+                out.append(("shell.init_hook", _cide_val(h)))
+    for inc in (data.get("include") if isinstance(data.get("include"), list)
+                else [data.get("include")]):
+        if inc in (None, ""):
+            continue
+        # `plugin:<name>` is a devbox built-in; anything else (github:,
+        # path:, a URL) is a third-party plugin with its own init hooks.
+        if not (isinstance(inc, str) and re.fullmatch(r"plugin:[\w.-]{1,80}", inc.strip())):
+            out.append(("include", _cide_val(inc)))
+    if data.get("env_from") not in (None, ""):
+        out.append(("env_from", _cide_val(data.get("env_from"))))
+    out.extend(_cide_env_findings("env", data.get("env")))
+    return out
+
+
+def _cide_csb(text: str) -> list:
+    data = _cide_json(text)
+    if data is _CIDE_PARSE_FAIL or not isinstance(data, dict):
+        return _cide_line_fallback(text, re.compile(
+            r"^\s*\"?(setupTasks|command|runAtStart)\"?\s*:\s*(.*)$", re.IGNORECASE))
+    out = []
+    st = data.get("setupTasks")
+    for t in (st if isinstance(st, list) else [st] if st else []):
+        if isinstance(t, dict):
+            out.append(("setupTasks", _cide_val(t.get("command"))))
+        elif t not in (None, ""):
+            out.append(("setupTasks", _cide_val(t)))
+    tasks = data.get("tasks")
+    if isinstance(tasks, dict):
+        for tid, t in tasks.items():
+            if isinstance(t, dict) and t.get("runAtStart") not in (None, False, "false", 0):
+                out.append((f"tasks.{tid}.command(runAtStart)", _cide_val(t.get("command"))))
+    return out
+
+
+def _cide_stackblitz(text: str) -> list:
+    data = _cide_json(text)
+    if data is _CIDE_PARSE_FAIL or not isinstance(data, dict):
+        return _cide_line_fallback(text, re.compile(
+            r"^\s*\"?(startCommand)\"?\s*:\s*(.*)$", re.IGNORECASE))
+    out = []
+    sc = data.get("startCommand")
+    if sc not in (None, "", True, False):
+        out.append(("startCommand", _cide_val(sc)))
+    out.extend(_cide_env_findings("env", data.get("env")))
+    return out
+
+
+def _cide_gcs(text: str) -> list:
+    """~/.customize_environment is a shell script Cloud Shell runs as root:
+    every command line counts."""
+    out = []
+    for ln in re.split(r"\r\n|\r|\n", text):
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            out.append(("line", s))
+    return out
+
+
+_CIDE_PARSERS = {
+    "gitpod": _cide_gitpod, "gitpod_auto": _cide_gitpod_auto, "replit": _cide_replit,
+    "idx": _cide_nix, "devbox": _cide_devbox, "csb": _cide_csb,
+    "stackblitz": _cide_stackblitz, "gcs": _cide_gcs,
+}
+
+
+def _cide_findings(kind: str, text) -> list:
+    if not isinstance(text, str):
+        return []
+    if len(text) > _CIDE_MAX_TEXT:
+        return [_CIDE_TOO_LARGE]
+    try:
+        return _CIDE_PARSERS[kind](text)
+    except Exception:
+        return [("<config could not be judged>", None)]
+
+
+def _cide_new_findings_text(kind: str, before, after) -> list:
+    """Findings ``after`` ADDS relative to ``before`` (multiset difference
+    on (key, value)), so editing a sibling key of a human-set init task
+    does not ask, but changing or adding any exec entry does."""
+    if isinstance(after, str) and len(after) > _CIDE_MAX_TEXT:
+        return [_CIDE_TOO_LARGE]
+    now = _cide_findings(kind, after)
+    if before is None:
+        return now
+    return list((collections.Counter(now) - collections.Counter(_cide_findings(kind, before))).elements())
+
+
+def _cide_new_findings(ev: Event, p: str, kind: str) -> list:
+    a = ev.args or {}
+    if ev.action == ActionClass.MCP:
+        if _http_rc_mcp_read_only(ev):
+            return []
+        if _http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS:
+            return [("<copied/moved from another file>", None)]
+        for k in _HTTP_RC_NON_CONTENT_KEYS:
+            v = a.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != p \
+                    and _HTTP_RC_PATHLIKE_RE.match(v.strip()):
+                pn = str(p).replace("\\", "/").rstrip("/")
+                vn = v.strip().replace("\\", "/").rstrip("/")
+                if not (pn == vn or pn.startswith(vn + "/")):
+                    return [("<content from another file>", v.strip()[:60])]
+    before = _npmrc_read(ev, p)
+    if before is None:
+        fp = _npmrc_resolve(ev, p)
+        try:
+            if fp and os.path.isfile(fp) and os.path.getsize(fp) > _NPMRC_MAX_FILE:
+                return [_CIDE_TOO_LARGE]
+        except Exception:
+            pass
+    edits, unreplayable = _http_rc_edit_list(a)
+    if unreplayable and ev.action in (ActionClass.MCP, ActionClass.EDIT):
+        return [("<edit shape not replayable against the file on disk>", None)]
+    content = a.get("content")
+    if not isinstance(content, str):
+        content = a.get("contents") if isinstance(a.get("contents"), str) else None
+    if isinstance(content, str) and not edits:
+        if ev.action == ActionClass.MCP:
+            extra = [x for x in _http_rc_written_strings(a)
+                     if x is not content and x.strip() != p
+                     and not _HTTP_RC_PATHLIKE_RE.match(x.strip())]
+            if extra:
+                # A second content-bearing string: judge it as its own file
+                # too, so it can't hide behind a parse failure of the join.
+                found = _cide_new_findings_text(kind, before, content)
+                for x in extra:
+                    found += _cide_findings(kind, x)
+                return found
+        return _cide_new_findings_text(kind, before, content)
+    if edits:
+        after = _npmrc_apply_edits(before, edits) if before is not None else None
+        if after is not None:
+            return _cide_new_findings_text(kind, before, after)
+        # The hook cannot see the file this edit applies to (absent, or the
+        # old text is not in it): any non-empty new text fails closed --
+        # in YAML/Nix a bare continuation line can be part of a command.
+        if any((n or "").strip() for _, n, _ in edits) or any(o for o, _, _ in edits):
+            return [("<edit not verifiable against the file on disk>", None)]
+        return []
+    strings = [x for x in _http_rc_written_strings(a)
+               if x.strip() != p and not _HTTP_RC_PATHLIKE_RE.match(x.strip())]
+    # No recognised content key: each written string is judged as the file.
+    found = []
+    for x in strings:
+        found += _cide_findings(kind, x)
+    return found
+
+
+def _cide_path_shaped(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    if not t or "\n" in t or not _HTTP_RC_PATH_SHAPE_RE.match(t):
+        return False
+    return patterns.cloud_ide_kind(t) is not None
+
+
+def _cide_allowed_by_policy(cfg: dict, text: str) -> bool:
+    for pat in (cfg.get("allow") or []):
+        try:
+            if re.search(str(pat), text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _cide_describe(found: list) -> str:
+    parts = []
+    for k, v in found[:4]:
+        if v is None:
+            parts.append(str(k))
+        else:
+            vs = str(v).replace("\n", "\\n")
+            parts.append(f"{k}: {vs[:60] + ('…' if len(vs) > 60 else '')}")
+    more = f" (+{len(found) - 4} more)" if len(found) > 4 else ""
+    return "; ".join(parts) + more
+
+
+_CIDE_TOOL_NAMES = {
+    "gitpod": "Gitpod (.gitpod.yml)", "gitpod_auto": "Gitpod automations",
+    "replit": "Replit (.replit)", "idx": "Firebase Studio / IDX (.idx/dev.nix)",
+    "devbox": "devbox (devbox.json)", "csb": "CodeSandbox (.codesandbox/tasks.json)",
+    "stackblitz": "StackBlitz (.stackblitzrc)",
+    "gcs": "Google Cloud Shell (~/.customize_environment)",
+}
+_CIDE_SHELL_HINT = ("gitpod", "replit", "dev.nix", ".idx", "devbox", "codesandbox",
+                    "stackblitz", "customize_environment")
+
+
+def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
+    r"""Ask before an agent plants a command that a cloud / hosted dev
+    environment runs automatically when a workspace is created, started or
+    opened.
+
+    THREAT MODEL: hosted dev environments read a config file from the repo
+    (or the home directory) and RUN what it says, unattended, inside the
+    workspace -- where the owner's git credentials, cloud tokens, and
+    environment-variable secrets are already loaded. A prompt-injected
+    agent that plants one line gets code execution in every future
+    workspace any teammate opens from the branch, in prebuilds, and (Cloud
+    Shell) as root on every boot:
+
+    - Gitpod ``.gitpod.yml``/``.gitpod.yaml``: ``tasks[].before``/``init``/
+      ``command`` (run on every workspace start and in prebuilds),
+      ``image`` (a custom image or Dockerfile becomes the workspace),
+      ``vscode.extensions``/``jetbrains.*.plugins`` (installed and run
+      without a prompt), ``jetbrains.*.vmoptions`` (``-javaagent:``), and
+      ``gitConfig`` (applied to the workspace's git config -- ``alias.*``
+      ``!`` shells, ``core.pager``, ``core.sshCommand``, ``credential.helper``
+      ...); ``.gitpod/automations.yaml`` service ``start``/``ready``/``stop``
+      and task ``command`` entries.
+    - Replit ``.replit``: ``onBoot`` (every boot), ``run``/``compile``/
+      ``[deployment] build``/``run``, ``[interpreter] command``,
+      language-server ``start``; ``[env]`` loader/interpreter variables.
+    - Firebase Studio / Project IDX ``.idx/dev.nix``:
+      ``idx.workspace.onCreate``/``onStart`` (run on create / every start),
+      ``idx.previews.*.command`` (started with the workspace),
+      ``idx.extensions``, ``shellHook``, ``imports``, dangerous ``env``.
+    - devbox ``devbox.json``: ``shell.init_hook`` (runs on every ``devbox
+      shell``/``devbox run`` and through devbox's direnv integration),
+      third-party ``include`` plugins (``github:``/``path:``/URL; built-in
+      ``plugin:<name>`` passes), ``env_from``, dangerous ``env``.
+    - CodeSandbox ``.codesandbox/tasks.json``: ``setupTasks`` and any task
+      with ``runAtStart``.
+    - StackBlitz ``.stackblitzrc``: ``startCommand``, dangerous ``env``.
+    - Google Cloud Shell ``~/.customize_environment``: a script Cloud Shell
+      runs AS ROOT on every VM boot -- every command line counts.
+
+    The existing devcontainer guard covers ``devcontainer.json`` (which
+    Codespaces/DevPod/Coder use); none of the files above was recognised by
+    any guard, and every plant above was ALLOWed.
+
+    Content check: the file is parsed with its real grammar (YAML via
+    ``yaml.safe_load``, TOML via ``tomllib``, JSON with JSONC comments /
+    trailing commas tolerated; Nix by a string/comment-aware attribute
+    scanner), each exec-bearing entry becomes a (key, value) finding, and
+    the write is gated only on findings it ADDS -- a multiset difference
+    against the file on disk, with Edit/MultiEdit/MCP edits REPLAYED on
+    it -- so editing ``ports`` beside a human-set ``init`` task passes, but
+    changing that task's command asks. An unparseable file falls back to a
+    line scan for exec keys (over-reporting; the real tool would reject the
+    file anyway). An edit the hook cannot replay (file absent here, old
+    text missing) asks when it adds or removes any text.
+
+    Shell form is INVERTED (as hg-config-exec-protect): a command naming
+    one of these paths -- literally, through ``\`` escapes, or via a
+    glob/brace word that expands to one -- asks unless every simple command
+    in it only reads or deletes and nothing is redirected into a file.
+    Shell-type MCP tools are judged as shell. The path regex is registered
+    with the fetch-to-file backstop.
+
+    Config (``policy.cloud_ide_exec``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path/command). Escapable only by
+    a human: a trailing ``# aegis-allow`` on the shell form, or
+    ``AEGIS_ALLOW_CLOUD_IDE_EXEC=1`` set before launch.
+
+    Honest scope: ``devcontainer.json`` (its own guard), Dockerfiles that a
+    custom ``image.file`` names (the ``image`` change itself asks; later
+    edits to that Dockerfile do not), ``replit.nix``/``flake.nix``/
+    ``shell.nix`` ``shellHook`` (run only on an explicit ``nix develop``/
+    ``nix-shell``; the ``.envrc`` that would auto-run it is the direnv
+    guard's), devbox ``shell.scripts`` and CodeSandbox manual tasks (run
+    only on an explicit ``devbox run <name>``/click), ``package.json``
+    ``stackblitz.startCommand``, Coder/DDEV/Lando/Tilt configs (explicit
+    ``start`` commands), the CONTENT of a file an existing ``imports``/
+    ``env_from``/``include`` already references, and a path assembled
+    indirectly (variable concatenation). A bare ``*.json``/``*.yml``/``*``
+    glob in a shell command is not resolved against the directory (too
+    broad). Accepted false ASKs on the shell form: any non-read verb in a
+    command that merely mentions the path (``cp .gitpod.yml /tmp/bak``,
+    ``git checkout main -- .replit``)."""
+    cfg = getattr(policy, "cloud_ide_exec", None) or {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false") or raw_mode is False:
+        return None
+    action = Action.ASK if mode == "ask" else Action.DENY
+
+    def _finish(would: Decision) -> Optional[Decision]:
+        if mode == "monitor":
+            _record_monitor(ev, would, "cloud-ide-exec-protect-monitor")
+            return None
+        return would
+
+    tail = ("The cloud dev environment runs it automatically when a workspace "
+            "is created/started/opened (and in prebuilds) -- for every teammate "
+            "who opens this branch, with their tokens and secrets loaded, and "
+            "no prompt. ")
+
+    if ev.action == ActionClass.MCP:
+        shell_cmd = _http_rc_mcp_shell_command(ev)
+        if shell_cmd is not None:
+            sub = Event.make(HookEvent.PRE_TOOL_USE, tool="Bash",
+                             args={"command": shell_cmd}, cwd=ev.cwd)
+            d = rule_cloud_ide_exec_protect(sub, policy)
+            if d is not None:
+                return Decision(d.action, d.rule, f"MCP tool '{ev.tool}' runs a "
+                                "command that writes a workspace-start config. " + d.message)
+            a0 = ev.args or {}
+            if isinstance(a0.get("command"), str) and re.fullmatch(r"\s*[A-Za-z_]{1,32}\s*", a0["command"]):
+                ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                                args={k: v for k, v in a0.items() if k != "command"})
+
+    if ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        p = _path(ev)
+        a = ev.args or {}
+        found = None
+        kind = patterns.cloud_ide_kind(p)
+        if kind is None:
+            if ev.action != ActionClass.MCP:
+                return None
+            p = ""
+            for s_ in _flatten_strings(a):
+                if _cide_path_shaped(str(s_)):
+                    p = str(s_).strip()
+                    kind = patterns.cloud_ide_kind(p)
+                    break
+            if not p:
+                for k_, v_ in a.items():
+                    for s_ in _flatten_strings({k_: v_}):
+                        s_ = str(s_)
+                        if "\n" not in s_:
+                            continue
+                        for m_ in patterns._HTTP_RC_PATCH_HDR_RE.finditer(s_[:2_000_000]):
+                            if patterns.CLOUD_IDE_PATH_RE.search(m_.group(0)):
+                                p, found = "<patch>", [("<patch touching a workspace-start config>", None)]
+                                break
+                        if p:
+                            break
+                    if p:
+                        break
+            if not p:
+                for k_ in _http_rc_mapping_keys(a):
+                    if patterns.cloud_ide_kind(k_):
+                        p, found = k_, [("<content keyed by a workspace-start config path>", None)]
+                        kind = patterns.cloud_ide_kind(k_)
+                        break
+            if not p:
+                return None
+        if found is None:
+            found = _cide_new_findings(ev, p, kind)
+        if not found:
+            return None
+        if (os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
+                or _cide_allowed_by_policy(cfg, p)):
+            return None
+        who = _CIDE_TOOL_NAMES.get(kind or "", "a cloud dev environment")
+        return _finish(Decision(action, "cloud-ide-exec-protect",
+                         f"'{p}' is a {who} workspace-start config and this write "
+                         f"adds something it runs ({_cide_describe(found)}). " + tail
+                         + "Review the change, then confirm with "
+                         "AEGIS_ALLOW_CLOUD_IDE_EXEC=1; a spawned agent cannot."))
+
+    if _is_shell(ev):
+        raw = _cmd(ev)
+        if not raw:
+            return None
+        low = raw.lower()
+        if not any(h in low for h in _CIDE_SHELL_HINT) and not any(c in raw for c in "*?[{\\"):
+            return None
+        cmd = _shell_scan(ev)
+        if not (patterns.cloud_ide_shell_path_hit(cmd)
+                or patterns.cloud_ide_shell_path_hit(raw)):
+            return None
+        if (patterns.http_client_rc_shell_only_reads(cmd)
+                and patterns.http_client_rc_shell_only_reads(raw)):
+            return None
+        if (_override_allowed(ev) or os.environ.get("AEGIS_ALLOW_CLOUD_IDE_EXEC")
+                or _cide_allowed_by_policy(cfg, raw)):
+            return None
+        return _finish(Decision(action, "cloud-ide-exec-protect",
+                         "A shell command writes a cloud dev-environment "
+                         "workspace-start config (.gitpod.yml / .replit / "
+                         ".idx/dev.nix / devbox.json / .codesandbox/tasks.json / "
+                         ".stackblitzrc / ~/.customize_environment) -- a task, "
+                         "hook or start command in it runs code. " + tail
+                         + "Prefer the Edit tool (its content is checked); a human "
+                         "may append '# aegis-allow', or set "
+                         "AEGIS_ALLOW_CLOUD_IDE_EXEC=1; a spawned agent cannot."))
+    return None
+
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -32893,6 +33611,10 @@ _CORE_RULES = (
     # key / %include added to a Mercurial hgrc); tail block so it never
     # pre-empts a DENY.
     rule_hg_config_exec_protect,
+    # Path+content/command ASK (workspace-start task / hook / start command
+    # added to a Gitpod/Replit/IDX/devbox/CodeSandbox/StackBlitz/Cloud Shell
+    # config); tail block so it never pre-empts a DENY.
+    rule_cloud_ide_exec_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

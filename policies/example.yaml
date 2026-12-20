@@ -292,6 +292,20 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/dotfiles/\.hgrc$']
 
+# Cloud dev-environment workspace-start exec hijack (optional tuning). Built
+# in and ON by default (mode: ask): adding a command a hosted dev environment
+# runs automatically on workspace create/start/open -- .gitpod.yml tasks
+# (before/init/command), custom image, extensions, gitConfig;
+# .gitpod/automations.yaml; .replit run/onBoot/[env]; .idx/dev.nix
+# onCreate/onStart/previews command; devbox.json init_hook/include/env;
+# .codesandbox/tasks.json setupTasks/runAtStart; .stackblitzrc startCommand;
+# Cloud Shell's ~/.customize_environment (runs as root at boot).
+# Diff-aware. Human escapes: AEGIS_ALLOW_CLOUD_IDE_EXEC=1 or a trailing
+# '# aegis-allow'.
+#   cloud_ide_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['/repo/\.gitpod\.yml$']
+
 default_action: allow
 on_error: allow
 

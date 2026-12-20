@@ -22247,3 +22247,113 @@ HG_CONFIG_EDIT_RE = re.compile(
     r"\s+['\"]?(?:conf(?:ig?)?|showconfig|debugconfig)(?=[\s'\"]|$)"
     r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--ed(?:it?)?\b)",
     re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Cloud dev-environment workspace-start exec hijack
+# (`rules.rule_cloud_ide_exec_protect`).
+# ---------------------------------------------------------------------------
+# Config files a hosted/cloud dev environment reads to decide what to RUN
+# when a workspace is created, started or opened -- no prompt, with the
+# workspace owner's tokens and secrets in scope:
+#   Gitpod / Ona       .gitpod.yml / .gitpod.yaml, .gitpod/automations.yaml
+#   Replit             .replit
+#   Firebase Studio    .idx/dev.nix   (Project IDX)
+#   Jetify devbox      devbox.json    (init_hook on every `devbox shell`/`run`)
+#   CodeSandbox        .codesandbox/tasks.json
+#   StackBlitz         .stackblitzrc
+#   Google Cloud Shell ~/.customize_environment (run as ROOT on every boot)
+_CIDE_B = r"(?:^|[\s'\"/\\=:<>|&;(`{,])"
+_CIDE_NAMES_ALT = (
+    r"(?:\.gitpod\.ya?ml"
+    r"|\.gitpod" + _SEP + r"automations\.ya?ml"
+    r"|\.replit"
+    r"|\.idx" + _SEP + r"dev\.nix"
+    r"|devbox\.json"
+    r"|\.codesandbox" + _SEP + r"tasks\.json"
+    r"|\.stackblitzrc"
+    r"|\.customize_environment)"
+)
+CLOUD_IDE_PATH_RE = re.compile(
+    _CIDE_B + _CIDE_NAMES_ALT + _WIN_TRIM + r"(?=[/\\;&|)<>`}:,]|\s|['\"]|$)",
+    re.IGNORECASE,
+)
+_CIDE_KIND_RE = re.compile(_CIDE_B + _CIDE_NAMES_ALT + r"[ .]*$", re.IGNORECASE)
+# (basename, required parent dir or None, kind)
+_CIDE_FILES = (
+    (".gitpod.yml", None, "gitpod"), (".gitpod.yaml", None, "gitpod"),
+    ("automations.yaml", ".gitpod", "gitpod_auto"),
+    ("automations.yml", ".gitpod", "gitpod_auto"),
+    (".replit", None, "replit"),
+    ("dev.nix", ".idx", "idx"),
+    ("devbox.json", None, "devbox"),
+    ("tasks.json", ".codesandbox", "csb"),
+    (".stackblitzrc", None, "stackblitz"),
+    (".customize_environment", None, "gcs"),
+)
+
+
+def cloud_ide_kind(path):
+    """The workspace-start config family ``path`` belongs to, or None."""
+    if not isinstance(path, str) or not path or "\n" in path:
+        return None
+    p = path.strip()
+    if not _CIDE_KIND_RE.search(p):
+        return None
+    parts = [x for x in re.split(r"[/\\]+", p.rstrip(" .")) if x and x != "."]
+    if not parts:
+        return None
+    base = parts[-1].lower()
+    parent = parts[-2].lower() if len(parts) > 1 else ""
+    for name, par, kind in _CIDE_FILES:
+        if base == name and (par is None or parent == par):
+            return kind
+    return None
+
+
+_CIDE_EXT_ONLY_RE = re.compile(r"^\.?(?:json|ya?ml|nix)?$", re.IGNORECASE)
+
+
+def cloud_ide_shell_path_hit(cmd) -> bool:
+    """True if a shell command names a workspace-start config -- literally,
+    through backslash escapes, or via a glob/brace word bash would expand to
+    one (`.gitpod.y*ml`, `.idx/*.nix`, `devbox.{json,lock}`)."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    if CLOUD_IDE_PATH_RE.search(cmd):
+        return True
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd and CLOUD_IDE_PATH_RE.search(unesc):
+        return True
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc)):
+        if i > 4000:
+            return True                       # fail closed on absurd input
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        if len(w) > 400:
+            continue
+        for cand in _brace_expand(w):
+            if CLOUD_IDE_PATH_RE.search("/" + cand):
+                return True
+            if not any(c in cand for c in "*?["):
+                continue
+            parts = [x for x in cand.split("/") if x and x != "."]
+            if not parts:
+                continue
+            base = parts[-1].lower()
+            parent = parts[-2].lower() if len(parts) > 1 else None
+            literal = re.sub(r"[*?\[\]{}!^]", "", base)
+            for name, par, _k in _CIDE_FILES:
+                if not fnmatch.fnmatchcase(name, base):
+                    continue
+                if par is not None:
+                    if parent is not None and fnmatch.fnmatchcase(par, parent) \
+                            and (parent == par or not _CIDE_EXT_ONLY_RE.match(literal)):
+                        return True
+                    continue
+                # A bare `*.json` / `*` names every file in the directory:
+                # too broad to count (accepted gap, documented).
+                if not _CIDE_EXT_ONLY_RE.match(literal):
+                    return True
+    return False

@@ -478,6 +478,15 @@ class Policy:
     # encode/decode filters, program keys and %include. See
     # rules.rule_hg_config_exec_protect.
     hg_config_exec: dict = field(default_factory=dict)
+    # Cloud dev-environment workspace-start exec protection: {mode:
+    # deny|ask|monitor|off, allow: [regex on path/command]}. Empty -> defaults
+    # (mode=ask). Covers .gitpod.yml tasks/image/extensions/gitConfig,
+    # .gitpod/automations.yaml, .replit run/onBoot/env, .idx/dev.nix
+    # onCreate/onStart/previews, devbox.json init_hook/include/env,
+    # .codesandbox/tasks.json setupTasks/runAtStart, .stackblitzrc
+    # startCommand, ~/.customize_environment. See
+    # rules.rule_cloud_ide_exec_protect.
+    cloud_ide_exec: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs
