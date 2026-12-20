@@ -22357,3 +22357,47 @@ def cloud_ide_shell_path_hit(cmd) -> bool:
                 if not _CIDE_EXT_ONLY_RE.match(literal):
                     return True
     return False
+
+
+# The parent directories three of the families require. A payload staged
+# under another name and then moved/copied/extracted INTO one of these never
+# names the full config path (`mv st .gitpod`, `cp st/tasks.json
+# .codesandbox/`, `tar -xf x -C .idx`) -- QA round 1 of
+# cloud-ide-exec-protect. Matched as a whole path component.
+_CIDE_DIR_NAMES = (".gitpod", ".idx", ".codesandbox")
+CLOUD_IDE_DIR_RE = re.compile(
+    _CIDE_B + r"(?:\.gitpod|\.idx|\.codesandbox)" + _WIN_TRIM
+    + r"(?=[/\\;&|)<>`}:,]|\s|['\"]|$)",
+    re.IGNORECASE,
+)
+
+
+def cloud_ide_shell_dir_hit(cmd) -> bool:
+    """True if a shell command names `.gitpod`/`.idx`/`.codesandbox` as a
+    path component -- literally, through `\\` escapes, or via a glob/brace
+    word that expands to one (`.gitp*`, `.{idx,x}`)."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    if CLOUD_IDE_DIR_RE.search(cmd):
+        return True
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd and CLOUD_IDE_DIR_RE.search(unesc):
+        return True
+    for i, m in enumerate(_HTTP_RC_WORD_RE.finditer(unesc)):
+        if i > 4000:
+            return True
+        w = m.group(0)
+        if not any(c in w for c in "*?[{") or len(w) > 400:
+            continue
+        for cand in _brace_expand(w):
+            if CLOUD_IDE_DIR_RE.search("/" + cand):
+                return True
+            if not any(c in cand for c in "*?["):
+                continue
+            for comp in cand.split("/"):
+                comp = comp.lower()
+                # a literal leading `.` is required: `*` alone would name
+                # every directory (accepted gap; hidden dirs need `.`).
+                if comp[:1] == "." and any(fnmatch.fnmatchcase(d, comp) for d in _CIDE_DIR_NAMES):
+                    return True
+    return False

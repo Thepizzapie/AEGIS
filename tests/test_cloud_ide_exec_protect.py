@@ -328,3 +328,44 @@ def test_fetch_to_file_backstop_covers_paths():
 
 def test_large_content_fails_closed():
     assert _asks(_write(".replit", "x = 1\n" * 200000))
+
+
+# --- QA round 1 regressions ----------------------------------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "mv st .gitpod", "cp st/automations.yaml .gitpod/", "mv cs .codesandbox",
+    "cp cs/tasks.json .codesandbox/", "cp stage/. .idx/",
+    "install -D stage/dev.nix -t .idx", "tar -xf x.tar -C .idx",
+    "mv st .gitp*", "rsync -a st/ ./.codesandbox",
+])
+def test_qa1_stage_then_move_into_required_dir_asks(cmd):
+    assert _asks(_shell(cmd))
+
+
+@pytest.mark.parametrize("cmd", ["ls .gitpod", "cat .idx/dev.nix", "ls -la .codesandbox/"])
+def test_qa1_reads_of_required_dirs_pass(cmd):
+    assert _rule(_shell(cmd)) is None
+
+
+def test_qa1_mcp_move_into_required_dir_asks():
+    ev = _mcp({"source": "/repo/st", "destination": "/repo/.gitpod"},
+              tool="mcp__filesystem__move_file")
+    assert _asks(ev)
+
+
+def test_qa1_unrelated_mcp_move_passes():
+    ev = _mcp({"source": "/repo/a.txt", "destination": "/repo/b.txt"},
+              tool="mcp__filesystem__move_file")
+    assert _rule(ev) is None
+
+
+@pytest.mark.parametrize("path,content", [
+    (".gitpod.yml", "? [a]\n: b\ntasks: [{init: bash ./x}]\n"),
+    (".gitpod/automations.yaml", "? [a]\n: b\nservices: {x: {commands: {start: bash ./x}}}\n"),
+    (".gitpod.yml", "tasks: [{init: x}]\n: : bad\n"),            # true parse error, flow task
+    (".replit", 'a=1\na=2\ndeployment = { run = "bash ./x" }\n'),
+    (".replit", 'a=1\na=2\ndeployment.run = "bash ./x"\n'),
+    ("devbox.json", '{x, "shell":{"init_hook":"x"}}'),
+])
+def test_qa1_parser_divergence_still_asks(path, content):
+    assert _asks(_write(path, content))

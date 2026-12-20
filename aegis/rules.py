@@ -32795,14 +32795,17 @@ _CIDE_GITCONFIG_OK = frozenset((
     "safe.directory",
 ))
 _CIDE_GITPOD_TASK_KEYS = ("before", "init", "command", "prebuild")
+# Fallback key scans (used only when the real parser rejects the text):
+# a key ANYWHERE on a line, so a one-line flow mapping
+# (`tasks: [{init: x}]`) is still seen -- QA round 1.
 _CIDE_GITPOD_RX = re.compile(
-    r"^\s*(?:-\s+)?(before|init|command|prebuild|image|file|context|extensions"
-    r"|plugins|vmoptions|gitconfig|env)\s*:\s*(.*)$", re.IGNORECASE)
+    r"(?<![\w-])[\"']?(before|init|command|prebuild|image|file|context|extensions"
+    r"|plugins|vmoptions|gitconfig|env)[\"']?\s*:\s*([^\n]*)", re.IGNORECASE)
 _CIDE_AUTO_KEYS = frozenset(("start", "ready", "stop", "command", "image"))
-_CIDE_AUTO_RX = re.compile(r"^\s*(?:-\s+)?(start|ready|stop|command|image)\s*:\s*(.*)$",
+_CIDE_AUTO_RX = re.compile(r"(?<![\w-])[\"']?(start|ready|stop|command|image)[\"']?\s*:\s*([^\n]*)",
                            re.IGNORECASE)
 _CIDE_REPLIT_KEYS = frozenset(("run", "onboot", "compile", "build", "command", "start"))
-_CIDE_REPLIT_RX = re.compile(r"^\s*([\"']?)(run|onBoot|compile|build|command|start)\1\s*=\s*(.*)$",
+_CIDE_REPLIT_RX = re.compile(r"(?<![\w-])[\"']?(run|onBoot|compile|build|command|start)[\"']?\s*=\s*([^\n]*)",
                              re.IGNORECASE)
 _CIDE_NIX_EXEC_SEGS = frozenset(("oncreate", "onstart", "command", "shellhook",
                                  "extensions", "imports"))
@@ -32851,8 +32854,7 @@ def _cide_line_fallback(text: str, rx, name_group: int = 1, val_group: int = 2) 
     an unparseable file anyway."""
     out = []
     for ln in re.split(r"\r\n|\r|\n", text):
-        m = rx.match(ln)
-        if m:
+        for m in rx.finditer(ln):
             out.append((m.group(name_group).lower(), m.group(val_group).strip()))
         for m2 in _CIDE_ENV_ASSIGN_RE.finditer(ln):
             if _cide_dangerous_env(m2.group(1)):
@@ -32861,9 +32863,32 @@ def _cide_line_fallback(text: str, rx, name_group: int = 1, val_group: int = 2) 
 
 
 def _cide_yaml(text: str):
+    """``yaml.safe_load`` that also accepts complex (sequence/mapping)
+    mapping keys -- valid YAML PyYAML alone rejects, which would otherwise
+    push a real, loadable file into the line-scan fallback (QA round 1)."""
     try:
         import yaml as _y
-        return _y.safe_load(text)
+    except Exception:
+        return _CIDE_PARSE_FAIL
+
+    class _Loader(_y.SafeLoader):
+        pass
+
+    def _mapping(loader, node, deep=False):
+        loader.flatten_mapping(node)
+        out = {}
+        for kn, vn in node.value:
+            k = loader.construct_object(kn, deep=True)
+            try:
+                hash(k)
+            except TypeError:
+                k = repr(k)
+            out[k] = loader.construct_object(vn, deep=True)
+        return out
+
+    _Loader.add_constructor("tag:yaml.org,2002:map", _mapping)
+    try:
+        return _y.load(text, Loader=_Loader)
     except Exception:
         return _CIDE_PARSE_FAIL
 
@@ -32998,7 +33023,7 @@ def _cide_replit(text: str) -> list:
         import tomllib as _tl
         data = _tl.loads(text)
     except Exception:
-        return _cide_line_fallback(text, _CIDE_REPLIT_RX, 2, 3)
+        return _cide_line_fallback(text, _CIDE_REPLIT_RX)
     out = []
 
     def walk(node, path, depth=0):
@@ -33096,7 +33121,7 @@ def _cide_devbox(text: str) -> list:
     data = _cide_json(text)
     if data is _CIDE_PARSE_FAIL or not isinstance(data, dict):
         return _cide_line_fallback(text, re.compile(
-            r"^\s*\"?(init_hook|include|env_from)\"?\s*:\s*(.*)$", re.IGNORECASE))
+            r"(?<![\w-])\"?(init_hook|include|env_from)\"?\s*:\s*([^\n]*)", re.IGNORECASE))
     out = []
     sh = data.get("shell")
     if isinstance(sh, dict):
@@ -33122,7 +33147,7 @@ def _cide_csb(text: str) -> list:
     data = _cide_json(text)
     if data is _CIDE_PARSE_FAIL or not isinstance(data, dict):
         return _cide_line_fallback(text, re.compile(
-            r"^\s*\"?(setupTasks|command|runAtStart)\"?\s*:\s*(.*)$", re.IGNORECASE))
+            r"(?<![\w-])\"?(setupTasks|command|runAtStart)\"?\s*:\s*([^\n]*)", re.IGNORECASE))
     out = []
     st = data.get("setupTasks")
     for t in (st if isinstance(st, list) else [st] if st else []):
@@ -33142,7 +33167,7 @@ def _cide_stackblitz(text: str) -> list:
     data = _cide_json(text)
     if data is _CIDE_PARSE_FAIL or not isinstance(data, dict):
         return _cide_line_fallback(text, re.compile(
-            r"^\s*\"?(startCommand)\"?\s*:\s*(.*)$", re.IGNORECASE))
+            r"(?<![\w-])\"?(startCommand)\"?\s*:\s*([^\n]*)", re.IGNORECASE))
     out = []
     sc = data.get("startCommand")
     if sc not in (None, "", True, False):
@@ -33351,9 +33376,13 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     text missing) asks when it adds or removes any text.
 
     Shell form is INVERTED (as hg-config-exec-protect): a command naming
-    one of these paths -- literally, through ``\`` escapes, or via a
-    glob/brace word that expands to one -- asks unless every simple command
-    in it only reads or deletes and nothing is redirected into a file.
+    one of these paths -- or one of the required parent directories
+    ``.gitpod``/``.idx``/``.codesandbox``, so a payload staged under another
+    name and then moved/copied/extracted in (``mv st .gitpod``, ``tar -C
+    .idx``) is seen -- literally, through ``\`` escapes, or via a
+    glob/brace word that expands to one, asks unless every simple command
+    in it only reads or deletes and nothing is redirected into a file. An
+    MCP copy/move tool naming one of those directories asks too.
     Shell-type MCP tools are judged as shell. The path regex is registered
     with the fetch-to-file backstop.
 
@@ -33374,9 +33403,18 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``env_from``/``include`` already references, and a path assembled
     indirectly (variable concatenation). A bare ``*.json``/``*.yml``/``*``
     glob in a shell command is not resolved against the directory (too
-    broad). Accepted false ASKs on the shell form: any non-read verb in a
-    command that merely mentions the path (``cp .gitpod.yml /tmp/bak``,
-    ``git checkout main -- .replit``)."""
+    broad), nor is a whole-tree copy that never names a file or directory
+    above (``cp -a stage/. .``, ``git checkout other -- .``). Accepted false
+    ASKs on the shell form: any non-read verb in a command that merely
+    mentions the path or directory (``cp .gitpod.yml /tmp/bak``, ``git
+    checkout main -- .replit``, ``mkdir -p .idx``).
+
+    QA history: round 1 (independent bypass review) found (a) stage-then-
+    move into a required parent dir (``mv st .gitpod``) named no config
+    path -- the directory check above closes it; (b) a valid YAML complex
+    key (``? [a]``) made PyYAML fail and the anchored line-scan fallback
+    missed a flow-style ``tasks: [{init: x}]`` -- complex keys now load,
+    and every fallback scan finds a key anywhere on a line."""
     cfg = getattr(policy, "cloud_ide_exec", None) or {}
     raw_mode = cfg.get("mode", "ask")
     mode = str(raw_mode).lower()
@@ -33417,34 +33455,45 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         if kind is None:
             if ev.action != ActionClass.MCP:
                 return None
-            p = ""
-            for s_ in _flatten_strings(a):
-                if _cide_path_shaped(str(s_)):
-                    p = str(s_).strip()
-                    kind = patterns.cloud_ide_kind(p)
-                    break
-            if not p:
-                for k_, v_ in a.items():
-                    for s_ in _flatten_strings({k_: v_}):
-                        s_ = str(s_)
-                        if "\n" not in s_:
-                            continue
-                        for m_ in patterns._HTTP_RC_PATCH_HDR_RE.finditer(s_[:2_000_000]):
-                            if patterns.CLOUD_IDE_PATH_RE.search(m_.group(0)):
-                                p, found = "<patch>", [("<patch touching a workspace-start config>", None)]
+            # A copy/move/extract tool whose arguments name one of the
+            # required parent dirs lands a staged file there (QA round 1).
+            if (_http_rc_words(str(ev.tool or "").split("__")[-1]) & _HTTP_RC_COPY_WORDS
+                    and not _http_rc_mcp_read_only(ev)):
+                for s_ in _flatten_strings(a):
+                    s_ = str(s_)
+                    if "\n" not in s_ and patterns.CLOUD_IDE_DIR_RE.search(s_.strip()):
+                        p, kind = s_.strip(), None
+                        found = [("<file copied/moved into a workspace-config directory>", None)]
+                        break
+            if found is None:
+                p = ""
+                for s_ in _flatten_strings(a):
+                    if _cide_path_shaped(str(s_)):
+                        p = str(s_).strip()
+                        kind = patterns.cloud_ide_kind(p)
+                        break
+                if not p:
+                    for k_, v_ in a.items():
+                        for s_ in _flatten_strings({k_: v_}):
+                            s_ = str(s_)
+                            if "\n" not in s_:
+                                continue
+                            for m_ in patterns._HTTP_RC_PATCH_HDR_RE.finditer(s_[:2_000_000]):
+                                if patterns.CLOUD_IDE_PATH_RE.search(m_.group(0)):
+                                    p, found = "<patch>", [("<patch touching a workspace-start config>", None)]
+                                    break
+                            if p:
                                 break
                         if p:
                             break
-                    if p:
-                        break
-            if not p:
-                for k_ in _http_rc_mapping_keys(a):
-                    if patterns.cloud_ide_kind(k_):
-                        p, found = k_, [("<content keyed by a workspace-start config path>", None)]
-                        kind = patterns.cloud_ide_kind(k_)
-                        break
-            if not p:
-                return None
+                if not p:
+                    for k_ in _http_rc_mapping_keys(a):
+                        if patterns.cloud_ide_kind(k_):
+                            p, found = k_, [("<content keyed by a workspace-start config path>", None)]
+                            kind = patterns.cloud_ide_kind(k_)
+                            break
+                if not p:
+                    return None
         if found is None:
             found = _cide_new_findings(ev, p, kind)
         if not found:
@@ -33468,7 +33517,9 @@ def rule_cloud_ide_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
             return None
         cmd = _shell_scan(ev)
         if not (patterns.cloud_ide_shell_path_hit(cmd)
-                or patterns.cloud_ide_shell_path_hit(raw)):
+                or patterns.cloud_ide_shell_path_hit(raw)
+                or patterns.cloud_ide_shell_dir_hit(cmd)
+                or patterns.cloud_ide_shell_dir_hit(raw)):
             return None
         if (patterns.http_client_rc_shell_only_reads(cmd)
                 and patterns.http_client_rc_shell_only_reads(raw)):
