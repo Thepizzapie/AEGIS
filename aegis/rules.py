@@ -32785,9 +32785,9 @@ _RBX_CODE_RES = (
     ("shell backticks", re.compile(r"`(?!\s*git\s+ls-files(?:\s+-z)?\s*`)[^`\n]*`")),
     ("%x() shell", re.compile(r"%x\s*[^\w\s]")),
     ("process exec", re.compile(
-        r"(?<![\w.:])(?:system|exec|spawn|syscall|fork|exit!|abort)(?!:)\s*(?:\(|['\"%`\[]|\s+[^\s=:,)\]}.|&]|$)"
+        r"(?<![\w.:/-])(?:system|exec|spawn|syscall|fork|exit!|abort)(?!:)\s*(?:\(|['\"%`\[]|\s+[^\s=:,)\]}.|&]|$)"
         r"|\.(?:system|exec|spawn|fork|syscall)\b"
-        r"|\b(?:Process|Kernel|PTY|Open3)\s*(?:\.|::)\s*\w")),
+        r"|\b(?:Process|Kernel|PTY|Open3)\s*(?:\.|::)\s*[\w`]")),
     ("IO.popen", re.compile(
         r"\bIO\s*(?:\.|::)\s*(?:popen(?!\s*\(\s*%w\s*[\[({<]\s*git\s+ls-files(?:\s+-z)?\s*[\])}>])"
         r"|sysopen|write|binwrite|copy_stream|for_fd|new|open|read|readlines|readline"
@@ -32797,14 +32797,14 @@ _RBX_CODE_RES = (
         r"|[(,]\s*['\"]\s*\||(?<![\w.])open\s*\(?\s*['\"]\s*\|"
         r"|\b(?:read|readlines|foreach|binread|open|popen)\s+['\"]\s*\|")),
     ("eval / dynamic dispatch", re.compile(
-        r"\b(?:eval|instance_eval|class_eval|module_eval|instance_exec|class_exec|module_exec"
+        r"(?<![\w/-])(?:eval|instance_eval|class_eval|module_eval|instance_exec|class_exec|module_exec"
         r"|binding|send|__send__|public_send|const_get|const_set|define_method|method"
         r"|instance_method|remove_method|alias_method|load|autoload|eval_gemfile)\b(?!:)\s*(?:\(|['\"%]|\s+\S|$)"
         r"|\bRubyVM\b|\bObjectSpace\b|\bTracePoint\b|\bFiddle\b|\bMarshal\s*\.\s*load"
         r"|\b(?:YAML|Psych)\s*\.\s*(?:unsafe_load|load)\b|\bERB\s*\.\s*new\b"
         r"|\bat_exit\b|\bset_trace_func\b|\btrap\s*\(")),
     ("network", re.compile(
-        r"\bNet\s*::\s*\w|\bURI\s*(?:\.\s*open|\s*\(\s*['\"]\w+:)|\bOpenURI\b|open-uri|\bSocket\b"
+        r"\bNet\s*::\s*\w|\bURI\s*(?:\.\s*open|\s*\(\s*['\"]\w+:)|\bOpenURI\b|\bSocket\b"
         r"|\bTCPSocket\b|\bUDPSocket\b|\bHTTParty\b|\bFaraday\b|\bOpenSSL\b|\bResolv\b")),
     ("file write", re.compile(
         r"\b(?:File|Dir|FileUtils|Pathname|Tempfile)\s*(?:\.|::)\s*"
@@ -32815,6 +32815,8 @@ _RBX_CODE_RES = (
         r"\bENV\s*\[[^\]\n]*\]\s*(?:\|\||&&|\+|<<)?=(?!=|~)"
         r"|\bENV\s*\.\s*(?:store|update|merge!|replace|delete|clear|shift|filter!|select!|reject!|keep_if|delete_if)\b"
         r"|\$(?:LOAD_PATH|LOADED_FEATURES|PROGRAM_NAME|0|:|\")(?!\w)")),
+    ("gem require: path", re.compile(
+        r"(?:(?<![\w:])require\s*:(?!:)|:require\s*=>)\s*\[?\s*(?:['\"]\s*(?:[/~.\\]|[A-Za-z]:)|[^'\"\s\[ftn])")),
     ("RubyGems/Bundler hook", re.compile(
         r"\bGem\s*\.\s*(?:pre|post|done)_\w+|\bGem\s*::\s*(?:Util|Ext|Installer|Uninstaller|"
         r"Commands|CommandManager|Specification\s*\.\s*(?:load|add_spec|dirs))\b"
@@ -32833,14 +32835,20 @@ _RBX_LIB_ASSIGN_RE = re.compile(
     r"""^\s*lib\s*=\s*File\s*\.\s*expand_path\s*\(\s*['"](?:\.\./)?lib['"]\s*,\s*(?:__dir__|__FILE__)\s*\)\s*$""", re.M)
 # Gemfile source redirects.
 _RBX_OFFICIAL_SRC_RE = re.compile(r"""^(?:(['"])https://(?:index\.)?rubygems\.org/?\1|:(?:rubygems|gemcutter|rubyforge))$""")
-_RBX_SOURCE_RE = re.compile(r"(?<![\w.:])source\b(?!:)\s*\(?\s*(?P<v>[^\n)]{0,300}?)\s*\)?\s*(?:do\b|\{|$)", re.M)
+_RBX_SOURCE_RE = re.compile(r"(?<![\w.:])source\b(?!:)[ \t]*\(?[ \t]*(?P<v>[^\n)]{0,300}?)[ \t]*\)?[ \t]*(?:do\b|\{|$)", re.M)
 _RBX_GEM_OPT_RE = re.compile(
     r"(?:(?<![\w:])(?P<k>git|github|gist|bitbucket|path|source|git_source|glob)\s*:(?!:)"
     r"|:(?P<k2>git|github|gist|bitbucket|path|source|glob)\s*=>)\s*(?P<v>[^,\n]{0,300})")
 _RBX_BLOCK_SRC_RE = re.compile(
-    r"^\s*(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b\s*\(?\s*(?P<v>[^\n]{0,300})", re.M)
+    r"^[ \t]*(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b[ \t]*\(?[ \t]*(?P<v>[^\n]{0,300})", re.M)
 _RBX_GIT_SOURCE_OK_RE = re.compile(
     r"""^\(?\s*:github\s*\)?\s*(?:\{|do)\s*\|\s*(\w+)\s*\|\s*(?:(?:\1\s*=\s*"#\{\1\}/#\{\1\}"\s+unless\s+\1\s*\.\s*include\?\s*\(\s*["']/["']\s*\)\s*;?\s*)?)"https://github\.com/#\{\1\}(?:\.git)?"\s*(?:\}|end)?\s*$""")
+
+
+_RBX_FULL_COMMENT_RE = re.compile(r"^[ \t]*#(?!\{)[^\n]*$", re.M)
+_RBX_GEM_TRAIL_COMMENT_RE = re.compile(
+    r"""^(?P<code>[ \t]*gem[ \t]+(?:"[^"\\#\n]*"|'[^'\\#\n]*')(?:[ \t]*,[ \t]*(?:"[^"\\#\n]*"|'[^'\\#\n]*'|[\w:]+[ \t]*(?::|=>)?[ \t]*(?:"[^"\\#\n]*"|'[^'\\#\n]*'|[\w:]+|%[iw]\[[\w \t]*\])?))*[ \t]*)#[^\n]*$""",
+    re.M)
 
 
 def _rbx_line(text: str, pos: int) -> str:
@@ -32874,6 +32882,12 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
         return [_RBX_TOO_LARGE]
     out = []
     t = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Full-line comments are not code (QA round 1: prose like "send
+    # exceptions to Sentry" asked); un-commenting one later is a new line,
+    # so it still asks. A trailing comment is dropped only after a plain
+    # `gem "name"...` call whose prefix holds no %-literal, regex or heredoc.
+    t = _RBX_FULL_COMMENT_RE.sub("", t)
+    t = _RBX_GEM_TRAIL_COMMENT_RE.sub(r"\g<code>", t)
     has_lib_assign = bool(_RBX_LIB_ASSIGN_RE.search(t))
     for label, rx in _RBX_CODE_RES:
         for n_, m in enumerate(rx.finditer(t)):
@@ -32916,7 +32930,11 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
             v = m.group("v").strip()
             if k == "source" and _RBX_OFFICIAL_SRC_RE.match(v.rstrip(") ")):
                 continue
-            out.append((f"gem {k}: source", _rbx_line(t, m.start())))
+            ln_ = _rbx_line(t, m.start())
+            if k == "path" and re.fullmatch(
+                    r"""gemspec\s*\(?\s*(?:name:\s*['"][\w.-]+['"]\s*,\s*)?path:\s*['"]\.{1,2}/?['"]\s*\)?""", ln_):
+                continue               # Appraisal's `gemspec path: "../"`: the gemspec is judged itself
+            out.append((f"gem {k}: source", ln_))
         for m in _RBX_BLOCK_SRC_RE.finditer(t):
             k = m.group("k").lower()
             v = m.group("v").strip()
@@ -32925,7 +32943,7 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                 # gemspec (judged itself); a path / name elsewhere is not
                 if not v or re.fullmatch(r"(?:#.*)?", v):
                     continue
-                if re.fullmatch(r"(?:name:\s*['\"][\w.-]+['\"]\s*,?\s*)?(?:development_group:\s*:\w+)?\s*(?:#.*)?", v):
+                if re.fullmatch(r"(?:(?:name|path):\s*['\"](?:[\w.-]+|\.\.?/?)['\"]\s*,?\s*)*(?:development_group:\s*:\w+)?\s*(?:#.*)?", v):
                     continue
             if k == "git_source" and _RBX_GIT_SOURCE_OK_RE.match(v):
                 continue
@@ -32963,7 +32981,8 @@ _RBX_BUNDLE_BENIGN = frozenset((
     "SPECIFIC_PLATFORM", "IGNORE_MESSAGES", "ALLOW_OFFLINE_INSTALL", "PREFER_PATCH",
     "DISABLE_VERSION_CHECK", "NO_INSTALL", "GLOBAL_GEM_CACHE", "LOCKFILE_CHECKSUMS",
     "SUPPRESS_INSTALL_USING_MESSAGES", "UPDATE_REQUIRES_ALL_FLAG", "INIT_GEMS_RB",
-    "DISABLE_EXEC_LOAD", "PATH_RELATIVE_TO_CWD",
+    "DISABLE_EXEC_LOAD", "PATH_RELATIVE_TO_CWD", "IGNORE_FUNDING_REQUESTS",
+    "GLOBAL_PATH_APPENDS_RUBY_SCOPE", "DISABLE_PLATFORM_WARNINGS", "CACHE_ALL_PLATFORMS",
 ))
 # Benign only when the value is a plain relative directory.
 _RBX_BUNDLE_DIR_KEYS = frozenset(("PATH", "BIN", "CACHE_PATH"))
@@ -33022,11 +33041,11 @@ def _rbx_rspec_findings(text, kind: str = "rspec", fragment: bool = False) -> li
     if len(text) > _RBX_MAX_TEXT:
         return [_RBX_TOO_LARGE]
     out = []
-    if "<%" in text:
-        for m in re.finditer(r"<%", text):
-            out.append(("ERB code", _rbx_line(text, m.start())))
     for line in text.replace("\r", "\n").split("\n"):
         s = line.strip()
+        if "<%" in s:
+            out.append(("ERB code", s[:300]))     # one per line (QA round 1: perf)
+            continue
         if not s or s.startswith("#"):
             continue
         try:
@@ -33049,7 +33068,10 @@ def _rbx_rspec_findings(text, kind: str = "rspec", fragment: bool = False) -> li
                 i += 1
             if name in ("-r", "--require"):
                 base = re.sub(r"\.rb$", "", (val or "").strip())
-                if base not in _RBX_RSPEC_SAFE_REQUIRE:
+                # a project-relative file is as much project code as
+                # spec_helper itself; absolute / home / ./ / .. paths ask
+                if not (base in _RBX_RSPEC_SAFE_REQUIRE or (
+                        re.fullmatch(r"[\w+-][\w/+.-]{0,200}", base) and ".." not in base)):
                     out.append((f"--require {val}", s[:300]))
             elif name in ("-O", "--options"):
                 out.append((f"--options {val}", s[:300]))
@@ -33132,26 +33154,41 @@ _RBX_FINDERS = {
 }
 
 
+_RBX_MAX_FINDINGS = 2048
+
+
 def _rbx_findings(text, kind: str, fragment: bool = False) -> list:
     fn = _RBX_FINDERS.get(kind)
     if fn is None:
         return []
     try:
-        return fn(text, kind, fragment)
+        out = fn(text, kind, fragment)
     except Exception:
         return [("<content could not be analysed>", None)]
+    if len(out) > _RBX_MAX_FINDINGS:
+        # bounded diff work; the marker is keyed on the text so any change asks
+        out = out[:_RBX_MAX_FINDINGS] + [("<overflow>", hashlib.sha1(
+            text.encode("utf-8", "replace")).hexdigest())]
+    return out
 
 
 def _rbx_new_findings_text(before, after: str, kind: str, fragment: bool = False) -> list:
+    # An over-limit RESULT always asks: diffing the too-large marker against
+    # itself would let any edit to a big file through (QA round 1).
+    lim = _RBX_MAX_RUBY if kind in ("gemfile", "gemspec") else _RBX_MAX_TEXT
+    if isinstance(after, str) and len(after) > lim:
+        return [_RBX_TOO_LARGE]
     if before is None:
         return _rbx_findings(after, kind, fragment)
-    old = list(_rbx_findings(before, kind))
+    old = collections.Counter(_rbx_findings(before, kind))
     out = []
     for f in _rbx_findings(after, kind):
-        if f in old:
-            old.remove(f)
+        if old.get(f, 0) > 0:
+            old[f] -= 1
         else:
             out.append(f)
+    if any(v == _RBX_TOO_LARGE[1] or str(v).startswith("<overflow") for _, v in out):
+        return out
     return out
 
 
@@ -33519,7 +33556,8 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
         try:
             cmd = _shell_scan(ev)
             what = None
-            for c in (raw, cmd):
+            norm = cmd[len(raw):] if cmd.startswith(raw) else cmd
+            for c in (raw, norm):
                 what = _rbx_cli_findings(c)
                 if what:
                     break
@@ -33530,8 +33568,12 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
                 if not (patterns.ruby_exec_shell_path_hit(cmd)
                         or patterns.ruby_exec_shell_path_hit(raw)):
                     return None
-                if (patterns.ruby_exec_shell_only_reads(cmd)
-                        and patterns.ruby_exec_shell_only_reads(raw)):
+                # the scan surface is raw + normalized copy glued together;
+                # judge the copy on its own so one command's words don't run
+                # into the next (QA round 1: `sed -n '1,40p' Gemfile` asked)
+                if (patterns.ruby_exec_shell_only_reads(raw)
+                        and (norm == raw or not norm.strip()
+                             or patterns.ruby_exec_shell_only_reads(norm))):
                     return None
                 what = ("writes a Ruby toolchain config file (Gemfile / gemspec / "
                         ".bundle/config / .rspec / .gemrc)")

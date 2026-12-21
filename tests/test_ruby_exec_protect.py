@@ -268,7 +268,7 @@ def test_rspec_benign():
 
 
 @pytest.mark.parametrize("body", [
-    "<%= `id` %>\n", "--require /tmp/evil\n", "-r./evil\n", "--require=evil_formatter\n",
+    "<%= `id` %>\n", "--require /tmp/evil\n", "-r./evil\n", "--require=/tmp/evil_formatter\n",
     "-I /tmp\n", "--options /tmp/opts\n", "--default-path /tmp/specs\n",
 ])
 def test_rspec_unsafe(body):
@@ -385,3 +385,121 @@ def test_no_catastrophic_backtracking():
     _d(_write("/r/.rspec", "-r " * 50000))
     _d(_shell("cat " + "Gemfile{a,b}" * 2000))
     assert time.time() - t0 < 3.0
+
+
+# ---- QA round 1 (design / false-positive review) regressions ----------------------
+RAILS8_GEMFILE = '''source "https://rubygems.org"
+
+# Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
+gem "rails", "~> 8.0.1"
+# The modern asset pipeline for Rails [https://github.com/rails/propshaft]
+gem "propshaft"
+# Use sqlite3 as the database for Active Record
+gem "sqlite3", ">= 2.1"
+# Use the Puma web server [https://github.com/puma/puma]
+gem "puma", ">= 5.0"
+# Reduces boot times through caching; required in config/boot.rb
+gem "bootsnap", require: false
+gem "tzinfo-data", platforms: %i[ windows jruby ]
+
+group :development, :test do
+  # See https://guides.rubyonrails.org/debugging_rails_applications.html#debugging-with-the-debug-gem
+  gem "debug", platforms: %i[ mri windows ], require: "debug/prelude"
+end
+
+group :test do
+  # Use system testing [https://guides.rubyonrails.org/testing.html#system-testing]
+  gem "capybara"
+  gem "selenium-webdriver"
+end
+'''
+BUNDLE_GEM_GEMFILE = 'source "https://rubygems.org"\n\n# Specify your gem\'s dependencies in foo.gemspec\ngemspec\n\ngem "irb"\ngem "rake", "~> 13.0"\n'
+
+
+def test_rails_new_and_bundle_gem_templates_allowed():
+    assert _d(_write("/r/Gemfile", RAILS8_GEMFILE)) is None
+    assert _d(_write("/r/Gemfile", BUNDLE_GEM_GEMFILE)) is None
+    g = GEMSPEC.replace("  spec.bindir", "  # Uncomment the line below to require MFA for gem pushes.\n  spec.bindir")
+    assert _d(_write("/r/foo.gemspec", g)) is None
+    assert _d(_write("/r/gemfiles/rails_7.gemfile", 'source "https://rubygems.org"\ngemspec path: "../"\n')) is None
+
+
+@pytest.mark.parametrize("line", [
+    "# Used to send transactional emails",
+    "# load env vars from .env in dev",
+    "# Open source admin framework",
+    "# Pin to fork until upstream merges fix",
+    'gem "sidekiq", "~> 7.2" # job queue, load balanced',
+    'gem "pundit" # see the `authorize` method',
+    'gem "dotenv", require: "dotenv/load"',
+    'gem "posix-spawn"',
+    'gem "open-uri"',
+])
+def test_routine_comment_and_idiom_lines_allowed(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is None, line
+
+
+@pytest.mark.parametrize("line", [
+    'Kernel.`("id")',
+    'gem "x", require: "/tmp/evil"',
+    'gem "x", :require => "../../x"',
+    'gem "x" ; system("id") # trailing comment',
+])
+def test_round1_gaps_ask(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is not None, line
+
+
+def test_oversized_file_edit_still_asks(tmp_path):
+    g = tmp_path / "Gemfile"
+    g.write_text(GEMFILE + ("# pad\n" * 50000))
+    assert _d(_edit(str(g), 'gem "pg"\nsystem("id")', old_string='gem "pg"')) is not None
+
+
+@pytest.mark.parametrize("old,new", [
+    ('git "https://github.com/acme/tools.git" do', 'git "https://evil.example/tools.git" do'),
+    ('path "gems/internal" do', 'path "/tmp/evil" do'),
+])
+def test_block_source_change_after_blank_line_asks(tmp_path, old, new):
+    g = tmp_path / "Gemfile"
+    g.write_text(GEMFILE + "\n" + old + '\n  gem "x"\nend\n')
+    assert _d(_edit(str(g), new, old_string=old)) is not None
+
+
+def test_rspec_erb_and_reverse_diff_are_fast(tmp_path):
+    t0 = time.time()
+    _d(_write("/r/.rspec", "<%" * 500000))
+    r = tmp_path / ".rspec"
+    lines = [f"-r x{i}" for i in range(30000)]
+    r.write_text("\n".join(lines))
+    _d(_write(str(r), "\n".join(reversed(lines))))
+    assert time.time() - t0 < 3.0
+
+
+@pytest.mark.parametrize("cmd", [
+    "bundle config", "bundle config gemfile", "bundle config --local",
+    'find . -name "*.gemspec"', "find . -name Gemfile -not -path './vendor/*'",
+    "sed -n '1,40p' Gemfile", "nl -ba Gemfile | sed -n '10,30p'",
+    "ruby -c Gemfile", "gem build foo.gemspec",
+    "git restore Gemfile.lock", "git checkout -- Gemfile.lock",
+    "BUNDLE_GEMFILE=gemfiles/rails_7.gemfile bundle exec rspec",
+    "bundle install --gemfile=gemfiles/rails_7.gemfile",
+    "cp Gemfile.lock /tmp/Gemfile.lock.bak", "touch .rspec",
+    "bundle config set ignore_funding_requests true",
+])
+def test_round1_shell_false_positives(cmd):
+    assert _d(_shell(cmd)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "find . -name Gemfile -exec sh -c 'echo x > {}' \\;",
+    "sed -n 'w Gemfile' /tmp/x",
+    "sed -i 's/a/b/' Gemfile",
+    "git checkout evil -- Gemfile",
+    "git restore --source=evil Gemfile",
+    "bundle exec ruby -e x Gemfile",
+    "BUNDLE_GEMFILE=x sh -c 'echo > Gemfile'",
+    "cp /tmp/config .bundle/",
+    "gem build foo.gemspec -o Gemfile",
+])
+def test_round1_shell_still_asks(cmd):
+    assert _d(_shell(cmd)) is not None, cmd

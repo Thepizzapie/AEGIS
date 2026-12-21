@@ -22272,7 +22272,7 @@ RUBY_EXEC_PATH_RE = re.compile(
     r"(?:" + _RB_B + r"(?:"
     r"Gemfile(?:\.[\w-]{1,40})?|[\w.+-]{1,200}\.gemfile|gems\.(?:rb|locked)"
     r"|[\w.+-]{1,200}\.gemspec"
-    r"|\.bundle" + _SEP + r"(?:config|plugin(?:" + _SEP + r"[^\s'\"<>|&;`]{0,300})?)"
+    r"|\.bundle(?:" + _SEP + r"(?:config|plugin(?:" + _SEP + r"[^\s'\"<>|&;`]{0,300})?)?|" + _SEP + r")"
     r"|\.rspec(?:-local)?|rspec" + _SEP + r"options"
     r"|[._]gemrc"
     r")|(?:[/\\]|>{1,2}[ \t]*['\"]?)gemrc"
@@ -22384,8 +22384,15 @@ _RB_BUNDLE_SAFE_SUB = frozenset((
     "version", "--version", "-v", "platform", "doctor", "update", "licenses",
 ))
 _RB_BUNDLE_BAD_ARG_RE = re.compile(
-    r"(?:^|\s)--(?:shebang|gemfile|path|binstubs|system|standalone|trust-policy"
-    r"|full-index|add-platform|lockfile|print)\b")
+    r"(?:^|\s)--(?:shebang|path|binstubs|system|standalone|trust-policy"
+    r"|full-index|lockfile|print)\b")
+# `bundle exec <tool>` for the routine runners only (an arbitrary program
+# after `exec` could write the file the command names).
+_RB_BUNDLE_EXEC_OK = frozenset(("rspec", "rake", "rails", "rubocop", "standardrb",
+                                "minitest", "cucumber", "srb", "steep", "rbs"))
+_RB_FIND_BAD_RE = re.compile(r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b")
+_RB_SED_PRINT_RE = re.compile(r"^(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/|\+\d+))?)?[pP]?$|^=$")
+_RB_CP_OPT_OK_RE = re.compile(r"^-[aprRfvLHPn]+$|^--(?:preserve(?:=\S*)?|archive|recursive|force|verbose|no-clobber)$")
 
 
 def ruby_exec_shell_only_reads(cmd: str) -> bool:
@@ -22406,10 +22413,15 @@ def ruby_exec_shell_only_reads(cmd: str) -> bool:
         return False
     for seg in segs:
         words = seg.split()
+        bundle_gemfile_env = False
         while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
                          or _HTTP_RC_ASSIGN_RE.match(words[0])):
             if _HTTP_RC_ASSIGN_RE.match(words[0]):
-                return False                # `GIT_EXTERNAL_DIFF=x git diff`, `BUNDLE_GEMFILE=`
+                # `GIT_EXTERNAL_DIFF=x git diff` asks; a one-shot
+                # `BUNDLE_GEMFILE=gemfiles/x.gemfile bundle ...` does not
+                if not re.match(r"^BUNDLE_GEMFILE=[\w./+-]+$", words[0].strip("'\"")):
+                    return False
+                bundle_gemfile_env = True
             words.pop(0)
         if not words:
             continue
@@ -22422,17 +22434,69 @@ def ruby_exec_shell_only_reads(cmd: str) -> bool:
             continue
         dq = [re.sub(r"[\'\"\\]", "", w) for w in words[1:]]
         rest = " ".join(dq)
+        if bundle_gemfile_env and verb not in ("bundle", "bundler"):
+            return False
         if verb == "git":
             if any(c in seg for c in "$`"):
                 return False
             sub = dq[0].lower() if dq else ""
+            if sub == "restore" and not re.search(r"(?:^|\s)(?:-s\S*|--source\b)", rest):
+                continue                    # back to the index / HEAD copy
+            if sub == "checkout" and len(dq) > 1 and dq[1] == "--":
+                continue                    # `git checkout -- Gemfile.lock`
             if sub not in _RB_GIT_SAFE_SUB or _RB_GIT_BAD_ARG_RE.search(rest):
+                return False
+            continue
+        if verb == "find":
+            if any(c in seg for c in "$`") or _RB_FIND_BAD_RE.search(rest):
+                return False
+            continue
+        if verb == "nl" or verb == "touch":
+            if any(c in seg for c in "$`"):
+                return False
+            continue
+        if verb == "sed":
+            # `sed -n '1,40p' Gemfile` -- print-only scripts, no -i/-e/-f/w/e
+            ops = dq
+            if any(c in seg for c in "$`") or not ops or ops[0] not in ("-n", "--quiet", "--silent"):
+                return False
+            if len(ops) < 2 or not _RB_SED_PRINT_RE.match(ops[1]):
+                return False
+            if any(o.startswith("-") for o in ops[2:]):
+                return False
+            continue
+        if verb == "ruby":
+            if any(c in seg for c in "$`") or not dq or not all(
+                    o in ("-c", "-w", "-cw", "-wc") or not o.startswith("-") for o in dq) \
+                    or not any(o in ("-c", "-cw", "-wc") for o in dq):
+                return False
+            continue                        # syntax check only
+        if verb == "gem":
+            if any(c in seg for c in "$`") or not dq or dq[0].lower() != "build" or \
+                    any(o.startswith("-") for o in dq[1:]):
+                return False
+            continue                        # evaluates a gemspec, like bundle install
+        if verb == "cp":
+            if any(c in seg for c in "$`"):
+                return False
+            ops = [o for o in dq if not o.startswith("-")]
+            if len(ops) < 2 or any(o.startswith("-") and not _RB_CP_OPT_OK_RE.match(o) for o in dq):
+                return False
+            dest = ops[-1]
+            if ruby_exec_shell_path_hit(dest) or ".bundle" in dest.lower() or dest.rstrip("/\\") in (".", "..", "~", ""):
                 return False
             continue
         if verb in ("bundle", "bundler"):
             if any(c in seg for c in "$`"):
                 return False
             sub = dq[0].lower() if dq else "install"
+            if sub == "exec" and len(dq) > 1 and dq[1].lower() in _RB_BUNDLE_EXEC_OK:
+                continue
+            if sub == "config":
+                r_ = [o for o in dq[1:] if o not in ("--local", "--global", "--parseable")]
+                if not r_ or r_[0].lower() in ("get", "list") or (len(r_) == 1 and not r_[0].startswith("-")):
+                    continue                # list / get one key
+                return False
             if sub not in _RB_BUNDLE_SAFE_SUB or _RB_BUNDLE_BAD_ARG_RE.search(rest):
                 return False
             continue
