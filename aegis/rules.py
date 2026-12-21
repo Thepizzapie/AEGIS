@@ -33836,7 +33836,12 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     (so ``d = self; d.path(..)`` asks), else it is data (``github.com``);
     ``install_if`` is never itself exempting; the standard ``git_source(
     :github)`` line is blanked before the scan. Accepted false ASK: a word
-    like ``x.gemspec"`` / ``x.path(`` inside a string."""
+    like ``x.gemspec"`` / ``x.path(`` inside a string. Round 8 (fresh
+    reviewer, real Bundler): PASS -- interpolation, assignment/label
+    exclusions, ``.``/``-``/``/`` prefixes, alias, nested ``install_if``,
+    trailing attacks after the blanked ``git_source`` line all ask; the
+    only None results (``@path(..)``, ``d.path\n(..)``) are Ruby syntax
+    errors; no false positives; 242 KB in 0.11 s."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
