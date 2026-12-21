@@ -32832,7 +32832,7 @@ _RBX_GEM_REQUIRE_OPT_RE = re.compile(r"(?:(?<![\w:])require[ \t]*:(?!:)|:require
 _RBX_REQ_NAME = r"""(?:"[\w+-][\w/+.-]{0,200}"|'[\w+-][\w/+.-]{0,200}')"""
 _RBX_REQ_OPT_OK_RE = re.compile(
     r"^(?:false|true|nil|" + _RBX_REQ_NAME + r"|\[[ \t]*(?:" + _RBX_REQ_NAME + r"(?:[ \t]*,[ \t]*" + _RBX_REQ_NAME
-    + r")*[ \t]*,?)?[ \t]*\]|%w[\[(][\w/+.\- \t-]*[\])])(?=[ \t]*(?:,|\)|$|#|\bif\b|\bunless\b))")
+    + r")*[ \t]*,?)?[ \t]*\]|%w[\[(][ \t]*(?:[\w+-][\w/+.-]*[ \t]*)*[\])])(?=[ \t]*(?:,|\)|$|#|\bif\b|\bunless\b))")
 
 
 def _rbx_require_opt_ok(v: str) -> bool:
@@ -32854,11 +32854,15 @@ _RBX_OFFICIAL_SRC_RE = re.compile(r"""^(?:(['"])https://(?:index\.)?rubygems\.or
 # any `source` call, whatever follows it on the line (QA round 2:
 # `source("https://evil"); gem "x"` / `... if true`)
 _RBX_SOURCE_RE = re.compile(
-    r"""(?<![\w.:@$])source\b(?![:?!=])[ \t]*(?:\([ \t\n]*)?(?P<v>"[^"\n]{0,300}"|'[^'\n]{0,300}'|:\w+|[^\s)]{0,300})""")
+    r"""(?<![\w:@$])source\b(?![:?!=])[ \t]*(?:\([ \t\n]*)?(?P<v>"[^"\n]{0,300}"|'[^'\n]{0,300}'|:\w+|[^\s)]{0,300})""")
 _RBX_GEM_OPT_RE = re.compile(
     # a keyword argument has no space before its colon (`source :rubygems`
     # is a call with a symbol, not an option)
-    r"(?:(?<![\w:])(?P<k>git|github|gist|bitbucket|path|source|git_source|glob):(?!:)"
+    # Quoted / %s keys are the same option to Ruby and Bundler (QA round 3:
+    # `"path": "/x"`, `%s(path) => "/x"`, `"git" => ...`, `**{"git" => ..}`).
+    r"""(?:(?<![\w:"'])(?::?["'](?P<k3>git|github|gist|bitbucket|path|source|glob)["']"""
+    r"""|%s[(\[{<](?P<k4>git|github|gist|bitbucket|path|source|glob)[)\]}>])[ \t]*(?::(?!:)|=>)"""
+    r"|(?<![\w:])(?P<k>git|github|gist|bitbucket|path|source|git_source|glob):(?!:)"
     r"|:(?P<k2>git|github|gist|bitbucket|path|source|glob)\s*=>)\s*(?P<v>[^,\n]{0,300})")
 _RBX_BLOCK_SRC_RE = re.compile(
     r"^[ \t]*(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b[ \t]*\(?[ \t]*(?P<v>[^\n]{0,300})", re.M)
@@ -32958,11 +32962,16 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
     if kind != "gemspec":
         for m in _RBX_SOURCE_RE.finditer(t):
             v = m.group("v").strip()
-            if _RBX_OFFICIAL_SRC_RE.match(v):
+            eol = t.find("\n", m.end())
+            rest_ = t[m.end():eol if eol != -1 else len(t)]
+            # the official literal must END the argument (QA round 3:
+            # `"https://rubygems.org" + "@evil.example"` -> host evil.example)
+            if _RBX_OFFICIAL_SRC_RE.match(v) and re.match(
+                    r"[ \t]*(?:\)[ \t]*)?(?:do\b|\{|;|if\b|unless\b|#|$)", rest_):
                 continue
             out.append(("gem source", _rbx_line(t, m.start())))
         for m in _RBX_GEM_OPT_RE.finditer(t):
-            k = (m.group("k") or m.group("k2") or "").lower()
+            k = (m.group("k") or m.group("k2") or m.group("k3") or m.group("k4") or "").lower()
             v = m.group("v").strip()
             if k == "source" and _RBX_OFFICIAL_SRC_RE.match(v.rstrip(") ")):
                 continue
@@ -33533,7 +33542,16 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     check (verified: Bundler used the host) -- every ``source`` call is now
     judged by its first argument; gem ``require:`` arrays and identifiers
     were unchecked -- only false/true/nil or plain library names (string,
-    array, ``%w``) pass. Shell allowances held."""
+    array, ``%w``) pass. Shell allowances held. Round 3 (sign-off
+    reviewer, real Bundler): quoted / ``%s`` gem option keys (``"path":``,
+    ``%s(path) =>``, ``"git" =>``, ``**{"git" => ..}``), ``self.source`` /
+    ``self&.source``, an official URL extended by concatenation (``+
+    "@evil.example"`` -> host evil.example), and ``require: %w[/abs ./x]``
+    -- each verified running or redirecting -- were missed. Closed: every
+    key spelling, any ``.source`` call, the official literal must end the
+    argument, ``%w`` words must start like a library name. The data-word
+    skip and the other round-2 fixes held; no false positives on generated
+    ``bundle init``/``bundle gem``/``rails new`` files."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}

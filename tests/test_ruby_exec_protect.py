@@ -534,3 +534,35 @@ def test_round2_bypasses_ask(line):
 ])
 def test_round2_still_allowed(line):
     assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is None, line
+
+
+# ---- QA round 3 regressions (each verified executing / redirecting on Bundler 4) ----
+@pytest.mark.parametrize("line", [
+    'gem "rack", "path": "/x/evilgem"',
+    "gem \"rack\", 'path': \"/x\"",
+    'gem "rack", %s(path) => "/x/evilgem"',
+    'gem "rack", "path" => "/x/evilgem"',
+    'gem "rack", "git": "/tmp/repo"',
+    'gem "rack", :"git" => "/tmp/repo"',
+    'gem "rack", **{"git" => "/tmp/repo"}',
+    'gem "rack", "source": "https://evil.example"',
+    'self.source "https://evil.example"',
+    'self&.source "https://evil.example" do\n  gem "rack"\nend',
+    'self .source "https://evil.example"',
+    'source "https://rubygems.org" + "@evil.example"',
+    'source("https://rubygems.org" + "@evil.example")',
+    'gem "rake", require: %w[/tmp/evil]',
+    'gem "rake", require: %w[./evil]',
+])
+def test_round3_bypasses_ask(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is not None, line
+
+
+@pytest.mark.parametrize("line", [
+    'source "https://rubygems.org" # main',
+    'source("https://rubygems.org") { gem "x" }',
+    'source "https://rubygems.org"; gem "x"',
+    'gem "rubocop-rspec", require: %w[rubocop-rspec rubocop/cop/rspec]',
+])
+def test_round3_still_allowed(line):
+    assert _d(_write("/r/Gemfile", line + "\n")) is None, line
