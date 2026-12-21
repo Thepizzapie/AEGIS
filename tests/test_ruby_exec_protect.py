@@ -682,3 +682,43 @@ def test_round6_block_directives_anywhere_ask(line):
 ])
 def test_round6_still_allowed(line):
     assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is None, line
+
+
+# ---- QA round 7 regressions (verified executing on Bundler 4) ----------------------
+@pytest.mark.parametrize("line", [
+    'install_if -> { true } do path("/e") { gem "x" } end',
+    'install_if(-> { true }) { path("/e") { gem "x" } }',
+    'install_if -> { true } do git("https://e/x.git") { gem "x" } end',
+    'install_if -> { true } do; plugin "x"; end',
+    'self::path("/e"){ gem "x" }',
+    'self::path "/e" do gem "x" end',
+    '(1-path("/e"){ gem "x" }) rescue nil',
+    '1/path("/e"){ gem "x" } rescue nil',
+    'path"/e" do gem "x" end',
+    "path'/e' do gem 'x' end",
+    'path\\\n("/e"){ gem "x" }',
+    'self.path"/e" do gem "x" end',
+])
+def test_round7_bypasses_ask(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is not None, line
+
+
+@pytest.mark.parametrize("line", [
+    'gem "rubocop-git"',
+    'gem "x", require: "lib/path"',
+    'install_if -> { RUBY_PLATFORM =~ /darwin/ } do\n  gem "rb-fsevent"\nend',
+    'path = File.expand_path("vendor", __dir__)',
+    'platforms :mri do gem "x" end',
+])
+def test_round7_still_allowed(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is None, line
+
+
+@pytest.mark.parametrize("line", [
+    'd = self\nd.path("/e") { gem "x" }',
+    'then { |d| d.path("/e") { gem "x" } }',
+    'itself.git("https://e/x.git") { gem "x" }',
+    'git_source(:github) { |repo| "https://github.com/#{repo}.git" }; path("/e") { gem "x" }',
+])
+def test_round7_receiver_aliases_ask(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is not None, line

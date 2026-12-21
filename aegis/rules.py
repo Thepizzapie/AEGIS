@@ -33013,12 +33013,14 @@ def _rbx_gem_call_findings(t: str) -> list:
     return out
 
 
+# Token-only match (QA round 7): the keyword anywhere as an identifier --
+# not after a word char / `@` `$` / a quote, not a `:sym` (but `self::path`
+# counts), not a `key:` label, not a local-variable assignment. Nothing after
+# it is consumed, so a nested `install_if ... do path(..)` is seen too, and
+# `path"E"`, `path\<newline>(..)`, `1-path(..)`, `1/path(..)` all match.
 _RBX_BLOCK_SRC_RE = re.compile(
-    # any call position, not just line start (QA round 6: `gem "a";
-    # path("/evil") { gem "x" }`, `true && path(..)`, `group(:x) do path(..)
-    # { .. } end`); a call needs `(` or an argument after the keyword
-    r"""(?<![\w:@$"'/\\-])(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b(?![?!=:])"""
-    r"""(?:[ \t]*\(|[ \t]+(?=["'%:\w(\[{-])|[ \t]*$)[ \t]*(?P<v>[^\n]{0,300})""", re.M)
+    r"""(?<![\w@$"'])(?<![^:]:)(?<!^:)(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b"""
+    r"""(?![?!]|:(?!:)|[ \t]*=(?![=~>]))""", re.M)
 _RBX_GIT_SOURCE_OK_RE = re.compile(
     r"""^\(?\s*:github\s*\)?\s*(?:\{|do)\s*\|\s*(\w+)\s*\|\s*(?:(?:\1\s*=\s*"#\{\1\}/#\{\1\}"\s+unless\s+\1\s*\.\s*include\?\s*\(\s*["']/["']\s*\)\s*;?\s*)?)"https://github\.com/#\{\1\}(?:\.git)?"\s*(?:\}|end)?\s*$""")
 
@@ -33189,12 +33191,39 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     out.append((lab_, f"<overflow:{len(t)}>"))
                     break
                 out.append((lab_, _rbx_line(t, m.start())))
-        for n_, m in enumerate(_RBX_BLOCK_SRC_RE.finditer(t)):
+        # the standard `git_source(:github) { |repo| "https://github.com/..." }`
+        # idiom (judged as a whole below) is blanked so its URL's words
+        # aren't read as directives
+        tb = t
+        for gm in re.finditer(r"(?<![\w.:@$])git_source\b[^\n]{0,300}", t):
+            v_ = gm.group(0)[len("git_source"):].strip()
+            if _RBX_GIT_SOURCE_OK_RE.match(v_):
+                tb = tb[:gm.start() + 10] + " " * (gm.end() - gm.start() - 10) + tb[gm.end():]
+        for n_, m in enumerate(_RBX_BLOCK_SRC_RE.finditer(tb)):
             if n_ >= 512:
                 out.append(("source block", f"<overflow:{len(t)}>"))
                 break
             k = m.group("k").lower()
-            v = m.group("v").strip()
+            st = m.start()
+            pre = t[max(0, st - 40):st]
+            nxt = t[m.end():m.end() + 1]
+            # data: the word inside a gem-name / path string (`"rubocop-git"`,
+            # `"lib/path"`, `"foo.gemspec"`) -- but `self.path"E"` is a call
+            # after `.`/`-`/`/`: a call (`d.path(..)` with `d = self`,
+            # `1-path(..)`) when a call-start follows; otherwise data
+            # (`github.com`, a word in a path string)
+            if re.search(r"[-/.]$", pre):
+                # `1-path(..)` / `1/path (..)` are calls; `https://github.com`
+                # and a word after `-`/`/` followed by anything else is data
+                if nxt in ("'", '"') and re.search(r"\w[-/]$", pre):
+                    continue
+                if nxt not in ("(", " ", "\t", "\\", "{", "'", '"', ":", "%", "["):
+                    continue
+            v = t[m.end():m.end() + 300].split("\n", 1)[0].strip()
+            if k == "git_source" and not tb[m.end():m.end() + 300].split("\n", 1)[0].strip():
+                continue               # blanked standard idiom
+            if v.startswith("("):
+                v = v[1:].strip()
             if k == "gemspec":
                 # `gemspec` / `gemspec path: "."`-less forms load the local
                 # gemspec (judged itself); a path / name elsewhere is not
@@ -33204,8 +33233,8 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     continue
             if k == "git_source" and _RBX_GIT_SOURCE_OK_RE.match(v):
                 continue
-            if k == "install_if" and not re.search(r"[`%]|\b(?:system|exec|spawn|eval|IO|open)\b", v):
-                continue
+            if k == "install_if":
+                continue               # its body is scanned like everything else
             out.append((f"{k} directive", _rbx_line(t, m.start())))
     else:
         for n_, m in enumerate(re.finditer(r"\.\s*extensions\s*(?:=|<<|\.\s*(?:push|concat|unshift))", t)):
@@ -33796,7 +33825,18 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     so ``gem "a"; path("/evil") { gem "x" }``, ``true && path(..)`` and a
     one-line ``group .. do path(..) {..} end`` ran a planted gemspec --
     verified. Now matched in any call position (keyword followed by ``(``
-    or an argument); one-line ``do gem "x" end`` blocks no longer ask."""
+    or an argument); one-line ``do gem "x" end`` blocks no longer ask.
+    Round 7 (verification reviewer, real Bundler): the call-shaped match
+    still missed ``install_if -> {..} do path(..) {..} end`` (the
+    ``install_if`` match consumed the line), ``self::path``, ``1-path(..)``,
+    ``1/path(..)``, ``path"E"`` and a ``\``-continued ``path`` -- all
+    verified. Replaced with a token match that consumes nothing: the keyword
+    as an identifier anywhere (not a ``:sym``, ``key:`` label or local
+    assignment); after ``.``/``-``/``/`` it counts when a call-start follows
+    (so ``d = self; d.path(..)`` asks), else it is data (``github.com``);
+    ``install_if`` is never itself exempting; the standard ``git_source(
+    :github)`` line is blanked before the scan. Accepted false ASK: a word
+    like ``x.gemspec"`` / ``x.path(`` inside a string."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
