@@ -615,3 +615,44 @@ def test_round4_realworld_idioms_allowed():
     assert _d(_write("/r/Gemfile", g)) is None
     assert _d(_write("/r/Gemfile", GEMFILE + 'gem "x", require: RUBY_PLATFORM =~ /darwin/ ? "/tmp/x" : false\n')) is not None
     assert _d(_write("/home/u/.gemrc", "benchmark: false\nverbose: true\n")) is None
+
+
+# ---- QA round 5 regressions (verified resolving on Bundler 4) ----------------------
+@pytest.mark.parametrize("body", [
+    'o = {}\no[:path] = "/x"\ngem "evil", o',
+    'o = {}\no.store(:path, "/x")\ngem "evil", o',
+    'o = {}\no[:"path"] = "/x"\ngem "evil", o',
+    'a = ["evil", {}]\na[1][:path] = "/x"\ngem(*a)',
+    'o = {}\no[:git] = "https://internal/rack.git" if true\ngem "rack", o',
+    'o = %i[path].each_with_object({}) { |k, h| h[k] = "/x" }\ngem "evil", o',
+    'name = "rack"\ngem name, "~> 3"',
+    'gem("rack",\n    o)',
+])
+def test_round5_positional_options_ask(body):
+    assert _d(_write("/r/Gemfile", GEMFILE + body + "\n")) is not None, body
+
+
+@pytest.mark.parametrize("line", [
+    'gem "x", "~> 1.0", ">= 1.0.1", require: false',
+    'gem "x", require: false if ENV["CI"]',
+    'gem "x" unless RUBY_PLATFORM == "java"',
+    'gem("x", "~> 1", group: :test)',
+    'gem "x",\n    require: false,\n    platforms: %i[mri]',
+    'gem "x", :require => false, :group => :test',
+    'gem "x" # comment, with commas',
+    'gem "x", ENV.fetch("X_VERSION", "1.0")',
+])
+def test_round5_literal_gem_calls_allowed(line):
+    d = _d(_write("/r/Gemfile", GEMFILE + line + "\n"))
+    assert d is None, (line, d and d.message[:300])
+
+
+def test_round5_realworld_constants_and_env_booleans():
+    ok = GEMFILE + 'RAILS_VERSION = "~> 7.1"\ngem "actionpack", RAILS_VERSION\n' \
+        'gem "bullet", require: !!ENV["BULLET"]\ngem "byebug", require: ENV["RM_INFO"].nil?, platform: :mri\n'
+    assert _d(_write("/r/Gemfile", ok)) is None
+    bad = GEMFILE + 'OPTS = "x"\nOPTS2 = {}\nOPTS2[:path] = "/x"\ngem "evil", OPTS2\n'
+    assert _d(_write("/r/Gemfile", bad)) is not None
+    mut = GEMFILE + 'V = "1"\nV = {path: "/x"}\ngem "evil", V\n'
+    assert _d(_write("/r/Gemfile", mut)) is not None
+    assert _d(_write("/r/Gemfile", GEMFILE + 'gem "x", require: ENV["X"]\n')) is not None

@@ -32848,6 +32848,10 @@ def _rbx_require_opt_ok(v: str) -> bool:
     if t_:
         return ".." not in t_.group(0) and "/." not in t_.group(0) and not re.search(
             r"""["'][/~.]""", t_.group(0))
+    if re.match(r"""^(?:!{1,2}[ \t]*ENV[ \t]*\[[ \t]*["'][\w-]{1,80}["'][ \t]*\]"""
+                r"""|ENV[ \t]*\[[ \t]*["'][\w-]{1,80}["'][ \t]*\][ \t]*\.[ \t]*(?:nil|present|blank|empty)\?"""
+                r"""|ENV[ \t]*\.[ \t]*key\?[ \t]*\([ \t]*["'][\w-]{1,80}["'][ \t]*\))(?=[ \t]*(?:,|\)|$|#))""", v):
+        return True             # a boolean (`require: !!ENV["BULLET"]`) never names a file
     m = _RBX_REQ_OPT_OK_RE.match(v)
     if not m:
         return False
@@ -32900,6 +32904,114 @@ def _rbx_arrows(t: str):
 # nested interpolation): its closing quote directly followed by `:`
 _RBX_STR_LABEL_RE = re.compile(r"""["']:(?![:\w])""")
 _RBX_SPLAT_RE = re.compile(r"\*\*[ \t]*[\w{(\[:@$\"'%]|\bHash[ \t]*\[|\.to_h\b|\.to_sym\b|\.intern\b")
+# Every `gem` call must spell its arguments out literally (QA round 5: an
+# options Hash built in a variable -- `o[:path] = "/x"; gem "evil", o`,
+# `o.store(:git, ..)`, `gem(*a)` -- redirected the source unseen).
+_RBX_GEM_CALL_RE = re.compile(r"(?<![\w.:@$])gem\b(?![?!:=])[ \t]*(?P<paren>\()?")
+_RBX_LIT = r"""(?:"(?:[^"\\\n#]|\\.|#(?!\{))*"|'(?:[^'\\\n]|\\.)*'|%[wiWI]?[\[(][^\])\n]*[\])]|:\w+|\d[\w.]*|true|false|nil)"""
+_RBX_GEM_ARG_OK_RE = re.compile(
+    r"^(?:" + _RBX_LIT + r"|ENV[ \t]*(?:\.[ \t]*fetch[ \t]*\([ \t]*" + _RBX_LIT + r"(?:[ \t]*,[ \t]*" + _RBX_LIT
+    + r")?[ \t]*\)|\[[ \t]*" + _RBX_LIT + r"[ \t]*\])|\w+:(?!:)[^\n]*|:\w+[ \t]*=>[^\n]*|['\"][^'\"\n]*['\"][ \t]*=>[^\n]*)"
+    r"(?:[ \t]+(?:if|unless)\b[^\n]*)?$")
+_RBX_GEM_NAME_OK_RE = re.compile(r"^(?:" + _RBX_LIT + r")(?:[ \t]+(?:if|unless|do)\b[^\n]*|[ \t]*\{[^\n]*)?$")
+
+
+def _rbx_split_args(s: str) -> list:
+    """Top-level comma split (quotes / brackets respected); stops at the
+    call's closing paren or end of the (continued) statement."""
+    out, cur, depth, q, i = [], [], 0, None, 0
+    while i < len(s):
+        c = s[i]
+        if q:
+            cur.append(c)
+            if c == "\\" and i + 1 < len(s):
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            if c == q:
+                q = None
+            i += 1
+            continue
+        if c in "\"'":
+            q = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "\n" and depth == 0:
+            if not "".join(cur).rstrip().endswith(",") and "".join(cur).strip():
+                break
+        elif c == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            if len(out) > 24:
+                return out + ["<too many arguments>"]   # bounded; judged non-literal
+            continue
+        elif c == ";" and depth == 0:
+            break
+        elif c == "#" and depth == 0 and not (i + 1 < len(s) and s[i + 1] == "{"):
+            break
+        cur.append(c)
+        i += 1
+    if "".join(cur).strip():
+        out.append("".join(cur))
+    return [_RBX_WS_RE.sub(" ", a).strip() for a in out]
+
+
+_RBX_WS_RE = re.compile(r"\s+")
+
+
+def _rbx_const_safe(t: str, name: str, memo: dict) -> bool:
+    """A constant assigned exactly once to a string literal (or ENV.fetch of
+    literals) and never indexed / method-called -- e.g. sidekiq's
+    `RAILS_VERSION = "~> 7.1"` used as `gem "actionpack", RAILS_VERSION`.
+    Judged lazily for constants actually passed to gem(), at most 32."""
+    if name in memo:
+        return memo[name]
+    if len(memo) >= 32 or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,60}", name):
+        return False
+    memo[name] = False
+    assigns = list(re.finditer(r"^[ \t]*" + name + r"[ \t]*=(?!=)[ \t]*(?P<v>[^\n]{0,300})$", t, re.M))
+    if len(assigns) != 1:
+        return False
+    for m in assigns:
+        v = m.group("v").strip()
+        if not re.fullmatch(r"(?:" + _RBX_LIT + r"|ENV[ \t]*\.[ \t]*fetch[ \t]*\([ \t]*" + _RBX_LIT
+                            + r"(?:[ \t]*,[ \t]*" + _RBX_LIT + r")?[ \t]*\))[ \t]*(?:\.freeze)?", v):
+            return False
+    if len(re.findall(r"(?<![\w:])" + name + r"[ \t]*(?:\|\||&&|\+|-|\*)?=(?!=)", t)) != 1:
+        return False
+    if re.search(r"(?<![\w:])" + name + r"[ \t]*(?:\[|\.(?!freeze\b)|<<)|const_set|remove_const", t):
+        return False
+    memo[name] = True
+    return True
+
+
+def _rbx_gem_call_findings(t: str) -> list:
+    out = []
+    memo = {}
+    for n_, m in enumerate(_RBX_GEM_CALL_RE.finditer(t)):
+        if n_ >= 512:
+            out.append(("gem call", f"<overflow:{len(t)}>"))
+            break
+        rest = t[m.end():m.end() + 600]
+        if not m.group("paren"):
+            if not rest[:1].strip() and rest.strip()[:1] in ("", "\n"):
+                continue
+        args = _rbx_split_args(rest)
+        if not args:
+            continue
+        if not _RBX_GEM_NAME_OK_RE.match(args[0]) or any(
+                not (_RBX_GEM_ARG_OK_RE.match(a)
+                     or _rbx_const_safe(t, re.sub(r"[ \t]+(?:if|unless)\b.*", "", a), memo))
+                for a in args[1:]):
+            out.append(("non-literal gem() argument (options built elsewhere)", _rbx_line(t, m.start())))
+    return out
+
+
 _RBX_BLOCK_SRC_RE = re.compile(
     r"^[ \t]*(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b[ \t]*\(?[ \t]*(?P<v>[^\n]{0,300})", re.M)
 _RBX_GIT_SOURCE_OK_RE = re.compile(
@@ -32908,7 +33020,13 @@ _RBX_GIT_SOURCE_OK_RE = re.compile(
 
 _RBX_FULL_COMMENT_RE = re.compile(r"^[ \t]*#(?!\{)[^\n]*$", re.M)
 _RBX_GEM_TRAIL_COMMENT_RE = re.compile(
-    r"""^(?P<code>[ \t]*gem[ \t]+(?:"[^"\\#\n]*"|'[^'\\#\n]*')(?:[ \t]*,[ \t]*(?:"[^"\\#\n]*"|'[^'\\#\n]*'|[\w:]+[ \t]*(?::|=>)?[ \t]*(?:"[^"\\#\n]*"|'[^'\\#\n]*'|[\w:]+|%[iw]\[[\w \t]*\])?))*[ \t]*)#[^\n]*$""",
+    # unambiguous (each element parses one way) -- QA round 5: the old
+    # `[\w:]+ (?::|=>)? [\w:]+?` element split a word many ways and went
+    # exponential across comma-separated elements with no `#`
+    r"""^(?P<code>[ \t]*gem[ \t]+(?:"[^"\\#\n]*"|'[^'\\#\n]*')"""
+    r"""(?:[ \t]*,[ \t]*(?:"[^"\\#\n]*"|'[^'\\#\n]*'"""
+    r"""|(?::\w+|\w+:(?!:)|\w+(?=[ \t]*=>))[ \t]*(?:=>[ \t]*)?(?:"[^"\\#\n]*"|'[^'\\#\n]*'|:\w+|\w+(?![\w:])|%[iw]\[[\w \t]*\])"""
+    r"""|:\w+(?![\w:])|\w+(?![\w:])))*[ \t]*)#[^\n]*$""",
     re.M)
 
 
@@ -32918,12 +33036,16 @@ _RBX_LINE_CACHE = {}
 def _rbx_line(text: str, pos: int) -> str:
     """The (whitespace-collapsed) line holding ``pos``; bounded so a huge
     single-line file stays linear (a long line is keyed by a window)."""
-    lo = max(0, pos - 4096)
+    # window aligned to fixed 4 KB blocks, so every match on one long line
+    # shares a cached snippet (perf, QA round 5)
+    blk = (pos // 4096) * 4096
+    lo = max(0, blk - 4096)
     s = text.rfind("\n", lo, pos)
     s = s + 1 if s != -1 else lo
-    e = text.find("\n", pos, pos + 4096)
+    hi = min(len(text), blk + 8192)
+    e = text.find("\n", pos, hi)
     if e == -1:
-        e = min(len(text), pos + 4096)
+        e = hi
     key = (id(text), len(text), s, e)
     hit = _RBX_LINE_CACHE.get(key)
     if hit is not None:
@@ -33043,6 +33165,7 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     r"""gemspec\s*\(?\s*(?:name:\s*['"][\w.-]+['"]\s*,\s*)?path:\s*['"]\.{1,2}/?['"]\s*\)?""", ln_):
                 continue               # Appraisal's `gemspec path: "../"`: the gemspec is judged itself
             out.append((f"gem {k}: source", ln_))
+        out.extend(_rbx_gem_call_findings(t))
         for n_, (apos, k) in enumerate(_rbx_arrows(t)):
             if n_ >= 512:
                 out.append(("gem option key", f"<overflow:{len(t)}>"))
@@ -33651,7 +33774,18 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     must be a plain symbol from the routine set, any ``"...":`` string label,
     ``**`` splat, ``Hash[]``, ``to_sym``/``intern``/``to_h`` counts, and an
     official source followed by a ``.``/``&.`` continuation line counts. The
-    memo / overflow markers were confirmed not to hide added findings."""
+    memo / overflow markers were confirmed not to hide added findings.
+    Round 5 (final reviewer, real Bundler): an options Hash built in a
+    variable and passed positionally (``o[:path] = "/x"; gem "evil", o``,
+    ``o.store(:git, ..)``, ``gem(*a)``, a conditional ``o[:git] = .. if
+    ..``) redirected the source -- verified. Closed structurally: every
+    ``gem`` call's name must be a literal and every further argument a
+    literal, ``key: value`` / ``:key => value`` pair, ``ENV.fetch``/``ENV[]``
+    of literals, or a constant assigned once to a literal and never
+    mutated. Also fixed: the round-1 trailing-comment regex backtracked
+    exponentially (hung on ``gem "a", `` repeated), and line snippets now use
+    4 KB-aligned windows (perf). Real-world idioms kept: sidekiq's
+    ``RAILS_VERSION`` constant, Discourse's ``require: !!ENV["X"]``."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
