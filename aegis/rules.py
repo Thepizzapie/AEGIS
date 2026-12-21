@@ -32912,8 +32912,9 @@ _RBX_LIT = r"""(?:"(?:[^"\\\n#]|\\.|#(?!\{))*"|'(?:[^'\\\n]|\\.)*'|%[wiWI]?[\[(]
 _RBX_GEM_ARG_OK_RE = re.compile(
     r"^(?:" + _RBX_LIT + r"|ENV[ \t]*(?:\.[ \t]*fetch[ \t]*\([ \t]*" + _RBX_LIT + r"(?:[ \t]*,[ \t]*" + _RBX_LIT
     + r")?[ \t]*\)|\[[ \t]*" + _RBX_LIT + r"[ \t]*\])|\w+:(?!:)[^\n]*|:\w+[ \t]*=>[^\n]*|['\"][^'\"\n]*['\"][ \t]*=>[^\n]*)"
-    r"(?:[ \t]+(?:if|unless)\b[^\n]*)?$")
-_RBX_GEM_NAME_OK_RE = re.compile(r"^(?:" + _RBX_LIT + r")(?:[ \t]+(?:if|unless|do)\b[^\n]*|[ \t]*\{[^\n]*)?$")
+    r"(?:[ \t]+(?:if|unless|end)\b[^\n]*|[ \t]*\}[^\n]*)?$")
+_RBX_GEM_NAME_OK_RE = re.compile(
+    r"^(?:" + _RBX_LIT + r")(?:[ \t]+(?:if|unless|do|end)\b[^\n]*|[ \t]*[{}][^\n]*)?$")
 
 
 def _rbx_split_args(s: str) -> list:
@@ -33013,7 +33014,11 @@ def _rbx_gem_call_findings(t: str) -> list:
 
 
 _RBX_BLOCK_SRC_RE = re.compile(
-    r"^[ \t]*(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b[ \t]*\(?[ \t]*(?P<v>[^\n]{0,300})", re.M)
+    # any call position, not just line start (QA round 6: `gem "a";
+    # path("/evil") { gem "x" }`, `true && path(..)`, `group(:x) do path(..)
+    # { .. } end`); a call needs `(` or an argument after the keyword
+    r"""(?<![\w:@$"'/\\-])(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b(?![?!=:])"""
+    r"""(?:[ \t]*\(|[ \t]+(?=["'%:\w(\[{-])|[ \t]*$)[ \t]*(?P<v>[^\n]{0,300})""", re.M)
 _RBX_GIT_SOURCE_OK_RE = re.compile(
     r"""^\(?\s*:github\s*\)?\s*(?:\{|do)\s*\|\s*(\w+)\s*\|\s*(?:(?:\1\s*=\s*"#\{\1\}/#\{\1\}"\s+unless\s+\1\s*\.\s*include\?\s*\(\s*["']/["']\s*\)\s*;?\s*)?)"https://github\.com/#\{\1\}(?:\.git)?"\s*(?:\}|end)?\s*$""")
 
@@ -33785,7 +33790,13 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     mutated. Also fixed: the round-1 trailing-comment regex backtracked
     exponentially (hung on ``gem "a", `` repeated), and line snippets now use
     4 KB-aligned windows (perf). Real-world idioms kept: sidekiq's
-    ``RAILS_VERSION`` constant, Discourse's ``require: !!ENV["X"]``."""
+    ``RAILS_VERSION`` constant, Discourse's ``require: !!ENV["X"]``.
+    Round 6 (sign-off reviewer, real Bundler): block directives (``path``/
+    ``git``/``github``/``plugin``...) were only seen at the start of a line,
+    so ``gem "a"; path("/evil") { gem "x" }``, ``true && path(..)`` and a
+    one-line ``group .. do path(..) {..} end`` ran a planted gemspec --
+    verified. Now matched in any call position (keyword followed by ``(``
+    or an argument); one-line ``do gem "x" end`` blocks no longer ask."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}

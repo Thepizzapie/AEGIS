@@ -656,3 +656,29 @@ def test_round5_realworld_constants_and_env_booleans():
     mut = GEMFILE + 'V = "1"\nV = {path: "/x"}\ngem "evil", V\n'
     assert _d(_write("/r/Gemfile", mut)) is not None
     assert _d(_write("/r/Gemfile", GEMFILE + 'gem "x", require: ENV["X"]\n')) is not None
+
+
+# ---- QA round 6 regressions (verified executing on Bundler 4) ----------------------
+@pytest.mark.parametrize("line", [
+    'gem "rails", "~> 8.0"; path("/evil") { gem "x" }',
+    'true && path("/evil") { gem "x" }',
+    'group(:prod) do path("/evil") { gem "evil" } end',
+    'gem "a"; git("https://e.x/r.git") { gem "evil" }',
+    'gem "a"; github("o/r") { gem "evil" }',
+    'gem "a"; plugin "evilplug"',
+    'gem "a"; path "/evil" do gem "x" end',
+])
+def test_round6_block_directives_anywhere_ask(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is not None, line
+
+
+@pytest.mark.parametrize("line", [
+    'group :test do gem "rspec" end',
+    'group(:test) { gem "rspec" }',
+    'gem "git"',
+    'gem "x", require: "path/to/x"',
+    'gem "octokit" # github api',
+    'local_path = File.expand_path("..", __dir__)',
+])
+def test_round6_still_allowed(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is None, line
