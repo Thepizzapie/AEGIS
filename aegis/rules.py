@@ -32790,8 +32790,12 @@ _RBX_CODE_RES = (
         r"|\b(?:Process|Kernel|PTY|Open3)\s*(?:\.|::)\s*\w")),
     ("IO.popen", re.compile(
         r"\bIO\s*(?:\.|::)\s*(?:popen(?!\s*\(\s*%w\s*[\[({<]\s*git\s+ls-files(?:\s+-z)?\s*[\])}>])"
-        r"|sysopen|write|binwrite|copy_stream|for_fd|new|open)\b"
-        r"|(?<![\w.])open\s*\(?\s*['\"]\s*\|")),
+        r"|sysopen|write|binwrite|copy_stream|for_fd|new|open|read|readlines|readline"
+        r"|foreach|binread|pipe|select)\b"
+        # any `"|cmd"` string handed to a method: Ruby's IO read family and
+        # Kernel#open treat a leading `|` as a command (QA round 1)
+        r"|[(,]\s*['\"]\s*\||(?<![\w.])open\s*\(?\s*['\"]\s*\|"
+        r"|\b(?:read|readlines|foreach|binread|open|popen)\s+['\"]\s*\|")),
     ("eval / dynamic dispatch", re.compile(
         r"\b(?:eval|instance_eval|class_eval|module_eval|instance_exec|class_exec|module_exec"
         r"|binding|send|__send__|public_send|const_get|const_set|define_method|method"
@@ -32812,7 +32816,7 @@ _RBX_CODE_RES = (
         r"|\bENV\s*\.\s*(?:store|update|merge!|replace|delete|clear|shift|filter!|select!|reject!|keep_if|delete_if)\b"
         r"|\$(?:LOAD_PATH|LOADED_FEATURES|PROGRAM_NAME|0|:|\")(?!\w)")),
     ("RubyGems/Bundler hook", re.compile(
-        r"\bGem\s*\.\s*(?:pre|post|done)_\w+|\bGem\s*::\s*(?:Installer|Uninstaller|"
+        r"\bGem\s*\.\s*(?:pre|post|done)_\w+|\bGem\s*::\s*(?:Util|Ext|Installer|Uninstaller|"
         r"Commands|CommandManager|Specification\s*\.\s*(?:load|add_spec|dirs))\b"
         r"|\bBundler\s*(?:\.|::)\s*(?:Plugin|settings|with_\w*env|setup|require|ui|definition|"
         r"rubygems|SharedHelpers|Source|Fetcher|Runtime|Installer|Env)\b")),
@@ -32856,12 +32860,17 @@ def _rbx_line(text: str, pos: int) -> str:
     return ln[:280] + "…#" + hashlib.sha1(ln.encode("utf-8", "replace")).hexdigest()[:12]
 
 
+# Gemfiles/gemspecs are a few KB; a larger one is not inspected line by line
+# (keeps the regex pass well under the hook budget -- QA round 1).
+_RBX_MAX_RUBY = 256 * 1024
+
+
 def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> list:
     """(label, line) for each exec primitive / source redirect in Ruby text
     (a Gemfile / gems.rb / *.gemfile / *.gemspec)."""
     if not isinstance(text, str) or not text:
         return []
-    if len(text) > _RBX_MAX_TEXT:
+    if len(text) > _RBX_MAX_RUBY:
         return [_RBX_TOO_LARGE]
     out = []
     t = text.replace("\r\n", "\n").replace("\r", "\n")

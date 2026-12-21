@@ -145,6 +145,14 @@ def test_rails_git_source_idiom_allowed():
     '$LOAD_PATH.unshift "/tmp"',
     'Gem.post_install { |i| system("id") }',
     'at_exit { puts 1 }',
+    # QA round 1: IO read family / Gem::Util run `|cmd`
+    'IO.readlines("|touch /tmp/x")',
+    'IO.read("|id")',
+    'IO.foreach("|id") { }',
+    'IO.binread "|id"',
+    'File.read("|id")',
+    'Gem::Util.popen("touch", "/tmp/x")',
+    'Gem::Util.silent_system("id")',
 ])
 def test_gemfile_exec_primitive_asks(line):
     d = _d(_write("/r/Gemfile", GEMFILE + line + "\n"))
