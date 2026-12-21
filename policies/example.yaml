@@ -292,6 +292,20 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['/dotfiles/\.hgrc$']
 
+# Ruby toolchain exec / source redirect (optional tuning). Built in and ON by
+# default (mode: ask): adding shell/eval/network/file-write code, a `require`
+# of a path, a non-rubygems.org `source`, `git:`/`github:`/`path:` gem
+# options, `plugin` or gemspec `extensions` to a Gemfile/gems.rb/*.gemspec; a
+# non-rubygems.org lockfile `remote:`; a non-benign .bundle/config key
+# (BUNDLE_GEMFILE, mirrors, build flags, shebang, absolute path); writes into
+# .bundle/plugin; ERB or `--require` in .rspec; sources / default args in
+# ~/.gemrc; and `bundle config` / `bundle add --git` / `bundle plugin
+# install` / `gem sources --add`. Diff-aware. Human escapes:
+# AEGIS_ALLOW_RUBY_EXEC=1 or a trailing '# aegis-allow'.
+#   ruby_exec:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^/srv/app/Gemfile$']
+
 default_action: allow
 on_error: allow
 
