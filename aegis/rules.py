@@ -32835,8 +32835,19 @@ _RBX_REQ_OPT_OK_RE = re.compile(
     + r")*[ \t]*,?)?[ \t]*\]|%w[\[(][ \t]*(?:[\w+-][\w/+.-]*[ \t]*)*[\])])(?=[ \t]*(?:,|\)|$|#|\bif\b|\bunless\b))")
 
 
+_RBX_REQ_PLATFORM_TERNARY_RE = re.compile(
+    r"^RUBY_PLATFORM[ \t]*=~[ \t]*/[\w|. \t-]{1,100}/i?[ \t]*\?[ \t]*(?P<a>" + _RBX_REQ_NAME
+    + r"|false|nil)[ \t]*:[ \t]*(?P<b>" + _RBX_REQ_NAME + r"|false|nil)(?=[ \t]*(?:,|\)|$|#))")
+
+
 def _rbx_require_opt_ok(v: str) -> bool:
     v = (v or "").strip()
+    # `require: RUBY_PLATFORM =~ /darwin/i ? "rb-fsevent" : false` (Discourse,
+    # guard/listen setups): a platform test choosing between plain names
+    t_ = _RBX_REQ_PLATFORM_TERNARY_RE.match(v)
+    if t_:
+        return ".." not in t_.group(0) and "/." not in t_.group(0) and not re.search(
+            r"""["'][/~.]""", t_.group(0))
     m = _RBX_REQ_OPT_OK_RE.match(v)
     if not m:
         return False
@@ -32864,6 +32875,31 @@ _RBX_GEM_OPT_RE = re.compile(
     r"""|%s[(\[{<](?P<k4>git|github|gist|bitbucket|path|source|glob)[)\]}>])[ \t]*(?::(?!:)|=>)"""
     r"|(?<![\w:])(?P<k>git|github|gist|bitbucket|path|source|git_source|glob):(?!:)"
     r"|:(?P<k2>git|github|gist|bitbucket|path|source|glob)\s*=>)\s*(?P<v>[^,\n]{0,300})")
+# Structural option-key check (QA round 4: enumerating key spellings --
+# `%s|path|`, `"p\u0061th":`, `"#{"path"}":`, `%I[path][0] =>`,
+# `"path".to_sym =>` -- never ends). In a Gemfile every `=>` key must be a
+# plain symbol from the routine set, string-label keys (`"x":`) and `**`
+# splats always count.
+_RBX_SAFE_ARROW_KEYS = frozenset((
+    "require", "group", "groups", "platform", "platforms", "install_if",
+    "force_ruby_platform", "branch", "ref", "tag", "submodules", "development_group",
+    "name", "optional",
+))
+def _rbx_arrows(t: str):
+    """(pos, key text) for each `=>`: the text back to the previous `,`
+    `(` `[` `{` `|` or newline (at most 200 chars) -- linear, unlike a
+    lazy look-back regex tried at every offset."""
+    i = t.find("=>")
+    while i != -1:
+        lo = max(0, i - 200)
+        j = max(t.rfind(c, lo, i) for c in ",([{|\n")
+        s = j + 1 if j != -1 else lo
+        yield s, t[s:i]
+        i = t.find("=>", i + 2)
+# a string literal used as a `"key":` label (any content, incl. escapes and
+# nested interpolation): its closing quote directly followed by `:`
+_RBX_STR_LABEL_RE = re.compile(r"""["']:(?![:\w])""")
+_RBX_SPLAT_RE = re.compile(r"\*\*[ \t]*[\w{(\[:@$\"'%]|\bHash[ \t]*\[|\.to_h\b|\.to_sym\b|\.intern\b")
 _RBX_BLOCK_SRC_RE = re.compile(
     r"^[ \t]*(?P<k>git|github|gist|bitbucket|path|git_source|plugin|install_if|gemspec)\b[ \t]*\(?[ \t]*(?P<v>[^\n]{0,300})", re.M)
 _RBX_GIT_SOURCE_OK_RE = re.compile(
@@ -32986,7 +33022,13 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
             # `"https://rubygems.org" + "@evil.example"` -> host evil.example)
             if _RBX_OFFICIAL_SRC_RE.match(v) and re.match(
                     r"[ \t]*(?:\)[ \t]*)?(?:do\b|\{|;|if\b|unless\b|#|$)", rest_):
-                continue
+                # ... and no leading-dot continuation on the next code line
+                # reopens the literal as a receiver (QA round 4:
+                # `source "https://rubygems.org"\n  .sub("rubygems.org", "evil")`)
+                nl_ = t.find("\n", m.end(), m.end() + 400)
+                nxt = t[nl_ + 1:nl_ + 1 + 2000].lstrip(" \t\n") if nl_ != -1 else ""
+                if not re.match(r"&?\.", nxt):
+                    continue
             out.append(("gem source", _rbx_line(t, m.start())))
         for n_, m in enumerate(_RBX_GEM_OPT_RE.finditer(t)):
             if n_ >= 512:
@@ -33001,6 +33043,24 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     r"""gemspec\s*\(?\s*(?:name:\s*['"][\w.-]+['"]\s*,\s*)?path:\s*['"]\.{1,2}/?['"]\s*\)?""", ln_):
                 continue               # Appraisal's `gemspec path: "../"`: the gemspec is judged itself
             out.append((f"gem {k}: source", ln_))
+        for n_, (apos, k) in enumerate(_rbx_arrows(t)):
+            if n_ >= 512:
+                out.append(("gem option key", f"<overflow:{len(t)}>"))
+                break
+            k = k.strip()
+            if re.fullmatch(r"(?:rescue\b.*|:(\w+))", k) and (
+                    k.startswith("rescue") or k[1:] in _RBX_SAFE_ARROW_KEYS):
+                continue
+            if re.fullmatch(r":(?:git|github|gist|bitbucket|path|source|glob)", k):
+                continue           # reported by the option loop above
+            out.append(("non-literal / unusual option key", _rbx_line(t, apos)))
+        for rx_, lab_ in ((_RBX_STR_LABEL_RE, "string-label option key"),
+                          (_RBX_SPLAT_RE, "computed options (splat / Hash[] / to_sym)")):
+            for n_, m in enumerate(rx_.finditer(t)):
+                if n_ >= 512:
+                    out.append((lab_, f"<overflow:{len(t)}>"))
+                    break
+                out.append((lab_, _rbx_line(t, m.start())))
         for n_, m in enumerate(_RBX_BLOCK_SRC_RE.finditer(t)):
             if n_ >= 512:
                 out.append(("source block", f"<overflow:{len(t)}>"))
@@ -33203,6 +33263,8 @@ def _rbx_gemrc_findings(text, kind: str = "gemrc", fragment: bool = False) -> li
             toks = shlex.split(val.strip("'\"")) if val else []
         except ValueError:
             toks = [val]
+        if all(re.fullmatch(r"true|false|\d+", x) for x in toks):
+            continue                   # `benchmark: false` (a setting, not args)
         bad = [x for x in toks if x not in _RBX_GEMRC_SAFE_ARGS
                and not x.startswith("--document")]
         if bad:
@@ -33544,7 +33606,10 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     and ``git checkout <ref> -- Gemfile`` (content from elsewhere), a
     download in the same command as a Gemfile mention (fetch-to-file
     backstop), a trailing comment after anything other than a plain ``gem``
-    call.
+    call; on a NEW file (no on-disk copy to diff against): ``eval_gemfile``
+    (rubocop's Gemfile.local idiom), gemspec ``extensions`` (``bundle gem
+    --ext``), lockfile GIT/PATH remotes, and any ``=>`` key outside the
+    routine symbol set (``:require``/``:group``/``:platforms``...).
 
     QA history: round 1 (two independent reviewers, parallel). Bypass hunt
     (real ruby 3.3 / Bundler 4.0, end-to-end): ``IO.read/readlines/foreach/
@@ -33577,7 +33642,16 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     key spelling, any ``.source`` call, the official literal must end the
     argument, ``%w`` words must start like a library name. The data-word
     skip and the other round-2 fixes held; no false positives on generated
-    ``bundle init``/``bundle gem``/``rails new`` files."""
+    ``bundle init``/``bundle gem``/``rails new`` files. Round 4
+    (confirmation reviewer, real Bundler): key spellings still slipped
+    (``%s|path|``, ``"p\u0061th":``, ``"#{"path"}":``, ``%I[path][0] =>``,
+    ``"path".to_sym =>``) and a leading-dot line after an official source
+    (``source "https://rubygems.org"\n  .sub(...)``) rewrote it -- all
+    verified. Replaced enumeration with a structural rule: every ``=>`` key
+    must be a plain symbol from the routine set, any ``"...":`` string label,
+    ``**`` splat, ``Hash[]``, ``to_sym``/``intern``/``to_h`` counts, and an
+    official source followed by a ``.``/``&.`` continuation line counts. The
+    memo / overflow markers were confirmed not to hide added findings."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}

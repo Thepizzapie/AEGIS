@@ -581,3 +581,37 @@ def test_round3_many_findings_one_file_fast(body):
     t0 = time.time()
     _d(_write("/r/Gemfile", body[:250000]))
     assert time.time() - t0 < 0.5
+
+
+# ---- QA round 4 regressions (verified on Bundler 4) ------------------------------
+@pytest.mark.parametrize("line", [
+    'gem "rack", %s path  => "/x"',
+    'gem "rack", %s|path| => "/x"',
+    'gem "rack", "p\\u0061th": "/x"',
+    'gem "rack", "#{"path"}": "/x"',
+    'gem "rack", %I[path][0] => "/x"',
+    'gem "rack", "path".to_sym => "/x"',
+    'gem "rack", "PATH".downcase => "/x"',
+    'k = "pa" + "th"; gem "rack", k => "/x"',
+    'gem "rack", **Hash["path", "/x"]',
+    'source "https://rubygems.org"\n  .sub("rubygems.org", "evil.example")',
+    'source "https://rubygems.org" # c\n\n  &.sub("rubygems.org", "evil.example")',
+])
+def test_round4_bypasses_ask(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is not None, line
+
+
+@pytest.mark.parametrize("line", [
+    'gem "rails", :require => false',
+    'gem "x", :group => [:development, :test], :platforms => :ruby',
+    'begin\n  require "x"\nrescue LoadError => e\nend',
+])
+def test_round4_still_allowed(line):
+    assert _d(_write("/r/Gemfile", GEMFILE + line + "\n")) is None, line
+
+
+def test_round4_realworld_idioms_allowed():
+    g = GEMFILE + 'gem "rb-fsevent", require: RUBY_PLATFORM =~ /darwin/i ? "rb-fsevent" : false\n'
+    assert _d(_write("/r/Gemfile", g)) is None
+    assert _d(_write("/r/Gemfile", GEMFILE + 'gem "x", require: RUBY_PLATFORM =~ /darwin/ ? "/tmp/x" : false\n')) is not None
+    assert _d(_write("/home/u/.gemrc", "benchmark: false\nverbose: true\n")) is None
