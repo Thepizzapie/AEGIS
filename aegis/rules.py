@@ -32876,6 +32876,9 @@ _RBX_GEM_TRAIL_COMMENT_RE = re.compile(
     re.M)
 
 
+_RBX_LINE_CACHE = {}
+
+
 def _rbx_line(text: str, pos: int) -> str:
     """The (whitespace-collapsed) line holding ``pos``; bounded so a huge
     single-line file stays linear (a long line is keyed by a window)."""
@@ -32885,6 +32888,18 @@ def _rbx_line(text: str, pos: int) -> str:
     e = text.find("\n", pos, pos + 4096)
     if e == -1:
         e = min(len(text), pos + 4096)
+    key = (id(text), len(text), s, e)
+    hit = _RBX_LINE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if len(_RBX_LINE_CACHE) > 8192:
+        _RBX_LINE_CACHE.clear()
+    res = _rbx_line_impl(text, s, e)
+    _RBX_LINE_CACHE[key] = res
+    return res
+
+
+def _rbx_line_impl(text: str, s: int, e: int) -> str:
     ln = re.sub(r"\s+", " ", text[s:e].strip())
     if len(ln) <= 300:
         return ln
@@ -32906,6 +32921,7 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
     if len(text) > _RBX_MAX_RUBY:
         return [_RBX_TOO_LARGE]
     out = []
+    _RBX_LINE_CACHE.clear()      # keyed by id(): valid only while `t` is alive
     t = text.replace("\r\n", "\n").replace("\r", "\n")
     # Full-line comments are not code (QA round 1: prose like "send
     # exceptions to Sentry" asked); un-commenting one later is a new line,
@@ -32960,7 +32976,10 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     continue
         out.append(("require of a path / computed name", _rbx_line(t, m.start())))
     if kind != "gemspec":
-        for m in _RBX_SOURCE_RE.finditer(t):
+        for n_, m in enumerate(_RBX_SOURCE_RE.finditer(t)):
+            if n_ >= 512:
+                out.append(("gem source", f"<overflow:{len(t)}>"))
+                break
             v = m.group("v").strip()
             rest_ = t[m.end():m.end() + 400].split("\n", 1)[0]   # bounded (perf)
             # the official literal must END the argument (QA round 3:
@@ -32969,7 +32988,10 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     r"[ \t]*(?:\)[ \t]*)?(?:do\b|\{|;|if\b|unless\b|#|$)", rest_):
                 continue
             out.append(("gem source", _rbx_line(t, m.start())))
-        for m in _RBX_GEM_OPT_RE.finditer(t):
+        for n_, m in enumerate(_RBX_GEM_OPT_RE.finditer(t)):
+            if n_ >= 512:
+                out.append(("gem option source", f"<overflow:{len(t)}>"))
+                break
             k = (m.group("k") or m.group("k2") or m.group("k3") or m.group("k4") or "").lower()
             v = m.group("v").strip()
             if k == "source" and _RBX_OFFICIAL_SRC_RE.match(v.rstrip(") ")):
@@ -32979,7 +33001,10 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                     r"""gemspec\s*\(?\s*(?:name:\s*['"][\w.-]+['"]\s*,\s*)?path:\s*['"]\.{1,2}/?['"]\s*\)?""", ln_):
                 continue               # Appraisal's `gemspec path: "../"`: the gemspec is judged itself
             out.append((f"gem {k}: source", ln_))
-        for m in _RBX_BLOCK_SRC_RE.finditer(t):
+        for n_, m in enumerate(_RBX_BLOCK_SRC_RE.finditer(t)):
+            if n_ >= 512:
+                out.append(("source block", f"<overflow:{len(t)}>"))
+                break
             k = m.group("k").lower()
             v = m.group("v").strip()
             if k == "gemspec":
@@ -32995,7 +33020,9 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
                 continue
             out.append((f"{k} directive", _rbx_line(t, m.start())))
     else:
-        for m in re.finditer(r"\.\s*extensions\s*(?:=|<<|\.\s*(?:push|concat|unshift))", t):
+        for n_, m in enumerate(re.finditer(r"\.\s*extensions\s*(?:=|<<|\.\s*(?:push|concat|unshift))", t)):
+            if n_ >= 512:
+                break
             out.append(("native extension build script", _rbx_line(t, m.start())))
     return out
 

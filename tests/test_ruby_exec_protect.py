@@ -572,3 +572,12 @@ def test_round3_long_source_line_is_fast():
     t0 = time.time()
     _d(_write("/r/Gemfile", ('source "https://rubygems.org" + ' * 8000)[:250000]))
     assert time.time() - t0 < 0.5
+
+
+@pytest.mark.parametrize("body", [
+    'source(:rubygems) ' * 15000, 'gem "a", "path": 1 ' * 15000, 'path "x"\n' * 30000,
+])
+def test_round3_many_findings_one_file_fast(body):
+    t0 = time.time()
+    _d(_write("/r/Gemfile", body[:250000]))
+    assert time.time() - t0 < 0.5
