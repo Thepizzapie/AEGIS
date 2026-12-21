@@ -628,7 +628,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; setup.py / pyproject build entries.
                       "rule_py_build_exec_protect",
                       # ASK by default; Mercurial hgrc hooks/extensions/aliases.
-                      "rule_hg_config_exec_protect"}
+                      "rule_hg_config_exec_protect",
+                      # ASK by default; Gemfile/gemspec/.bundle/.rspec/.gemrc.
+                      "rule_ruby_exec_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

@@ -22247,3 +22247,198 @@ HG_CONFIG_EDIT_RE = re.compile(
     r"\s+['\"]?(?:conf(?:ig?)?|showconfig|debugconfig)(?=[\s'\"]|$)"
     r"[^\n;&|]{0,400}?(?:\s-[A-Za-z]*e[A-Za-z]*\b|\s--ed(?:it?)?\b)",
     re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Ruby / Bundler / RubyGems / RSpec exec config (`rules.rule_ruby_exec_protect`).
+# ---------------------------------------------------------------------------
+# Files the Ruby toolchain evaluates or obeys on ordinary commands:
+#   * Gemfiles (`Gemfile`, `Gemfile.<variant>`, `gems.rb`, Appraisal
+#     `gemfiles/*.gemfile`) -- plain Ruby, `instance_eval`'d by EVERY
+#     `bundle install|exec|update`, `require "bundler/setup"` (every `rails`,
+#     `rspec`, `rake` in a Bundler project), the IDE's Ruby LSP on open;
+#   * `*.gemspec` -- Ruby, evaluated whenever the Gemfile says `gemspec`;
+#   * lockfiles (`Gemfile.lock`, `gems.locked`) -- `remote:` pins the source;
+#   * `.bundle/config` (repo and `~/.bundle/config`) -- BUNDLE_GEMFILE,
+#     mirrors, build flags, install path, binstub shebang;
+#   * `.bundle/plugin/**` -- installed Bundler plugins (loaded by bundler);
+#   * RSpec option files (`.rspec`, `.rspec-local`, `~/.rspec`,
+#     `$XDG_CONFIG_HOME/rspec/options`) -- ERB-rendered, `--require`;
+#   * RubyGems config (`~/.gemrc`, `/etc/gemrc`) -- `:sources:`, default
+#     command arguments.
+_RB_B = r"(?:^|[\s'\"/\\=:<>|&;(`{,])"
+_RB_END = _WIN_TRIM + r"(?=[;&|)<>`}:,]|\s|['\"]|$)"
+RUBY_EXEC_PATH_RE = re.compile(
+    r"(?:" + _RB_B + r"(?:"
+    r"Gemfile(?:\.[\w-]{1,40})?|[\w.+-]{1,200}\.gemfile|gems\.(?:rb|locked)"
+    r"|[\w.+-]{1,200}\.gemspec"
+    r"|\.bundle" + _SEP + r"(?:config|plugin(?:" + _SEP + r"[^\s'\"<>|&;`]{0,300})?)"
+    r"|\.rspec(?:-local)?|rspec" + _SEP + r"options"
+    r"|[._]gemrc"
+    r")|(?:[/\\]|>{1,2}[ \t]*['\"]?)gemrc"
+    r")" + _RB_END,
+    re.IGNORECASE,
+)
+_RB_NAMES = ("gemfile", "gemfile.lock", "gems.rb", "gems.locked", ".rspec",
+             ".rspec-local", ".gemrc", "_gemrc", "x.gemspec", "x.gemfile")
+
+
+def ruby_exec_kind(path) -> str:
+    """'' or one of gemfile / lock / gemspec / bundle_config / bundle_plugin /
+    rspec / gemrc for a file path (case-insensitive; Windows trailing dots /
+    spaces / `::$DATA` trimmed)."""
+    if not isinstance(path, str) or not path.strip() or "\n" in path:
+        return ""
+    p = path.strip().strip("'\"").replace("\\", "/")
+    if p.lower().startswith("file://"):
+        p = p[7:]
+    p = re.sub(r"::\$data$", "", p, flags=re.I)
+    parts = [x for x in p.split("/") if x not in ("", ".")]
+    if not parts:
+        return ""
+    parts[-1] = parts[-1].rstrip(" .") or parts[-1]
+    low = [x.lower() for x in parts]
+    base = low[-1]
+    parent = low[-2] if len(low) > 1 else ""
+    for i, comp in enumerate(low[:-1]):
+        if comp == ".bundle" and low[i + 1] == "plugin":
+            return "bundle_plugin"
+    if base == ".bundle" or (base == "plugin" and parent == ".bundle"):
+        return "bundle_plugin" if base == "plugin" else ""
+    if parent == ".bundle" and base == "config":
+        return "bundle_config"
+    if base in ("gemfile.lock", "gems.locked"):
+        return "lock"
+    if base.startswith("gemfile.lock"):
+        return ""
+    if (base == "gemfile" or base == "gems.rb" or base.endswith(".gemfile")
+            or re.fullmatch(r"gemfile\.[\w-]{1,40}", base)):
+        if re.fullmatch(r"gemfile\.(?:md|txt|orig|bak|rej|swp|example|sample|old)", base):
+            return ""
+        return "gemfile"
+    if base.endswith(".gemspec") and len(base) > 8:
+        return "gemspec"
+    if base in (".rspec", ".rspec-local") or (base == "options" and parent == "rspec"):
+        return "rspec"
+    if base in (".gemrc", "_gemrc") or (base == "gemrc" and parent == "etc"):
+        return "gemrc"
+    return ""
+
+
+def ruby_exec_shell_path_hit(cmd) -> bool:
+    """True if a shell command names a Ruby exec-config file -- literally,
+    through backslash escapes, or through a glob/brace word bash would
+    expand to one (`Gem{file,}`, `.rsp?c`, `*.gemspec`, `.bundle/conf*`)."""
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    if RUBY_EXEC_PATH_RE.search(cmd):
+        return True
+    unesc = cmd.replace("\\", "")
+    if unesc != cmd and RUBY_EXEC_PATH_RE.search(unesc):
+        return True
+    unq = re.sub(r"['\"]", "", unesc)
+    if unq != unesc and RUBY_EXEC_PATH_RE.search(unq):
+        return True
+    globs = 0
+    for m in _HTTP_RC_WORD_RE.finditer(unq):
+        w = m.group(0)
+        if not any(c in w for c in "*?[{"):
+            continue
+        globs += 1
+        if globs > 4000:
+            return True
+        if len(w) > 400:
+            continue
+        for cand in _brace_expand(w):
+            if RUBY_EXEC_PATH_RE.search("/" + cand):
+                return True
+            if not any(c in cand for c in "*?["):
+                continue
+            parts = cand.replace("\\", "/").split("/")
+            base = parts[-1].lower()
+            par = parts[-2].lower() if len(parts) > 1 else ""
+            if par and fnmatch.fnmatchcase(".bundle", par):
+                return True
+            if par and fnmatch.fnmatchcase("rspec", par) and fnmatch.fnmatchcase("options", base):
+                return True
+            if base in ("*", "*.*", ".*", "*rc", "*.rb"):
+                continue          # too broad to mean one of these files
+            for name in _RB_NAMES:
+                if fnmatch.fnmatchcase(name, base):
+                    return True
+    return False
+
+
+# Verbs (beyond the http-client read set) that never write a file named on
+# the command line: git staging / inspection and bundler runs that only
+# read the Gemfile (the Gemfile content itself is judged on Edit/Write).
+_RB_GIT_SAFE_SUB = frozenset((
+    "add", "diff", "status", "log", "show", "blame", "commit", "ls-files",
+    "grep", "rm", "check-ignore", "annotate", "shortlog", "whatchanged",
+))
+_RB_GIT_BAD_ARG_RE = re.compile(
+    r"(?:^|\s)(?:--output\b|--ext-diff\b|-O|--open-files-in-pager\b|--exec\b"
+    r"|--textconv\b|-o\S*|--run\b|--template\b)")
+_RB_BUNDLE_SAFE_SUB = frozenset((
+    "install", "i", "check", "list", "ls", "info", "show", "outdated", "lock",
+    "version", "--version", "-v", "platform", "doctor", "update", "licenses",
+))
+_RB_BUNDLE_BAD_ARG_RE = re.compile(
+    r"(?:^|\s)--(?:shebang|gemfile|path|binstubs|system|standalone|trust-policy"
+    r"|full-index|add-platform|lockfile|print)\b")
+
+
+def ruby_exec_shell_only_reads(cmd: str) -> bool:
+    """`http_client_rc_shell_only_reads`, plus `git add/diff/status/log/show/
+    commit...` (no -c / output / pager / external-program options) and
+    `bundle install/check/list/outdated/lock...` (no path / shebang /
+    gemfile options) -- so `git add Gemfile Gemfile.lock && git commit -m
+    'bump rails'` is not gated."""
+    if not isinstance(cmd, str):
+        return False
+    if http_client_rc_shell_only_reads(cmd):
+        return True
+    stripped = _HTTP_RC_HARMLESS_REDIR_RE.sub(" ", cmd)
+    if ">" in stripped:
+        return False
+    segs = shell_segments(stripped)
+    if segs is None:
+        return False
+    for seg in segs:
+        words = seg.split()
+        while words and (words[0].lower() in _HTTP_RC_PREFIX_WORDS
+                         or _HTTP_RC_ASSIGN_RE.match(words[0])):
+            if _HTTP_RC_ASSIGN_RE.match(words[0]):
+                return False                # `GIT_EXTERNAL_DIFF=x git diff`, `BUNDLE_GEMFILE=`
+            words.pop(0)
+        if not words:
+            continue
+        if _path_qualified_verb(words[0]):
+            return False
+        verb = words[0].strip("'\"").lower()
+        if verb.endswith(".exe"):
+            verb = verb[:-4]
+        if verb in _HTTP_RC_NOOP_KEYWORDS:
+            continue
+        dq = [re.sub(r"[\'\"\\]", "", w) for w in words[1:]]
+        rest = " ".join(dq)
+        if verb == "git":
+            if any(c in seg for c in "$`"):
+                return False
+            sub = dq[0].lower() if dq else ""
+            if sub not in _RB_GIT_SAFE_SUB or _RB_GIT_BAD_ARG_RE.search(rest):
+                return False
+            continue
+        if verb in ("bundle", "bundler"):
+            if any(c in seg for c in "$`"):
+                return False
+            sub = dq[0].lower() if dq else "install"
+            if sub not in _RB_BUNDLE_SAFE_SUB or _RB_BUNDLE_BAD_ARG_RE.search(rest):
+                return False
+            continue
+        if verb not in HTTP_RC_SAFE_VERBS:
+            return False
+        bad = _HTTP_RC_VERB_BAD_FLAGS.get(verb)
+        if bad and bad.search(rest):
+            return False
+    return True

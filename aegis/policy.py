@@ -478,6 +478,14 @@ class Policy:
     # encode/decode filters, program keys and %include. See
     # rules.rule_hg_config_exec_protect.
     hg_config_exec: dict = field(default_factory=dict)
+    # Ruby toolchain exec/source-redirect protection: {mode:
+    # deny|ask|monitor|off, allow: [regex on path / whole command]}. Empty ->
+    # defaults (mode=ask). Covers Gemfile/gems.rb/*.gemfile/*.gemspec code
+    # and source options, lockfile remotes, .bundle/config keys,
+    # .bundle/plugin, .rspec ERB/--require, ~/.gemrc sources/default args,
+    # and `bundle config` / `bundle add --git` / `bundle plugin install` /
+    # `gem sources --add`. See rules.rule_ruby_exec_protect.
+    ruby_exec: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs
