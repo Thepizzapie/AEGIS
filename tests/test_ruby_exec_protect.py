@@ -566,3 +566,9 @@ def test_round3_bypasses_ask(line):
 ])
 def test_round3_still_allowed(line):
     assert _d(_write("/r/Gemfile", line + "\n")) is None, line
+
+
+def test_round3_long_source_line_is_fast():
+    t0 = time.time()
+    _d(_write("/r/Gemfile", ('source "https://rubygems.org" + ' * 8000)[:250000]))
+    assert time.time() - t0 < 0.5

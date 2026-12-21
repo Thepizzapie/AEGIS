@@ -32962,8 +32962,7 @@ def _rbx_ruby_findings(text, kind: str = "gemfile", fragment: bool = False) -> l
     if kind != "gemspec":
         for m in _RBX_SOURCE_RE.finditer(t):
             v = m.group("v").strip()
-            eol = t.find("\n", m.end())
-            rest_ = t[m.end():eol if eol != -1 else len(t)]
+            rest_ = t[m.end():m.end() + 400].split("\n", 1)[0]   # bounded (perf)
             # the official literal must END the argument (QA round 3:
             # `"https://rubygems.org" + "@evil.example"` -> host evil.example)
             if _RBX_OFFICIAL_SRC_RE.match(v) and re.match(
