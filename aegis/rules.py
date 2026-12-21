@@ -33401,34 +33401,47 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     file on disk and only findings the change ADDS count (multiset of
     (kind, whole line)), so bumping a version or adding ``gem "pg"`` never
     asks, and an existing corporate ``source`` is not re-asked on every
-    edit. Ruby files: shell backticks (except gemspec's ```git ls-files
-    -z```), ``%x``, ``system``/``exec``/``spawn``/``fork``,
-    ``Process``/``Kernel``/``Open3``/``PTY``, ``IO.popen`` (except the
-    ``bundle gem`` template's ``IO.popen(%w[git ls-files -z])``), pipe
-    ``open("|..")``, ``eval``/``instance_eval``/``send``/``method``/
-    ``const_get``/``load``/``eval_gemfile``, network classes, file writes,
-    ``ENV[...] =``/``$LOAD_PATH`` (except the gemspec ``lib`` idiom),
-    RubyGems/Bundler hook APIs, ``require`` of a path or computed name,
+    edit. Ruby files (full-line ``#`` comments and the trailing comment of
+    a plain ``gem "name", ...`` line are skipped; un-commenting a line
+    makes it new, so it still asks): shell backticks (except ```git
+    ls-files -z```), ``%x``, ``Kernel.``` ``, ``system``/``exec``/
+    ``spawn``/``fork``, ``Process``/``Kernel``/``Open3``/``PTY``,
+    ``IO.popen`` (except the ``bundle gem`` template's ``IO.popen(%w[git
+    ls-files -z])``), pipe ``open("|..")`` and any ``"|cmd"`` string
+    argument (``IO.read``/``readlines``/``foreach``), ``eval``/
+    ``instance_eval``/``send``/``method``/``const_get``/``load``/
+    ``eval_gemfile``, network classes, file writes, ``ENV[...] =``/
+    ``$LOAD_PATH`` (except the gemspec ``lib`` idiom), RubyGems/Bundler
+    hook APIs (``Gem::Util``, ``Gem.post_install``...), ``require`` of a
+    path or computed name and a gem ``require:`` option naming a path,
     non-rubygems.org ``source``, ``git:/github:/path:/source:`` gem options
     and block forms, a non-standard ``git_source``, ``plugin``, gemspec
     ``extensions``. ``.bundle/config``: any key outside a benign allowlist
     (jobs/retry/without/frozen/deployment...; ``PATH``/``BIN``/
     ``CACHE_PATH`` only when relative), host-credential keys excepted.
     ``.rspec``: ERB, ``--require`` other than ``spec_helper``/
-    ``rails_helper``, ``--options``, an absolute/home/``..`` ``-I``/
-    ``--default-path``/``--pattern``. ``.gemrc``: non-rubygems.org
-    sources, ``:ssl_*``/proxy/gem-home keys, command default arguments
-    outside a benign set. Lockfile: a ``remote:`` other than rubygems.org
-    or ``.``. ``.bundle/plugin/**``: any write. Anything unparseable,
-    unreplayable or over 1 MB asks; an analysis exception fails closed.
+    ``rails_helper`` or a plain project-relative file, ``--options``, an
+    absolute/home/``..`` ``-I``/``--default-path``/``--pattern``.
+    ``.gemrc``: non-rubygems.org sources, ``:ssl_*``/proxy/gem-home keys,
+    command default arguments outside a benign set. Lockfile: a ``remote:``
+    other than rubygems.org or ``.``. ``.bundle/plugin/**``: any write.
+    Anything unparseable or unreplayable asks, as does a resulting file
+    over 256 KB (Ruby) / 1 MB (others) -- even when the file on disk was
+    already that large; an analysis exception fails closed.
 
     Shell: a command naming one of these files (literally, through
     escapes/quotes, or via a glob/brace word expanding to one) asks unless
     every simple command in it only reads/deletes (the http-client read
     set, plus ``git add/diff/status/log/show/commit/blame/rm/grep`` without
-    ``-c``/output/pager/external-program options, and ``bundle install/
-    check/list/outdated/lock/update`` without path/shebang/gemfile options)
-    and nothing is redirected into a file; ``bundle config [set] KEY VAL``
+    ``-c``/output/pager/external-program options, ``git restore`` without
+    ``--source``, ``git checkout -- <paths>``, ``bundle install/check/list/
+    outdated/lock/update`` without path/shebang options, ``bundle config``
+    list/get, ``bundle exec rspec|rake|rails|rubocop...`` (optionally after
+    a one-shot ``BUNDLE_GEMFILE=``), ``find`` without ``-exec``/``-delete``/
+    ``-fprint``, print-only ``sed -n``, ``nl``, ``touch``, ``ruby -c``,
+    ``gem build``, and ``cp`` to a destination that is not one of these
+    files) and nothing is redirected into a file; the raw command and its
+    normalized copy are judged separately. ``bundle config [set] KEY VAL``
     with a non-benign key, ``bundle add --git/--github/--path/--source``,
     ``bundle plugin install``, ``gem sources --add`` and ``bundle install
     --shebang``/absolute ``--path`` ask path-independently. Shell-type MCP
@@ -33456,8 +33469,26 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     constant table without ``send``/``method``/``eval``), and a path
     assembled across shell variables. Accepted false ASKs: a commit message
     containing ``>``, unknown tools in a command that names a Gemfile
-    (``cat Gemfile; npm test``), comment lines that mention a primitive
-    (they are judged as lines, so un-commenting one later also asks)."""
+    (``cat Gemfile; npm test``, ``awk``/``sort``/``xxd`` on it), ``git mv``
+    and ``git checkout <ref> -- Gemfile`` (content from elsewhere), a
+    download in the same command as a Gemfile mention (fetch-to-file
+    backstop), a trailing comment after anything other than a plain ``gem``
+    call.
+
+    QA history: round 1 (two independent reviewers, parallel). Bypass hunt
+    (real ruby 3.3 / Bundler 4.0, end-to-end): ``IO.read/readlines/foreach/
+    binread("|cmd")`` and ``Gem::Util.popen``/``silent_system`` ran code on
+    ``bundle install`` -- closed (generic ``"|cmd"`` argument check, ``Gem::
+    Util``). Design/false-positive review: an over-limit file on disk let
+    any Edit through (the too-large marker diffed against itself), a
+    ``git``/``path`` block after a blank line keyed on the blank line so a
+    URL swap passed, the ``.rspec`` ERB scan and the list-based multiset
+    diff were super-linear (61 s at 1 MB -- past the hook timeout), ``bundle
+    config`` (list) asked because the raw command and its normalized copy
+    were glued, gem ``require:`` paths and ``Kernel.``` `` were missed, and
+    comment prose / ``dotenv/load`` / the ``rails new``, ``bundle gem`` and
+    Appraisal templates / read-only shell commands asked. All closed with
+    regression tests."""
     cfg = getattr(policy, "ruby_exec", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
