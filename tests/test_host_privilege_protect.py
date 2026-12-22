@@ -259,6 +259,39 @@ def test_qa_round2_passes(cmd):
     assert _sh(cmd) is None, cmd
 
 
+# Independent QA, round 3.
+@pytest.mark.parametrize("cmd", [
+    "printf '#!/bin/bash\\nusermod -aG docker dev\\n' > a.sh; bash a.sh",
+    "printf '#!/bin/sh\\nchmod u+s /bin/bash\\n' > a.sh && sh a.sh",
+    "echo -e 'set -e\\nusermod -aG docker dev' | sudo bash", "printf 'cd /\\nvisudo\\n' | sh",
+    "python3 -c \"import os; os.system('echo x >> /etc/sudoers')\"",
+    "python3 -c \"import subprocess; subprocess.run('echo x > /etc/sudoers.d/x', shell=True)\"",
+    "node -e \"require('child_process').execSync('echo x >> /etc/passwd')\"",
+    "python3 - <<'EOF'\nimport os\nos.system(\"sed -i 's/a/b/' /etc/sudoers\")\nEOF",
+    "python3 - <<'EOF'\nfrom pathlib import Path\np = Path('/etc/sudoers.d/dev')\np.write_text('x')\nEOF",
+    "python3 - <<'EOF'\nfrom pathlib import Path\np = Path('/etc/passwd')\np.write_text(p.read_text() + 'x')\nEOF",
+    "for u in alice; do for g in adm docker; do sudo usermod -aG $g $u; done; done",
+    "if true; then for f in /etc/passwd /etc/group; do sed -i s/a/b/ $f; done; fi",
+    "for u in a b c; do for g in adm video docker; do sudo adduser $u $g; done; done",
+    "SUDO=$(command -v sudo); $SUDO usermod -aG docker dev", "$(which sudo) chmod u+s x",
+    "$SUDO -E usermod -aG docker dev", "$SUDO -u root usermod -aG docker dev",
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\n 'usermod',\n '-aG',\n 'docker',\n 'dev',\n])\nEOF",
+])
+def test_qa_round3_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "ssh host test -f /etc/sudoers.d/x", "ssh host sudo test -f /etc/sudoers.d/x",
+    "ssh host sudo find /etc/sudoers.d -type f", "$(npm bin)/eslint .", "$PYTHON -m pytest -q",
+    "for a in 1 2; do for b in 3 4; do echo $a $b; done; done", "printf 'a\\nb\\n' > x.txt; cat x.txt",
+    "python3 -c \"import subprocess; subprocess.run('cat /etc/passwd', shell=True)\"",
+    "python3 -c \"from pathlib import Path; print(Path('/etc/passwd').read_text())\"",
+])
+def test_qa_round3_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
 def test_qa_round2_tool_arguments():
     f = rules.rule_host_privilege_protect
     mk = lambda tool, **a: Event.make(HookEvent.PRE_TOOL_USE, tool=tool, args=a, cwd="/r")  # noqa: E731
@@ -271,6 +304,8 @@ def test_qa_round2_tool_arguments():
               {"code": "print(open('/etc/passwd').read())"}):
         assert f(mk("mcp__sh__run_command", **a), P) is None, a
     assert f(mk("mcp__py__run_code", code="open('/etc/passwd','a').write('x')"), P)
+    assert f(mk("mcp__py__run_code", code="0", command="usermod -aG sudo x"), P)
+    assert f(mk("mcp__py__run_code", code="usermod -aG sudo x", language="bash"), P)
     assert f(mk("mcp__browser__navigate", url="file:///etc/passwd"), P) is None
     assert f(Event.make(HookEvent.PRE_TOOL_USE, tool="Write", args={"file_path": "/etc/sudoers"}, cwd=3), P)
     assert f(mk("mcp__f__write", content=[{"path": "/etc/sudoers"}]), P)

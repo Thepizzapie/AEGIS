@@ -34017,7 +34017,8 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     calls ``os.chmod``/``os.setuid`` or computes its paths, archives unpacked
     over ``/``, ``$ROOT/etc/...`` with an unknown variable (a packaging
     staging tree), configuration management (Ansible, Dockerfile ``RUN``),
-    privileged ``docker run -v /:/host``, and ``/etc/hosts``, resolver or
+    privileged ``docker run -v /:/host``, an unknown program given a strict
+    file inside a container (``docker exec app ./edit /etc/sudoers``), and ``/etc/hosts``, resolver or
     CA-trust changes (network trust, not privilege).
 
     QA round 1 (two independent reviewers) FAILED a first version built on
@@ -34025,7 +34026,9 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     hid arguments, while container/ssh reads of ``/etc/passwd`` asked. The
     lexer replaced it. Round 2 FAILED the lexer (arithmetic ``<<``, ``for``
     values, ``$SUDO`` prefixes, scripts run by an interpreter, a quadratic
-    pre-check). Every finding is pinned in the tests."""
+    pre-check); round 3 found four local slips (``\\n`` hiding a word, shell
+    strings and ``Path`` variables in Python, nested one-line ``for``). Every
+    finding is pinned in the tests."""
     cfg = getattr(policy, "host_privilege", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
@@ -34047,8 +34050,9 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
         shell_cmds = [_cmd(ev) if isinstance(ev.args.get("command"), str) else _mcp_argv_command(ev.args)]
     elif ev.action == ActionClass.MCP:
         code = ev.args.get("code")
-        if isinstance(code, str) and not re.search(r"sh\b|shell", str(ev.args.get("language") or "")):
-            shell_cmds = [f"python3 - <<'AEGIS_CODE'\n{code}\nAEGIS_CODE\n"]
+        if isinstance(code, str) and "command" not in ev.args:
+            shell = re.search(r"sh\b|shell", str(ev.args.get("language") or ""))
+            shell_cmds = [code if shell else f"python3 - <<'AEGIS_CODE'\n{code}\nAEGIS_CODE\n"]
         elif any(isinstance(ev.args.get(k), (list, tuple)) for k in ("command", "cmd", "args", "argv", "arguments")):
             shell_cmds = [_mcp_argv_command(ev.args)] + [
                 ev.args[k] for k in ("stdin", "input") if isinstance(ev.args.get(k), str)]

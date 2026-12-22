@@ -670,8 +670,11 @@ _CODE_WRITE_RE = re.compile(
 # reads of it are removed
 _CODE_PATH_RE = re.compile(r"['\"`][<>+\s]{0,4}(/[\w./{}$-]+)['\"`]")
 _CODE_READ_RE = re.compile(
-    r"(?:\bopen|readFileSync|readFile|File\.read|file_get_contents|Path)\(\s*['\"]/[\w./-]+['\"]"
-    r"(?:\s*,\s*['\"](?:r|rb|rt|utf-?8)['\"])?\s*\)(?!\s*\.\s*(?:write|open|unlink|chmod|rename|replace|touch))")
+    r"(?:\bopen|readFileSync|readFile|File\.read|file_get_contents)\(\s*['\"]/[\w./-]+['\"]"
+    r"(?:\s*,\s*['\"](?:r|rb|rt|utf-?8)['\"])?\s*\)(?!\s*\.\s*(?:write|open|unlink|chmod|rename|replace|touch))"
+    r"|Path\(\s*['\"]/[\w./-]+['\"]\s*\)(?=\s*\.\s*(?:read_|exists|is_|stat))")
+_CODE_STR_RE = re.compile(
+    r"\"\"\"(.*?)\"\"\"|\'\'\'(.*?)\'\'\'|\"((?:\\.|[^\"\\\n])*)\"|'((?:\\.|[^'\\\n])*)'|`([^`]*)`", re.DOTALL)
 _CODE_EXEC_RE = re.compile(r"system|subprocess|popen|exec|spawn|qx|`|\bsh\b", re.IGNORECASE)
 _MAX_VERBS = 24      # nested command words per command; more is not a real one
 _MAX_DEPTH = 6
@@ -757,10 +760,12 @@ class _Eval:
         i, n = 0, len(words)
         while i < n:
             w = words[i]
-            if self.assign(w) or (i + 1 < n and re.fullmatch(r"\$(?:\w+|\{[^}/]*\})", w)):
-                i += 1                  # `$SUDO usermod ...`: an unknown prefix
+            if self.assign(w):
+                i += 1
                 continue
             b = _base(w)
+            if i + 1 < n and re.fullmatch(_SUB + r"|\$(?:\w+|\{[^}/]*\})", w):
+                b = "sudo"              # `$SUDO -E usermod`, `$(which sudo) usermod`
             if b not in _WRAPPERS:
                 break
             shorts, longs = _WRAPPERS[b]
@@ -811,6 +816,8 @@ class _Eval:
     # -- one command
     def command(self, c: _Cmd, depth: int) -> Optional[str]:
         raw = c.words
+        while raw and raw[0] in ("do", "then", "else", "{"):
+            raw = raw[1:]
         if raw and raw[0] in ("for", "select") and len(raw) > 2 and raw[2] == "in":
             self.vars[raw[1]] = self._fill(raw[3:], 0)[:16]
             return None
@@ -966,7 +973,7 @@ class _Eval:
                 if reader or b in _SHELLS:
                     break                        # the rest are its operands
         if not seen and not script and verb not in _CONTAINER and verb != "find" and any(
-                word_kind(a, None) == "strict" for a in args):
+                word_kind(a, None) == "strict" for a in args) and not any(_bin(a) in _READERS for a in args):
             return _FILE_WHY                     # `ssh host ./edit /etc/sudoers`
         fed = []
         if verb in _SHELLS or verb in ("at", "batch", "su", "wsl", "eval") or (
@@ -990,7 +997,14 @@ class _Eval:
             return _FILE_WHY
         if not _CODE_EXEC_RE.search(src) or depth >= _MAX_DEPTH:
             return None
+        for m in _CODE_STR_RE.finditer(src):         # os.system('echo x >> ..')
+            lit = next((g for g in m.groups() if g), "")
+            if re.search(r"\s", lit) and _relevant(lit):
+                why = self.text(re.sub(r"\\(['\"])", r"\1", lit), depth + 1)
+                if why:
+                    return why
         seen = 0
+        src = re.sub(r"([,\[(])\s*\n\s*", r"\1 ", src)       # multi-line argument lists
         for line in re.split(r"[\n;]", src):
             ws = re.sub(r"[\[\](){}'\",`]", " ", line).split()
             for i, w in enumerate(ws[:4000]):
@@ -1093,7 +1107,8 @@ _UNC_RE = re.compile(r"\\\\(?:wsl\$|wsl\.localhost)\\[^\s'\"]+", re.IGNORECASE)
 
 
 def _relevant(text: str) -> bool:
-    flat = re.sub(r"['\"\\]", "", text)
+    # `printf '..\nusermod ..'`: an escape is a separator, not part of the word
+    flat = re.sub(r"['\"\\]", "", text) + " " + re.sub(r"\\[nrt]", " ", text)
     return bool(_GRANT_WORD_RE.search(flat) or _FILE_HINT_RE.search(flat))
 
 
