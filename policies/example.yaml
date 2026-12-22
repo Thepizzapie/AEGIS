@@ -306,6 +306,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^/srv/app/Gemfile$']
 
+# Host privilege (optional tuning). Built in and ON by default (mode: ask):
+# any write to sudoers / sudoers.d / doas.conf / pam.d / polkit-1 / shadow /
+# passwd / group under the real /etc; adding an account to sudo, wheel, admin,
+# docker, lxd, disk or Administrators; UID 0; password changes; setuid modes;
+# root-equivalent file capabilities. Human escapes:
+# AEGIS_ALLOW_HOST_PRIVILEGE=1 or a trailing '# aegis-allow'.
+#   host_privilege:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^sudo usermod -aG docker ci$']
+
 default_action: allow
 on_error: allow
 
