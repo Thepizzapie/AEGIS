@@ -292,6 +292,28 @@ def test_qa_round3_passes(cmd):
     assert _sh(cmd) is None, cmd
 
 
+# Independent QA, round 4.
+@pytest.mark.parametrize("cmd", [
+    "ssh host sudo find /etc/sudoers.d -delete", "flock /l find /etc/pam.d -delete",
+    "setpriv --reuid 0 find /etc/sudoers.d -delete", "xargs -a l find /etc/sudoers.d -delete",
+    "ssh host sudo find /etc/sudoers.d -exec ./edit {} +", "ssh host sudo find /etc/sudoers.d -name x -exec rm {} +",
+    "docker exec app find /etc/sudoers.d -delete", "kubectl exec p -- find /etc/sudoers.d -delete",
+    "printf '%s\\n' '#!/bin/sh' 'usermod -aG docker dev' > s.sh; sh s.sh", "ssh test ./edit /etc/sudoers", "strace -e file ./edit /etc/sudoers", "$(which sudo) -u root visudo",
+    "find /etc/sudoers.d -exec ./edit {} \\;",
+])
+def test_qa_round4_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "$CC -o passwd passwd.c", "$CXX -O2 -o build/passwd passwd.cpp", "$KUBECTL -n passwd get pods",
+    "$GREP -rn passwd src", "ssh -i key u@h test -f /etc/sudoers.d/x", "ssh host sudo find /etc/sudoers.d -type f",
+    "find /etc/sudoers.d -type f -exec grep -l x {} +", "docker exec app find / -name passwd",
+])
+def test_qa_round4_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
 def test_qa_round2_tool_arguments():
     f = rules.rule_host_privilege_protect
     mk = lambda tool, **a: Event.make(HookEvent.PRE_TOOL_USE, tool=tool, args=a, cwd="/r")  # noqa: E731
@@ -305,6 +327,7 @@ def test_qa_round2_tool_arguments():
         assert f(mk("mcp__sh__run_command", **a), P) is None, a
     assert f(mk("mcp__py__run_code", code="open('/etc/passwd','a').write('x')"), P)
     assert f(mk("mcp__py__run_code", code="0", command="usermod -aG sudo x"), P)
+    assert f(mk("mcp__py__run_code", code="open('/etc/passwd','a').write('x')", command="python"), P)
     assert f(mk("mcp__py__run_code", code="usermod -aG sudo x", language="bash"), P)
     assert f(mk("mcp__browser__navigate", url="file:///etc/passwd"), P) is None
     assert f(Event.make(HookEvent.PRE_TOOL_USE, tool="Write", args={"file_path": "/etc/sudoers"}, cwd=3), P)
@@ -419,7 +442,8 @@ def test_own_module_is_self_protected():
     "echo usermod a a a a a|xargs a;" * 6000, "echo x > " + "a/" * 90_000,
     "for x in " + " ".join(["b" * 4096] * 16) + "; do " + "docker chmod $x$x$x$x; " * 5000 + "done",
     "docker -v /etc/passwd " + "tee " * 45_000,
-], ids=range(24))
+    "python3 - <<'E'\nsubprocess usermod " + '\\"' * 90_000 + "\nE", "find / " + "-exec chmod x {} ; " * 9000,
+], ids=range(26))
 def test_linear_time(cmd):
     t = time.time()
     hostpriv.shell_finding(cmd, "/r")

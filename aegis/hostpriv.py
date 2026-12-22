@@ -653,7 +653,7 @@ _READERS = frozenset((
     "gsed", "sort", "find", "gh",
 ))
 _AMBIGUOUS = frozenset(("test", "file", "type", "set", "read", "for", "in", "id", "groups", "join",
-                        "find", "dir", ":", "[", "cd", "true", "false", "sleep", "view", "gh"))
+                        "dir", ":", "[", "cd", "true", "false", "sleep", "view", "gh"))
 _WRITERS = frozenset((      # any protected operand is written (or removed)
     "tee", "truncate", "ed", "ex", "vi", "vim", "nvim", "nano", "pico", "micro", "emacs", "sponge",
     "patch", "rm", "unlink", "shred", "sudoedit", "chmod", "chown", "chgrp", "setfacl", "chattr",
@@ -673,8 +673,9 @@ _CODE_READ_RE = re.compile(
     r"(?:\bopen|readFileSync|readFile|File\.read|file_get_contents)\(\s*['\"]/[\w./-]+['\"]"
     r"(?:\s*,\s*['\"](?:r|rb|rt|utf-?8)['\"])?\s*\)(?!\s*\.\s*(?:write|open|unlink|chmod|rename|replace|touch))"
     r"|Path\(\s*['\"]/[\w./-]+['\"]\s*\)(?=\s*\.\s*(?:read_|exists|is_|stat))")
+# the closing quote is optional, so an unterminated literal is consumed once
 _CODE_STR_RE = re.compile(
-    r"\"\"\"(.*?)\"\"\"|\'\'\'(.*?)\'\'\'|\"((?:\\.|[^\"\\\n])*)\"|'((?:\\.|[^'\\\n])*)'|`([^`]*)`", re.DOTALL)
+    r"\"\"\"(.*?)\"\"\"|\'\'\'(.*?)\'\'\'|\"((?:\\.|[^\"\\\n])*)\"?|'((?:\\.|[^'\\\n])*)'?|`([^`]*)`", re.DOTALL)
 _CODE_EXEC_RE = re.compile(r"system|subprocess|popen|exec|spawn|qx|`|\bsh\b", re.IGNORECASE)
 _MAX_VERBS = 24      # nested command words per command; more is not a real one
 _MAX_DEPTH = 6
@@ -765,7 +766,12 @@ class _Eval:
                 continue
             b = _base(w)
             if i + 1 < n and re.fullmatch(_SUB + r"|\$(?:\w+|\{[^}/]*\})", w):
-                b = "sudo"              # `$SUDO -E usermod`, `$(which sudo) usermod`
+                if re.search(r"su|do|root|priv", w, re.IGNORECASE) or (
+                        w == _SUB and re.fullmatch(r"-[EnHSiu]", words[i + 1])):
+                    b = "sudo"          # `$SUDO -E usermod`, `$(which sudo) -u root usermod`
+                elif not words[i + 1].startswith("-"):
+                    i += 1              # `$RUN usermod`, but not `$CC -o passwd passwd.c`
+                    continue
             if b not in _WRAPPERS:
                 break
             shorts, longs = _WRAPPERS[b]
@@ -902,7 +908,7 @@ class _Eval:
             i = 0
             while verb == "echo" and i < len(args) and re.fullmatch(r"-[neE]+", args[i]):
                 i += 1
-            said = " ".join(args[i:]).replace("\\n", "\n")
+            said = ("\n" if verb == "printf" else " ").join(args[i:]).replace("\\n", "\n")
         elif verb in ("cat", "tee"):
             said = c.stdin
         elif verb in ("find", "ls"):
@@ -939,6 +945,14 @@ class _Eval:
             else:
                 cur.append(a)
         groups.append(cur)
+        if verb == "find":
+            for g in groups[:_MAX_VERBS]:
+                at = next((i for i, a in enumerate(g) if re.fullmatch(r"-(?:exec|ok)(?:dir)?", a)), None)
+                run = [x for a in g[at + 1:] for x in (paths if a == "{}" and paths else [a])] if at is not None else []
+                why = self.one(run, _Cmd(), depth + 1)
+                if why:
+                    return why
+            return _FLOOD if len(groups) > _MAX_VERBS and _relevant(" ".join(args)) else None
         seen, inner, script = 0, False, False
         if verb in _CONTAINER and not _RUNS_RE.search(" ".join(args[:64])):
             groups = []                          # `docker logs passwd`
@@ -946,7 +960,7 @@ class _Eval:
             for i, w in enumerate(g):
                 prev = g[i - 1] if i else ""
                 if re.search(r"[\s;]", w):
-                    if verb == "find" or prev in ("-e", "--env", "-l", "--label"):
+                    if prev in ("-e", "--env", "-l", "--label"):
                         continue
                     script = True
                     why = self.text(w, depth + 1, c)
@@ -957,7 +971,8 @@ class _Eval:
                 if not b or re.match(r"^--?(?:i?name|user|label|env|workdir)$", prev) or (
                         verb in _CONTAINER and re.match(r"^-[uwels]$", prev)):
                     continue
-                reader = b in _READERS and b not in _AMBIGUOUS
+                reader = b in _READERS and (b not in _AMBIGUOUS or (      # `ssh h test -f X`
+                    b == "test" and i + 1 < len(g) and re.fullmatch(r"-[a-zA-Z]|!", g[i + 1]) is not None))
                 if not (reader or b in _GRANT_VERBS or b in _WRITERS or b in _COPIERS or b in _SHELLS
                         or b in ("dd", "curl", "wget") or _INTERP_RE.match(b)):
                     continue
@@ -966,14 +981,14 @@ class _Eval:
                     return _FLOOD
                 sub = _Cmd(stdin=c.stdin, piped=c.piped)
                 sub.ins = c.ins
-                why = self.one([x for a in g[i:] for x in (paths if a == "{}" and paths else [a])], sub, depth + 1)
+                why = self.one(g[i:], sub, depth + 1)
                 if why:
                     return why
                 inner = inner or reader or b in _SHELLS
                 if reader or b in _SHELLS:
                     break                        # the rest are its operands
-        if not seen and not script and verb not in _CONTAINER and verb != "find" and any(
-                word_kind(a, None) == "strict" for a in args) and not any(_bin(a) in _READERS for a in args):
+        if not seen and not script and verb not in _CONTAINER and any(
+                word_kind(a, None) == "strict" for a in args):
             return _FILE_WHY                     # `ssh host ./edit /etc/sudoers`
         fed = []
         if verb in _SHELLS or verb in ("at", "batch", "su", "wsl", "eval") or (
