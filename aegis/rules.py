@@ -34023,7 +34023,9 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     QA round 1 (two independent reviewers) FAILED a first version built on
     the shared segment splitter: substitutions, redirects and option values
     hid arguments, while container/ssh reads of ``/etc/passwd`` asked. The
-    lexer replaced it; every finding is pinned in the tests."""
+    lexer replaced it. Round 2 FAILED the lexer (arithmetic ``<<``, ``for``
+    values, ``$SUDO`` prefixes, scripts run by an interpreter, a quadratic
+    pre-check). Every finding is pinned in the tests."""
     cfg = getattr(policy, "host_privilege", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
@@ -34037,17 +34039,30 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
                         args={"command" if _is_shell(ev) else "value": ev.args})
 
+    if ev.cwd is not None and not isinstance(ev.cwd, str):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, args=ev.args)
+
     shell_cmds = []
     if _is_shell(ev):
-        shell_cmds = [_cmd(ev)]
+        shell_cmds = [_cmd(ev) if isinstance(ev.args.get("command"), str) else _mcp_argv_command(ev.args)]
     elif ev.action == ActionClass.MCP:
-        shell_cmds = [_http_rc_mcp_shell_command(ev), _mcp_argv_command(ev.args)]
+        code = ev.args.get("code")
+        if isinstance(code, str) and not re.search(r"sh\b|shell", str(ev.args.get("language") or "")):
+            shell_cmds = [f"python3 - <<'AEGIS_CODE'\n{code}\nAEGIS_CODE\n"]
+        elif any(isinstance(ev.args.get(k), (list, tuple)) for k in ("command", "cmd", "args", "argv", "arguments")):
+            shell_cmds = [_mcp_argv_command(ev.args)] + [
+                ev.args[k] for k in ("stdin", "input") if isinstance(ev.args.get(k), str)]
+        else:
+            shell_cmds = [_http_rc_mcp_shell_command(ev)]
 
     why = None
     subject = ""
+    # an MCP exec tool names its own working directory
+    cwd = next((ev.args[k] for k in ("cwd", "workdir", "working_directory", "workingDirectory", "working_dir")
+                if isinstance(ev.args.get(k), str) and ev.args[k]), ev.cwd)
     for shell_cmd in filter(None, shell_cmds):
         try:
-            why = hostpriv.shell_finding(shell_cmd, ev.cwd)
+            why = hostpriv.shell_finding(shell_cmd, cwd)
         except Exception:
             why = hostpriv.unanalysable(shell_cmd)      # fail closed if relevant
         if why:
@@ -34092,7 +34107,7 @@ def _mcp_argv_command(a: dict) -> str:
 _HP_NOT_TARGET_KEYS = frozenset((
     "cwd", "workdir", "working_directory", "text", "message", "body", "content", "contents",
     "oldtext", "newtext", "old_string", "new_string", "old_str", "new_str", "description", "title",
-    "query", "pattern"))
+    "query", "pattern", "url", "summary", "subject", "comment", "code"))
 
 
 def _hp_target_strings(v, copying: bool, _depth: int = 0) -> list:
@@ -34102,7 +34117,7 @@ def _hp_target_strings(v, copying: bool, _depth: int = 0) -> list:
         return [v]
     if isinstance(v, dict):
         return [s for k, x in v.items()
-                if str(k).lower() not in _HP_NOT_TARGET_KEYS
+                if not (isinstance(x, str) and str(k).lower() in _HP_NOT_TARGET_KEYS)
                 and not (copying and str(k).lower() in ("source", "src", "from", "source_path"))
                 for s in _hp_target_strings(x, copying, _depth + 1)]
     if isinstance(v, (list, tuple)):
@@ -34124,11 +34139,11 @@ def _host_privilege_target(ev: Event) -> str:
     op = str(ev.tool or "").split("__")[-1]
     if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
         return ""
+    if p and hostpriv.path_kind(p, ev.cwd):
+        return p
     if _http_rc_words(op) & _HTTP_RC_SHELL_TOOL_WORDS:
         return ""                                  # judged as a command above
     targets = _hp_target_strings(ev.args, "copy" in op.lower()) + _http_rc_mapping_keys(ev.args)
-    if p and hostpriv.path_kind(p, ev.cwd):
-        return p
     for s in targets:
         # a bare word is ambiguous in MCP args
         if ("/" in s or "\\" in s) and hostpriv.path_kind(s):
