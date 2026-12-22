@@ -486,6 +486,12 @@ class Policy:
     # and `bundle config` / `bundle add --git` / `bundle plugin install` /
     # `gem sources --add`. See rules.rule_ruby_exec_protect.
     ruby_exec: dict = field(default_factory=dict)
+    # Host privilege protection: {mode: deny|ask|monitor|off, allow: [regex on
+    # path / whole command]}. Empty -> defaults (mode=ask). Covers sudoers /
+    # doas / PAM / polkit / account files, root-equivalent group membership,
+    # UID 0, password changes, setuid and root-equivalent capabilities. See
+    # rules.rule_host_privilege_protect.
+    host_privilege: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs

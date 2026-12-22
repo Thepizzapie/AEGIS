@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import normalize, patterns, review
+from . import hostpriv, normalize, patterns, review
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -33974,6 +33974,198 @@ def rule_ruby_exec_protect(ev: Event, policy=None) -> Optional[Decision]:
     return None
 
 
+# ---- host privilege database: sudoers / PAM / polkit / accounts / setuid ----
+def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent changes who may become root on this host.
+
+    THREAT MODEL: coding agents routinely run where they CAN write the
+    host's privilege database -- as root in a container or CI runner, or
+    through a developer's cached/NOPASSWD ``sudo``. One line such as
+    ``dev ALL=(ALL) NOPASSWD: ALL`` in ``/etc/sudoers.d/``, a
+    ``pam_exec.so`` entry in ``/etc/pam.d/sudo`` (sees every password), a
+    second UID-0 account, ``usermod -aG docker`` or ``chmod u+s`` turns a
+    prompt-injected session into root that outlives the session. No other
+    guard covered any of this: every such write was ALLOWed.
+
+    Files (any write asks; detection in ``aegis.hostpriv``): sudoers and
+    ``sudoers.d``, ``sudo.conf``, ``doas.conf``, ``pam.d``/``pam.conf``,
+    ``polkit-1``, ``shadow``/``gshadow``, ``security/{access,group,
+    pam_env}.conf``, ``passwd``/``group`` -- at the filesystem root, or the
+    host's root seen through ``/proc/<pid>/root``, ``/host``, ``/rootfs``, a
+    WSL share. A repo's own ``docker/etc/sudoers.d/x`` is ordinary source.
+
+    Shell: a command naming one of the first group must be read-only
+    (``cat``, ``ls``, ``visudo -c``, or another known reader); ``/etc/passwd`` and
+    ``/etc/group`` are read everywhere, so there a visible write is required. Grants:
+    root-equivalent group membership (sudo/wheel/admin/docker/lxd/disk/
+    Administrators), UID 0, password changes, ``visudo``, setuid modes, and
+    root-equivalent file capabilities. ``cap_net_bind_service`` and other
+    narrow capabilities, ``chmod g+s DIR``, and plain ``useradd app`` pass.
+
+    Config (``policy.host_privilege``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path / whole command). Human
+    escapes: ``# aegis-allow`` or ``AEGIS_ALLOW_HOST_PRIVILEGE=1``.
+
+    Shell text is lexed (``hostpriv._Lexer``: quotes, substitutions,
+    heredocs, redirects) and evaluated command by command, following ``cd``,
+    simple variables and text piped or saved to a script the same command
+    runs. Heredocs and arguments that are only text (docs, commit messages)
+    do not ask.
+
+    Not covered: names computed at run time, a script written in one call
+    and run in the next (or run through ``make`` etc.), interpreter code that
+    calls ``os.chmod``/``os.setuid`` or computes its paths, archives unpacked
+    over ``/``, ``$ROOT/etc/...`` with an unknown variable (a packaging
+    staging tree), configuration management (Ansible, Dockerfile ``RUN``),
+    privileged ``docker run -v /:/host``, an unknown program given a strict
+    file inside a container (``docker exec app ./edit /etc/sudoers``), and ``/etc/hosts``, resolver or
+    CA-trust changes (network trust, not privilege).
+
+    QA round 1 (two independent reviewers) FAILED a first version built on
+    the shared segment splitter: substitutions, redirects and option values
+    hid arguments, while container/ssh reads of ``/etc/passwd`` asked. The
+    lexer replaced it. Round 2 FAILED the lexer (arithmetic ``<<``, ``for``
+    values, ``$SUDO`` prefixes, scripts run by an interpreter, a quadratic
+    pre-check); round 3 found four local slips (``\\n`` hiding a word, shell
+    strings and ``Path`` variables in Python, nested one-line ``for``), and
+    round 4 one regression (``ssh h find DIR -delete``). Every finding is
+    pinned in the tests."""
+    cfg = getattr(policy, "host_privilege", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    raw_mode = cfg.get("mode", "ask")
+    mode = str(raw_mode).lower()
+    if mode in ("off", "false"):
+        return None
+    action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
+
+    if not isinstance(ev.args, dict):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command" if _is_shell(ev) else "value": ev.args})
+
+    if ev.cwd is not None and not isinstance(ev.cwd, str):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, args=ev.args)
+
+    shell_cmds = []
+    if _is_shell(ev):
+        shell_cmds = [_cmd(ev) if isinstance(ev.args.get("command"), str) else _mcp_argv_command(ev.args)]
+    elif ev.action == ActionClass.MCP:
+        code = ev.args.get("code")
+        if isinstance(code, str):
+            shell = re.search(r"sh\b|shell", str(ev.args.get("language") or ""))
+            shell_cmds = [code if shell else f"python3 - <<'AEGIS_CODE'\n{code}\nAEGIS_CODE\n"]
+        if isinstance(code, str) and "command" not in ev.args:
+            pass
+        elif any(isinstance(ev.args.get(k), (list, tuple)) for k in ("command", "cmd", "args", "argv", "arguments")):
+            shell_cmds += [_mcp_argv_command(ev.args)] + [
+                ev.args[k] for k in ("stdin", "input") if isinstance(ev.args.get(k), str)]
+        elif isinstance(code, str):
+            shell_cmds.append(str(ev.args["command"]))
+        else:
+            shell_cmds = [_http_rc_mcp_shell_command(ev)]
+
+    why = None
+    subject = ""
+    # an MCP exec tool names its own working directory
+    cwd = next((ev.args[k] for k in ("cwd", "workdir", "working_directory", "workingDirectory", "working_dir")
+                if isinstance(ev.args.get(k), str) and ev.args[k]), ev.cwd)
+    for shell_cmd in filter(None, shell_cmds):
+        try:
+            why = hostpriv.shell_finding(shell_cmd, cwd)
+        except Exception:
+            why = hostpriv.unanalysable(shell_cmd)      # fail closed if relevant
+        if why:
+            subject = shell_cmd
+            why = "This command " + why + "."
+            break
+    if not why and ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        hit = _host_privilege_target(ev)
+        if hit:
+            subject = hit
+            why = f"'{hit}' decides who may become root on this host."
+    if not why:
+        return None
+    if (os.environ.get("AEGIS_ALLOW_HOST_PRIVILEGE")
+            or (_is_shell(ev) and _override_allowed(ev))
+            or _hg_config_allowed_by_policy(cfg, subject)):
+        return None
+    would = Decision(action, "host-privilege-protect",
+                     why + " A change here gives lasting root access that outlives "
+                     "this session. A human should confirm it (AEGIS_ALLOW_HOST_PRIVILEGE=1, "
+                     "or '# aegis-allow' on a shell command); a spawned agent cannot.")
+    if mode == "monitor":
+        _record_monitor(ev, would, "host-privilege-protect-monitor")
+        return None
+    return would
+
+
+def _mcp_argv_command(a: dict) -> str:
+    """`{command: "usermod", args: ["-aG", "sudo", "x"]}` / `{argv: [...]}` as
+    one command line."""
+    argv = []
+    for key in ("command", "cmd", "executable", "program", "args", "argv", "arguments"):
+        v = a.get(key)
+        if isinstance(v, str):
+            argv.append(v)
+        elif isinstance(v, (list, tuple)):
+            argv += [shlex.quote(str(x)) for x in list(v)[:4096]]
+    return " ".join(argv)
+
+
+# MCP argument names that carry text or a source, not the file written.
+_HP_NOT_TARGET_KEYS = frozenset((
+    "cwd", "workdir", "working_directory", "text", "message", "body", "content", "contents",
+    "oldtext", "newtext", "old_string", "new_string", "old_str", "new_str", "description", "title",
+    "query", "pattern", "url", "summary", "subject", "comment", "code"))
+
+
+def _hp_target_strings(v, copying: bool, _depth: int = 0) -> list:
+    if _depth > 12:
+        return []
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, dict):
+        return [s for k, x in v.items()
+                if not (isinstance(x, str) and str(k).lower() in _HP_NOT_TARGET_KEYS)
+                and not (copying and str(k).lower() in ("source", "src", "from", "source_path"))
+                for s in _hp_target_strings(x, copying, _depth + 1)]
+    if isinstance(v, (list, tuple)):
+        return [s for x in v for s in _hp_target_strings(x, copying, _depth + 1)]
+    return []
+
+
+def _host_privilege_target(ev: Event) -> str:
+    """The privilege file an Edit/Write/MCP call writes, or ''."""
+    p = _path(ev)
+    if ev.action != ActionClass.MCP:
+        if hostpriv.path_kind(p, ev.cwd):
+            return p
+        # a symlink in the workspace pointing at /etc/sudoers
+        full = os.path.join(ev.cwd or "", os.path.expanduser(p)) if p and "\0" not in p else ""
+        if full and os.path.isabs(full) and hostpriv.path_kind(os.path.realpath(full)):
+            return p
+        return ""
+    op = str(ev.tool or "").split("__")[-1]
+    if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
+        return ""
+    if p and hostpriv.path_kind(p, ev.cwd):
+        return p
+    if _http_rc_words(op) & _HTTP_RC_SHELL_TOOL_WORDS:
+        return ""                                  # judged as a command above
+    targets = _hp_target_strings(ev.args, "copy" in op.lower()) + _http_rc_mapping_keys(ev.args)
+    for s in targets:
+        # a bare word is ambiguous in MCP args
+        if ("/" in s or "\\" in s) and hostpriv.path_kind(s):
+            return s.strip()
+    for s in _flatten_strings(ev.args):
+        if "\n" in s:
+            for m in patterns._HTTP_RC_PATCH_HDR_RE.finditer(s[:2_000_000]):
+                for w in m.group(0).split():
+                    if w.startswith("/") and hostpriv.path_kind(w):
+                        return w
+    return ""
+
+
 _CORE_RULES = (
     rule_attest_session,
     rule_containment,
@@ -34101,6 +34293,9 @@ _CORE_RULES = (
     # or .gemrc; bundle config / bundle add --git / plugin install CLI);
     # tail block so it never pre-empts a DENY.
     rule_ruby_exec_protect,
+    # Path/command ASK (sudoers / PAM / polkit / account files, privileged
+    # group membership, setuid); tail block so it never pre-empts a DENY.
+    rule_host_privilege_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
