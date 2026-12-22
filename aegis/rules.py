@@ -33995,8 +33995,8 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     WSL share. A repo's own ``docker/etc/sudoers.d/x`` is ordinary source.
 
     Shell: a command naming one of the first group must be read-only
-    (``cat``, ``ls``, ``visudo -c``...); ``/etc/passwd`` and ``/etc/group``
-    are read everywhere, so there a visible write is required. Grants:
+    (``cat``, ``ls``, ``visudo -c``, or another known reader); ``/etc/passwd`` and
+    ``/etc/group`` are read everywhere, so there a visible write is required. Grants:
     root-equivalent group membership (sudo/wheel/admin/docker/lxd/disk/
     Administrators), UID 0, password changes, ``visudo``, setuid modes, and
     root-equivalent file capabilities. ``cap_net_bind_service`` and other
@@ -34006,12 +34006,24 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     default ask), ``allow`` (regexes on the path / whole command). Human
     escapes: ``# aegis-allow`` or ``AEGIS_ALLOW_HOST_PRIVILEGE=1``.
 
-    Not covered: names built across shell variables (``u=usermod; $u ...``),
-    a script written in one call and run in the next, interpreter code that
-    calls ``os.chmod``/``os.setuid``, archives unpacked over ``/``,
-    configuration management (Ansible, Dockerfile ``RUN``), privileged
-    ``docker run -v /:/host``, and ``/etc/hosts``, resolver or CA-trust
-    changes (a different threat: network trust, not privilege)."""
+    Shell text is lexed (``hostpriv._Lexer``: quotes, substitutions,
+    heredocs, redirects) and evaluated command by command, following ``cd``,
+    simple variables and text piped or saved to a script the same command
+    runs. Heredocs and arguments that are only text (docs, commit messages)
+    do not ask.
+
+    Not covered: names computed at run time, a script written in one call
+    and run in the next (or run through ``make`` etc.), interpreter code that
+    calls ``os.chmod``/``os.setuid`` or computes its paths, archives unpacked
+    over ``/``, ``$ROOT/etc/...`` with an unknown variable (a packaging
+    staging tree), configuration management (Ansible, Dockerfile ``RUN``),
+    privileged ``docker run -v /:/host``, and ``/etc/hosts``, resolver or
+    CA-trust changes (network trust, not privilege).
+
+    QA round 1 (two independent reviewers) FAILED a first version built on
+    the shared segment splitter: substitutions, redirects and option values
+    hid arguments, while container/ssh reads of ``/etc/passwd`` asked. The
+    lexer replaced it; every finding is pinned in the tests."""
     cfg = getattr(policy, "host_privilege", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
@@ -34021,24 +34033,27 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
         return None
     action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
 
-    shell_cmd = None
+    if not isinstance(ev.args, dict):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command" if _is_shell(ev) else "value": ev.args})
+
+    shell_cmds = []
     if _is_shell(ev):
-        shell_cmd = _cmd(ev)
+        shell_cmds = [_cmd(ev)]
     elif ev.action == ActionClass.MCP:
-        shell_cmd = _http_rc_mcp_shell_command(ev)
+        shell_cmds = [_http_rc_mcp_shell_command(ev), _mcp_argv_command(ev.args)]
 
     why = None
     subject = ""
-    if shell_cmd:
-        subject = shell_cmd
+    for shell_cmd in filter(None, shell_cmds):
         try:
             why = hostpriv.shell_finding(shell_cmd, ev.cwd)
         except Exception:
-            # fail closed, but only for a command that is about privilege
-            if re.search(r"sudoers|pam\.d|polkit|usermod|setcap|chpasswd", shell_cmd):
-                why = "names host privilege configuration and could not be analysed"
+            why = hostpriv.unanalysable(shell_cmd)      # fail closed if relevant
         if why:
+            subject = shell_cmd
             why = "This command " + why + "."
+            break
     if not why and ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         hit = _host_privilege_target(ev)
         if hit:
@@ -34060,26 +34075,65 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     return would
 
 
+def _mcp_argv_command(a: dict) -> str:
+    """`{command: "usermod", args: ["-aG", "sudo", "x"]}` / `{argv: [...]}` as
+    one command line."""
+    argv = []
+    for key in ("command", "cmd", "executable", "program", "args", "argv", "arguments"):
+        v = a.get(key)
+        if isinstance(v, str):
+            argv.append(v)
+        elif isinstance(v, (list, tuple)):
+            argv += [shlex.quote(str(x)) for x in list(v)[:4096]]
+    return " ".join(argv)
+
+
+# MCP argument names that carry text or a source, not the file written.
+_HP_NOT_TARGET_KEYS = frozenset((
+    "cwd", "workdir", "working_directory", "text", "message", "body", "content", "contents",
+    "oldtext", "newtext", "old_string", "new_string", "old_str", "new_str", "description", "title",
+    "query", "pattern"))
+
+
+def _hp_target_strings(v, copying: bool, _depth: int = 0) -> list:
+    if _depth > 12:
+        return []
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, dict):
+        return [s for k, x in v.items()
+                if str(k).lower() not in _HP_NOT_TARGET_KEYS
+                and not (copying and str(k).lower() in ("source", "src", "from", "source_path"))
+                for s in _hp_target_strings(x, copying, _depth + 1)]
+    if isinstance(v, (list, tuple)):
+        return [s for x in v for s in _hp_target_strings(x, copying, _depth + 1)]
+    return []
+
+
 def _host_privilege_target(ev: Event) -> str:
     """The privilege file an Edit/Write/MCP call writes, or ''."""
-    a = ev.args if isinstance(ev.args, dict) else {"value": ev.args}
-    p = _path(ev) if isinstance(ev.args, dict) else ""
+    p = _path(ev)
     if ev.action != ActionClass.MCP:
         if hostpriv.path_kind(p, ev.cwd):
             return p
         # a symlink in the workspace pointing at /etc/sudoers
-        full = os.path.join(ev.cwd or "", os.path.expanduser(p)) if p else ""
+        full = os.path.join(ev.cwd or "", os.path.expanduser(p)) if p and "\0" not in p else ""
         if full and os.path.isabs(full) and hostpriv.path_kind(os.path.realpath(full)):
             return p
         return ""
     op = str(ev.tool or "").split("__")[-1]
     if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
         return ""
-    for s in [p] + _flatten_strings(a) + _http_rc_mapping_keys(a):
-        s = str(s)
-        # only an absolute / `..` path: bare words are ambiguous in MCP args
+    if _http_rc_words(op) & _HTTP_RC_SHELL_TOOL_WORDS:
+        return ""                                  # judged as a command above
+    targets = _hp_target_strings(ev.args, "copy" in op.lower()) + _http_rc_mapping_keys(ev.args)
+    if p and hostpriv.path_kind(p, ev.cwd):
+        return p
+    for s in targets:
+        # a bare word is ambiguous in MCP args
         if ("/" in s or "\\" in s) and hostpriv.path_kind(s):
             return s.strip()
+    for s in _flatten_strings(ev.args):
         if "\n" in s:
             for m in patterns._HTTP_RC_PATCH_HDR_RE.finditer(s[:2_000_000]):
                 for w in m.group(0).split():

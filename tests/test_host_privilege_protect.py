@@ -119,6 +119,123 @@ def test_shell_passes(cmd):
     assert _sh(cmd) is None, cmd
 
 
+# Independent QA, round 1: ordinary spellings the first version missed.
+QA_ASK = [
+    'sudo gpasswd -a "$(whoami)" docker', "sudo gpasswd -a `whoami` docker", 'sudo adduser "$(id -un)" sudo',
+    "usermod $(whoami) -aG docker", 'useradd -m -p "$(openssl passwd -6 pw)" -G sudo dev',
+    "gpasswd -a ${USER} docker; echo done $(date)", "sudo dseditgroup -o edit -a $(whoami) -t user admin",
+    'sh -c "gpasswd -a $(whoami) docker"', 'sudo bash -c "cp $(pwd)/p /etc/passwd"',
+    "find $(pwd) -name x -exec chmod u+s {} \\;", "cp p /etc/passwd 2>/dev/null", "cp p /etc/passwd >/dev/null 2>&1",
+    "sudo install p /etc/group 2>/dev/null", "sudo sh -c 'cp p /etc/passwd 2>/dev/null'",
+    "cp x /etc/sudoers.d/x 2>&1", "visudo -cf /tmp/x && sudo cp /tmp/x /etc/sudoers.d/x 2>&1",
+    "adduser dev sudo 2>/dev/null", "adduser dev docker 2>&1 | tee log",
+    "cd /etc/sudoers.d && echo 'dev ALL=(ALL) NOPASSWD:ALL' > dev", "cd /etc/pam.d && cp /tmp/x sudo",
+    "cd /etc/sudoers.d; rm dev", "sudo --user root usermod -aG docker dev", "sudo -iu root usermod -aG docker dev",
+    "sudo -Eu root usermod -aG docker dev", "echo pw | sudo -Sp '' usermod -aG docker dev",
+    "timeout --signal KILL 5 usermod -aG docker dev", "env --unset FOO usermod -aG docker dev",
+    "nice --adjustment 5 usermod -aG docker dev", "coproc usermod -aG docker dev",
+    "addgroup dev docker", "sudo addgroup dev sudo", "adduser -h /home/dev -G wheel dev",
+    "python3 - <<'EOF'\nopen('/etc/passwd','a').write('x')\nEOF",
+    "python3 - <<'EOF'\nwith open('/etc/passwd', 'a') as f:\n  f.write('x')\nEOF",
+    "python3 <<'EOF'\nfrom pathlib import Path\nPath('/etc/group').write_text('x')\nEOF",
+    "node - <<'EOF'\nrequire('fs').appendFileSync('/etc/passwd','x')\nEOF",
+    "echo 'usermod -aG sudo dev' > a.sh && bash a.sh",
+    "printf 'usermod -aG sudo dev\\n' > a.sh; chmod +x a.sh; ./a.sh", "echo 'usermod -aG sudo dev' | tee a.sh; bash a.sh",
+    "echo 'usermod -aG sudo dev' | sudo -u root bash", "echo 'usermod -aG sudo dev' | sudo -s",
+    "echo 'usermod -aG sudo dev' | sudo -i", "echo 'usermod -aG sudo dev' | nohup bash",
+    "echo 'usermod -aG sudo dev' | sudo env X=1 bash", "bash <(echo 'usermod -aG sudo dev')",
+    "sudo mv /tmp/passwd /etc/", "sudo mv passwd group /etc/",
+    "for f in /etc/passwd /etc/group; do sed -i s/a/b/ $f; done", "F=/etc/passwd; echo x >> $F",
+    "u=usermod; $u -aG sudo x", "for f in passwd group shadow; do cp $f /etc/$f; done",
+    'chpasswd<<<"root:pw"', "sudo chpasswd<<EOF\nroot:x\nEOF", "chpasswd</tmp/creds", ">/dev/null usermod -aG docker dev",
+    'setcap "cap_net_raw+ep cap_setuid+ep" /x', "cd -P /etc; echo x >> sudoers", "cd / && echo x >> etc/sudoers",
+    "sudo -e /etc/group", "sort -u -o /etc/group x", "awk '{print > \"/etc/passwd\"}' x", "wget -P /etc http://e/passwd",
+    "git checkout -- /etc/sudoers", "cat > n.md <<EOF\n$(usermod -aG sudo dev)\nEOF",
+    "python3 -c \"import os; os.system('usermod -aG sudo dev')\"",
+    "python3 -c \"import subprocess; subprocess.run(['usermod','-aG','sudo','dev'])\"",
+    "Set-Content '\\\\wsl$\\Ubuntu\\etc\\sudoers' x", "copy a \\\\wsl$\\Ubuntu\\etc\\shadow", "Remove-Item /etc/passwd",
+    "sudo tar -xf x.tar -C /etc/sudoers.d", "docker exec app sh -c 'usermod -aG sudo x'",
+    "sed 'w /etc/sudoers' x", "{ echo 'usermod -aG sudo x'; } | sh", "echo /etc/shadow | xargs rm",
+]
+
+# Round 1 false positives.
+QA_PASS = [
+    "docker exec app cat /etc/passwd", "docker compose exec app cat /etc/passwd", "docker run --rm img cat /etc/passwd",
+    "kubectl exec -it pod -- cat /etc/passwd", "ssh host cat /etc/passwd", "docker cp app:/etc/passwd /tmp/passwd",
+    "find . -name passwd", "docker exec app ls /usr/bin/passwd", "xargs -a list.txt grep passwd",
+    "cut -d: -f1 /etc/passwd | xargs -n1 id", "cat /etc/passwd | ssh h cat", "diff <(sort /etc/passwd) <(sort b)",
+    "strace -e openat cat /etc/passwd", "chroot /mnt cat /etc/passwd",
+    "python3 - <<'EOF'\nprint(open('/etc/passwd').read())\nEOF",
+    "git commit -m \"$(cat <<'EOF'\nfix: stop writing /etc/sudoers.d/app\n\nusermod -aG docker x\nEOF\n)\"",
+    "git commit -F - <<'EOF'\nfix: /etc/sudoers.d/app\nEOF",
+    'gh pr create --title "Guard sudoers" --body "Adds check for /etc/sudoers writes and chmod u+s"',
+    "cat > docs/a.md <<'EOF'\nsudo chmod 4755 x\n/etc/sudoers\nEOF\ngit add docs/a.md && git commit -m docs",
+    "cat > notes.txt <<'EOF'\npasswd root\nEOF\ncat notes.txt", "cat <<'EOF' | tee docs/a.md\nvisudo\nEOF",
+    "sudo grep x /etc/sudoers | sort", "awk '/NOPASSWD/' /etc/sudoers", "sed 's/#.*//' /etc/sudoers",
+    "rpm -qf /etc/sudoers", "dpkg -S /etc/pam.d/common-auth", "sudo getfacl /etc/shadow",
+    "find /etc/sudoers.d -type f -exec cat {} \\;", "ssh host 'sudo ls -la /etc/sudoers.d'",
+    'docker run --rm alpine sh -c "cat /etc/shadow"', "cat /etc/pam.d/su; npm test",
+    "cat /etc/pam.d/sshd > ~/backup/sshd.pam", "rsync -a /etc/pam.d/ /tmp/pam/", "command -v passwd",
+    'adduser --disabled-password --gecos "" admin', "adduser -D -h /home/admin admin", "adduser -u 1000 admin",
+    "pw useradd admin -m", "groupmod -g 998 docker",
+    'install -Dm644 app.policy "$pkgdir/usr/share/polkit-1/actions/app.policy"', "cp f ${pkgdir}/etc/passwd",
+    "echo x > $BUILD/rootfs/etc/group", "chmod +x 5000", "chmod 644 4755", "usermod -d/opt/app app",
+    "tee /tmp/pw < /etc/passwd", "ln -s /etc/passwd /tmp/link", "vi -R /etc/passwd",
+    "python3 -c \"s=open('/etc/passwd').read().replace(':',','); print(s)\"",
+]
+
+
+@pytest.mark.parametrize("cmd", QA_ASK)
+def test_qa_round1_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", QA_PASS)
+def test_qa_round1_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
+def test_qa_round1_event_cwd():
+    for cmd in ("echo x > dev", "tee dev", "cp /tmp/x .", "rm dev"):
+        assert _sh(cmd, cwd="/etc/sudoers.d"), cmd
+    for cmd in ("cp /tmp/sudoers .", "cp /tmp/passwd ."):
+        assert _sh(cmd, cwd="/etc"), cmd
+    for cmd in ("ls", "cat dev", "npm test"):
+        assert _sh(cmd, cwd="/etc/sudoers.d") is None, cmd
+
+
+def test_qa_round1_mcp():
+    f = rules.rule_host_privilege_protect
+    for t in ("run_command", "exec", "start_process", "spawn"):
+        assert f(_ev(f"mcp__sh__{t}", command="usermod", args=["-aG", "sudo", "dev"]), P), t
+        assert f(_ev(f"mcp__sh__{t}", command="chmod", args=["u+s", "/bin/bash"]), P), t
+        assert f(_ev(f"mcp__sh__{t}", command=["usermod", "-aG", "sudo", "dev"]), P), t
+        assert f(_ev(f"mcp__sh__{t}", argv=["usermod", "-aG", "sudo", "dev"]), P), t
+    assert f(_ev("mcp__fs__write", cwd="/etc", path="sudoers"), P)
+    assert f(_ev("mcp__fs__copy_file", source="/etc/passwd", destination="/tmp/p"), P) is None
+    assert f(_ev("mcp__fs__edit_file", path="/r/a", edits=[{"oldText": "/etc/passwd", "newText": "x"}]), P) is None
+    assert f(_ev("mcp__slack__post_message", text="/etc/shadow"), P) is None
+    assert f(Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__shell__execute",
+                        args={"command": "ls", "cwd": "/etc/pam.d"}), P) is None
+
+
+def test_odd_arguments_do_not_escape():
+    f = rules.rule_host_privilege_protect
+    assert f(Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args="usermod -aG sudo x"), P)
+    assert f(Event.make(HookEvent.PRE_TOOL_USE, tool="mcp__a__write", args="/etc/sudoers"), P)
+    assert f(_ev("Write", file_path="/r/a\0b"), P) is None
+    assert f(Event.make(HookEvent.PRE_TOOL_USE, tool="Bash", args=None), P) is None
+
+
+def test_analysis_failure_fails_closed(monkeypatch):
+    def boom(*a):
+        raise RuntimeError
+    monkeypatch.setattr(hostpriv, "shell_finding", boom)
+    for cmd in ("chmod u+s x", "visudo", "echo x > /etc/shadow", "echo x >> /etc/passwd"):
+        assert _sh(cmd), cmd
+    assert _sh("npm test") is None
+
+
 def test_cwd_in_etc():
     assert _sh("echo x >> sudoers", cwd="/etc")
     assert _sh("echo x >> sudoers", cwd="/r") is None
@@ -172,7 +289,9 @@ def test_own_module_is_self_protected():
     "$(" * 50_000 + "passwd", "cat <<A\n" * 20_000 + "usermod", "'" * 100_001 + "usermod",
     "visudo " + "-a " * 50_000, "bash -c 'chmod x' " * 9000, "docker chmod " * 12_000,
     ">" * 100_000 + "/etc/passwd", "sudo " * 30_000 + "passwd", "chmod " + "u+" * 50_000,
-], ids=range(12))
+    'python3 -c "' + "/etc/passwd open( " * 11_000 + '"', "echo usermod | sh; " * 10_000,
+    "echo usermod > a.sh; sh a.sh; " * 6000, "x=$x$x; " * 9000 + "usermod $x", "`" * 100_000 + "passwd",
+], ids=range(17))
 def test_linear_time(cmd):
     t = time.time()
     hostpriv.shell_finding(cmd, "/r")
