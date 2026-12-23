@@ -632,7 +632,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; Gemfile/gemspec/.bundle/.rspec/.gemrc.
                       "rule_ruby_exec_protect",
                       # ASK by default; sudoers/PAM/polkit/accounts/setuid.
-                      "rule_host_privilege_protect"}
+                      "rule_host_privilege_protect",
+                      # ASK by default; privileged containers / host mounts.
+                      "rule_container_escape_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

@@ -329,11 +329,11 @@ class _TooDeep(Exception):
 class _Cmd:
     """One simple command: de-quoted words, output-redirect targets, the text
     of a heredoc / here-string, `<` files, and whether a pipe feeds it."""
-    __slots__ = ("words", "outs", "stdin", "piped", "ins")
+    __slots__ = ("words", "outs", "stdin", "piped", "ins", "appends")
 
     def __init__(self, words=None, outs=None, stdin=None, piped=False):
         self.words, self.outs, self.ins = words or [], outs or [], []
-        self.stdin, self.piped = stdin, piped
+        self.stdin, self.piped, self.appends = stdin, piped, False
 
 
 # In a lexed word, `_VAR` / `_QVAR` is a `$` the shell would expand outside /
@@ -490,8 +490,9 @@ class _Lexer:
                 cmd.words.append(w)
             elif op == "<":
                 cmd.ins.append(w)
-            elif op == ">":
+            elif op in (">", ">>"):
                 cmd.outs.append(w)
+                cmd.appends = cmd.appends or op == ">>"
             elif op == "<<<":
                 cmd.stdin = (cmd.stdin or "") + w
             elif op in ("<<", "<<-"):
@@ -582,7 +583,7 @@ class _Lexer:
                 self.i = m.end()
                 if op in ("<&", ">&") and re.compile(r"\s*[\d-]").match(t, self.i):
                     op = "dup"
-                state[1] = ">" if op[0] == ">" or op == "<>" else op
+                state[1] = op if op == ">>" else ">" if op[0] == ">" or op == "<>" else op
             elif c == "|":
                 self.i += 2 if t[self.i + 1:self.i + 2] in ("|", "&") else 1
                 end_cmd(piped=t[self.i - 2:self.i] != "||")
@@ -691,10 +692,37 @@ def _bin(word: str) -> str:
 
 
 class _Eval:
+    """Walks lexed shell commands. ``container.ContainerEval`` reuses the walk
+    with its own ``VERBS`` / ``grant`` / ``file_write`` / ``redirect`` /
+    ``code_writes`` / ``relevant``."""
+    VERBS, FLOOD = _GRANT_VERBS, _FLOOD
+
     def __init__(self, cwd: Optional[str]):
         self.cwd = posixpath.normpath(_clean(cwd)) if cwd else None
         self.vars, self.files, self.outputs, self.dirs = {}, {}, [], []
         self.work = 0
+
+    # -- what is being looked for
+    def relevant(self, text: str) -> bool:
+        return _relevant(text)
+
+    def grant(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        return _grant(verb, args)
+
+    def redirect(self, outs: list, c: _Cmd) -> Optional[str]:
+        return _FILE_WHY if any(self.kind(o) for o in outs) else None
+
+    def names_strict(self, args: list) -> bool:
+        return any(word_kind(a, None) == "strict" for a in args)
+
+    def code_writes(self, src: str) -> Optional[str]:
+        if _CODE_WRITE_RE.search(src) and any(
+                path_kind(p) for p in _CODE_PATH_RE.findall(_CODE_READ_RE.sub(" ", src))):
+            return _FILE_WHY
+        return None
+
+    def prepare(self, cmds: list) -> None:
+        """Look over a text's commands before they are evaluated."""
 
     # -- helpers
     def kind(self, word: str) -> str:
@@ -738,9 +766,10 @@ class _Eval:
         """Evaluate shell text; ``outer`` is the command whose stdin it reads."""
         self.work += len(text)
         if depth > _MAX_DEPTH or self.work > _MAX_WORK:
-            return _FLOOD if _relevant(text) else None
+            return self.FLOOD if self.relevant(text) else None
         lx = _Lexer(text)
         lx.run(False)
+        self.prepare(lx.cmds)
         saved = []
         for c in lx.cmds:
             if c is _PUSH:
@@ -832,8 +861,9 @@ class _Eval:
             if why:
                 return why
         for outs in self.variants(c.outs):
-            if any(self.kind(o) for o in outs):
-                return _FILE_WHY
+            why = self.redirect(outs, c)
+            if why:
+                return why
         return None
 
     def one(self, words: list, c: _Cmd, depth: int) -> Optional[str]:
@@ -851,7 +881,7 @@ class _Eval:
             for a in args:
                 self.assign(a)
             return None
-        why = _grant(verb, args) or self.file_write(verb, args)
+        why = self.grant(verb, args, c) or self.file_write(verb, args)
         if why:
             return why
         if verb in ("cd", "pushd", "popd", "set-location"):
@@ -876,7 +906,7 @@ class _Eval:
             for i, w in enumerate(args):
                 if w.startswith("{") and "," not in w and w != "{}" and not re.search(r"\s", w):
                     rest = ([w[1:]] if len(w) > 1 else []) + args[i + 1:]
-                    return self.one(rest, c, depth + 1) if depth < _MAX_DEPTH else _FLOOD
+                    return self.one(rest, c, depth + 1) if depth < _MAX_DEPTH else self.FLOOD
         self.cwd = before
         return why
 
@@ -928,7 +958,7 @@ class _Eval:
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
         """A program that runs its arguments (or stdin) as a command."""
         if depth >= _MAX_DEPTH:
-            return _FLOOD if _relevant(" ".join(args)) else None
+            return self.FLOOD if self.relevant(" ".join(args)) else None
         if verb == "xargs" and c.piped:
             args = args + " ".join(o[:4096] for o in self.outputs).split()[:256]
             self.outputs = []
@@ -952,7 +982,7 @@ class _Eval:
                 why = self.one(run, _Cmd(), depth + 1)
                 if why:
                     return why
-            return _FLOOD if len(groups) > _MAX_VERBS and _relevant(" ".join(args)) else None
+            return self.FLOOD if len(groups) > _MAX_VERBS and self.relevant(" ".join(args)) else None
         seen, inner, script = 0, False, False
         if verb in _CONTAINER and not _RUNS_RE.search(" ".join(args[:64])):
             groups = []                          # `docker logs passwd`
@@ -973,12 +1003,12 @@ class _Eval:
                     continue
                 reader = b in _READERS and (b not in _AMBIGUOUS or (      # `ssh h test -f X`
                     b == "test" and i + 1 < len(g) and re.fullmatch(r"-[a-zA-Z]|!", g[i + 1]) is not None))
-                if not (reader or b in _GRANT_VERBS or b in _WRITERS or b in _COPIERS or b in _SHELLS
+                if not (reader or b in self.VERBS or b in _WRITERS or b in _COPIERS or b in _SHELLS
                         or b in ("dd", "curl", "wget") or _INTERP_RE.match(b)):
                     continue
                 seen += 1
                 if seen > _MAX_VERBS:
-                    return _FLOOD
+                    return self.FLOOD
                 sub = _Cmd(stdin=c.stdin, piped=c.piped)
                 sub.ins = c.ins
                 why = self.one(g[i:], sub, depth + 1)
@@ -987,8 +1017,7 @@ class _Eval:
                 inner = inner or reader or b in _SHELLS
                 if reader or b in _SHELLS:
                     break                        # the rest are its operands
-        if not seen and not script and verb not in _CONTAINER and any(
-                word_kind(a, None) == "strict" for a in args):
+        if not seen and not script and verb not in _CONTAINER and self.names_strict(args):
             return _FILE_WHY                     # `ssh host ./edit /etc/sudoers`
         fed = []
         if verb in _SHELLS or verb in ("at", "batch", "su", "wsl", "eval") or (
@@ -1006,15 +1035,16 @@ class _Eval:
     def code(self, src: str, depth: int) -> Optional[str]:
         """Interpreter source: a protected path next to a write call, or a
         command handed to a shell / subprocess."""
-        if not _relevant(src):
+        if not self.relevant(src):
             return None
-        if _CODE_WRITE_RE.search(src) and any(path_kind(p) for p in _CODE_PATH_RE.findall(_CODE_READ_RE.sub(" ", src))):
-            return _FILE_WHY
+        why = self.code_writes(src)
+        if why:
+            return why
         if not _CODE_EXEC_RE.search(src) or depth >= _MAX_DEPTH:
             return None
         for m in _CODE_STR_RE.finditer(src):         # os.system('echo x >> ..')
             lit = next((g for g in m.groups() if g), "")
-            if re.search(r"\s", lit) and _relevant(lit):
+            if re.search(r"\s", lit) and self.relevant(lit):
                 why = self.text(re.sub(r"\\(['\"])", r"\1", lit), depth + 1)
                 if why:
                     return why
@@ -1024,9 +1054,9 @@ class _Eval:
             ws = re.sub(r"[\[\](){}'\",`]", " ", line).split()
             for i, w in enumerate(ws[:4000]):
                 b = _bin(w)
-                if b in _GRANT_VERBS or b in _WRITERS or b in _COPIERS:
+                if b in self.VERBS or b in _WRITERS or b in _COPIERS:
                     seen += 1
-                    why = _FLOOD if seen > 4 * _MAX_VERBS else self.one(ws[i:], _Cmd(), depth + 1)
+                    why = self.FLOOD if seen > 4 * _MAX_VERBS else self.one(ws[i:], _Cmd(), depth + 1)
                     if why:
                         return why
         return None
@@ -1131,6 +1161,16 @@ def unanalysable(text: str) -> Optional[str]:
     return "names host privilege files or tools and could not be analysed" if _relevant(text) else None
 
 
+def decoded_texts(cmd: str) -> list:
+    """The command, plus what its base64 / ``-EncodedCommand`` parts decode to."""
+    texts = [_UNC_RE.sub(lambda m: m.group(0).replace("\\", "/"), cmd)]
+    if normalize._B64_DECODE_HINT.search(cmd):
+        texts += [normalize._b64(t) for t in normalize._B64_TOKEN_RE.findall(cmd)[:64]]
+    for m in normalize._PS_ENC_RE.finditer(cmd):
+        texts += [normalize._b64(m.group(1), utf16=True)]
+    return texts
+
+
 def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
     """Why a shell command changes who may become root, or None."""
     in_etc = bool(cwd) and path_kind(cwd) != "" or bool(cwd) and _is_etc(cwd)
@@ -1138,12 +1178,7 @@ def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
         if _GRANT_WORD_RE.search(cmd) or re.search(r"sudoers|pam\.d|polkit|doas\.conf|/etc/", cmd):
             return "is too long to analyse and names host privilege files or tools"
         return None
-    texts = [_UNC_RE.sub(lambda m: m.group(0).replace("\\", "/"), cmd)]
-    if normalize._B64_DECODE_HINT.search(cmd):
-        texts += [normalize._b64(t) for t in normalize._B64_TOKEN_RE.findall(cmd)[:64]]
-    for m in normalize._PS_ENC_RE.finditer(cmd):
-        texts += [normalize._b64(m.group(1), utf16=True)]
-    for t in texts:
+    for t in decoded_texts(cmd):
         # `$'..'`, globs and variables can spell a name no substring shows
         if not (in_etc or _relevant(t) or "$'" in t or "/etc" in t or re.search(r"/[^\s*?\[]{0,60}[*?\[]", t)):
             continue

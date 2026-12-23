@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import hostpriv, normalize, patterns, review
+from . import container, hostpriv, normalize, patterns, review
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34017,7 +34017,7 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
     calls ``os.chmod``/``os.setuid`` or computes its paths, archives unpacked
     over ``/``, ``$ROOT/etc/...`` with an unknown variable (a packaging
     staging tree), configuration management (Ansible, Dockerfile ``RUN``),
-    privileged ``docker run -v /:/host``, an unknown program given a strict
+    an unknown program given a strict
     file inside a container (``docker exec app ./edit /etc/sudoers``), and ``/etc/hosts``, resolver or
     CA-trust changes (network trust, not privilege).
 
@@ -34039,37 +34039,11 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
         return None
     action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
 
-    if not isinstance(ev.args, dict):
-        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
-                        args={"command" if _is_shell(ev) else "value": ev.args})
-
-    if ev.cwd is not None and not isinstance(ev.cwd, str):
-        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, args=ev.args)
-
-    shell_cmds = []
-    if _is_shell(ev):
-        shell_cmds = [_cmd(ev) if isinstance(ev.args.get("command"), str) else _mcp_argv_command(ev.args)]
-    elif ev.action == ActionClass.MCP:
-        code = ev.args.get("code")
-        if isinstance(code, str):
-            shell = re.search(r"sh\b|shell", str(ev.args.get("language") or ""))
-            shell_cmds = [code if shell else f"python3 - <<'AEGIS_CODE'\n{code}\nAEGIS_CODE\n"]
-        if isinstance(code, str) and "command" not in ev.args:
-            pass
-        elif any(isinstance(ev.args.get(k), (list, tuple)) for k in ("command", "cmd", "args", "argv", "arguments")):
-            shell_cmds += [_mcp_argv_command(ev.args)] + [
-                ev.args[k] for k in ("stdin", "input") if isinstance(ev.args.get(k), str)]
-        elif isinstance(code, str):
-            shell_cmds.append(str(ev.args["command"]))
-        else:
-            shell_cmds = [_http_rc_mcp_shell_command(ev)]
+    ev, shell_cmds, cwd = _shell_commands_of(ev)
 
     why = None
     subject = ""
-    # an MCP exec tool names its own working directory
-    cwd = next((ev.args[k] for k in ("cwd", "workdir", "working_directory", "workingDirectory", "working_dir")
-                if isinstance(ev.args.get(k), str) and ev.args[k]), ev.cwd)
-    for shell_cmd in filter(None, shell_cmds):
+    for shell_cmd in shell_cmds:
         try:
             why = hostpriv.shell_finding(shell_cmd, cwd)
         except Exception:
@@ -34097,6 +34071,39 @@ def rule_host_privilege_protect(ev: Event, policy=None) -> Optional[Decision]:
         _record_monitor(ev, would, "host-privilege-protect-monitor")
         return None
     return would
+
+
+def _shell_commands_of(ev: Event) -> tuple:
+    """(event with sane args, shell commands a Bash or MCP exec call runs, cwd)."""
+    if not isinstance(ev.args, dict):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd,
+                        args={"command" if _is_shell(ev) else "value": ev.args})
+
+    if ev.cwd is not None and not isinstance(ev.cwd, str):
+        ev = Event.make(ev.event, tool=ev.tool, action=ev.action, args=ev.args)
+
+    shell_cmds = []
+    if _is_shell(ev):
+        shell_cmds = [_cmd(ev) if isinstance(ev.args.get("command"), str) else _mcp_argv_command(ev.args)]
+    elif ev.action == ActionClass.MCP:
+        code = ev.args.get("code")
+        if isinstance(code, str):
+            shell = re.search(r"sh\b|shell", str(ev.args.get("language") or ""))
+            shell_cmds = [code if shell else f"python3 - <<'AEGIS_CODE'\n{code}\nAEGIS_CODE\n"]
+        if isinstance(code, str) and "command" not in ev.args:
+            pass
+        elif any(isinstance(ev.args.get(k), (list, tuple)) for k in ("command", "cmd", "args", "argv", "arguments")):
+            shell_cmds += [_mcp_argv_command(ev.args)] + [
+                ev.args[k] for k in ("stdin", "input") if isinstance(ev.args.get(k), str)]
+        elif isinstance(code, str):
+            shell_cmds.append(str(ev.args["command"]))
+        else:
+            shell_cmds = [_http_rc_mcp_shell_command(ev)]
+
+    # an MCP exec tool names its own working directory
+    cwd = next((ev.args[k] for k in ("cwd", "workdir", "working_directory", "workingDirectory", "working_dir")
+                if isinstance(ev.args.get(k), str) and ev.args[k]), ev.cwd)
+    return ev, [c for c in shell_cmds if c], cwd
 
 
 def _mcp_argv_command(a: dict) -> str:
@@ -34164,6 +34171,166 @@ def _host_privilege_target(ev: Event) -> str:
                     if w.startswith("/") and hostpriv.path_kind(w):
                         return w
     return ""
+
+
+# ---- container escape: containers with control of the host ------------------
+def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent starts or defines a container that controls the host.
+
+    THREAT MODEL: every path guard in this file judges the path a tool call
+    names. ``docker run -v /:/host alpine sh -c 'echo ... >> /host/etc/...'``
+    names none of them, runs as root through the Docker daemon without
+    ``sudo``, and can rewrite sudoers, git hooks, ``~/.ssh`` or Aegis itself.
+    ``--privileged``, the runtime's socket, ``--pid=host`` and ``nsenter -t
+    1`` are the same thing spelled differently. Many developers' machines let
+    the user reach Docker, so a prompt-injected agent needs one command. When
+    the agent itself runs in a container (the README's sandbox posture), these
+    are also the standard ways out. All of it was ALLOWed.
+
+    Detection is in ``aegis.container``. Shell: docker / podman / nerdctl /
+    compose ``run|create|exec``, ``volume create`` with a bind device,
+    ``plugin install --grant-all-permissions``, ``kubectl run|debug|apply``,
+    ``ctr``, ``lxc``/``incus``, ``helm --set``, writes to the runtime's
+    socket, ``nsenter`` into PID 1, ``chroot /host``, raw disks, ``insmod``,
+    and ``core_pattern``/``release_agent``-class kernel hooks. Files: Compose,
+    Kubernetes, devcontainer.json and Docker's daemon.json; an edit is judged
+    on what it ADDS to the file on disk. MCP container tools are judged on
+    their arguments.
+
+    A file is judged only where it defines containers (a ``services`` map,
+    ``kind`` + ``spec``, a ``securityContext``...), so ``privileged`` or
+    ``volumes`` in application data passes. Templates and fragments that do
+    not parse are read line by line. ``mount /dev/sdb1`` and ``dd`` to a disk
+    ask even outside a container: from inside one they are the way out. A call
+    with more configuration than the per-call budgets allow asks.
+
+    Passes: project and named-volume mounts, read-only monitoring mounts
+    (``/proc``, ``/sys``, ``/var/lib/docker/containers`` with ``:ro``),
+    ``--network host``, ``--ipc host``, ``SYS_PTRACE``/``NET_ADMIN``,
+    ``seccomp=unconfined``, ``/dev/kvm``, ``/dev/dri``, GPUs.
+
+    Config (``policy.container_escape``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the path / whole command). Human
+    escapes: ``# aegis-allow`` or ``AEGIS_ALLOW_CONTAINER_ESCAPE=1``.
+
+    Not covered: a script, Makefile or npm script written in one call and run
+    in the next; names computed at run time; manifests fetched from a URL,
+    ``kustomize``/``helm`` output, ``extends``/``include`` of another file;
+    running a Compose file that already had host access; Podman quadlets;
+    Terraform; a symlink to ``/`` created in the same command; remote Docker
+    contexts (judged as if local); awk/ruby edits and definitions assembled
+    piece by piece in interpreter code; ``nsenter`` into another host PID;
+    changing the image or command of a
+    container that already had host access; ``containers.conf``, dev-container
+    features other than docker-outside-of-docker; kernel or runtime
+    vulnerabilities.
+
+    QA round 1 (two independent reviewers) FAILED the first version: two
+    regex hangs, bundled curl flags, global flags hiding the subcommand,
+    JSONC, appended fragments, JSON Patch and MCP argument shapes passed,
+    while templates, application JSON and issue text asked. Every must-fix
+    finding is pinned in the tests. Round 2 FAILED too: new hangs in the
+    fixes, arrays and ``$(echo -n)`` hiding flags, and reads or removals
+    (``sed -n``, ``drop: [ALL]``, ``cat >`` over the same content) asking.
+    Rounds 3 and 4: temporary files, ``$OPTS`` before a literal flag, reused
+    arrays, and Python edits judged without the file they change.
+    Rounds 5 to 8: large files (every reader now has a per-call budget) and
+    the many ways Python saves a file."""
+    cfg = getattr(policy, "container_escape", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    mode = str(cfg.get("mode", "ask")).lower()
+    if mode in ("off", "false"):
+        return None
+    action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
+
+    container.reset()
+    ev, shell_cmds, cwd = _shell_commands_of(ev)
+    if (ev.action == ActionClass.MCP and not shell_cmds and isinstance(ev.args.get("args"), str)
+            and _CONTAINER_TOOL_RE.search(str(ev.tool or ""))):
+        shell_cmds = [ev.args["args"]]
+    why, subject = None, ""
+    for shell_cmd in shell_cmds:
+        shell_cmd = _container_tool_command(ev, shell_cmd)
+        try:
+            why = container.shell_finding(shell_cmd, cwd)
+        except Exception:
+            why = container.unanalysable(shell_cmd)
+        if why:
+            subject, why = shell_cmd, "This command " + why + "."
+            break
+    if not why and ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        subject = _path(ev)
+        why = _container_file_finding(ev, subject)
+        if why:
+            why = f"This change to '{subject}' {why}." if subject else f"This call {why}."
+    if not why:
+        return None
+    if (os.environ.get("AEGIS_ALLOW_CONTAINER_ESCAPE")
+            or (_is_shell(ev) and _override_allowed(ev))
+            or _hg_config_allowed_by_policy(cfg, subject)):
+        return None
+    would = Decision(action, "container-escape-protect",
+                     why + " Access like this controls the whole machine and sidesteps "
+                     "every file guard. Drop it if it is not needed; otherwise a "
+                     "human should confirm it (AEGIS_ALLOW_CONTAINER_ESCAPE=1, or "
+                     "'# aegis-allow' on a shell command); a spawned agent cannot.")
+    if mode == "monitor":
+        _record_monitor(ev, would, "container-escape-protect-monitor")
+        return None
+    return would
+
+
+_CONTAINER_TOOL_RE = re.compile(r"docker|podman|nerdctl|kubectl", re.IGNORECASE)
+_CONTAINER_API_RE = re.compile(r"docker|podman|nerdctl|kube|k8s|helm|container|compose|sandbox", re.IGNORECASE)
+
+
+def _container_tool_command(ev: Event, cmd: str) -> str:
+    """`mcp__docker__exec {args: ["run", "--privileged", ..]}` leaves the
+    program's own name out."""
+    m = _CONTAINER_TOOL_RE.search(str(ev.tool or "")) if ev.action == ActionClass.MCP else None
+    if m and re.match(r"^\s*['\"]?(?:-|(?:run|create|exec|compose|container|volume|plugin|stack|apply|debug|replace|patch)\b)", cmd):
+        return m.group(0).lower() + " " + cmd
+    return cmd
+
+
+def _container_file_finding(ev: Event, p: str) -> Optional[str]:
+    """Host access an Edit/Write/MCP call adds to a container definition."""
+    is_mcp = ev.action == ActionClass.MCP
+    if is_mcp:
+        op = str(ev.tool or "").split("__")[-1]
+        if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
+            return None
+    cwd = ev.cwd
+    why = container.host_file_reason(p, ev.args.get("content"), cwd)
+    if why:
+        return why
+    if container.is_doc_path(p):
+        pair = _hd_before_after(ev, p)
+        if pair is not None:
+            before, after = pair
+            return container.change(before, after, p, cwd)
+    elif not is_mcp:
+        return None
+    new = _hd_new_side(ev.args) or {}
+    runtime = is_mcp and _CONTAINER_API_RE.search(str(ev.tool)) is not None and not re.search(
+        r"docs|search|mail|message", str(ev.tool), re.IGNORECASE)
+    if is_mcp:                              # {image, privileged: true, volumes: [..]}
+        why = container.added(container.Counter(), container.args_findings(new, cwd, runtime))
+        if why:
+            return why
+        if p and not container.is_doc_path(p):
+            return None
+    for s in _flatten_strings(new):
+        if s != p and (":" in s or "=" in s):
+            if not p and not runtime:       # prose, unless it is a whole definition
+                found = container.parsed_findings(s, "", cwd) or container.Counter()
+            else:
+                found = container.fragment_findings(s, p, cwd)
+            why = container.added(container.Counter(), found)
+            if why:
+                return why
+    return None
 
 
 _CORE_RULES = (
@@ -34296,6 +34463,9 @@ _CORE_RULES = (
     # Path/command ASK (sudoers / PAM / polkit / account files, privileged
     # group membership, setuid); tail block so it never pre-empts a DENY.
     rule_host_privilege_protect,
+    # Command/content ASK (privileged containers, host-root / socket mounts,
+    # nsenter, raw disks); tail block so it never pre-empts a DENY.
+    rule_container_escape_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
