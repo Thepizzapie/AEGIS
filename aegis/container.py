@@ -588,7 +588,7 @@ def _base_dir(path: str, cwd: Optional[str]) -> Optional[str]:
     return posixpath.join(cwd, base) if cwd and not base.startswith(("/", "~")) else base
 
 
-_MAX_PARSED = 2_000_000
+_MAX_PARSED = 800_000
 _parse_state: dict = {"spent": 0, "memo": {}}
 
 
