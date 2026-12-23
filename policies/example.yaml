@@ -316,6 +316,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^sudo usermod -aG docker ci$']
 
+# Container escape (optional tuning). Built in and ON by default (mode: ask):
+# privileged containers; bind mounts of /, system directories, a whole home or
+# the runtime's socket; host PID namespace; SYS_ADMIN-class capabilities; raw
+# disks; nsenter into PID 1; kernel hooks -- in docker / podman / kubectl
+# commands and in Compose, Kubernetes and devcontainer files. Human escapes:
+# AEGIS_ALLOW_CONTAINER_ESCAPE=1 or a trailing '# aegis-allow'.
+#   container_escape:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^docker run --privileged --rm tonistiigi/binfmt ']
+
 default_action: allow
 on_error: allow
 
