@@ -34201,7 +34201,8 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``kind`` + ``spec``, a ``securityContext``...), so ``privileged`` or
     ``volumes`` in application data passes. Templates and fragments that do
     not parse are read line by line. ``mount /dev/sdb1`` and ``dd`` to a disk
-    ask even outside a container: from inside one they are the way out.
+    ask even outside a container: from inside one they are the way out. A call
+    with more configuration than the per-call budgets allow asks.
 
     Passes: project and named-volume mounts, read-only monitoring mounts
     (``/proc``, ``/sys``, ``/var/lib/docker/containers`` with ``:ro``),

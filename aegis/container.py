@@ -101,10 +101,35 @@ def _norm(src: str, cwd: Optional[str]) -> str:
 _SOCK_WHY = "mounts the container runtime's socket, which is root on the host"
 
 
+# What one tool call has read so far (see `reset`): every analysis below is
+# charged to it, so no input can keep the hook busy until its timeout.
+_MAX_PARSED = 800_000          # characters given to the YAML parser
+_MAX_READ = 400_000            # characters read by line before only changed lines are
+_MAX_READ_HARD = 4_100_000     # ... before giving up
+_MAX_COMPARED = 20_000_000     # characters of file versions compared
+_MAX_MOUNTS = 20_000           # different mount sources
+_parse_state: dict = {"spent": 0, "read": 0, "compared": 0, "memo": {}, "mounts": {}}
+_TOO_MUCH = "names or edits too many container definitions to analyse in one call"
+
+
+def reset() -> None:
+    """Start a new tool call: forget what was read and its budgets."""
+    _parse_state.update(spent=0, read=0, compared=0, memo={}, mounts={})
+
+
 def mount_reason(src, ro: bool = False, cwd: Optional[str] = None) -> Optional[str]:
     """Why bind-mounting host path ``src`` hands the host over, or None."""
     if not isinstance(src, str) or not src.strip() or len(src) > 4096:
         return None
+    memo, key = _parse_state["mounts"], (src, bool(ro), cwd)
+    if key not in memo:
+        if len(memo) >= _MAX_MOUNTS:
+            return _TOO_MUCH
+        memo[key] = _mount_reason(src, ro, cwd)
+    return memo[key]
+
+
+def _mount_reason(src: str, ro: bool, cwd: Optional[str]) -> Optional[str]:
     if _SOCK_RE.search(src) or re.search(r"/\.docker/run/?$", src):
         return _SOCK_WHY
     forms = [_norm(src, cwd)]
@@ -585,18 +610,7 @@ def _base_dir(path: str, cwd: Optional[str]) -> Optional[str]:
     if "/" not in p:
         return cwd
     base = p.rsplit("/", 1)[0] or "/"
-    return posixpath.join(cwd, base) if cwd and not base.startswith(("/", "~")) else base
-
-
-_MAX_PARSED = 800_000
-_MAX_READ = 400_000
-_MAX_COMPARED = 20_000_000
-_parse_state: dict = {"spent": 0, "read": 0, "compared": 0, "memo": {}}
-
-
-def reset() -> None:
-    """Start a new tool call: forget parsed files and the parse budget."""
-    _parse_state.update(spent=0, read=0, compared=0, memo={})
+    return posixpath.normpath(posixpath.join(cwd, base)) if cwd and not base.startswith(("/", "~")) else base
 
 
 def parsed_findings(text, path: str = "", cwd: Optional[str] = None) -> Optional[Counter]:
@@ -660,9 +674,6 @@ def _changed(before: str, after: str) -> tuple:
     touched = [t for p in zip(x, y) if p[0] != p[1] for t in p] if len(x) == len(y) else x + y
     lo, hi = max(0, i - 50), max(0, j - 50)
     return "\n".join(touched), "\n".join(a[lo:len(a) - hi]), "\n".join(b[lo:len(b) - hi])
-
-
-_TOO_MUCH = "makes too many edits to large definitions to analyse"
 
 
 def _touched_sides(before: str, after: str) -> tuple:
@@ -742,7 +753,9 @@ def text_findings(text, cwd: Optional[str] = None) -> Counter:
         return Counter()
     memo, key = _parse_state["memo"], (text, cwd)
     if key not in memo:
-        _parse_state["read"] += len(text)
+        _parse_state["read"] += min(len(text), MAX_TEXT)
+        if _parse_state["read"] > _MAX_READ_HARD:
+            return Counter({("", _TOO_MUCH): 1})
         memo[key] = _read_lines(text, cwd)
     return memo[key]
 
@@ -833,8 +846,10 @@ _CODE_LOOKS_RE = re.compile(rf"{_LIT}\s+(?:not\s+)?in\b|\bprint\(\s*[rfbu]?{_LIT
 _CODE_OTHER_FILE_RE = re.compile(
     rf"(?:Path|open)\(\s*[\"'][^\"'\n]{{1,300}}\.(?:md|mdx|rst|txt|py|js|ts|go|sh)[\"'][^()\n]{{0,60}}\)\s*\.write\w*\(\s*[rfbu]?{_LIT}",
     re.DOTALL)
+# a file opened for writing, a write call, or text handed to another program
 _CODE_SAVES_RE = re.compile(
-    r"(?<!stdout\.)(?<!stderr\.)\bwrite|append_?file|(?<!json\.)\bdump\w*\(\s*[^()\n]{1,200},|\w_dump\w*\([^()\n]{1,200},|json\.dump\(|input\s*=|\bfile\s*=\s*(?!sys\.std)\w", re.IGNORECASE)
+    r"\bopen\((?:[^;]{0,200}?[,=]\s{0,9})?[\"'][rbt]{0,2}(?:[wax]|\+)[bt+]{0,2}[\"']|(?<!stdout\.)(?<!stderr\.)\bwrite|append_?file"
+    r"|input\s{0,9}=|\bfile\s{0,9}=\s{0,9}(?!sys\.std)\w", re.IGNORECASE)
 _CODE_DOC_RE = re.compile(r"devcontainer|services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
     r"\bprivileged[\"']?\]?\s*[=:]\s*(?:true|1)\b|[\"'](?:--privileged|--pid=host)[\"']|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
@@ -968,7 +983,8 @@ class ContainerEval(hostpriv._Eval):
         return out
 
     def command(self, c, depth: int) -> Optional[str]:
-        if self.printed and not c.piped and not any(re.search("[\x02-\x04]", w) for w in c.words + c.ins):
+        if self.printed and not c.piped and c.words[:1] not in (["}"], ["done"], ["fi"]) and not any(
+                v and any(hostpriv._SUB in x for x in v) for v in self.vars.values()) and not any(re.search("[\x02-\x04]", w) for w in c.words + c.ins):
             self.edited, self.printed = None, False         # nothing feeds this command
         if c.words[:1] == [_BIND]:
             name, more = c.words[1:3]
@@ -1045,7 +1061,8 @@ class ContainerEval(hostpriv._Eval):
             return "writes to the host's filesystem through /proc/1/root"
         if _NON_DOC_EXT_RE.search(dest):
             return None
-        passed_on = c.piped or verb in _RUNNERS or hostpriv._INTERP_RE.match(verb) or any(hostpriv._SUB in t for t in c.words + said)
+        passed_on = c.piped or c.words[:1] in (["}"], ["done"], ["fi"]) or (
+            verb in _RUNNERS or hostpriv._INTERP_RE.match(verb)) or any(hostpriv._SUB in t for t in c.words + said)
         why = self.edited if self.edited and passed_on else self.from_temp(
             c.ins + (c.words[1:] if verb == "cat" else []))
         for t in said:
@@ -1364,6 +1381,9 @@ class ContainerEval(hostpriv._Eval):
     def code_edits(self, src: str) -> Optional[str]:
         """Code that rewrites a definition. Code that only prints one is judged
         where its output goes."""
+        self.code_budget -= len(src)
+        if self.code_budget < 0:
+            return _PRIV if _CODE_SET_RE.search(src) and _CODE_DOC_RE.search(src) else None
         if _CODE_SAVES_RE.search(src):
             return self.code_result(src)
         for m in list(re.finditer(rf"(?:print|say|puts|write|log)\s{{0,3}}\(?\s{{0,3}}[rfbu]?({_LIT})", src, re.DOTALL))[:50]:
@@ -1379,14 +1399,11 @@ class ContainerEval(hostpriv._Eval):
         return None
 
     def code_result(self, src: str) -> Optional[str]:
-        if not re.search(r"write|append|dump|print|input\s*=", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src or "pid" in src):
+        if not re.search(r"write|append|dump|print|\.log\(|input\s*=", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src or "pid" in src):
             return None
         docs = [x for x in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", src) if is_doc_path(x) and not re.search(r"\s", x)][:8]
         if not docs and not (re.search(r"input\s*=", src) and re.search(r"compose|kubectl", src)):
             return None
-        self.code_budget -= len(src)
-        if self.code_budget < 0:
-            return _PRIV if _CODE_SET_RE.search(src) and _CODE_DOC_RE.search(src) else None
         lets = {m.group(1): m.group(2) for m in _CODE_LET_RE.finditer(src)}
         used, seen = set(), {}
 
@@ -1482,7 +1499,7 @@ def _flags_anywhere(args: list) -> list:
 
 
 def _read(path: str, cwd: Optional[str]) -> str:
-    memo, key = _parse_state["memo"], ("file", path, cwd)
+    memo, key = _parse_state["memo"], ("file", posixpath.normpath(posixpath.join(cwd or "", path)))
     if key not in memo:
         memo[key] = _read_file(path, cwd)
     return memo[key]

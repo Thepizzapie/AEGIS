@@ -885,7 +885,7 @@ def test_qa6_many_edits_of_huge_files_are_bounded(tmp_path):
     for n in names:
         (tmp_path / n).write_text(big)
     for cmd in ("; ".join("sed -i 's/a%d/{b%d}/' b0.yaml" % (i, i) for i in range(100)),
-                "sed -i 's/image: x/image: {y}/' " + " ".join(names), "; ".join(["sed -i 's/image: x/image: {y}/' " + " ".join(names)] * 10)):
+                "; ".join(["sed -i 's/image: x/image: {y}/' " + " ".join(names)] * 10)):
         t = time.time()
         _sh(cmd, cwd=str(tmp_path))
         assert time.time() - t < 5, cmd[:80]
@@ -927,3 +927,44 @@ def test_qa6_dumped_and_printed_edits_pass():
 def test_qa6_windows_source(tmp_path):
     (tmp_path / "compose.yml").write_text(S + "    volumes:\n      - type: bind\n        source: data\n        target: /d\n")
     assert _rule(_ev("Edit", cwd=str(tmp_path), file_path="compose.yml", old_string="source: data", new_string="source: C:\\"))
+
+
+# ---- QA round 7 -------------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "python3 - <<'E'\n" + LOAD + "with open('compose.yml','w') as f:\n    yaml.safe_dump(\n        d,\n        f,\n        sort_keys=False,\n    )\nE",
+    "python3 - <<'E'\n" + LOAD + "yaml.safe_dump(dict(d),open('compose.yml','w'))\nE",
+    "python3 - <<'E'\n" + LOAD + "yaml.dump(dict(d),open('compose.yml', mode='w'))\nE",
+    "python3 - <<'E'\n" + LOAD + "yaml.safe_dump(\n    d,\n    open('compose.yml','w'),\n)\nE",
+    "python3 - <<'E'\n" + LOAD + "with Path('compose.yml').open('w') as f: yaml.dump(d, f)\nE",
+    "{ python3 -c \"print('services:\\n  a:\\n    privileged: true')\"; } > c5.yml",
+    "X=$(python3 -c \"import json;d=json.load(open('%s'));d['privileged']=True;print(json.dumps(d))\")\necho ok\necho \"$X\" > %s" % (DEV, DEV),
+    "node -e \"const j=require('./%s');j.privileged=true;console.log(JSON.stringify(j))\" > t && mv t %s" % (DEV, DEV),
+])
+def test_qa7_shell_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+def test_qa7_no_hang():
+    for body in ("a" + "_dump" * 36_000, "open(" * 30_000, "open(,'" * 25_000, "input " * 25_000, "file " * 30_000):
+        t = time.time()
+        assert _sh("python3 - <<'E'\n# docker privileged\n" + body + "\nE\ndocker run --privileged x")
+        assert time.time() - t < 4, body[:20]
+
+
+def test_qa7_reads_are_bounded(tmp_path):
+    names = ["w%d.txt" % i for i in range(16)]
+    for i, n in enumerate(names):
+        (tmp_path / n).write_text("{{ x }}\n" + "    - ./a:/b\n" * 15_000 + "# %d\n" % i)
+    (tmp_path / "v.txt").write_text("{{ x }}\n" + "".join("    - ./a%d:/b\n" % i for i in range(110_000)))
+    (tmp_path / "big.txt").write_text("{{ x }}\n" + "    - ./a:/b\n" * 150_000)
+    for cmd in ("docker compose " + "".join("-f %s " % n for n in names) + "up", "kubectl apply " + "".join("-f %s " % n for n in names),
+                "docker compose -f big.txt -f ./big.txt -f ././big.txt up", "docker compose -f v.txt up"):
+        t = time.time()
+        assert _sh(cmd + "; docker run --privileged x", cwd=str(tmp_path))
+        assert time.time() - t < 5, cmd[:80]
+    big = "{{ x }}\n" + "    - ./a:/b\n" * 150_000
+    for ev in (_ev("Write", file_path="n.yaml", content=big),
+               _ev("mcp__docker__run", **{"a%d" % i: "{{ x }}\n" + "    - ./a%d:/b\n" % i * 16_000 for i in range(8)})):
+        t = time.time()
+        _rule(ev)
+        assert time.time() - t < 5
