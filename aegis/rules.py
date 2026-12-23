@@ -34226,7 +34226,9 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     regex hangs, bundled curl flags, global flags hiding the subcommand,
     JSONC, appended fragments, JSON Patch and MCP argument shapes passed,
     while templates, application JSON and issue text asked. Every must-fix
-    finding is pinned in the tests."""
+    finding is pinned in the tests. Round 2 FAILED too: new hangs in the
+    fixes, arrays and ``$(echo -n)`` hiding flags, and reads or removals
+    (``sed -n``, ``drop: [ALL]``, ``cat >`` over the same content) asking."""
     cfg = getattr(policy, "container_escape", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
@@ -34272,7 +34274,7 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 _CONTAINER_TOOL_RE = re.compile(r"docker|podman|nerdctl|kubectl", re.IGNORECASE)
-_CONTAINER_API_RE = re.compile(r"docker|podman|nerdctl|kube|k8s|helm|container|compose", re.IGNORECASE)
+_CONTAINER_API_RE = re.compile(r"docker|podman|nerdctl|kube|k8s|helm|container|compose|sandbox", re.IGNORECASE)
 
 
 def _container_tool_command(ev: Event, cmd: str) -> str:
@@ -34303,7 +34305,8 @@ def _container_file_finding(ev: Event, p: str) -> Optional[str]:
     elif not is_mcp:
         return None
     new = _hd_new_side(ev.args) or {}
-    runtime = is_mcp and _CONTAINER_API_RE.search(str(ev.tool)) is not None
+    runtime = is_mcp and _CONTAINER_API_RE.search(str(ev.tool)) is not None and not re.search(
+        r"docs|search|mail|message", str(ev.tool), re.IGNORECASE)
     if is_mcp:                              # {image, privileged: true, volumes: [..]}
         why = container.added(container.Counter(), container.args_findings(new, cwd, runtime))
         if why:

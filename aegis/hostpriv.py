@@ -329,11 +329,11 @@ class _TooDeep(Exception):
 class _Cmd:
     """One simple command: de-quoted words, output-redirect targets, the text
     of a heredoc / here-string, `<` files, and whether a pipe feeds it."""
-    __slots__ = ("words", "outs", "stdin", "piped", "ins")
+    __slots__ = ("words", "outs", "stdin", "piped", "ins", "appends")
 
     def __init__(self, words=None, outs=None, stdin=None, piped=False):
         self.words, self.outs, self.ins = words or [], outs or [], []
-        self.stdin, self.piped = stdin, piped
+        self.stdin, self.piped, self.appends = stdin, piped, False
 
 
 # In a lexed word, `_VAR` / `_QVAR` is a `$` the shell would expand outside /
@@ -490,8 +490,9 @@ class _Lexer:
                 cmd.words.append(w)
             elif op == "<":
                 cmd.ins.append(w)
-            elif op == ">":
+            elif op in (">", ">>"):
                 cmd.outs.append(w)
+                cmd.appends = cmd.appends or op == ">>"
             elif op == "<<<":
                 cmd.stdin = (cmd.stdin or "") + w
             elif op in ("<<", "<<-"):
@@ -582,7 +583,7 @@ class _Lexer:
                 self.i = m.end()
                 if op in ("<&", ">&") and re.compile(r"\s*[\d-]").match(t, self.i):
                     op = "dup"
-                state[1] = ">" if op[0] == ">" or op == "<>" else op
+                state[1] = op if op == ">>" else ">" if op[0] == ">" or op == "<>" else op
             elif c == "|":
                 self.i += 2 if t[self.i + 1:self.i + 2] in ("|", "&") else 1
                 end_cmd(piped=t[self.i - 2:self.i] != "||")
@@ -720,6 +721,9 @@ class _Eval:
             return _FILE_WHY
         return None
 
+    def prepare(self, cmds: list) -> None:
+        """Look over a text's commands before they are evaluated."""
+
     # -- helpers
     def kind(self, word: str) -> str:
         return word_kind(word, self.cwd)
@@ -765,6 +769,7 @@ class _Eval:
             return self.FLOOD if self.relevant(text) else None
         lx = _Lexer(text)
         lx.run(False)
+        self.prepare(lx.cmds)
         saved = []
         for c in lx.cmds:
             if c is _PUSH:

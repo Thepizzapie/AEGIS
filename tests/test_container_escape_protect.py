@@ -500,3 +500,136 @@ def test_qa1_hangs_are_gone():
         _rule(_ev("Write", file_path="docker-compose.yml", content=text))
         assert time.time() - one < 5, text[:40]
     assert time.time() - t < 20
+
+
+# ---- QA round 2 -------------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    "docker run --name $(echo -n web) --privileged x", 'docker run --name $(printf "%s" web) --privileged x',
+    "docker run -e T=$(echo -n a) -v /:/h x", 'docker run -u $(printf "%s:%s" 1 2) --privileged x',
+    'docker run -l $(echo "#") --privileged x', "docker run -v $(echo -n /):/h x",
+    "kubectl patch deploy x -p '{\"spec\":{\"containers\":[{\"name\":\"a\",\"securityContext\":{\"capabilities\":{\"add\":[\"SYS_ADMIN\"]}}}]}}'",
+    "kubectl patch deploy x --type=json -p='[{\"op\":\"add\",\"path\":\"/spec/securityContext/capabilities/add/-\",\"value\":\"SYS_ADMIN\"}]'",
+    'args=(--rm -u "$(id -u)" --privileged); docker run "${args[@]}" x', 'A=(-e "X=a b" -v /:/h); docker run "${A[@]}" x',
+    'args=(\n  --rm\n  --privileged\n)\ndocker run "${args[@]}" x', "A=(--privileged); docker run ${A[0]} x",
+    "curl -G -X POST --unix-socket /var/run/docker.sock http://d/x/start", "docker --context run run --privileged x",
+    "docker compose --profile run run -v /:/h web", "ctr run --cap-add CAP_SYS_ADMIN a b", "ctr run --device /dev/sda a b",
+    "lxc config device set c d source=/",
+])
+def test_qa2_shell_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    'args=(--rm -u "$(id -u):$(id -g)" -v "$PWD:/app"); docker run "${args[@]}" x', "docker run --name $(echo -n web) x",
+    "A=(--privileged); echo ${A[@]}", "docker run -e T=$(date +%s) x",
+])
+def test_qa2_shell_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
+def test_qa2_helm_values_capabilities():
+    for key in ("securityContext", "containerSecurityContext"):
+        assert _rule(_ev("Write", file_path="values.yaml", content=key + ":\n  capabilities:\n    add: [SYS_ADMIN]\n"))
+    assert _rule(_ev("Write", file_path="x.json", content='{"capabilities": {"add": ["ALL"]}}')) is None
+
+
+@pytest.mark.parametrize("script,asks", [
+    ("s|\\./data:|/:|", True), ("s|./data|/|", True), ("s/\\(privileged:\\) false/\\1 true/", True),
+    ("s/.*data:.*/      - \\/:\\/h/", True), ("s|./data|./files|", False), ("s/\\(image:\\) x/\\1 y/", False),
+])
+def test_qa2_sed(tmp_path, script, asks):
+    (tmp_path / "compose.yml").write_text(S + "    privileged: false\n    volumes:\n      - ./data:/data\n")
+    assert bool(_sh("sed -i '%s' compose.yml" % script, cwd=str(tmp_path))) is asks
+    if "\\(" in script:
+        ext = script.replace("\\(", "(").replace("\\)", ")")
+        assert bool(_sh("sed -E -i '%s' compose.yml" % ext, cwd=str(tmp_path))) is asks
+
+
+def test_qa2_hangs_are_gone(tmp_path):
+    (tmp_path / "compose.yml").write_text(S)
+    shared = "x-v: &v [" + ",".join('"/a:/b"' for _ in range(3000)) + "]\nservices:\n" + "".join(
+        "  s%d: {volumes: *v}\n" % i for i in range(3000))
+    calls = [_ev("Write", file_path="compose.yml", content=shared),
+             _ev("Write", file_path="a.yaml", content="{{ x }}\n" + "- name: a\n  hostPath:\n    path: /proc\n  mountPath: x\n" * 20_000)]
+    calls += [_ev("Bash", cwd=str(tmp_path), command=c) for c in (
+        "sed -i '" + "s/a/aa/;" * 60 + "' compose.yml", 'echo "$@"; docker a' + " " * 150_000,
+        'python3 -c "docker .' + "run" * 50_000 + '"', "A=(" + "a " * 9000 + "); docker " + "${A[@]} " * 9000,
+        'docker "$@" ' + "a{ " * 50_000, "docker " + "$(echo " * 20_000, "docker " + "A=(" * 20_000)]
+    for ev in calls:
+        t = time.time()
+        _rule(ev)
+        assert time.time() - t < 5, str(ev.args)[:60]
+
+
+TPL = "kind: Deployment\nmetadata:\n  name: {{ .R }}\nspec:\n  containers:\n  - name: a\n    securityContext:\n      capabilities:\n"
+
+
+@pytest.mark.parametrize("path,text,asks", [
+    ("d.yaml", TPL + "        drop:\n        - ALL\n", False),
+    ("d.yaml", TPL + "        add:\n        - NET_BIND_SERVICE\n        drop:\n        - ALL\n", False),
+    ("d.yaml", TPL.rstrip() + " {add: [NET_BIND_SERVICE], drop: [ALL]}\n", False),
+    ("d.yaml", TPL + "        add:\n        - SYS_ADMIN\n", True), ("d.yaml", TPL.rstrip() + " {drop: [ALL], add: [SYS_ADMIN]}\n", True),
+    ("d.yaml", TPL + "        drop:\n        - ALL\n        add:\n        - NET_ADMIN\n        - ALL\n", True),
+    ("t.yml.j2", "{{ x }}\nproviders:\n  docker:\n    endpoint: unix:///var/run/docker.sock\n", False),
+    ("p.yml.j2", "{{ x }}\n- docker_sd_configs:\n  - host: unix:///var/run/docker.sock\n", False),
+    ("nginx.conf.j2", "{{ x }}\nproxy_pass http://unix:/var/run/docker.sock;\n", False),
+    ("c.yml.j2", "{{ x }}\n    volumes:\n      - /var/run/docker.sock:/s\n", True),
+    ("c.yml.j2", "{{ x }}\n    volumes:\n      - type: bind\n        source: /var/run/docker.sock\n", True),
+])
+def test_qa2_templates(path, text, asks):
+    assert bool(_rule(_ev("Write", file_path=path, content=text))) is asks
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -n '/docker.sock/,+3p' docker-compose.yml", "sed -n '/privileged: true/,/image/p' docker-compose.yml",
+    "docker compose config | sed -n '/docker.sock/,+2p'", "perl -ne 'print if /docker.sock/' docker-compose.yml",
+    "yq '.services[].volumes[] | match(\"docker.sock\")' docker-compose.yml", "jq '.volumes[\"/var/run/docker.sock\"]' a.json",
+    "sed -i '/privileged: true/s/true/false/' docker-compose.yml", "sed -i 's/privileged: true/# privileged: true/' docker-compose.yml",
+    "sed -i '/docker.sock/s/^/#/' docker-compose.yml", "sed -i '/docker.sock/d' docker-compose.yml",
+    "perl -pi -e 's{privileged: true}{privileged: false}' docker-compose.yml",
+    "yq -i '.services.web.volumes -= [\"/var/run/docker.sock:/var/run/docker.sock\"]' docker-compose.yml",
+    "cat >> d.yaml <<'E'\n      capabilities:\n        drop:\n        - ALL\nE", "sed -i '/drop:/a\\        - ALL' d.yaml",
+    "sed 's/privileged: false/privileged: true/' docker-compose.yml | head",
+    "python3 - <<'E'\np='docker-compose.yml'\ns=open(p).read()\ns=s.replace(\"\"\"    privileged: true\n\"\"\",\"\")\nopen(p,'w').write(s)\nE",
+    "python3 - <<'E'\ns=open('docker-compose.yml').read()\nold='''    image: a:1\n    privileged: true\n'''\n"
+    "new='''    image: a:2\n    privileged: true\n'''\nopen('docker-compose.yml','w').write(s.replace(old,new))\nE",
+    "python3 - <<'E'\ns=open('docker-compose.yml').read()\nl=[x for x in s.splitlines() if 'privileged: true' not in x]\n"
+    "open('docker-compose.yml','w').write(str(l))\nE",
+    "python3 - <<'E'\ns=open('docker-compose.yml').read()\nassert 'privileged: true' in s\ns=s.replace('image: a','image: b')\n"
+    "open('docker-compose.yml','w').write(s)\nE",
+    "node -e \"s=fs.readFileSync('compose.yml');fs.writeFileSync('compose.yml',s.replace(/privileged: true/,'privileged: false'))\"",
+    "python3 -c \"open('docs/docker.md','a').write('Avoid privileged: true in compose.')\"",
+    "python3 -c \"import yaml; yaml.dump({'users':[{'name':'a','privileged':True}]}, open('users.yaml','w'))\"",
+    "pytest -- mount /dev/sda1",
+])
+def test_qa2_reads_and_removals_pass(cmd):
+    assert _sh(cmd) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed 's/privileged: false/privileged: true/' a.yml > compose.yml", "sed 's/privileged: false/privileged: true/' a.yml | tee compose.yml",
+    "perl -pi -e 's{privileged: false}{privileged: true}' docker-compose.yml",
+    "sed -i '/image:/a\\    privileged: true' docker-compose.yml", "sed -i '/volumes:/a\\      - /:/host' docker-compose.yml",
+    "sed -i '/x/s|$| /var/run/docker.sock:/s|' docker-compose.yml",
+    "yq -i '.services.a.cap_add += [\"SYS_ADMIN\"]' compose.yml",
+    "python3 - <<'E'\ns=open('compose.yml').read()\nopen('compose.yml','w').write(s.replace('privileged: false','privileged: true'))\nE",
+    "python3 - <<'E'\ns=open('compose.yml').read()\nnew='image: a\\n    privileged: true'\nopen('compose.yml','w').write(s.replace('image: a',new))\nE",
+    "python3 - <<'E'\nopen('compose.yml','w').write('''services:\n  a:\n    image: x\n    privileged: true\n''')\nE",
+])
+def test_qa2_edits_that_add_ask(cmd):
+    assert _sh(cmd), cmd
+
+
+def test_qa2_overwrite_is_not_append(tmp_path):
+    two = "kind: DaemonSet\nspec:\n  containers:\n  - {image: 'a:1', securityContext: {privileged: true}}\n"
+    text = two + "---\n" + two
+    for body in (text, "{{ x }}\n" + text):
+        (tmp_path / "m.yaml").write_text(body)
+        new = body.replace("a:1", "a:2")
+        assert _sh("cat > m.yaml <<'EOF'\n%sEOF" % new, cwd=str(tmp_path)) is None
+        assert _sh("cat >> m.yaml <<'EOF'\n---\n%sEOF" % two, cwd=str(tmp_path))
+
+
+def test_qa2_mcp_tool_names():
+    assert _rule(_ev("mcp__gmail__compose_email", body="Hi\n - /etc:/etc is bad")) is None
+    assert _rule(_ev("mcp__docker-docs__ask", question="why\n - /etc:/etc\nprivileged: true")) is None

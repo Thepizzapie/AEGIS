@@ -204,6 +204,11 @@ _RUN_BOOL = frozenset((
     "dry-run", "noout", "net-host", "no-trunc", "systemd-cgroup", "syslog", "transient-store"))
 
 
+_GLOBAL_VALUED = frozenset((
+    "context", "host", "config", "log-level", "profile", "file", "project-name", "project-directory", "env-file",
+    "namespace", "address", "connection", "url", "root", "runroot", "progress", "ansi", "parallel"))
+
+
 def _flags(args: list, short_valued: str, bools=_RUN_BOOL, stop=frozenset()) -> tuple:
     """([(name, value)...], index of the first positional). pflag rules.
     ``stop``: words an unlisted flag does not take as its value."""
@@ -224,7 +229,7 @@ def _flags(args: list, short_valued: str, bools=_RUN_BOOL, stop=frozenset()) -> 
                 out.append((name, "true"))
             else:
                 out.append((name, nxt))
-                i += (not nxt.startswith("-") or nxt == "--") and nxt not in stop
+                i += (not nxt.startswith("-") or nxt == "--") and (nxt not in stop or name in _GLOBAL_VALUED)
             continue
         for j, ch in enumerate(a[1:], 1):
             if ch in short_valued:
@@ -345,13 +350,15 @@ class _Walk:
                 merged = k == "<<"
                 nested = k if parent == "services" and not merged else label
                 if isinstance(x, (dict, list, tuple)):
-                    self.walk(x, parent if merged else k, grand if merged else parent, nested, ctx or (here and (merged or k in ("poststart", "prestop"))), depth + 1)
+                    self.walk(x, parent if merged else k, grand if merged else parent, nested, ctx or (here and (merged or k in ("poststart", "prestop", "capabilities"))), depth + 1)
 
     def judge(self, k: str, x, parent: str, label: str, here: bool, readonly: set) -> None:
         """``entry``, once per shared (aliased) value."""
         if not isinstance(x, (dict, list, tuple)):
             self.entry(k, x, parent, label, here, readonly)
             return
+        if parent not in ("capabilities", "spec", "mount"):        # all `entry` asks of it
+            parent = "mount" if parent in _LISTS else ""
         mark = (id(x), k, parent, here, frozenset(readonly))
         if mark not in self.memo:
             saved, self.out = self.out, Counter()
@@ -433,6 +440,9 @@ class _Walk:
                     self.add(label, mount_reason(str(src), False, self.cwd))
         if isinstance(x, str) and not re.search(r"(?:source|src)=", x):
             x = x.split(",")                        # "./a:/a,/:/h"
+        if isinstance(x, (list, tuple)) and len(x) > 20_000:
+            self.add(label, "names too many mounts to analyse")
+            return
         for m in _as_list(x) if not isinstance(x, dict) else [x]:
             if isinstance(m, str) and known:
                 self.add(label, mount_csv_reason(m, self.cwd) if re.search(r"(?:^|,)\s*(?:source|src)=", m)
@@ -611,7 +621,7 @@ _TXT_PRIV_RE = re.compile(_K + r"privileged[\"']?\s*:\s*[\"']?(?:true|yes|on)\b|
 _TXT_PID_RE = re.compile(_K + r"(?:host_?PID[\"']?\s*:\s*[\"']?(?:true|yes|on)\b|pid(?:_?mode)?[\"']?\s*:\s*[\"']?host\b)"
                          r"|[\"']--pid=host[\"']", re.IGNORECASE)
 _TXT_CAP_RE = re.compile(r"\b(?:CAP_)?(?:%s)\b" % "|".join(sorted(_CAPS)))
-_TXT_CAP_BEFORE_RE = re.compile(r"cap_?add|\badd\b|--cap-add|^\s*-\s*[\"']?$")
+_TXT_CAP_KEY_RE = re.compile(r"cap_?add|\badd\b|--cap-add|cap_?drop|\bdrop\b", re.IGNORECASE)
 _TXT_ITEM_RE = re.compile(r"(?:^\s*-\s*|[\[,]\s*)[\"']?((?:[/~.$]|[A-Za-z]:[/\\])[^\"',\]\s]*:[^\"',\]\s]+)")
 _TXT_SRC_RE = re.compile(_K + r"(source|src|path|device|hostPath)[\"']?\s*[:=]\s*[\"']?((?:[/~]|[A-Za-z]:[/\\])[^\"',}\s]*)")
 _TXT_HOSTPATH_RE = re.compile(r"hostPath|host_path")
@@ -619,22 +629,45 @@ _TXT_BIND_RE = re.compile(r"\bbind\b|driver_opts|volume-opt|hostPath|host_path")
 _TXT_RO_RE = re.compile(r"read_?only[\"']?\s*[:=]\s*[\"']?true|,\s*(?:ro|readonly)\b", re.IGNORECASE)
 
 
-def _text_readonly(lines: list, i: int) -> bool:
-    """Is the hostPath volume near line ``i`` only ever mounted read-only?"""
-    names = [m.group(1) for x in lines[max(0, i - 3):i + 3] for m in [re.match(r"^[\s-]*name:\s*[\"']?([\w.-]+)", x)] if m]
-    uses = [j for j, x in enumerate(lines) if "mountPath" in x]
-    for n in names[:2]:
-        mine = [lines[max(0, j - 3):j + 4] for j in uses[:200]
-                if any(re.match(rf"^[\s-]*name:\s*[\"']?{re.escape(n)}[\"']?\s*$", x) for x in lines[max(0, j - 3):j + 4])]
-        if mine:
-            return all(any(_TXT_RO_RE.search(x) for x in w) for w in mine)
-    return False
+_TXT_SOCK_RE = re.compile(r"(?:source|src|path|hostPath)[\"']?\s*[:=]\s*[\"']?/[^\s:]{0,200}\.sock\b|(?<!unix:)(?<!//)/[^\s:]{0,200}\.sock:/")
+
+
+def _adds_cap(lines: list, i: int, before: str) -> Optional[bool]:
+    """Is a capability named on line ``i`` added (True), dropped or something
+    else (False), or is its key out of sight (None)?"""
+    keys = _TXT_CAP_KEY_RE.findall(before[-300:])
+    if keys:
+        return "add" in keys[-1].lower()
+    if not re.match(r"^\s*-\s*[\"']?$", before):
+        return False
+    for x in reversed(lines[max(0, i - 40):i]):
+        if re.match(r"^\s*(?:-|#|$)", x) and not re.search(r":\s*$", x):
+            continue
+        keys = _TXT_CAP_KEY_RE.findall(x)
+        return "add" in keys[-1].lower() if keys else False
+    return None
+
+
+_TXT_NAME_RE = re.compile(r"^[\s-]*name:\s*[\"']?([\w.-]+)")
+
+
+def _readonly_names(lines: list) -> dict:
+    """volumeMount name -> is every mount of it read-only."""
+    out: dict = {}
+    for j, x in enumerate(lines):
+        if "mountPath" in x:
+            near = lines[max(0, j - 3):j + 4]
+            ro = any(_TXT_RO_RE.search(y) for y in near)
+            for m in filter(None, map(_TXT_NAME_RE.match, near)):
+                out[m.group(1)] = out.get(m.group(1), True) and ro
+    return out
 
 
 def text_findings(text, cwd: Optional[str] = None) -> Counter:
     """Line-by-line fallback: templates, fragments, anything unparseable."""
     out: Counter = Counter()
     lines = [x[:4000] for x in text[:MAX_TEXT].split("\n")] if isinstance(text, str) else []
+    readonly = _readonly_names(lines)
     for i, line in enumerate(lines):
         s = line.strip()
         if not s or s.startswith(("#", "//")):
@@ -644,19 +677,21 @@ def text_findings(text, cwd: Optional[str] = None) -> Counter:
         if _TXT_PID_RE.search(line):
             out[("", _HOSTPID)] += 1
         for m in _TXT_CAP_RE.finditer(line):
-            if _TXT_CAP_BEFORE_RE.search(line[max(0, m.start() - 90):m.start()]):
+            adds = _adds_cap(lines, i, line[:m.start()])
+            if adds or (adds is None and not m.group(0).endswith("ALL")):
                 out[("", cap_reason(m.group(0)))] += 1
         whys = [bind_reason(m.group(1), cwd) for m in _TXT_ITEM_RE.finditer(line)]
         for m in _TXT_SRC_RE.finditer(line):
             key = m.group(1)
             near = lines[max(0, i - (2 if key == "path" else 4)):i + (1 if key == "path" else 5)]
             if key == "hostPath" or any((_TXT_HOSTPATH_RE if key == "path" else _TXT_BIND_RE).search(x) for x in near):
-                ro = _text_readonly(lines, i) if key in ("path", "hostPath") else any(
+                ro = any(readonly.get(n.group(1)) for n in map(_TXT_NAME_RE.match, lines[max(0, i - 3):i + 3]) if n
+                         ) if key in ("path", "hostPath") else any(
                     _TXT_RO_RE.search(x) for x in lines[i:i + 4])
                 whys.append(mount_reason(m.group(2), ro, cwd))
         if re.match(r"^\s*-\s*[\"']?/dev", line):
             whys.append(device_reason(s.lstrip("- \"'").rstrip("\"'")))
-        if not any(whys) and _SOCK_RE.search(line):
+        if not any(whys) and _SOCK_RE.search(line) and _TXT_SOCK_RE.search(line):
             whys.append(_SOCK_WHY)
         for w in filter(None, whys):
             out[("", w)] += 1
@@ -698,7 +733,16 @@ _SET_RE = re.compile(r"(?:privileged|hostPID)[\"'\]]*\s*(?::|\|?=(?!=))\s*[\"']?
                      r"|\bpid(?:_mode)?[\"'\]]*\s*(?::|\|?=(?!=))\s*[\"']?host\b"
                      r"|--privileged\b", re.IGNORECASE)
 _SET_PATH_RE = re.compile(r"(?:hostPath\.path|hostPath[\"']?\]?|\.(?:source|device))[\"'\]]*\s*\|?=\s*[\"']?([/~][^\s\"',]*)")
-_CODE_SDK_RE = re.compile(r"docker|podman|kubernetes|V1Pod|HostConfig|compose|\.ya?ml", re.IGNORECASE)
+_CODE_SDK_RE = re.compile(
+    r"\b(?:import|from)\s+(?:docker|podman|kubernetes)|\bdocker\.(?:from_env|DockerClient|APIClient)|dockerode|\bV1\w|HostConfig",
+    re.IGNORECASE)
+_LIT = r"(?:\"\"\"(?:(?!\"\"\").){0,20000}\"\"\"|'''(?:(?!''').){0,20000}'''" \
+       r"|\"(?:\\.|[^\"\\\n]){0,4000}\"|'(?:\\.|[^'\\\n]){0,4000}'|/(?:\\.|[^/\\\n]){1,500}/\w{0,4})"
+_CODE_REPLACE_RE = re.compile(rf"\.(?:replace|replaceAll|sub)\(\s*[rfbu]?({_LIT}|\w{{1,60}})\s*,\s*[rfbu]?({_LIT}|\w{{1,60}})", re.DOTALL)
+_CODE_LET_RE = re.compile(rf"\b(\w{{1,60}})\s{{0,9}}=\s{{0,9}}[rfbu]?({_LIT})", re.DOTALL)
+_CODE_LOOKS_RE = re.compile(rf"{_LIT}\s+(?:not\s+)?in\b|\.(?:find|index|count|split|startswith|includes|indexOf|test|search|match)"
+                            rf"\(\s*r?{_LIT}", re.DOTALL)
+_CODE_DOC_RE = re.compile(r"services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
     r"\bprivileged[\"']?\s*[=:]\s*(?:true|1)\b|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
     r"|\bpid_?mode[\"']?\s*[=:]\s*[\"']host\b", re.IGNORECASE)
@@ -708,8 +752,66 @@ _CODE_VOL_RE = re.compile(r"(?:volumes|binds|mounts)[\"']?\s*[=:]\s*[\[{][^\])]{
 _CURL_VALUED = "XdFTKHoubAemrwxyYzCDEPQUtc"
 
 
-_SUBST_RE = re.compile(r"\bs([/|#,@!~])(?:\\.|(?!\1)[^\\])*\1")
-_LITERAL_SUBST_RE = re.compile(r"\bs([/|#,@!~])([\w :.\"'-]+)\1([\w :.\"'/$~-]*)\1")
+_ASSIGN_RE = re.compile(r"(?<![-=!<>])\|?\+?=(?!=)")
+_UNASSIGN_RE = re.compile(r"-=\s*(?:\[[^\]]{0,2000}\]|\"[^\"]{0,2000}\")|\b(?:del|select|test|contains|match)\([^)]{0,2000}\)")
+
+
+def _script_writes(verb: str, script: str) -> list:
+    """The text an edit script puts into the file: replacements and inserted
+    lines, not the patterns and addresses it looks for."""
+    if verb in ("yq", "jq"):
+        body = _UNASSIGN_RE.sub(" ", script)
+        return [body] if _ASSIGN_RE.search(body) or _SET_RE.search(body) else []
+    out = []
+    for rx in (_SED_RE, _BRACE_SUBST_RE):
+        for m in rx.finditer(script):
+            old, new = m.group(2), re.sub(r"\\([/|:.#-])", r"\1", m.group(3))
+            if not new.lstrip().startswith("#") and not (_SET_RE.search(old) and _SET_RE.search(new)):
+                out.append(new)
+        script = rx.sub(";", script)
+    m = re.search(r"(?:^|(?<=[/;\s,\d$}]))[aic](?:\\\s*|\s+)(?=-|\S+:|[\"'])", script)
+    if m:                                           # `/x/a\  - /:/h`: text to the end
+        out.append(script[m.end():].replace("\\n", "\n"))
+        script = script[:m.start()]
+    script = re.sub(r"(?:^|(?<=[;,{(\s!~]))/(?:\\.|[^/\\\n]){0,500}/", " ", script)
+    out.append(script.replace("\\n", "\n"))
+    return out
+
+
+_BRACE_SUBST_RE = re.compile(r"\bs(\{)([^{}]{0,500})\}\s{0,9}\{([^{}]{0,500})\}")
+_SED_RE = re.compile(r"\bs([/|#,@!~])((?:\\.|(?!\1)[^\\]){1,500})\1((?:\\.|(?!\1)[^\\]){0,500})\1")
+
+
+def _sed_literal(pat: str, rep: str, extended: bool) -> Optional[tuple]:
+    """(old, new) for a substitution without real regex operators, or None."""
+    groups, stack, old, i = [], [], "", 0
+    while i < len(pat):
+        c = pat[i]
+        esc = c == "\\"
+        if esc:
+            i += 1
+            c = pat[i:i + 1]
+        if c in "()" and esc != extended:
+            if c == "(":
+                stack.append(len(groups))
+                groups.append(len(old))
+            elif stack:
+                g = stack.pop()
+                groups[g] = old[groups[g]:]
+        elif (esc and c.isalnum()) or (not esc and c in "*[]^$" + ("+?{}|" if extended else "")):
+            return None
+        else:
+            old += c
+        i += 1
+    if stack or not old:
+        return None
+
+    def ref(m):
+        if m.group(0) == "&":
+            return old
+        x = m.group(1)
+        return (groups[int(x) - 1] if 0 < int(x) <= len(groups) else "") if x.isdigit() else "\n" if x == "n" else x
+    return old, re.sub(r"\\(.)|&", ref, rep)
 
 
 class ContainerEval(hostpriv._Eval):
@@ -719,6 +821,45 @@ class ContainerEval(hostpriv._Eval):
     def __init__(self, cwd: Optional[str]):
         super().__init__(cwd)
         self.aliases: dict = {}
+        self.arrays: dict = {}
+        self.edited: Optional[str] = None        # what a `sed` / `yq` filter printed
+
+    def prepare(self, cmds: list) -> None:
+        """`A=(--privileged -u "$(id -u)")` lexes as `A=` and a subshell."""
+        for i, c in enumerate(cmds):
+            m = re.match(r"^(\w+)\+?=$", c.words[-1]) if isinstance(c, hostpriv._Cmd) and c.words else None
+            if not m or cmds[i + 1:i + 2] != [hostpriv._PUSH]:
+                continue
+            level, words = 0, self.arrays.setdefault(m.group(1), [])
+            for x in cmds[i + 1:i + 2000]:
+                self.work += 20
+                if self.work > hostpriv._MAX_WORK:
+                    raise hostpriv._TooDeep
+                if isinstance(x, hostpriv._Cmd):
+                    if level == 1:
+                        words += x.words[:2000]
+                    continue
+                level += 1 if x is hostpriv._PUSH else -1
+                if not level:
+                    break
+
+    def command(self, c, depth: int) -> Optional[str]:
+        if self.arrays and any(_ARRAY_USE_RE.match(w) for w in c.words):
+            words = []
+            for w in c.words[:5000]:
+                m = _ARRAY_USE_RE.match(w)
+                got = self.arrays.get(m.group(1)) if m else None
+                if got is None:
+                    words.append(w)
+                else:
+                    words += got[:5000] if m.group(2) in "@*" else got[int(m.group(2)):][:1]
+                self.work += len(words)
+                if self.work > hostpriv._MAX_WORK:
+                    raise hostpriv._TooDeep
+            new = hostpriv._Cmd(words, c.outs, c.stdin, c.piped)
+            new.ins = c.ins
+            c = new
+        return super().command(c, depth)
 
     def kind(self, word: str) -> str:
         return ""
@@ -741,12 +882,12 @@ class ContainerEval(hostpriv._Eval):
     def relevant(self, text: str) -> bool:
         return _relevant(text)
 
-    def doc(self, text, path: str = "") -> Optional[str]:
+    def doc(self, text, path: str = "", append: bool = False) -> Optional[str]:
         """Judge document text; against the file it replaces or extends."""
         before = _read(path, self.cwd) if path else ""
         if not before:
             return added(Counter(), fragment_findings(text, path, self.cwd))
-        return change(before, text, path, self.cwd) or change(before, before + "\n" + text, path, self.cwd)
+        return change(before, before + "\n" + text if append else text, path, self.cwd)
 
     def fed(self, c) -> list:
         """What the command's stdin (or a `<(...)` argument) may carry."""
@@ -756,12 +897,12 @@ class ContainerEval(hostpriv._Eval):
     # -- writes
     def redirect(self, outs: list, c) -> Optional[str]:
         for o in outs:
-            why = self.written(o, c)
+            why = self.written(o, c, c.appends)
             if why:
                 return why
         return None
 
-    def written(self, dest: str, c) -> Optional[str]:
+    def written(self, dest: str, c, append: bool = False) -> Optional[str]:
         verb = hostpriv._base(c.words[0]) if c.words else ""
         said = [c.stdin] if c.stdin else self.outputs[-1:] if (c.piped or verb in ("echo", "printf", "write-output")) else []
         full = posixpath.normpath(posixpath.join(self.cwd or "/nonexistent", dest))
@@ -773,8 +914,10 @@ class ContainerEval(hostpriv._Eval):
         if _HOST_ROOT_RE.match(full) and full.startswith("/proc/1/root"):
             return "writes to the host's filesystem through /proc/1/root"
         if is_doc_path(dest):
+            if self.edited and (c.piped or verb in _RUNNERS):
+                return self.edited
             for t in said:
-                why = self.doc(t, dest)
+                why = self.doc(t, dest, append)
                 if why:
                     return "writes a file that " + why
         return None
@@ -795,14 +938,15 @@ class ContainerEval(hostpriv._Eval):
             return None
         if verb not in VERBS and "--" in args:       # `op run -- docker run ..`
             rest = args[args.index("--") + 1:]
-            if rest and hostpriv._base(rest[0]) in VERBS:
+            if rest and hostpriv._base(rest[0]) in _DOCKERS | {"nsenter", "kubectl"}:
                 return self.one(rest, c, 3)
         if verb in _DOCKERS:
             return self.docker(verb, args, c)
         if verb in _KUBES:
             return self.kube(args, c)
         if verb == "tee":
-            return next(filter(None, (self.written(a, c) for a in args if not a.startswith("-"))), None)
+            return next(filter(None, (self.written(a, c, any(re.match(r"-\w*a|--append", x) for x in args))
+                                      for a in args if not a.startswith("-"))), None)
         if verb == "nsenter":
             fl, _ = _flags(args, "tGSw", frozenset(("all", "fork", "preserve-credentials", "mount", "uts", "ipc", "net",
                                                     "pid", "user", "cgroup", "time", "no-fork")))
@@ -866,7 +1010,7 @@ class ContainerEval(hostpriv._Eval):
             if re.search(r"security\.privileged[=\s]+(?:true|1)\b|raw\.lxc", low):
                 return _PRIV
             for a in args:
-                if a.startswith("source=") and "disk" in args:
+                if a.startswith("source=") and "device" in args:
                     why = mount_reason(a[7:], False, self.cwd)
                     if why:
                         return why
@@ -880,8 +1024,11 @@ class ContainerEval(hostpriv._Eval):
                     return cap_reason(v)
         if verb in ("curl", "wget", "http", "xh", "socat", "nc", "ncat", "chmod", "chown", "setfacl", "ssh"):
             return self.socket(verb, args)
-        if verb in _RUNNERS and self.edits(args, c):
-            return "edits a container definition to run with host access"
+        if verb in _RUNNERS:
+            why = "edits a container definition to run with host access" if self.edits(verb, args, c) else None
+            if why and any(re.match(r"^-[0-9a-zA-LN-Z]*i|^--in-?place", a) for a in args):
+                return why
+            self.edited = why or (self.edited if c.piped else None)       # judged where the output goes
         return None
 
     def socket(self, verb: str, args: list) -> Optional[str]:
@@ -890,43 +1037,46 @@ class ContainerEval(hostpriv._Eval):
             return None
         if verb == "curl":
             fl = [f for i, a in enumerate(args) if a.startswith("-") for f in _flags(args[i:i + 2], _CURL_VALUED)[0]]
-            if any(n in ("G", "get") or (n in ("X", "request") and v.upper() in ("GET", "HEAD")) for n, v in fl) and not any(
-                    n in ("K", "config") for n, _ in fl):
-                return None
-            if not any((n in ("X", "request") and v.upper() not in ("GET", "HEAD")) or n in ("d", "F", "T", "K", "json", "config")
-                       or n.startswith(("data", "form", "upload")) for n, v in fl):
+            verbs = [v.upper() for n, v in fl if n in ("X", "request")]
+            if any(n in ("K", "config") for n, _ in fl):
+                pass
+            elif verbs[-1:] in (["GET"], ["HEAD"]) or not verbs and any(n in ("G", "get") for n, _ in fl):
                 return None                          # a plain GET: version, list
+            elif not verbs and not any(n in ("d", "F", "T", "json") or n.startswith(("data", "form", "upload")) for n, _ in fl):
+                return None
         elif verb == "ssh":
             if not any(re.match(r"^-[a-zA-Z]*R", a) for a in args):
                 return None
         return "drives or opens up the container runtime's socket, which is root on the host"
 
-    def edits(self, args: list, c) -> bool:
-        """``sed`` / ``yq`` / ``jq`` / ``perl`` on a definition, in place or piped on."""
+    def edits(self, verb: str, args: list, c) -> bool:
+        """Does ``sed`` / ``yq`` / ``jq`` / ``perl`` put host access into a definition?"""
         docs = [a for a in args if is_doc_path(a) and not re.search(r"[\s=]", a)]
         if not docs and not c.piped:
             return False
+        extended = any(re.match(r"^-[a-zA-Z]*[Er]|^--regexp-extended", a) for a in args)
         for a in args:
             if len(a) > 20_000 or a in docs:
                 continue
-            # only what the script writes, not what it searches for
-            new = _SUBST_RE.sub(" ", a)
-            new = re.sub(r"/(?:\\.|[^/\\])*/\s*[dp]\b", " ", new)
-            new = re.sub(r"\b(?:del|select|test|contains)\([^)]*\)", " ", new)
-            if _SET_RE.search(new) or _SOCK_RE.search(new) or text_findings(
-                    re.sub(r"^\S*[aic]\\?\s*(?=-|\S+:)|\\n|/\w*$", "\n", new), self.cwd):
+            if any(_SET_RE.search(t) or _SOCK_RE.search(t) or text_findings(t, self.cwd) for t in _script_writes(verb, a)):
                 return True
-            for m in filter(None, [_SET_PATH_RE.search(new)]):
+            for m in _SET_PATH_RE.finditer(a):
                 if mount_reason(m.group(1), False, self.cwd):
                     return True
-            if re.search(r"\|?\+?=(?!=)", new) and any(
-                    bind_reason(x, self.cwd) for x in re.findall(r"[\"']([^\"'\s]{2,300})[\"']", new)):
+            if verb in ("yq", "jq") and _ASSIGN_RE.search(a) and any(
+                    bind_reason(x, self.cwd) for x in re.findall(r"[\"']([^\"'\s]{2,300})[\"']", _UNASSIGN_RE.sub(" ", a))):
+                return True
+            if any(m.group(3).startswith("/") and bind_reason(m.group(3) + "x", self.cwd) for m in _SED_RE.finditer(a)):
                 return True
             for d in docs[:8]:                       # `s/false/true/`: what does the file become?
                 text = _read(d, self.cwd)
                 after = text
-                for m in _LITERAL_SUBST_RE.finditer(a) if len(text) < MAX_YAML else ():
-                    after = after.replace(m.group(2), m.group(3))
+                for m in list(_SED_RE.finditer(a))[:100] if len(text) < MAX_YAML else ():
+                    pair = _sed_literal(m.group(2), m.group(3), extended)
+                    if pair:
+                        after = after.replace(*pair)
+                    if len(after) > 2 * len(text) + 10_000:       # `s/a/aa/` again and again
+                        break
                 if after != text and change(text, after, d, self.cwd):
                     return True
         return False
@@ -934,9 +1084,13 @@ class ContainerEval(hostpriv._Eval):
     def patch(self, c) -> Optional[str]:
         """A diff on stdin: the lines it adds to a definition."""
         for t in self.fed(c):
-            if any(is_doc_path(p.strip()) for p in re.findall(r"^\+\+\+ (?:b/)?([^\t\n]+)", t, re.MULTILINE)):
-                was = "\n".join(re.findall(r"^-(?!--)(.*)", t, re.MULTILINE))
-                now = "\n".join(re.findall(r"^\+(?!\+\+)(.*)", t, re.MULTILINE))
+            for part in re.split(r"^(?=--- )", t, flags=re.MULTILINE)[:2000]:
+                m = re.search(r"^\+\+\+ (?:b/)?([^\t\n]+)", part, re.MULTILINE)
+                if not m or not is_doc_path(m.group(1).strip()):
+                    continue
+                rows = part[m.end():].split("\n")
+                was = "\n".join(x[1:] for x in rows if x[:1] in ("-", " "))
+                now = "\n".join(x[1:] for x in rows if x[:1] in ("+", " "))
                 why = added(text_findings(was, self.cwd), text_findings(now, self.cwd))
                 if why:
                     return "applies a patch that " + why
@@ -946,6 +1100,12 @@ class ContainerEval(hostpriv._Eval):
         if not any(a in ("run", "create", "c", "containers", "exec") for a in args):
             return None
         for i, a in enumerate(args):
+            name, eq, val = a.partition("=")
+            if name in ("--cap-add", "--device"):
+                val = val if eq else "".join(args[i + 1:i + 2])
+                why = cap_reason(val) if name == "--cap-add" else device_reason(val)
+                if why:
+                    return why
             if re.match(r"^--?privileged(?:=true)?$", a):
                 return _PRIV
             if a.startswith("--mount"):
@@ -1010,6 +1170,8 @@ class ContainerEval(hostpriv._Eval):
 
     def files_given(self, files: list, c) -> Optional[str]:
         """``-f FILE``: stdin, or a file whose name the write check ignores."""
+        if self.edited and (c.piped or any(hostpriv._SUB in w for w in c.words + c.ins)):
+            return self.edited
         for t in self.fed(c):
             why = self.doc(t)
             if why:
@@ -1048,12 +1210,34 @@ class ContainerEval(hostpriv._Eval):
             return self.files_given([v for n, v in _flags_anywhere(args) if n in ("f", "filename", "patch-file")], c)
         return None
 
+    def code_edits(self, src: str) -> Optional[str]:
+        """Code that rewrites a definition as text."""
+        if not hostpriv._CODE_WRITE_RE.search(src) or not (_CODE_SET_RE.search(src) or _SOCK_RE.search(src) or ":/" in src):
+            return None
+        if not any(is_doc_path(x) for x in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", src)):
+            return None
+        lets = {m.group(1): m.group(2) for m in _CODE_LET_RE.finditer(src)}
+        used = set()
+        for m in _CODE_REPLACE_RE.finditer(src):
+            sides = []
+            for a in m.groups():
+                used.add(a)
+                sides.append(text_findings(re.sub(r"\\n", "\n", lets.get(a, a).strip("\"'/")), self.cwd))
+            why = added(*sides)
+            if why:
+                return "edits a container definition so that it " + why
+        rest = _CODE_LOOKS_RE.sub(" ", _CODE_REPLACE_RE.sub(" ", src))
+        rest = _CODE_LET_RE.sub(lambda m: " " if m.group(1) in used else m.group(0), rest)
+        return _PRIV if _CODE_SET_RE.search(rest) and _CODE_DOC_RE.search(rest) else None
+
     def code_writes(self, src: str) -> Optional[str]:
         """Interpreter code that uses a container SDK."""
         src = re.sub(r"^[ \t]*(?:#|//).*$", "", src, flags=re.MULTILINE)
-        src = re.sub(r"\.(?:replace|sub)\(\s*r?(\"[^\"\n]*\"|'[^'\n]*')", ".replace(", src)   # what is searched for
-        if not _CODE_SDK_RE.search(src) or not re.search(r"\.\s*\w*(?:run|create|write|dump|update)\w*\s*\(|V1|HostConfig", src,
-                                                         re.IGNORECASE):
+        if not _CODE_SDK_RE.search(src):
+            return self.code_edits(src)
+        if not (re.search(r"V1|HostConfig", src) or any(
+                re.search(r"run|create|write|dump|update", w, re.IGNORECASE)
+                for w in re.findall(r"\.\s{0,5}(\w{1,60})\s{0,5}\(", src))):
             return None
         if _CODE_SET_RE.search(src):
             return _PRIV
@@ -1100,24 +1284,16 @@ def unanalysable(text: str) -> Optional[str]:
 
 
 _PWD_RE = re.compile(r"\$\(\s*pwd(?:\s+-[LP])?\s*\)|`pwd`")
-_ECHO_RE = re.compile(r"\$\(\s*(?:echo|printf)\s+([^()$`;&|<>\n]{0,300})\)|`(?:echo|printf)\s+([^()$`;&|<>\n]{0,300})`")
-_ARRAY_RE = re.compile(r"(?<![\w$])(\w+)(\+?=)\(([^()]{0,2000})\)")
-_ARRAY_USE_RE = re.compile(r"\"?\$\{(\w+)\[[@*]\]\}\"?")
+_ECHO_RE = re.compile(r"(?:\$\(|`)\s{0,9}(?:echo(?:\s{1,9}-[neE]{1,3})?|printf)\s{1,9}([^()$`;&|<>\n%\\#]{0,300})[)`]")
 _FUNC_RE = re.compile(
-    r"(?<![\w-])(?:function\s+)?([\w-]{1,60})\s*(?:\(\s*\))?\s*\{\s*([^;{}\n$]{1,300}?)\s*\"?\$[@*]\"?")
+    r"(?<![\w-])(?:function\s{1,9})?([\w-]{1,60})\s{0,9}(?:\(\s{0,9}\)\s{0,9})?\{\s{0,20}"
+    r"([^;{}\n$]{1,300}?)\s{0,9}\"?\$[@*]\"?")
+_ARRAY_USE_RE = re.compile(r"^[\x02\x04]\{(\w+)\[([@*]|\d{1,4})\]\}$")
 
 
 def _plain(text: str) -> str:
-    """Spell out the shell forms the lexer leaves opaque: `$(pwd)`, `$(echo
-    literal)` and arrays."""
-    def bare(t):
-        return re.sub(r"[\"']", "", t or "").strip()
-    text = _PWD_RE.sub("$PWD", text)
-    text = _ECHO_RE.sub(lambda m: bare(m.group(1) or m.group(2)), text)
-    if "[@]" in text or "[*]" in text:
-        text = _ARRAY_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}' {bare(m.group(3))}'", text)
-        text = _ARRAY_USE_RE.sub(r"$\1", text)
-    return text
+    """Spell out `$(pwd)` and `$(echo literal)`, which the lexer leaves opaque."""
+    return _ECHO_RE.sub(lambda m: re.sub(r"[\"']", "", m.group(1)).strip(), _PWD_RE.sub("$PWD", text))
 
 
 def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
@@ -1128,10 +1304,12 @@ def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
         if not (_relevant(t) or "$'" in t):
             continue
         try:
-            ev = ContainerEval(cwd)
-            for m in list(_FUNC_RE.finditer(t))[:20] if "$@" in t or "$*" in t else ():
-                ev.aliases[m.group(1)] = m.group(2)
-            why = ev.text(_plain(t), 0)
+            why = None
+            for form in dict.fromkeys((t, _plain(t))):
+                ev = ContainerEval(cwd)
+                for m in list(_FUNC_RE.finditer(form))[:20] if "$@" in form or "$*" in form else ():
+                    ev.aliases[m.group(1)] = m.group(2)
+                why = why or ev.text(form, 0)
         except (hostpriv._TooDeep, RecursionError):
             why = unanalysable(t)
         if why:
