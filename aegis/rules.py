@@ -34233,7 +34233,9 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     fixes, arrays and ``$(echo -n)`` hiding flags, and reads or removals
     (``sed -n``, ``drop: [ALL]``, ``cat >`` over the same content) asking.
     Rounds 3 and 4: temporary files, ``$OPTS`` before a literal flag, reused
-    arrays, and Python edits judged without the file they change."""
+    arrays, and Python edits judged without the file they change.
+    Rounds 5 to 8: large files (every reader now has a per-call budget) and
+    the many ways Python saves a file."""
     cfg = getattr(policy, "container_escape", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}

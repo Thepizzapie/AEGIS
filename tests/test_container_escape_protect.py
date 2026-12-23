@@ -968,3 +968,37 @@ def test_qa7_reads_are_bounded(tmp_path):
         t = time.time()
         _rule(ev)
         assert time.time() - t < 5
+
+
+# ---- QA round 8 -------------------------------------------------------------
+@pytest.mark.parametrize("code", [
+    "p=Path('compose.yml')\ny.dump(d,p)", "y.dump(d,Path('compose.yml'))",
+    "with tempfile.NamedTemporaryFile('w',delete=False) as f:\n    yaml.safe_dump(d,f)\nos.replace(f.name,'compose.yml')",
+])
+def test_qa8_other_ways_to_save(code):
+    assert _sh("python3 - <<'E'\n" + LOAD + code + "\nE")
+
+
+def test_qa8_fileinput_and_oversized_code():
+    assert _sh("python3 - <<'E'\nfor l in fileinput.input('compose.yml',inplace=True): "
+               "print(l.replace('privileged: false','privileged: true'),end='')\nE")
+    pad = "# filler\n" * 5000
+    save = "Path('c5.yml').write_text('''services:\n  a:\n    volumes:\n      - /:/h\n''')\n"
+    assert _sh("python3 - <<'E'\n" + pad + save + "E")
+    assert _sh("python3 - <<'E'\n" + pad + "print('docker compose volumes')\nE") is None
+
+
+def test_qa8_over_budget_asks():
+    container.reset()
+    container._parse_state.update(read=container._MAX_READ_HARD + 1, spent=container._MAX_PARSED + 1)
+    try:
+        assert container.change(S, S + "    privileged: true\n", "compose.yml", "/r")
+    finally:
+        container.reset()
+
+
+def test_qa8_long_lines_are_linear():
+    for line in ("source: /a " * 330 + "\nbind\n", "source: /a " * 330 + "\n", ("path: " + "'/" * 90) * 20 + "docker.sock\n"):
+        t = time.time()
+        _rule(_ev("Write", file_path="g.yaml", content="{{ volumes }}\n" + line * (1_600_000 // len(line))))
+        assert time.time() - t < 5, line[:30]

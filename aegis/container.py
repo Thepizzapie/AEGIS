@@ -702,11 +702,17 @@ def change(before, after, path: str = "", cwd: Optional[str] = None) -> Optional
     if near and _parse_state["read"] > _MAX_READ:   # many edits of huge files in one call
         if len(touched) > 50_000:
             return _TOO_MUCH
-        return added(*(text_findings(x, base) for x in _touched_sides(*near)))
+        return added(*(text_findings(x, base) for x in _touched_sides(*near))) or _over_budget()
     if near and len(after) > 50_000:                # reading by line is local anyway
-        return added(*(text_findings(x, base) for x in near))
+        return added(*(text_findings(x, base) for x in near)) or _over_budget()
     old_text = text_findings(before, base)
-    return added(old_text, text_findings(after, base)) or (added(Counter(), new) if new and not old_text else None)
+    return added(old_text, text_findings(after, base)) or (
+        added(Counter(), new) if new and not old_text else None) or _over_budget()
+
+
+def _over_budget() -> Optional[str]:
+    """Both sides then hold the same "too much" finding, which would cancel out."""
+    return _TOO_MUCH if _parse_state["read"] > _MAX_READ_HARD else None
 
 
 _K = r"(?<![\w.-])[\"']?"
@@ -722,7 +728,7 @@ _TXT_BIND_RE = re.compile(r"\bbind\b|driver_opts|volume-opt|hostPath|host_path")
 _TXT_RO_RE = re.compile(r"read_?only[\"']?\s*[:=]\s*[\"']?true|,\s*(?:ro|readonly)\b", re.IGNORECASE)
 
 
-_TXT_SOCK_RE = re.compile(r"(?:source|src|path|hostPath)[\"']?\s*[:=]\s*(?:[\"']?|[^\n]{0,200}[\"'])/[^\s:]{0,200}\.sock\b|(?<!unix:)(?<!//)/[^\s:]{0,200}\.sock:/")
+_TXT_SOCK_RE = re.compile(r"(?:source|src|path|hostPath)[\"']?\s*[:=]\s*(?:[\"']?|[^\n]{0,60}[\"'])/[^\s:]{0,200}\.sock\b|(?<!unix:)(?<!//)/[^\s:]{0,200}\.sock:/")
 
 
 def _cap_key(line: str) -> Optional[bool]:
@@ -768,6 +774,15 @@ def _read_lines(text: str, cwd: Optional[str]) -> Counter:
     out: Counter = Counter()
     lines = [x[:4000] for x in text[:MAX_TEXT].split("\n")] if isinstance(text, str) else []
     readonly = _readonly_names(lines)
+    flags: dict = {}
+
+    def near_has(rx, lo: int, hi: int) -> bool:
+        for j in range(max(0, lo), min(len(lines), hi)):
+            if (j, rx) not in flags:
+                flags[j, rx] = rx.search(lines[j]) is not None
+            if flags[j, rx]:
+                return True
+        return False
     inert: set = set()                      # `- ./a:/b` lines already found harmless
     under: Optional[bool] = None            # is the enclosing list `add:` (True) or another key?
     for i, line in enumerate(lines):
@@ -792,11 +807,10 @@ def _read_lines(text: str, cwd: Optional[str]) -> Counter:
         whys = [bind_reason(m.group(1), cwd) for m in _TXT_ITEM_RE.finditer(line)]
         for m in _TXT_SRC_RE.finditer(line):
             key = m.group(1)
-            near = lines[max(0, i - (2 if key == "path" else 4)):i + (1 if key == "path" else 5)]
-            if key == "hostPath" or any((_TXT_HOSTPATH_RE if key == "path" else _TXT_BIND_RE).search(x) for x in near):
+            path = key in ("path", "hostPath")
+            if key == "hostPath" or (near_has(_TXT_HOSTPATH_RE, i - 2, i + 1) if path else near_has(_TXT_BIND_RE, i - 4, i + 5)):
                 ro = any(readonly.get(n.group(1)) for n in map(_TXT_NAME_RE.match, lines[max(0, i - 3):i + 3]) if n
-                         ) if key in ("path", "hostPath") else any(
-                    _TXT_RO_RE.search(x) for x in lines[i:i + 4])
+                         ) if path else near_has(_TXT_RO_RE, i, i + 4)
                 whys.append(mount_reason(m.group(2), ro, cwd))
         if re.match(r"^\s*-\s*[\"']?/dev", line):
             whys.append(device_reason(s.lstrip("- \"'").rstrip("\"'")))
@@ -861,7 +875,8 @@ _CODE_OTHER_FILE_RE = re.compile(
 # a file opened for writing, a write call, or text handed to another program
 _CODE_SAVES_RE = re.compile(
     r"\bopen\((?:[^;]{0,200}?[,=]\s{0,9})?[\"'][rbt]{0,2}(?:[wax]|\+)[bt+]{0,2}[\"']|(?<!stdout\.)(?<!stderr\.)\bwrite|append_?file"
-    r"|input\s{0,9}=|\bfile\s{0,9}=\s{0,9}(?!sys\.std)\w", re.IGNORECASE)
+    r"|\b\w{0,30}dump(?:_all)?\(|TemporaryFile\(|os\.(?:replace|rename)\(|shutil\.move\(|inplace\s{0,9}=|input\s{0,9}=|\bfile\s{0,9}=\s{0,9}(?!sys\.std)\w", re.IGNORECASE)
+_CODE_PRINTED_RE = re.compile(r"\bprint\(\s{0,9}[\w.]{0,40}dump(?:_all)?\(")
 _CODE_DOC_RE = re.compile(r"devcontainer|services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
     r"\bprivileged[\"']?\]?\s*[=:]\s*(?:true|1)\b|[\"'](?:--privileged|--pid=host)[\"']|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
@@ -1394,9 +1409,12 @@ class ContainerEval(hostpriv._Eval):
         """Code that rewrites a definition. Code that only prints one is judged
         where its output goes."""
         self.code_budget -= len(src)
+        saves = _CODE_SAVES_RE.search(_CODE_PRINTED_RE.sub(" ", src)) is not None
         if self.code_budget < 0:
-            return _PRIV if _CODE_SET_RE.search(src) and _CODE_DOC_RE.search(src) else None
-        if _CODE_SAVES_RE.search(src):
+            if saves and _HINT_RE.search(src) and _CODE_DOC_RE.search(src) and re.search(r"\.(?:ya?ml|json)\b", src):
+                return "runs too much code that writes container definitions to analyse"
+            return None
+        if saves:
             return self.code_result(src)
         for m in list(re.finditer(rf"(?:print|say|puts|write|log)\s{{0,3}}\(?\s{{0,3}}[rfbu]?({_LIT})", src, re.DOTALL))[:50]:
             body = re.sub(r"\\n", "\n", m.group(1).strip("\"'/"))
@@ -1411,7 +1429,7 @@ class ContainerEval(hostpriv._Eval):
         return None
 
     def code_result(self, src: str) -> Optional[str]:
-        if not re.search(r"write|append|dump|print|\.log\(|input\s*=", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src or "pid" in src):
+        if not re.search(r"write|append|dump|print|\.log\(|input|move|replace\s*=", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src or "pid" in src):
             return None
         docs = [x for x in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", src) if is_doc_path(x) and not re.search(r"\s", x)][:8]
         if not docs and not (re.search(r"input\s*=", src) and re.search(r"compose|kubectl", src)):
