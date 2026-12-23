@@ -1030,3 +1030,34 @@ def test_qa9_unclosed_quotes_are_linear():
         t = time.time()
         _sh("python3 - <<'E'\nopen('a.yml','w').write(q) # privileged: true services\n" + unit * (39_000 // len(unit)) + "\nE")
         assert time.time() - t < 4, unit
+
+
+# ---- QA round 10 ------------------------------------------------------------
+def test_qa10_many_literals_against_a_large_file(tmp_path):
+    big = "services:\n" + "".join("  a%d:\n    image: x\n    ports: ['8%d:80']\n" % (i, i) for i in range(8000))
+    for n in ("h.yml", "h2.yml"):
+        (tmp_path / n).write_text(big)
+    for n, files in ((2000, ("h.yml",)), (2400, ("h.yml",)), (2000, ("h.yml", "h2.yml"))):
+        code = "".join("open('%s','w').write(1)\n" % f for f in files) + "# privileged: true volumes services\n" + "".join(
+            "'kind: %d\\n'\n" % i for i in range(n))
+        t = time.time()
+        assert _sh("python3 - <<'EOF'\n" + code + "EOF\ndocker run --privileged x", cwd=str(tmp_path))
+        assert time.time() - t < 4
+
+
+def test_qa10_code_that_only_mentions():
+    pad = "x.append('image')\n" * 2400
+    assert _sh("python3 - <<'E'\n" + pad + "pid = os.getpid()\njson.dump(x, open('n.json','w'))\nE") is None
+    assert _sh("node - <<'E'\nconsole.log(`use privileged: true\n  in compose`); fs.writeFileSync('a.json','{}')\nE") is None
+
+
+def test_qa10_eight_large_files_and_many_literals(tmp_path):
+    names = ["m%d.yaml" % i for i in range(8)]
+    for n in names:
+        (tmp_path / n).write_text("kind: List\nitems:\n" + "- {name: a, image: x}\n" * 17_000)
+    head = "".join("open('%s','w').write(x)\n" % n for n in names) + "v='volumes'\n"
+    for unit in ("'%d\\n'\n", "'kind: a%d\\n'\n", "'kind: [%d\\n'\n"):
+        t = time.time()
+        assert _sh("python3 - <<'E'\n" + head + "".join(unit % i for i in range(2300)) + "E\ndocker run --privileged x", cwd=str(tmp_path))
+        assert time.time() - t < 4, unit
+    assert _sh("python3 - <<'E'\n" + "'a'\n" * 5100 + "Path('c5.yml').write_text(\'\'\'services:\n  a:\n    volumes:\n      - /:/h\n\'\'\')\nE")

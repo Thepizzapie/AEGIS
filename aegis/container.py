@@ -106,7 +106,7 @@ _SOCK_WHY = "mounts the container runtime's socket, which is root on the host"
 _MAX_PARSED = 800_000          # characters given to the YAML parser
 _MAX_READ = 400_000            # characters read by line before only changed lines are
 _MAX_READ_HARD = 2_500_000     # ... before giving up
-_MAX_COMPARED = 20_000_000     # characters of file versions compared
+_MAX_COMPARED = 30_000_000     # characters of file versions compared
 _MAX_MOUNTS = 20_000           # different mount sources
 _parse_state: dict = {"spent": 0, "read": 0, "compared": 0, "memo": {}, "mounts": {}}
 _TOO_MUCH = "names or edits too many container definitions to analyse in one call"
@@ -688,7 +688,7 @@ def change(before, after, path: str = "", cwd: Optional[str] = None) -> Optional
     if isinstance(before, str) and isinstance(after, str) and before:
         if before == after:
             return None
-        _parse_state["compared"] += len(after)
+        _parse_state["compared"] += len(before) + len(after)
         if _parse_state["compared"] > _MAX_COMPARED:
             return _TOO_MUCH
         touched, *near = _changed(before, after)
@@ -866,7 +866,7 @@ _LIT = r"(?:\"\"\"(?:(?!\"\"\").){0,40000}\"\"\"|'''(?:(?!''').){0,40000}'''" \
        r"|\"(?:\\.|[^\"\\\n]){0,1000}\"|'(?:\\.|[^'\\\n]){0,1000}'|/(?:\\.|[^/\\\n]){1,500}/\w{0,4})"
 _CODE_REPLACE_RE = re.compile(rf"\.(?:replace|replaceAll|sub)\(\s*((?:[rfbu]?{_LIT})|\w{{1,60}})\s*,\s*((?:[rfbu]?{_LIT})|\w{{1,60}})", re.DOTALL)
 _CODE_LET_RE = re.compile(rf"\b(\w{{1,60}})\s{{0,9}}=\s{{0,9}}[rfbu]?({_LIT})", re.DOTALL)
-_CODE_LOOKS_RE = re.compile(rf"{_LIT}\s+(?:not\s+)?in\b|\bprint\(\s*[rfbu]?{_LIT}(?!\s*,\s*file)|\.(?:find|index|count|split|startswith|includes|log|indexOf|test|search|match)"
+_CODE_LOOKS_RE = re.compile(rf"{_LIT}\s+(?:not\s+)?in\b|\blog\(\s*`[^`]{{0,5000}}`|\bprint\(\s*[rfbu]?{_LIT}(?!\s*,\s*file)|\.(?:find|index|count|split|startswith|includes|log|indexOf|test|search|match)"
                             rf"\(\s*r?{_LIT}", re.DOTALL)
 # a write to a document or source file: `Path("README.md").write_text("...")`
 _CODE_OTHER_FILE_RE = re.compile(
@@ -877,7 +877,7 @@ _CODE_SAVES_RE = re.compile(
     r"\bopen\((?:[^;]{0,200}?[,=]\s{0,9})?[\"'][rbt]{0,2}(?:[wax]|\+)[bt+]{0,2}[\"']|(?<!stdout\.)(?<!stderr\.)\bwrite|append_?file"
     r"|\b\w{0,30}dump(?:_all)?\(|TemporaryFile\(|os\.(?:replace|rename)\(|shutil\.move\(|inplace\s{0,9}=|input\s{0,9}=|\bfile\s{0,9}=\s{0,9}(?!sys\.std)\w", re.IGNORECASE)
 _CODE_STRONG_RE = re.compile(
-    r"privileged|host_?path|host_?pid|\bpid(?:_?mode)?[\"']?\s{0,9}[:=]|\.sock\b|cap_?add|SYS_ADMIN|[\s\"'\[](?:~|/[\w./-]{0,80}):/(?!/)", re.IGNORECASE)
+    r"privileged|host_?path|host_?pid|\bpid(?:_?mode)?[\"']?\]?\s{0,9}[:=]\s{0,9}[\"']?host|\.sock\b|cap_?add|SYS_ADMIN|[\s\"'\[](?:~|/[\w./-]{0,80}):/(?!/)", re.IGNORECASE)
 _CODE_PRINTED_RE = re.compile(r"\bprint\(\s{0,9}[\w.]{0,40}dump(?:_all)?\(")
 _CODE_DOC_RE = re.compile(r"devcontainer|services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
@@ -1470,7 +1470,10 @@ class ContainerEval(hostpriv._Eval):
         rest = _CODE_OTHER_FILE_RE.sub(" ", rest)
         # literals the file already holds are being replaced; the others are new
         gone, new, judged, texts = Counter(), Counter(), [], [t for t in now.values() if t]
-        for m in list(hostpriv._CODE_STR_RE.finditer(rest))[:5000]:
+        lits = list(hostpriv._CODE_STR_RE.finditer(rest))
+        if len(lits) > 5000 and _CODE_STRONG_RE.search(rest):
+            return "runs too much code that writes container definitions to analyse"
+        for m in lits[:5000]:
             lit = m.group(0)
             body = re.sub(r"\\n", "\n", next((g for g in m.groups() if g), ""))
             if not ("\n" in body or re.search(r"write\w*\(\s*[rfbu]?$", rest[max(0, m.start() - 30):m.start()])):
@@ -1482,7 +1485,7 @@ class ContainerEval(hostpriv._Eval):
             else:
                 put = re.search(r"(?:write\w*\(|\+=?)\s*[rfbu]?$", rest[max(0, m.start() - 30):m.start()]) or re.match(
                     r"\s*\+", rest[m.end():m.end() + 10])
-                side = gone if not put and any(body in t for t in texts) else new
+                side = gone if not put and found(body) and any(body in t for t in texts) else new
                 for (_, w), n in found(body).items():
                     side[("", w)] += n
             judged.append(lit)
