@@ -1002,3 +1002,31 @@ def test_qa8_long_lines_are_linear():
         t = time.time()
         _rule(_ev("Write", file_path="g.yaml", content="{{ volumes }}\n" + line * (1_600_000 // len(line))))
         assert time.time() - t < 5, line[:30]
+
+
+def test_qa9_large_unrelated_code_passes():
+    pad = "x.append('<img src=\"https://x/y.png\" class=\"image\">')\n" * 1000
+    for tail in ("cfg='config.json'\nopen('i.html','w').write(''.join(x))\n", "json.dump({'kind': 'a'}, open('n.json','w'))\n"):
+        assert _sh("python3 - <<'E'\n" + pad + tail + "E") is None
+    assert _sh("python3 - <<'E'\n" + pad + "yaml.dump({'services': {'a': {'privileged': True}}}, open('c.yml','w'))\nE")
+
+
+@pytest.mark.parametrize("bad", ["    volumes:\n      - /:/h\n", "    volumes:\n      - /var/run/docker.sock:/s\n", "    pid: host\n",
+                                 "    cap_add:\n      - SYS_ADMIN\n", "    privileged: true\n"])
+@pytest.mark.parametrize("n", [5, 80, 200])
+def test_qa9_long_definitions_in_code(bad, n):
+    text = "services:\n" + "".join("  s%d:\n    image: x\n    ports: ['80:80']\n    restart: always\n" % i for i in range(n))
+    for tail, asks in (("  z:\n    image: x\n" + bad, True), ("  z:\n    image: x\n", False)):
+        body = text + tail
+        for code in ("Path('c5.yml').write_text('''%s''')" % body, "s=\"\"\"%s\"\"\"\nopen('c5.yml','w').write(s)" % body,
+                     "Path('c5.yml').write_text(\"%s\")" % body.replace("\n", "\\n")):
+            assert bool(_sh("python3 - <<'E'\n" + code + "\nE")) is asks, (n, code[:40])
+    doc = "'''" + "Prose about nothing. " * 270 + "'''\n"
+    assert _sh("python3 - <<'E'\n" + doc + "Path('c5.yml').write_text('''services:\n  z:\n    image: x\n" + bad + "''')\nE")
+
+
+def test_qa9_unclosed_quotes_are_linear():
+    for unit in ("'''", '"""', "'''a", "'\\", '"\\"', "''", "`", "x='''", ".replace('''", "write('", "\\'''"):
+        t = time.time()
+        _sh("python3 - <<'E'\nopen('a.yml','w').write(q) # privileged: true services\n" + unit * (39_000 // len(unit)) + "\nE")
+        assert time.time() - t < 4, unit

@@ -862,7 +862,7 @@ _SET_PATH_RE = re.compile(r"(?:hostPath\.path|hostPath[\"']?\]?|\.(?:source|devi
 _CODE_SDK_RE = re.compile(
     r"\b(?:import|from)\s+(?:docker|podman|kubernetes)|\bdocker\.(?:from_env|DockerClient|APIClient)|dockerode|\bV1\w|HostConfig",
     re.IGNORECASE)
-_LIT = r"(?:\"\"\"(?:(?!\"\"\").){0,5000}\"\"\"|'''(?:(?!''').){0,5000}'''" \
+_LIT = r"(?:\"\"\"(?:(?!\"\"\").){0,40000}\"\"\"|'''(?:(?!''').){0,40000}'''" \
        r"|\"(?:\\.|[^\"\\\n]){0,1000}\"|'(?:\\.|[^'\\\n]){0,1000}'|/(?:\\.|[^/\\\n]){1,500}/\w{0,4})"
 _CODE_REPLACE_RE = re.compile(rf"\.(?:replace|replaceAll|sub)\(\s*((?:[rfbu]?{_LIT})|\w{{1,60}})\s*,\s*((?:[rfbu]?{_LIT})|\w{{1,60}})", re.DOTALL)
 _CODE_LET_RE = re.compile(rf"\b(\w{{1,60}})\s{{0,9}}=\s{{0,9}}[rfbu]?({_LIT})", re.DOTALL)
@@ -876,6 +876,8 @@ _CODE_OTHER_FILE_RE = re.compile(
 _CODE_SAVES_RE = re.compile(
     r"\bopen\((?:[^;]{0,200}?[,=]\s{0,9})?[\"'][rbt]{0,2}(?:[wax]|\+)[bt+]{0,2}[\"']|(?<!stdout\.)(?<!stderr\.)\bwrite|append_?file"
     r"|\b\w{0,30}dump(?:_all)?\(|TemporaryFile\(|os\.(?:replace|rename)\(|shutil\.move\(|inplace\s{0,9}=|input\s{0,9}=|\bfile\s{0,9}=\s{0,9}(?!sys\.std)\w", re.IGNORECASE)
+_CODE_STRONG_RE = re.compile(
+    r"privileged|host_?path|host_?pid|\bpid(?:_?mode)?[\"']?\s{0,9}[:=]|\.sock\b|cap_?add|SYS_ADMIN|[\s\"'\[](?:~|/[\w./-]{0,80}):/(?!/)", re.IGNORECASE)
 _CODE_PRINTED_RE = re.compile(r"\bprint\(\s{0,9}[\w.]{0,40}dump(?:_all)?\(")
 _CODE_DOC_RE = re.compile(r"devcontainer|services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
@@ -1411,7 +1413,7 @@ class ContainerEval(hostpriv._Eval):
         self.code_budget -= len(src)
         saves = _CODE_SAVES_RE.search(_CODE_PRINTED_RE.sub(" ", src)) is not None
         if self.code_budget < 0:
-            if saves and _HINT_RE.search(src) and _CODE_DOC_RE.search(src) and re.search(r"\.(?:ya?ml|json)\b", src):
+            if saves and _CODE_STRONG_RE.search(src) and _CODE_DOC_RE.search(src) and re.search(r"\.(?:ya?ml|json)\b", src):
                 return "runs too much code that writes container definitions to analyse"
             return None
         if saves:
@@ -1468,8 +1470,9 @@ class ContainerEval(hostpriv._Eval):
         rest = _CODE_OTHER_FILE_RE.sub(" ", rest)
         # literals the file already holds are being replaced; the others are new
         gone, new, judged, texts = Counter(), Counter(), [], [t for t in now.values() if t]
-        for m in list(re.finditer(_LIT, rest, re.DOTALL))[:500]:
-            lit, body = m.group(0), text_of(m.group(0))
+        for m in list(hostpriv._CODE_STR_RE.finditer(rest))[:5000]:
+            lit = m.group(0)
+            body = re.sub(r"\\n", "\n", next((g for g in m.groups() if g), ""))
             if not ("\n" in body or re.search(r"write\w*\(\s*[rfbu]?$", rest[max(0, m.start() - 30):m.start()])):
                 continue
             if texts and re.search(r"^\s*(?:services|kind|apiVersion)\s*:", body, re.MULTILINE):
@@ -1483,7 +1486,7 @@ class ContainerEval(hostpriv._Eval):
                 for (_, w), n in found(body).items():
                     side[("", w)] += n
             judged.append(lit)
-        for lit in judged:
+        for lit in judged[:500]:
             rest = rest.replace(lit, " ", 1)
         why = added(gone, new)
         if why:
