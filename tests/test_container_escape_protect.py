@@ -875,3 +875,55 @@ def test_qa5_repeated_literals_and_commands(tmp_path):
         t = time.time()
         assert _sh(cmd + "docker run --privileged x", cwd=str(tmp_path))
         assert time.time() - t < 5, cmd[:90]
+
+
+# ---- QA round 6 -------------------------------------------------------------
+def test_qa6_many_edits_of_huge_files_are_bounded(tmp_path):
+    one = "- name: a%d\n  image: x\n  securityContext: {privileged: false}\n  volumes: [\"./d:/d\"]\n"
+    big = "kind: List\nspec:\n" + "".join(one % i for i in range(4500))
+    names = ["b%d.yaml" % i for i in range(8)]
+    for n in names:
+        (tmp_path / n).write_text(big)
+    for cmd in ("; ".join("sed -i 's/a%d/{b%d}/' b0.yaml" % (i, i) for i in range(100)),
+                "sed -i 's/image: x/image: {y}/' " + " ".join(names), "; ".join(["sed -i 's/image: x/image: {y}/' " + " ".join(names)] * 10)):
+        t = time.time()
+        _sh(cmd, cwd=str(tmp_path))
+        assert time.time() - t < 5, cmd[:80]
+    many = "; ".join("sed -i 's/a%d/{b%d}/' b0.yaml" % (i, i) for i in range(20))
+    assert _sh(many + "; sed -i 's/image: x/privileged: true/' b1.yaml", cwd=str(tmp_path))
+
+
+def test_qa6_printed_text_is_not_blamed_on_later_commands():
+    for cmd in ("python3 -c \"print('image: privileged: true')\"; docker compose config | tee out.yml",
+                "python3 -c \"print('- privileged: true')\"; echo \"$(date)\" > stamp.yml", "docker run --rm ${REG}${IMAGE} --privileged"):
+        assert _sh(cmd) is None, cmd
+    assert _sh("X=$(python3 -c \"print('services:\\n  a:\\n    privileged: true')\"); echo \"$X\" > c.yml")
+    assert _sh("docker run $IMAGE_OPTS --privileged x")
+
+
+LOAD = "import yaml,json\nd=yaml.safe_load(open('compose.yml'))\nd['services']['web']['privileged']=True\n"
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 - <<'E'\n" + LOAD + "yaml.safe_dump(d,open('compose.yml','w'))\nE",
+    "python3 - <<'E'\n" + LOAD + "with open('compose.yml','w') as f:\n    yaml.safe_dump(d,f,sort_keys=False)\nE",
+    "python3 - <<'E'\n" + LOAD + "yaml.round_trip_dump(d,open('compose.yml','w'))\nE",
+    "python3 - <<'E'\nyaml.safe_dump({'services':{'a':{'image':'x','volumes':['/:/h']}}},open('c5.yml','w'))\nE",
+    "python3 -c \"import json;d=json.load(open('%s'));d['privileged']=True;print(json.dumps(d))\" > t && mv t %s" % (DEV, DEV),
+    "python3 -c \"s=open('compose.yml').read();print(s.replace('privileged: false','privileged: true'))\" > c5.yml",
+    "python3 - > c5.yml <<'E'\n" + LOAD + "print(yaml.safe_dump(d))\nE",
+    "node -e \"require('fs').appendFileSync('compose.yml','    privileged: true\\n')\"",
+])
+def test_qa6_dumped_and_printed_edits_ask(cmd):
+    assert _sh(cmd), cmd
+
+
+def test_qa6_dumped_and_printed_edits_pass():
+    for cmd in ("python3 - <<'E'\n" + LOAD + "print(yaml.safe_dump(d))\nE",
+                "python3 - <<'E'\nd=yaml.safe_load(open('compose.yml'))\nd['services']['web']['image']='y'\nyaml.safe_dump(d,open('compose.yml','w'))\nE"):
+        assert _sh(cmd) is None, cmd
+
+
+def test_qa6_windows_source(tmp_path):
+    (tmp_path / "compose.yml").write_text(S + "    volumes:\n      - type: bind\n        source: data\n        target: /d\n")
+    assert _rule(_ev("Edit", cwd=str(tmp_path), file_path="compose.yml", old_string="source: data", new_string="source: C:\\"))

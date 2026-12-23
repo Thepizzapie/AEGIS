@@ -211,7 +211,7 @@ _GLOBAL_VALUED = frozenset((
 
 
 # `$OPTS`, `${args[@]}`, `$(gpu_flags)`: probably options, unless named like an image
-_OPAQUE_RE = re.compile(r"^(?!\$[{]?\w*(?:image|img)\b)(?:\$(?:[@*]|\w+|\{(?:[^{}]|\{[^{}]*\})*\})|\x03)+$", re.IGNORECASE)
+_OPAQUE_RE = re.compile(r"^(?!(?:[^+]*[${])?\w*(?:image|img)\b)(?:\$(?:[@*]|\w+|\{(?:[^{}]|\{[^{}]*\})*\})|\x03)+$", re.IGNORECASE)
 
 
 def _flags(args: list, short_valued: str, bools=_RUN_BOOL, stop=frozenset()) -> tuple:
@@ -589,12 +589,14 @@ def _base_dir(path: str, cwd: Optional[str]) -> Optional[str]:
 
 
 _MAX_PARSED = 800_000
-_parse_state: dict = {"spent": 0, "memo": {}}
+_MAX_READ = 400_000
+_MAX_COMPARED = 20_000_000
+_parse_state: dict = {"spent": 0, "read": 0, "compared": 0, "memo": {}}
 
 
 def reset() -> None:
     """Start a new tool call: forget parsed files and the parse budget."""
-    _parse_state.update(spent=0, memo={})
+    _parse_state.update(spent=0, read=0, compared=0, memo={})
 
 
 def parsed_findings(text, path: str = "", cwd: Optional[str] = None) -> Optional[Counter]:
@@ -641,7 +643,7 @@ def doc_findings(text, path: str = "", cwd: Optional[str] = None) -> Counter:
 
 
 # a changed line that could matter by itself or change what the lines below mean
-_LIVE_RE = re.compile(_HINT_LIVE + r"|true|\byes\b|\bon\b|\bhost\b|\b1\b|[:|>\-]\s*$|(?:[\s\"':\[]|^)[/~.$*&!<{]|[{}\[\]#]|_ADMIN|\bALL\b"
+_LIVE_RE = re.compile(_HINT_LIVE + r"|true|\byes\b|\bon\b|\bhost\b|\b1\b|[:|>\-]\s*$|\\|(?:[\s\"':\[]|^)[/~.$*&!<{]|[{}\[\]#]|_ADMIN|\bALL\b"
                       r"|SYS_|DAC_|services|kind|spec|containers|/dev|\.sock|/\*|\*/", re.IGNORECASE | re.MULTILINE)
 
 
@@ -660,11 +662,24 @@ def _changed(before: str, after: str) -> tuple:
     return "\n".join(touched), "\n".join(a[lo:len(a) - hi]), "\n".join(b[lo:len(b) - hi])
 
 
+_TOO_MUCH = "makes too many edits to large definitions to analyse"
+
+
+def _touched_sides(before: str, after: str) -> tuple:
+    a, b = Counter(before.split("\n")), Counter(after.split("\n"))
+    return "\n".join((a - b).elements()), "\n".join((b - a).elements())
+
+
 def change(before, after, path: str = "", cwd: Optional[str] = None) -> Optional[str]:
     """Host access ``after`` has and ``before`` did not. Both versions are read
     the same way, or a template marker would make old findings look new."""
     near = None
     if isinstance(before, str) and isinstance(after, str) and before:
+        if before == after:
+            return None
+        _parse_state["compared"] += len(after)
+        if _parse_state["compared"] > _MAX_COMPARED:
+            return _TOO_MUCH
         touched, *near = _changed(before, after)
         if not _LIVE_RE.search(touched):
             return None                             # `image: a:1` -> `image: a:2`
@@ -673,6 +688,10 @@ def change(before, after, path: str = "", cwd: Optional[str] = None) -> Optional
     if new is not None and old is not None:
         return added(old, new)
     base = _base_dir(path, cwd)
+    if near and _parse_state["read"] > _MAX_READ:   # many edits of huge files in one call
+        if len(touched) > 50_000:
+            return _TOO_MUCH
+        return added(*(text_findings(x, base) for x in _touched_sides(*near)))
     if near and len(after) > 50_000:                # reading by line is local anyway
         return added(*(text_findings(x, base) for x in near))
     old_text = text_findings(before, base)
@@ -719,6 +738,16 @@ def _readonly_names(lines: list) -> dict:
 
 def text_findings(text, cwd: Optional[str] = None) -> Counter:
     """Line-by-line fallback: templates, fragments, anything unparseable."""
+    if not isinstance(text, str):
+        return Counter()
+    memo, key = _parse_state["memo"], (text, cwd)
+    if key not in memo:
+        _parse_state["read"] += len(text)
+        memo[key] = _read_lines(text, cwd)
+    return memo[key]
+
+
+def _read_lines(text: str, cwd: Optional[str]) -> Counter:
     out: Counter = Counter()
     lines = [x[:4000] for x in text[:MAX_TEXT].split("\n")] if isinstance(text, str) else []
     readonly = _readonly_names(lines)
@@ -805,7 +834,7 @@ _CODE_OTHER_FILE_RE = re.compile(
     rf"(?:Path|open)\(\s*[\"'][^\"'\n]{{1,300}}\.(?:md|mdx|rst|txt|py|js|ts|go|sh)[\"'][^()\n]{{0,60}}\)\s*\.write\w*\(\s*[rfbu]?{_LIT}",
     re.DOTALL)
 _CODE_SAVES_RE = re.compile(
-    r"(?<!stdout\.)(?<!stderr\.)\bwrite|\bdump\(|\bdump_all\(|input\s*=|\bfile\s*=\s*(?!sys\.std)\w", re.IGNORECASE)
+    r"(?<!stdout\.)(?<!stderr\.)\bwrite|append_?file|(?<!json\.)\bdump\w*\(\s*[^()\n]{1,200},|\w_dump\w*\([^()\n]{1,200},|json\.dump\(|input\s*=|\bfile\s*=\s*(?!sys\.std)\w", re.IGNORECASE)
 _CODE_DOC_RE = re.compile(r"devcontainer|services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
     r"\bprivileged[\"']?\]?\s*[=:]\s*(?:true|1)\b|[\"'](?:--privileged|--pid=host)[\"']|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
@@ -889,6 +918,7 @@ class ContainerEval(hostpriv._Eval):
         self.arrays: dict = {}
         self.edited: Optional[str] = None        # what a `sed` / `yq` filter printed
         self.code_budget = 40_000
+        self.printed = False                     # ... or an interpreter did
         self.temp: dict = {}                     # file name -> why its content matters
 
     def prepare(self, cmds: list) -> None:
@@ -938,6 +968,8 @@ class ContainerEval(hostpriv._Eval):
         return out
 
     def command(self, c, depth: int) -> Optional[str]:
+        if self.printed and not c.piped and not any(re.search("[\x02-\x04]", w) for w in c.words + c.ins):
+            self.edited, self.printed = None, False         # nothing feeds this command
         if c.words[:1] == [_BIND]:
             name, more = c.words[1:3]
             past = self.arrays.setdefault(name, [])
@@ -1330,17 +1362,26 @@ class ContainerEval(hostpriv._Eval):
         return None
 
     def code_edits(self, src: str) -> Optional[str]:
-        """Code that rewrites a definition as text."""
-        if not re.search(r"write|dump|print|input\s*=", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src or "pid" in src):
+        """Code that rewrites a definition. Code that only prints one is judged
+        where its output goes."""
+        if _CODE_SAVES_RE.search(src):
+            return self.code_result(src)
+        for m in list(re.finditer(rf"(?:print|say|puts|write|log)\s{{0,3}}\(?\s{{0,3}}[rfbu]?({_LIT})", src, re.DOTALL))[:50]:
+            body = re.sub(r"\\n", "\n", m.group(1).strip("\"'/"))
+            why = added(Counter(), fragment_findings(body, "x.yml", self.cwd))
+            if why:
+                why = "writes a container definition that " + why
+                break
+        else:
+            why = self.code_result(src)
+        if why:
+            self.edited, self.printed = why, True
+        return None
+
+    def code_result(self, src: str) -> Optional[str]:
+        if not re.search(r"write|append|dump|print|input\s*=", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src or "pid" in src):
             return None
         docs = [x for x in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", src) if is_doc_path(x) and not re.search(r"\s", x)][:8]
-        if not _CODE_SAVES_RE.search(src):          # it only prints: judged where the output goes
-            for m in list(re.finditer(rf"(?:print|say|puts|write|log)\s{{0,3}}\(?\s{{0,3}}[rfbu]?({_LIT})", src, re.DOTALL))[:50]:
-                body = re.sub(r"\\n", "\n", m.group(1).strip("\"'/"))
-                why = added(Counter(), fragment_findings(body, "x.yml", self.cwd))
-                if why:
-                    self.edited = "writes a container definition that " + why
-            return None
         if not docs and not (re.search(r"input\s*=", src) and re.search(r"compose|kubectl", src)):
             return None
         self.code_budget -= len(src)
@@ -1441,6 +1482,13 @@ def _flags_anywhere(args: list) -> list:
 
 
 def _read(path: str, cwd: Optional[str]) -> str:
+    memo, key = _parse_state["memo"], ("file", path, cwd)
+    if key not in memo:
+        memo[key] = _read_file(path, cwd)
+    return memo[key]
+
+
+def _read_file(path: str, cwd: Optional[str]) -> str:
     try:
         full = os.path.join(cwd or "", os.path.expanduser(path))
         if not os.path.isabs(full) or not os.path.isfile(full) or os.path.getsize(full) > MAX_TEXT:
