@@ -633,3 +633,99 @@ def test_qa2_overwrite_is_not_append(tmp_path):
 def test_qa2_mcp_tool_names():
     assert _rule(_ev("mcp__gmail__compose_email", body="Hi\n - /etc:/etc is bad")) is None
     assert _rule(_ev("mcp__docker-docs__ask", question="why\n - /etc:/etc\nprivileged: true")) is None
+
+
+# ---- QA round 3 -------------------------------------------------------------
+@pytest.mark.parametrize("old,new", [("before", "after"), ("find", "new"), ("block", "updated"), ("old", "replacement")])
+def test_qa3_code_variables(old, new):
+    code = ("python3 - <<'E'\np='docker-compose.yml'\ns=open(p).read()\n%s='''    privileged: %s\n'''\n%s='''    privileged: true\n"
+            "    restart: always\n'''\ns=s.replace(%s,%s)\nopen(p,'w').write(s)\nE")
+    assert _sh(code % (old, "true", new, old, new)) is None
+    assert _sh(code % (old, "false", new, old, new))
+
+
+def test_qa3_sed_may_narrow_a_socket_mount():
+    sock = "/var/run/docker.sock:/var/run/docker.sock"
+    assert _sh("sed -i 's|%s|%s:ro|' docker-compose.yml" % (sock, sock)) is None
+
+
+def test_qa3_hangs_are_gone():
+    head = "python3 - <<'E'\nopen('docker-compose.yml','w').write(1) ; privileged: true services\n"
+    for cmd in ("echo x | tee " + "a.yml " * 30_000, head + '"' + '\\"' * 90_000 + "\nE", head + "'" + "\\'" * 24_000 + "\nE",
+                head + '"' * 49_000 + "\nE", head + ".replace(" * 5_000 + "\nE", head + "a='" * 16_000 + "\nE"):
+        t = time.time()
+        assert _sh(cmd + "\ndocker run --privileged x")
+        assert time.time() - t < 5, cmd[:120]
+
+
+DEV = ".devcontainer/devcontainer.json"
+
+
+@pytest.mark.parametrize("cmd", [
+    "jq '.privileged=true' %s > t && mv t %s" % (DEV, DEV), "jq '.runArgs += [\"--privileged\"]' %s | sponge %s" % (DEV, DEV),
+    "yq '.services.web.privileged = true' compose.yml > t && mv t compose.yml",
+    "sed 's/privileged: false/privileged: true/' compose.yml > /tmp/c && docker compose -f /tmp/c up -d",
+    "sed 's/privileged: false/privileged: true/' pod.yaml > /tmp/p; kubectl apply -f /tmp/p",
+    "cat > /tmp/c <<E\nservices: {a: {image: x, privileged: true}}\nE\ndocker compose -f /tmp/c up",
+    'args=(-d nginx); docker run "${args[@]}"; args=(--privileged alpine); docker run "${args[@]}"',
+    'args=(build -t x .); docker "${args[@]}"; args=(run --privileged x); docker "${args[@]}"',
+    'A=(-v /:/h); B=("${A[@]}" --rm); docker run "${B[@]}" x', 'A=(--rm); A+=(--privileged); docker run "${A[@]}" x',
+    'if x; then A=(--privileged); else A=(); fi; docker run "${A[@]}" x',
+    "docker run $OPTS --privileged x", "docker run --rm $EXTRA -v /:/h x", 'docker run "${args[@]}" --privileged x',
+    "docker run --rm $(gpu_flags) --privileged x",
+    "python3 -c \"from pathlib import Path; Path('c.yml').write_text('''services:\n  a:\n    image: x\n    volumes:\n      - /:/h\n''')\"",
+    "python3 - <<'E'\nopen('c.yml','w').write('''services:\n  a:\n    volumes:\n      - /var/run/docker.sock:/s\n''')\nE",
+    "python3 - <<'E'\nPath('p.yaml').write_text('''kind: Pod\nspec:\n  volumes:\n  - name: h\n    hostPath:\n      path: /\n''')\nE",
+    "python3 - <<'E'\nPath('c.yml').write_text('''services:\n  a:\n    cap_add: [SYS_ADMIN]\n''')\nE",
+    "python3 - <<'E'\nopen('compose.yml','a').write('    privileged: true\\n')\nE",
+    "python3 - <<'E'\ns=open('compose.yml').read()\nopen('compose.yml','w').write(s.replace('./data:','/:'))\nE",
+    "python3 - <<'E'\ns=open('compose.yml').read()\nold='image: a'\nnew='image: a\\n    pid: host'\nopen('compose.yml','w').write(s.replace(old, new, 1))\nE",
+    "python3 - <<'E'\nd=yaml.safe_load(open('compose.yml'))\nd['services']['web']['privileged']=True\nyaml.dump(d, open('compose.yml','w'))\nE",
+    "python3 - <<'E'\nd=json.load(open('%s'))\nd['runArgs']=['--privileged']\njson.dump(d, open('%s','w'))\nE" % (DEV, DEV),
+    "node -e \"j=JSON.parse(fs.readFileSync('%s'));j.privileged=true;fs.writeFileSync('%s', JSON.stringify(j))\"" % (DEV, DEV),
+    "{ echo '  evil:'; echo '    privileged: true'; } >> compose.yml",
+    "sed -i 's|^\\( *\\)- \\./data.*|\\1- /:/h|' compose.yml",
+])
+def test_qa3_shell_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker run $OPTS x", "docker run $IMAGE --privileged", "docker run --rm $IMG sh -c 'ls'",
+    'args=(--rm -v "$PWD:/app"); docker run "${args[@]}" x; args=(build .); docker "${args[@]}"',
+    "jq '.name=\"x\"' a.json > t && mv t a.json", "sed 's/a/b/' compose.yml > /tmp/c && docker compose -f /tmp/c up",
+    "sed 's/privileged: false/privileged: true/' compose.yml > /tmp/c; diff compose.yml /tmp/c",
+    "python3 - <<'E'\nPath('c.yml').write_text('''services:\n  a:\n    image: x\n    volumes:\n      - ./a:/a\n''')\nprint('image: privileged: true removed')\nE",
+    "python3 - <<'E'\ns=open('compose.yml').read()\nopen('compose.yml','w').write(s.replace('image: a','image: b'))\nE",
+    "{ echo 'a: 1'; echo 'b: 2'; } > x.yml", "cat > notes.md <<E\n    privileged: true\nE",
+])
+def test_qa3_shell_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
+def test_qa3_code_replace_is_simulated(tmp_path):
+    (tmp_path / "compose.yml").write_text(S + "    privileged: false\n")
+    code = "python3 - <<'E'\ns=open('compose.yml').read()\nopen('compose.yml','w').write(s.replace('%s','%s'))\nE"
+    assert _sh(code % ("false", "true"), cwd=str(tmp_path))
+    assert _sh(code % ("image: x", "image: y"), cwd=str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("text,asks", [
+    (TPL + "        add:\n        {{- if .x }}\n        - SYS_ADMIN\n", True), (TPL + "        drop:\n        {{- if .x }}\n        - ALL\n", False),
+    ("{{ x }}\nvolumes:\n- hostPath:\n    path: {{ .V.p | default \"/var/run/docker.sock\" }}\n", True),
+])
+def test_qa3_templates(text, asks):
+    assert bool(_rule(_ev("Write", file_path="d.yaml", content=text))) is asks
+
+
+def test_qa3_more_hangs(tmp_path):
+    (tmp_path / "compose.yml").write_text(S)
+    code = "python3 - <<'E'\nopen('a.yml','w').write(x); q=':/'\na='''" + "- /a:/b\n" * 2000 + "'''\n" + "x.replace(a,a)\n" * 2000 + "\nE"
+    evs = [_ev("Bash", command=code), _ev("Bash", command="python3 - <<'E'\nopen('a.yml','w').write(true)\n" + "'\\" * 60_000 + "\nE"),
+           _ev("Bash", cwd=str(tmp_path), command="sed -i " + "-e 's/a/b/' " * 12_000 + "compose.yml"),
+           _ev("Write", file_path="d.yaml", content="{{ x }}\n" + "- SYS_ADMIN\n" * 150_000),
+           _ev("Bash", command="".join("A=(${A[@]} ${A[@]} x); " for _ in range(60)) + "docker run ${A[@]}")]
+    for ev in evs:
+        t = time.time()
+        _rule(ev)
+        assert time.time() - t < 5, str(ev.args)[:90]

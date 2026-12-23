@@ -209,6 +209,10 @@ _GLOBAL_VALUED = frozenset((
     "namespace", "address", "connection", "url", "root", "runroot", "progress", "ansi", "parallel"))
 
 
+# `$OPTS`, `${args[@]}`, `$(gpu_flags)`: probably options, unless named like an image
+_OPAQUE_RE = re.compile(r"^(?:\$\{?(?!\w*(?:ima?ge?|IMA?GE?|Image))\w+[^\s/:]*|\x03)$")
+
+
 def _flags(args: list, short_valued: str, bools=_RUN_BOOL, stop=frozenset()) -> tuple:
     """([(name, value)...], index of the first positional). pflag rules.
     ``stop``: words an unlisted flag does not take as its value."""
@@ -217,6 +221,9 @@ def _flags(args: list, short_valued: str, bools=_RUN_BOOL, stop=frozenset()) -> 
         a = args[i]
         if a == "--":
             return out, i + 1
+        if _OPAQUE_RE.match(a):
+            i += 1
+            continue
         if len(a) < 2 or a[0] != "-":
             break
         nxt = args[i + 1] if i + 1 < len(args) else ""
@@ -629,23 +636,14 @@ _TXT_BIND_RE = re.compile(r"\bbind\b|driver_opts|volume-opt|hostPath|host_path")
 _TXT_RO_RE = re.compile(r"read_?only[\"']?\s*[:=]\s*[\"']?true|,\s*(?:ro|readonly)\b", re.IGNORECASE)
 
 
-_TXT_SOCK_RE = re.compile(r"(?:source|src|path|hostPath)[\"']?\s*[:=]\s*[\"']?/[^\s:]{0,200}\.sock\b|(?<!unix:)(?<!//)/[^\s:]{0,200}\.sock:/")
+_TXT_SOCK_RE = re.compile(r"(?:source|src|path|hostPath)[\"']?\s*[:=]\s*(?:[\"']?|[^\n]{0,200}[\"'])/[^\s:]{0,200}\.sock\b|(?<!unix:)(?<!//)/[^\s:]{0,200}\.sock:/")
 
 
-def _adds_cap(lines: list, i: int, before: str) -> Optional[bool]:
-    """Is a capability named on line ``i`` added (True), dropped or something
-    else (False), or is its key out of sight (None)?"""
-    keys = _TXT_CAP_KEY_RE.findall(before[-300:])
-    if keys:
-        return "add" in keys[-1].lower()
-    if not re.match(r"^\s*-\s*[\"']?$", before):
-        return False
-    for x in reversed(lines[max(0, i - 40):i]):
-        if re.match(r"^\s*(?:-|#|$)", x) and not re.search(r":\s*$", x):
-            continue
-        keys = _TXT_CAP_KEY_RE.findall(x)
-        return "add" in keys[-1].lower() if keys else False
-    return None
+def _cap_key(line: str) -> Optional[bool]:
+    """Whether the last key named in ``line`` adds (True) or drops
+    capabilities (False); None when it names neither."""
+    keys = _TXT_CAP_KEY_RE.findall(line)
+    return "add" in keys[-1].lower() if keys else None
 
 
 _TXT_NAME_RE = re.compile(r"^[\s-]*name:\s*[\"']?([\w.-]+)")
@@ -668,6 +666,7 @@ def text_findings(text, cwd: Optional[str] = None) -> Counter:
     out: Counter = Counter()
     lines = [x[:4000] for x in text[:MAX_TEXT].split("\n")] if isinstance(text, str) else []
     readonly = _readonly_names(lines)
+    under: Optional[bool] = None            # is the enclosing list `add:` (True) or another key?
     for i, line in enumerate(lines):
         s = line.strip()
         if not s or s.startswith(("#", "//")):
@@ -676,10 +675,13 @@ def text_findings(text, cwd: Optional[str] = None) -> Counter:
             out[("", _PRIV)] += 1
         if _TXT_PID_RE.search(line):
             out[("", _HOSTPID)] += 1
+        item = re.match(r"^\s*-\s*[\"']?(?:CAP_)?[A-Z_]+\b", line)
         for m in _TXT_CAP_RE.finditer(line):
-            adds = _adds_cap(lines, i, line[:m.start()])
+            adds = under if item else _cap_key(line[max(0, m.start() - 300):m.start()]) or False
             if adds or (adds is None and not m.group(0).endswith("ALL")):
                 out[("", cap_reason(m.group(0)))] += 1
+        if not item and not s.startswith(("{{", "{%")):
+            under = _cap_key(line) or False
         whys = [bind_reason(m.group(1), cwd) for m in _TXT_ITEM_RE.finditer(line)]
         for m in _TXT_SRC_RE.finditer(line):
             key = m.group(1)
@@ -736,15 +738,15 @@ _SET_PATH_RE = re.compile(r"(?:hostPath\.path|hostPath[\"']?\]?|\.(?:source|devi
 _CODE_SDK_RE = re.compile(
     r"\b(?:import|from)\s+(?:docker|podman|kubernetes)|\bdocker\.(?:from_env|DockerClient|APIClient)|dockerode|\bV1\w|HostConfig",
     re.IGNORECASE)
-_LIT = r"(?:\"\"\"(?:(?!\"\"\").){0,20000}\"\"\"|'''(?:(?!''').){0,20000}'''" \
-       r"|\"(?:\\.|[^\"\\\n]){0,4000}\"|'(?:\\.|[^'\\\n]){0,4000}'|/(?:\\.|[^/\\\n]){1,500}/\w{0,4})"
-_CODE_REPLACE_RE = re.compile(rf"\.(?:replace|replaceAll|sub)\(\s*[rfbu]?({_LIT}|\w{{1,60}})\s*,\s*[rfbu]?({_LIT}|\w{{1,60}})", re.DOTALL)
+_LIT = r"(?:\"\"\"(?:(?!\"\"\").){0,5000}\"\"\"|'''(?:(?!''').){0,5000}'''" \
+       r"|\"(?:\\.|[^\"\\\n]){0,1000}\"|'(?:\\.|[^'\\\n]){0,1000}'|/(?:\\.|[^/\\\n]){1,500}/\w{0,4})"
+_CODE_REPLACE_RE = re.compile(rf"\.(?:replace|replaceAll|sub)\(\s*((?:[rfbu]?{_LIT})|\w{{1,60}})\s*,\s*((?:[rfbu]?{_LIT})|\w{{1,60}})", re.DOTALL)
 _CODE_LET_RE = re.compile(rf"\b(\w{{1,60}})\s{{0,9}}=\s{{0,9}}[rfbu]?({_LIT})", re.DOTALL)
-_CODE_LOOKS_RE = re.compile(rf"{_LIT}\s+(?:not\s+)?in\b|\.(?:find|index|count|split|startswith|includes|indexOf|test|search|match)"
+_CODE_LOOKS_RE = re.compile(rf"{_LIT}\s+(?:not\s+)?in\b|\bprint\(\s*[rfbu]?{_LIT}|\.(?:find|index|count|split|startswith|includes|log|indexOf|test|search|match)"
                             rf"\(\s*r?{_LIT}", re.DOTALL)
-_CODE_DOC_RE = re.compile(r"services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
+_CODE_DOC_RE = re.compile(r"devcontainer|services|containers|securityContext|\bimage\b|\bkind\b|hostconfig", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
-    r"\bprivileged[\"']?\s*[=:]\s*(?:true|1)\b|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
+    r"\bprivileged[\"']?\]?\s*[=:]\s*(?:true|1)\b|[\"']--privileged[\"']|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
     r"|\bpid_?mode[\"']?\s*[=:]\s*[\"']host\b", re.IGNORECASE)
 _CODE_VOL_RE = re.compile(r"(?:volumes|binds|mounts)[\"']?\s*[=:]\s*[\[{][^\])]{0,2000}", re.IGNORECASE)
 
@@ -765,8 +767,9 @@ def _script_writes(verb: str, script: str) -> list:
     out = []
     for rx in (_SED_RE, _BRACE_SUBST_RE):
         for m in rx.finditer(script):
-            old, new = m.group(2), re.sub(r"\\([/|:.#-])", r"\1", m.group(3))
-            if not new.lstrip().startswith("#") and not (_SET_RE.search(old) and _SET_RE.search(new)):
+            old, new = m.group(2), re.sub(r"\\\d", " ", re.sub(r"\\([/|:.#-])", r"\1", m.group(3)))
+            if not new.lstrip().startswith("#") and not any(
+                    rx2.search(old) and rx2.search(new) for rx2 in (_SET_RE, _SOCK_RE)):
                 out.append(new)
         script = rx.sub(";", script)
     m = re.search(r"(?:^|(?<=[/;\s,\d$}]))[aic](?:\\\s*|\s+)(?=-|\S+:|[\"'])", script)
@@ -823,15 +826,21 @@ class ContainerEval(hostpriv._Eval):
         self.aliases: dict = {}
         self.arrays: dict = {}
         self.edited: Optional[str] = None        # what a `sed` / `yq` filter printed
+        self.temp: dict = {}                     # file name -> why its content matters
 
     def prepare(self, cmds: list) -> None:
-        """`A=(--privileged -u "$(id -u)")` lexes as `A=` and a subshell."""
+        """`A=(--privileged -u "$(id -u)")` lexes as `A=` and a subshell: put a
+        command that binds the array after it."""
+        out, ends = [], {}
         for i, c in enumerate(cmds):
-            m = re.match(r"^(\w+)\+?=$", c.words[-1]) if isinstance(c, hostpriv._Cmd) and c.words else None
+            out.append(c)
+            out += ends.pop(i, [])
+            m = re.match(r"^(\w+)(\+?)=$", c.words[-1]) if isinstance(c, hostpriv._Cmd) and c.words else None
             if not m or cmds[i + 1:i + 2] != [hostpriv._PUSH]:
                 continue
-            level, words = 0, self.arrays.setdefault(m.group(1), [])
-            for x in cmds[i + 1:i + 2000]:
+            level, words = 0, [_BIND, m.group(1), m.group(2)]
+            for j in range(i + 1, min(len(cmds), i + 2000)):
+                x = cmds[j]
                 self.work += 20
                 if self.work > hostpriv._MAX_WORK:
                     raise hostpriv._TooDeep
@@ -841,25 +850,43 @@ class ContainerEval(hostpriv._Eval):
                     continue
                 level += 1 if x is hostpriv._PUSH else -1
                 if not level:
+                    ends.setdefault(j, []).append(hostpriv._Cmd(words))
                     break
+        cmds[:] = out
+
+    def spread(self, words: list, k: int) -> list:
+        """``words`` with array references filled in from their ``k``-th last value."""
+        out = []
+        for w in words[:5000]:
+            m = _ARRAY_USE_RE.match(w)
+            past = self.arrays.get(m.group(1)) if m else None
+            if not past:
+                out.append(w)
+            else:
+                got = past[-1 - min(k, len(past) - 1)]
+                out += got[:5000] if m.group(2) in "@*" else got[int(m.group(2)):][:1]
+            self.work += len(out)
+            if self.work > hostpriv._MAX_WORK:
+                raise hostpriv._TooDeep
+        return out
 
     def command(self, c, depth: int) -> Optional[str]:
-        if self.arrays and any(_ARRAY_USE_RE.match(w) for w in c.words):
-            words = []
-            for w in c.words[:5000]:
-                m = _ARRAY_USE_RE.match(w)
-                got = self.arrays.get(m.group(1)) if m else None
-                if got is None:
-                    words.append(w)
-                else:
-                    words += got[:5000] if m.group(2) in "@*" else got[int(m.group(2)):][:1]
-                self.work += len(words)
-                if self.work > hostpriv._MAX_WORK:
-                    raise hostpriv._TooDeep
-            new = hostpriv._Cmd(words, c.outs, c.stdin, c.piped)
-            new.ins = c.ins
-            c = new
-        return super().command(c, depth)
+        if c.words[:1] == [_BIND]:
+            name, more = c.words[1:3]
+            past = self.arrays.setdefault(name, [])
+            new = self.spread(c.words[3:], 0)
+            past.append((past[-1] if more and past else []) + new)
+            del past[:-6]
+            return None
+        # every value the array had: an `if` / `else` may have set either
+        used = [len(self.arrays.get(m.group(1), ())) for m in map(_ARRAY_USE_RE.match, c.words) if m] if self.arrays else []
+        for k in range(max(used or [0])):
+            new = hostpriv._Cmd(self.spread(c.words, k), c.outs, c.stdin, c.piped)
+            new.ins, new.appends = c.ins, c.appends
+            why = super().command(new, depth)
+            if why:
+                return why
+        return None if any(used) else super().command(c, depth)
 
     def kind(self, word: str) -> str:
         return ""
@@ -904,7 +931,11 @@ class ContainerEval(hostpriv._Eval):
 
     def written(self, dest: str, c, append: bool = False) -> Optional[str]:
         verb = hostpriv._base(c.words[0]) if c.words else ""
-        said = [c.stdin] if c.stdin else self.outputs[-1:] if (c.piped or verb in ("echo", "printf", "write-output")) else []
+        if verb in ("", "}") and not c.stdin:       # `{ echo a; echo b; } > f`
+            verb = "echo"
+            said = ["\n".join(self.outputs)] if self.outputs else []
+        else:
+            said = [c.stdin] if c.stdin else self.outputs[-1:] if (c.piped or verb in ("echo", "printf", "write-output")) else []
         full = posixpath.normpath(posixpath.join(self.cwd or "/nonexistent", dest))
         if full != "/dev" and _DEVICE_RE.match(full):
             return f"writes to the raw disk {full[:60]}"
@@ -913,13 +944,17 @@ class ContainerEval(hostpriv._Eval):
                 return _KERNEL_WHY
         if _HOST_ROOT_RE.match(full) and full.startswith("/proc/1/root"):
             return "writes to the host's filesystem through /proc/1/root"
-        if is_doc_path(dest):
-            if self.edited and (c.piped or verb in _RUNNERS):
-                return self.edited
-            for t in said:
-                why = self.doc(t, dest, append)
-                if why:
-                    return "writes a file that " + why
+        if _NON_DOC_EXT_RE.search(dest):
+            return None
+        why = self.edited if self.edited and (c.piped or verb in _RUNNERS) else None
+        for t in said:
+            found = self.doc(t, dest, append) if not why else None
+            why = "writes a file that " + found if found else why
+        if why and is_doc_path(dest):
+            return why
+        self.temp.pop(posixpath.basename(dest), None)
+        if why:                                     # `> t && mv t compose.yml`
+            self.temp[posixpath.basename(dest)] = why
         return None
 
     def file_write(self, verb: str, args: list) -> Optional[str]:
@@ -944,9 +979,9 @@ class ContainerEval(hostpriv._Eval):
             return self.docker(verb, args, c)
         if verb in _KUBES:
             return self.kube(args, c)
-        if verb == "tee":
-            return next(filter(None, (self.written(a, c, any(re.match(r"-\w*a|--append", x) for x in args))
-                                      for a in args if not a.startswith("-"))), None)
+        if verb in ("tee", "sponge"):
+            append = any(re.match(r"-\w*a|--append", a) for a in args)
+            return next(filter(None, (self.written(a, c, append) for a in args if not a.startswith("-"))), None)
         if verb == "nsenter":
             fl, _ = _flags(args, "tGSw", frozenset(("all", "fork", "preserve-credentials", "mount", "uts", "ipc", "net",
                                                     "pid", "user", "cgroup", "time", "no-fork")))
@@ -954,6 +989,12 @@ class ContainerEval(hostpriv._Eval):
                     "/proc/1/ns" in a for a in args) or re.search(r"(?:^|\s)-[a-zA-Z]*t\s*=?1(?:\s|$)", " ".join(args)):
                 return "enters the host's namespaces (nsenter into PID 1)"
         if verb in ("cp", "mv", "install"):
+            pos = [a for a in args if not a.startswith("-")]
+            why = next((self.temp[posixpath.basename(a)] for a in pos[:-1] if posixpath.basename(a) in self.temp), None)
+            if why and (is_doc_path(pos[-1]) or any(map(is_doc_path, pos[:-1]))):
+                return why
+            if why:
+                self.temp[posixpath.basename(pos[-1])] = why
             return next(filter(None, (self.written(a, hostpriv._Cmd()) for a in args[-1:] if not is_doc_path(a))), None)
         if verb in ("git", "patch") and (verb == "patch" or "apply" in args[:4]):
             return self.patch(c)
@@ -1055,7 +1096,8 @@ class ContainerEval(hostpriv._Eval):
         if not docs and not c.piped:
             return False
         extended = any(re.match(r"^-[a-zA-Z]*[Er]|^--regexp-extended", a) for a in args)
-        for a in args:
+        texts = {d: _read(d, self.cwd) for d in docs[:8]}
+        for n, a in enumerate(args):
             if len(a) > 20_000 or a in docs:
                 continue
             if any(_SET_RE.search(t) or _SOCK_RE.search(t) or text_findings(t, self.cwd) for t in _script_writes(verb, a)):
@@ -1066,11 +1108,11 @@ class ContainerEval(hostpriv._Eval):
             if verb in ("yq", "jq") and _ASSIGN_RE.search(a) and any(
                     bind_reason(x, self.cwd) for x in re.findall(r"[\"']([^\"'\s]{2,300})[\"']", _UNASSIGN_RE.sub(" ", a))):
                 return True
-            if any(m.group(3).startswith("/") and bind_reason(m.group(3) + "x", self.cwd) for m in _SED_RE.finditer(a)):
+            if any(m.group(3).startswith("/") and bind_reason(m.group(3) + "x", self.cwd) and not bind_reason(
+                    m.group(2) + "x", self.cwd) for m in _SED_RE.finditer(a)):
                 return True
-            for d in docs[:8]:                       # `s/false/true/`: what does the file become?
-                text = _read(d, self.cwd)
-                after = text
+            for d in docs[:8] if n < 100 else ():    # `s/false/true/`: what does the file become?
+                text = after = texts[d]
                 for m in list(_SED_RE.finditer(a))[:100] if len(text) < MAX_YAML else ():
                     pair = _sed_literal(m.group(2), m.group(3), extended)
                     if pair:
@@ -1177,6 +1219,8 @@ class ContainerEval(hostpriv._Eval):
             if why:
                 return why
         for f in files[:16]:
+            if posixpath.basename(f) in self.temp:
+                return self.temp[posixpath.basename(f)]
             if re.match(r"^\w+://", f) or f == "-" or _DOC_EXT_RE.search(f):
                 continue
             why = added(Counter(), doc_findings(_read(f, self.cwd), f, self.cwd))
@@ -1212,22 +1256,49 @@ class ContainerEval(hostpriv._Eval):
 
     def code_edits(self, src: str) -> Optional[str]:
         """Code that rewrites a definition as text."""
-        if not hostpriv._CODE_WRITE_RE.search(src) or not (_CODE_SET_RE.search(src) or _SOCK_RE.search(src) or ":/" in src):
+        if not re.search(r"write|dump", src) or not (_HINT_RE.search(src) or "true" in src or "/:" in src):
             return None
-        if not any(is_doc_path(x) for x in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", src)):
+        docs = [x for x in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", src) if is_doc_path(x) and not re.search(r"\s", x)][:8]
+        if not docs:
             return None
+        if len(src) > 50_000:
+            return _PRIV if _CODE_SET_RE.search(src) and _CODE_DOC_RE.search(src) else None
         lets = {m.group(1): m.group(2) for m in _CODE_LET_RE.finditer(src)}
-        used = set()
-        for m in _CODE_REPLACE_RE.finditer(src):
-            sides = []
-            for a in m.groups():
-                used.add(a)
-                sides.append(text_findings(re.sub(r"\\n", "\n", lets.get(a, a).strip("\"'/")), self.cwd))
-            why = added(*sides)
+        used, seen = set(), {}
+
+        def text_of(a: str) -> str:
+            lit = re.sub(r"^[rfbu](?=[\"'])", "", lets.get(a, a))
+            return re.sub(r"\\n", "\n", re.sub(r"^(\"\"\"|'''|[\"'/])(.*)\1\w{0,4}$", r"\2", lit, flags=re.DOTALL))
+
+        def found(text: str) -> Counter:
+            if text not in seen:
+                seen[text] = fragment_findings(text, "x.yml", self.cwd) or text_findings(text, self.cwd)
+            return seen[text]
+        now = {d: _read(d, self.cwd)[:MAX_YAML] for d in dict.fromkeys(docs)}
+        after = dict(now)
+        for m in list(_CODE_REPLACE_RE.finditer(src))[:200]:
+            used.update(m.groups())
+            old, new = map(text_of, m.groups())
+            why = added(found(old), found(new)) or (
+                bind_reason(new + "x", self.cwd) if new.startswith("/") and not bind_reason(old + "x", self.cwd) else None)
+            if why:
+                return "edits a container definition so that it " + why
+            for d in after:
+                if old and len(after[d]) <= 2 * len(now[d]) + 10_000:
+                    after[d] = after[d].replace(old, new)
+        for d in after:
+            why = change(now[d], after[d], d, self.cwd) if after[d] != now[d] else None
             if why:
                 return "edits a container definition so that it " + why
         rest = _CODE_LOOKS_RE.sub(" ", _CODE_REPLACE_RE.sub(" ", src))
         rest = _CODE_LET_RE.sub(lambda m: " " if m.group(1) in used else m.group(0), rest)
+        for m in list(re.finditer(_LIT, rest, re.DOTALL))[:500]:
+            lit = m.group(0)
+            if "\n" in lit or "\\n" in lit or re.search(r"write\w*\(\s*[rfbu]?$", rest[max(0, m.start() - 30):m.start()]):
+                body = text_of(lit)
+                why = added(Counter(), found(body))
+                if why:
+                    return "writes a container definition that " + why
         return _PRIV if _CODE_SET_RE.search(rest) and _CODE_DOC_RE.search(rest) else None
 
     def code_writes(self, src: str) -> Optional[str]:
@@ -1288,6 +1359,7 @@ _ECHO_RE = re.compile(r"(?:\$\(|`)\s{0,9}(?:echo(?:\s{1,9}-[neE]{1,3})?|printf)\
 _FUNC_RE = re.compile(
     r"(?<![\w-])(?:function\s{1,9})?([\w-]{1,60})\s{0,9}(?:\(\s{0,9}\)\s{0,9})?\{\s{0,20}"
     r"([^;{}\n$]{1,300}?)\s{0,9}\"?\$[@*]\"?")
+_BIND = "\x05bind"
 _ARRAY_USE_RE = re.compile(r"^[\x02\x04]\{(\w+)\[([@*]|\d{1,4})\]\}$")
 
 
