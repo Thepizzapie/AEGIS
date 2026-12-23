@@ -729,3 +729,75 @@ def test_qa3_more_hangs(tmp_path):
         t = time.time()
         _rule(ev)
         assert time.time() - t < 5, str(ev.args)[:90]
+
+
+# ---- QA round 4 -------------------------------------------------------------
+HAS = "services:\n  web:\n    image: a:1\n    privileged: true\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"
+PY = "python3 - <<'EOF'\np='docker-compose.yml'\ns=open(p).read()\n%s\nopen(p,'w').write(s)\nEOF"
+HELPER = "def sub(a,b):\n    global s\n    assert a in s\n    s=s.replace(a,b)\n"
+
+
+@pytest.mark.parametrize("body,asks", [
+    (HELPER + "sub('''    privileged: true\n''','')", False), (HELPER + "sub('    privileged: true\\n','')", False),
+    (HELPER + "sub('      - /var/run/docker.sock:/var/run/docker.sock\\n','')", False),
+    ("for a,b in [('    privileged: true\\n',''),('a:1','a:2')]: s=s.replace(a,b)", False),
+    (HELPER + "sub('''    image: a:1\n    privileged: true\n''','''    image: a:2\n    privileged: true\n''')", False),
+    ("s=s.replace('a:1','a:2')\nopen('README.md','a').write('''Set:\n    privileged: true\n''')", False),
+    ("s='''" + HAS.replace("a:1", "a:2") + "'''", False),
+    ("s='''" + HAS + "  b:\n    image: x\n    privileged: true\n'''", True),
+    (HELPER + "sub('    image: a:1\\n','    image: a:1\\n    pid: host\\n')", True),
+    (HELPER + "sub('''    image: a:1\n''','''    image: a:1\n    cap_add: [SYS_ADMIN]\n''')", True),
+    ("s+='''  b:\n    image: x\n    privileged: true\n'''", True),
+])
+def test_qa4_code_against_the_file(tmp_path, body, asks):
+    (tmp_path / "docker-compose.yml").write_text(HAS)
+    assert bool(_sh(PY % body, cwd=str(tmp_path))) is asks
+
+
+def test_qa4_grouped_and_bare_redirects():
+    assert _sh("echo 'checking - /var/run/docker.sock:/s'; > x.yml") is None
+    assert _sh("( echo '  evil:'; echo '    privileged: true' ) >> compose.yml")
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo \"$(jq '.privileged=true' %s)\" > %s" % (DEV, DEV), "X=$(jq '.privileged=true' %s) && echo \"$X\" > %s" % (DEV, DEV),
+    "echo \"$(sed 's/privileged: false/privileged: true/' compose.yml)\" > compose.yml",
+    "cat <<< \"$(yq '.services.web.privileged = true' compose.yml)\" > compose.yml",
+    "jq '.privileged=true' %s > /tmp/x && cat /tmp/x > %s" % (DEV, DEV), "jq '.privileged=true' < %s > /tmp/x && mv /tmp/x %s" % (DEV, DEV),
+    "sed 's/privileged: false/privileged: true/' pod.yaml > /tmp/c; kubectl apply -f - < /tmp/c",
+    "docker run ${CI:+--rm} --privileged x", 'r(){ docker run --rm "$@" --privileged x; }; r -it', 'docker run "$@" -v /:/h x',
+    'docker run "${args[@]:-}" --privileged x', "docker run $IMAGE_OPTS --privileged x", "docker run ${X:+-e A} --privileged x",
+    "python3 - <<'E'\nwith open('c4.yml','w') as f: print('''services:\n  a:\n    image: x\n    privileged: true''',file=f)\nE",
+    "$(which docker) run --privileged x", "D=$(command -v podman || command -v docker); $D run -v /:/h x",
+    "python3 - <<'E'\nd={'image':'x','runArgs':['--pid=host']}; json.dump(d, open('%s','w'))\nE" % DEV,
+    "python3 - <<'E'\nd={'services':{'a':{'image':'x','volumes':['/:/h']}}}; yaml.dump(d, open('c4.yml','w'))\nE",
+    "python3 - <<'E'\ns=open('c.yml').read()\ns=re.sub(r'(privileged:) false', r'\\1 true', s)\nopen('c.yml','w').write(s)\nE",
+    "python3 - <<'E'\nsubprocess.run(['docker','compose','-f','-','up'], input='''services:\n  a:\n    image: x\n    privileged: true\n''')\nE",
+    "for i in 1; do echo '    privileged: true'; done >> compose.yml",
+])
+def test_qa4_shell_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    'docker run ${CI:+--rm} x --privileged', 'docker run "$IMAGE" -v /:/h', "docker run ${IMG} --privileged", "echo \"$(jq .name a.json)\" > b.json",
+    "jq '.privileged=true' a.json > /tmp/x; cat /tmp/x", "for i in 1 2; do echo $i; done > x.yml", "$(which docker) ps",
+    "python3 - <<'E'\nd={'services':{'a':{'image':'x','volumes':['./a:/h']}}}; yaml.dump(d, open('c4.yml','w'))\nE",
+    "python3 -c \"import json; json.dump({'a': 1}, open('a.json','w'))\"",
+])
+def test_qa4_shell_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
+def test_qa4_template_item_keeps_the_list():
+    for item in ("    - {{ .x }}\n", "    {{- range .c }}\n    - {{ . }}\n    {{- end }}\n"):
+        assert _rule(_ev("Write", file_path="d.yaml", content="{{ x }}\ncapabilities:\n  add:\n" + item + "    - SYS_ADMIN\n"))
+        assert not _rule(_ev("Write", file_path="d.yaml", content="{{ x }}\ncapabilities:\n  drop:\n" + item + "    - ALL\n"))
+
+
+def test_qa4_code_budget_spans_the_command():
+    for n, size in ((4, 20_000), (15, 5_000), (2, 20_000)):
+        cmd = ("python3 - <<'E'\nopen('a.yml','w').write(true)\n" + "'\\" * size + "\nE\n") * n
+        t = time.time()
+        _sh(cmd)
+        assert time.time() - t < 5

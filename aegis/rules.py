@@ -34217,7 +34217,9 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``kustomize``/``helm`` output, ``extends``/``include`` of another file;
     running a Compose file that already had host access; Podman quadlets;
     Terraform; a symlink to ``/`` created in the same command; remote Docker
-    contexts (judged as if local); changing the image or command of a
+    contexts (judged as if local); awk/ruby edits and definitions assembled
+    piece by piece in interpreter code; ``nsenter`` into another host PID;
+    changing the image or command of a
     container that already had host access; ``containers.conf``, dev-container
     features other than docker-outside-of-docker; kernel or runtime
     vulnerabilities.
@@ -34228,7 +34230,9 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     while templates, application JSON and issue text asked. Every must-fix
     finding is pinned in the tests. Round 2 FAILED too: new hangs in the
     fixes, arrays and ``$(echo -n)`` hiding flags, and reads or removals
-    (``sed -n``, ``drop: [ALL]``, ``cat >`` over the same content) asking."""
+    (``sed -n``, ``drop: [ALL]``, ``cat >`` over the same content) asking.
+    Rounds 3 and 4: temporary files, ``$OPTS`` before a literal flag, reused
+    arrays, and Python edits judged without the file they change."""
     cfg = getattr(policy, "container_escape", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
