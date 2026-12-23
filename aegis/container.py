@@ -105,7 +105,7 @@ _SOCK_WHY = "mounts the container runtime's socket, which is root on the host"
 # charged to it, so no input can keep the hook busy until its timeout.
 _MAX_PARSED = 800_000          # characters given to the YAML parser
 _MAX_READ = 400_000            # characters read by line before only changed lines are
-_MAX_READ_HARD = 4_100_000     # ... before giving up
+_MAX_READ_HARD = 2_500_000     # ... before giving up
 _MAX_COMPARED = 20_000_000     # characters of file versions compared
 _MAX_MOUNTS = 20_000           # different mount sources
 _parse_state: dict = {"spent": 0, "read": 0, "compared": 0, "memo": {}, "mounts": {}}
@@ -760,15 +760,24 @@ def text_findings(text, cwd: Optional[str] = None) -> Counter:
     return memo[key]
 
 
+_TXT_ANY_RE = re.compile(r"privileged|pid|add|drop|cap|SYS_|DAC_|\bALL\b|[/~$.\\][^\s]*:|source|src|path|device|\.sock|/dev",
+                         re.IGNORECASE)
+
+
 def _read_lines(text: str, cwd: Optional[str]) -> Counter:
     out: Counter = Counter()
     lines = [x[:4000] for x in text[:MAX_TEXT].split("\n")] if isinstance(text, str) else []
     readonly = _readonly_names(lines)
+    inert: set = set()                      # `- ./a:/b` lines already found harmless
     under: Optional[bool] = None            # is the enclosing list `add:` (True) or another key?
     for i, line in enumerate(lines):
         s = line.strip()
         if not s or s.startswith(("#", "//")):
             continue
+        if s in inert or not _TXT_ANY_RE.search(line):
+            under = under if s[0] in "-{" else False
+            continue
+        before = sum(out.values())
         if _TXT_PRIV_RE.search(line):
             out[("", _PRIV)] += 1
         if _TXT_PID_RE.search(line):
@@ -795,6 +804,9 @@ def _read_lines(text: str, cwd: Optional[str]) -> Counter:
             whys.append(_SOCK_WHY)
         for w in filter(None, whys):
             out[("", w)] += 1
+        if item is None and s.startswith("- ") and sum(out.values()) == before and re.match(r"^-\s[^:]*:/[^:]*$", s) and (
+                not _TXT_CAP_KEY_RE.search(s)) and not _TXT_SRC_RE.search(line):
+            inert.add(s)
     return out
 
 
