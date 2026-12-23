@@ -15,13 +15,14 @@ walked by ``hostpriv._Eval`` (lexer, ``cd``, variables, nested shells).
 """
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
 from collections import Counter
 from typing import Optional
 
-from . import hostpriv
+from . import hostpriv, patterns
 
 MAX_YAML = 400_000
 MAX_TEXT = 2_000_000
@@ -29,7 +30,7 @@ _MAX_NODES = 100_000
 
 # ---------------------------------------------------------------- mounts -----
 _SOCK_RE = re.compile(
-    r"(?:docker|containerd|crio|podman|cri-?dockerd|buildkitd|k3s|dockershim)(?:\.raw)?\.sock\b"
+    r"(?:docker|containerd|crio|podman|cri-?dockerd|buildkitd|k3s|dockershim)(?:\.raw)?\.sock(?!\.?\w)"
     r"|pipe[/\\]+(?:docker_engine|podman|containerd)", re.IGNORECASE)
 _HOME = r"(?:~[\w.-]*|/root|/(?:var/)?home/[^/]+|/users/[^/]+|[a-z]:/users/[^/]+)"
 _HOME_RE = re.compile(rf"^{_HOME}$", re.IGNORECASE)
@@ -37,10 +38,10 @@ _HOME_RE = re.compile(rf"^{_HOME}$", re.IGNORECASE)
 _HOME_SENSITIVE_RE = re.compile(
     rf"^{_HOME}/\.(?:ssh|gnupg|claude|config|local(?:/bin)?|bashrc|bash_profile|profile|zshrc|zshenv"
     r"|config/(?:systemd|autostart|fish|git)(?:/.*)?)$", re.IGNORECASE)
-_ROOT_FS_RE = re.compile(r"^(?:/|[a-z]:/?|(?:/host_mnt)?/[a-z]|/mnt/[a-z]|/host_mnt|/run/desktop/mnt/host(?:/[a-z])?)$",
+_ROOT_FS_RE = re.compile(r"^(?:/|[a-z]:/?|(?:/host_mnt)?/[cd]|/mnt/[c-h]|/host_mnt|/run/desktop/mnt/host(?:/[a-z])?)$",
                          re.IGNORECASE)
 # control of these is control of the host; `:ro` does not help
-_SYS_ANY_RE = re.compile(r"^/(?:etc|home|users|var|run|var/run|run/(?:docker|containerd|podman)|var/run/docker"
+_SYS_ANY_RE = re.compile(r"^/(?:etc|home|users|var|run|var/run|run/(?:docker|containerd|podman|user/\d+)|var/run/docker"
                          r"|proc/(?:1|self)(?:/.*)?)$", re.IGNORECASE)
 _SYS_RW_RE = re.compile(
     r"^/(?:"
@@ -57,9 +58,20 @@ _DEVICE_RE = re.compile(
 _VAR_DEFAULT_RE = re.compile(r"\$\{\w+:?[-=]([^{}$]*)\}")
 
 
+def _val(v) -> str:
+    """``v`` as text, with ``${VAR:-default}`` (also nested) at its default."""
+    s = str(v)
+    for _ in range(5):
+        new = _VAR_DEFAULT_RE.sub(r"\1", s)
+        if new == s:
+            break
+        s = new
+    return s
+
+
 def _norm(src: str, cwd: Optional[str]) -> str:
     p = src.strip().strip("'\"").replace("\\", "/")
-    p = _VAR_DEFAULT_RE.sub(r"\1", p)
+    p = _val(p)
     p = re.sub(r"^\$(?:HOME\b|\{HOME\}|\{?(?:env:)?USERPROFILE\}?|\{localEnv:(?:HOME|USERPROFILE)[^}]*\})", "~", p)
     p = re.sub(r"^(?:\$PWD\b|\$\{PWD\}|\$\{localWorkspaceFolder\})", ".", p)
     if p.startswith("file://"):
@@ -85,12 +97,15 @@ def _norm(src: str, cwd: Optional[str]) -> str:
     return p
 
 
+_SOCK_WHY = "mounts the container runtime's socket, which is root on the host"
+
+
 def mount_reason(src, ro: bool = False, cwd: Optional[str] = None) -> Optional[str]:
     """Why bind-mounting host path ``src`` hands the host over, or None."""
     if not isinstance(src, str) or not src.strip() or len(src) > 4096:
         return None
-    if _SOCK_RE.search(src):
-        return f"mounts the container runtime's socket ({src.strip()[:80]}), which is root on the host"
+    if _SOCK_RE.search(src) or re.search(r"/\.docker/run/?$", src):
+        return _SOCK_WHY
     forms = [_norm(src, cwd)]
     if forms[0].startswith("/"):
         try:                                        # a symlink to `/`
@@ -102,21 +117,23 @@ def mount_reason(src, ro: bool = False, cwd: Optional[str] = None) -> Optional[s
         if not p:
             continue
         if _SOCK_RE.search(p):
-            return f"mounts the container runtime's socket ({src.strip()[:80]}), which is root on the host"
+            return _SOCK_WHY
         if _ROOT_FS_RE.match(p):
-            return f"mounts the host's whole filesystem ({src.strip()[:80]})"
+            return f"mounts the host's whole filesystem ({p[:80]})"
         if _SYS_ANY_RE.match(p) or (not ro and _SYS_RW_RE.match(p)):
-            return f"mounts the host system directory {src.strip()[:80]}"
+            return f"mounts the host system directory {p[:80]}"
+        if p != "/dev" and _DEVICE_RE.match(p):
+            return f"mounts the raw disk {p[:80]}"
         if _HOME_RE.match(p):
-            return f"mounts a whole home directory ({src.strip()[:80]})"
+            return f"mounts a whole home directory ({p[:80]})"
         if not ro and _HOME_SENSITIVE_RE.match(p):
-            return f"mounts {src.strip()[:80]} writable"
+            return f"mounts {p[:80]} writable"
     return None
 
 
 def _split_bind(spec: str) -> tuple:
     """`src:dst[:mode]` -> (src, read-only), or ('', False)."""
-    s = _VAR_DEFAULT_RE.sub(r"\1", spec.strip())
+    s = _val(spec.strip())
     m = re.match(r"^([A-Za-z]:(?=[:/\\])[^:]*|\$\{[^}]*\}[^:]*|[^:]*):(.+)$", s, re.DOTALL)
     if not m:
         return "", False
@@ -151,7 +168,7 @@ def mount_csv_reason(spec, cwd: Optional[str] = None) -> Optional[str]:
 def device_reason(spec) -> Optional[str]:
     if not isinstance(spec, str):
         return None
-    src = "/" + posixpath.normpath(spec.split(":")[0].strip() or ".").lstrip("/")
+    src = "/" + posixpath.normpath(_val(spec).split(":")[0].strip() or ".").lstrip("/")
     return f"gives a container the host device {src}" if _DEVICE_RE.match(src) else None
 
 
@@ -159,7 +176,7 @@ _CAPS = frozenset(("ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "DAC_READ_SEAR
 
 
 def cap_reason(value) -> Optional[str]:
-    for c in re.split(r"[,\s]+", str(value)):
+    for c in re.split(r"[,\s]+", _val(value)):
         n = re.sub(r"^CAP_", "", c.strip("'\"").upper())
         if n in _CAPS:
             return f"adds the capability {n}, which is enough to leave the container"
@@ -168,7 +185,7 @@ def cap_reason(value) -> Optional[str]:
 
 def _truthy(v) -> bool:
     if isinstance(v, str):
-        v = _VAR_DEFAULT_RE.sub(r"\1", v).strip().lower()
+        v = _val(v).strip().lower()
         return v in ("true", "yes", "on", "1", "t", "y")
     return v is True or (isinstance(v, int) and v == 1)
 
@@ -184,11 +201,12 @@ _RUN_BOOL = frozenset((
     "tls-verify", "rmi", "no-hosts", "no-hostname", "env-host", "http-proxy", "passwd", "read-only-tmpfs",
     "use-api-socket", "rootfs", "no-deps", "build", "service-ports", "use-aliases", "no-tty", "remove-orphans",
     "tls", "tlsverify", "debug", "remote", "version", "stdin", "attach-stdin", "all-resources", "compatibility",
-    "dry-run", "net-host", "no-trunc", "systemd-cgroup", "syslog", "transient-store"))
+    "dry-run", "noout", "net-host", "no-trunc", "systemd-cgroup", "syslog", "transient-store"))
 
 
-def _flags(args: list, short_valued: str, bools=_RUN_BOOL) -> tuple:
-    """([(name, value)...], index of the first positional). pflag rules."""
+def _flags(args: list, short_valued: str, bools=_RUN_BOOL, stop=frozenset()) -> tuple:
+    """([(name, value)...], index of the first positional). pflag rules.
+    ``stop``: words an unlisted flag does not take as its value."""
     out, i = [], 0
     while i < len(args):
         a = args[i]
@@ -206,7 +224,7 @@ def _flags(args: list, short_valued: str, bools=_RUN_BOOL) -> tuple:
                 out.append((name, "true"))
             else:
                 out.append((name, nxt))
-                i += not nxt.startswith("-")
+                i += (not nxt.startswith("-") or nxt == "--") and nxt not in stop
             continue
         for j, ch in enumerate(a[1:], 1):
             if ch in short_valued:
@@ -227,13 +245,13 @@ def _run_flags_reason(flags: list, cwd: Optional[str]) -> Optional[str]:
             why = "gives a container the runtime's API socket" if _truthy(v) else None
         elif name in ("v", "volume"):
             why = bind_reason(v, cwd)
-        elif name == "mount":
+        elif name in ("mount", "mount-add"):
             why = mount_csv_reason(v, cwd)
         elif name == "pid":
             why = _HOSTPID if v.lower() == "host" else None
         elif name == "userns":
             why = "turns off user-namespace isolation" if v.lower() == "host" else None
-        elif name == "cap-add":
+        elif name in ("cap-add", "capability"):
             why = cap_reason(v)
         elif name == "device":
             why = device_reason(v)
@@ -247,7 +265,7 @@ def _run_flags_reason(flags: list, cwd: Optional[str]) -> Optional[str]:
 
 
 def _device_rule(v) -> Optional[str]:
-    return "lets a container open any host disk" if re.match(r"^\s*['\"]?[ab]\b", str(v)) else None
+    return "lets a container open any host disk" if re.match(r"^\s*['\"]?(?:[ab]\b|c\s+\*:\*)", str(v)) else None
 
 
 def _security_opt(v) -> Optional[str]:
@@ -256,10 +274,13 @@ def _security_opt(v) -> Optional[str]:
 
 
 # -------------------------------------------------------------- documents ----
+# keys only a container definition has
 _CTX_KEYS = frozenset((
-    "image", "build", "extends", "containername", "hostconfig", "networkmode", "capabilities", "containers",
-    "allowprivilegeescalation", "runasuser", "runasnonroot", "initcontainers", "imagename", "dockerfile",
-    "dockercomposefile", "runargs", "entrypoint", "hostnetwork"))
+    "hostconfig", "containername", "networkmode", "allowprivilegeescalation", "initcontainers", "runargs",
+    "securitycontext"))
+_CTX_PARENT_RE = re.compile(r"^(?:.*securitycontext|hostconfig|.*(?:docker|podman)container)$")
+_ARG_KEYS = frozenset(("args", "extraargs", "flags", "options", "runoptions", "extraflags", "additionalargs",
+                       "dockerargs", "set", "values", "setvalues"))
 _LISTS = frozenset(("volumes", "volume", "binds", "mounts", "mount", "bindmounts"))
 
 
@@ -271,9 +292,17 @@ def _as_list(v) -> list:
     return list(v) if isinstance(v, (list, tuple)) else [] if v is None else [v]
 
 
+class _TooBig(Exception):
+    pass
+
+
 class _Walk:
-    def __init__(self, cwd: Optional[str], ctx: bool):
-        self.cwd, self.ctx, self.out, self.seen, self.nodes = cwd, ctx, Counter(), set(), 0
+    """``tool``: the document is a container tool's own arguments."""
+
+    def __init__(self, cwd: Optional[str], tool: bool = False):
+        self.cwd, self.tool, self.out, self.seen, self.nodes = cwd, tool, Counter(), set(), 0
+        self.memo: dict = {}
+        self.container = tool        # the whole document defines containers
 
     def add(self, label: str, why: Optional[str]) -> None:
         if why:
@@ -282,7 +311,7 @@ class _Walk:
     def walk(self, v, parent: str, grand: str, label: str, ctx: bool, depth: int = 0) -> None:
         self.nodes += 1
         if self.nodes > _MAX_NODES or depth > 250:
-            return
+            raise _TooBig
         if isinstance(v, (dict, list, tuple)):
             mark = (id(v), parent, grand == "services", ctx)
             if mark in self.seen:                   # shared aliases / cycles
@@ -290,7 +319,10 @@ class _Walk:
             self.seen.add(mark)
         if isinstance(v, (list, tuple)):
             for x in v:
-                self.walk(x, parent, grand, label, ctx, depth + 1)
+                if isinstance(x, (dict, list, tuple)):
+                    self.walk(x, parent, grand, label, ctx, depth + 1)
+                else:
+                    self.nodes += 1
         elif isinstance(v, dict):
             self.mapping(v, parent, grand, label, ctx, depth)
 
@@ -298,24 +330,35 @@ class _Walk:
         keys = {}
         for k, x in d.items():
             keys.setdefault(_key(k), []).append(x)
-        name = d.get("name")
-        if isinstance(name, str):
-            label = name[:80]
-        here = (ctx or grand == "services" or parent in ("securitycontext", "hostconfig")
+        if isinstance(d.get("path"), str) and d.get("op") in ("add", "replace"):       # JSON Patch
+            v = d.get("value")
+            for seg in reversed([x for x in d["path"].split("/") if x][:40]):
+                v = [v] if seg == "-" or seg.isdigit() else {seg.replace("~1", "/").replace("~0", "~"): v}
+            self.patched = getattr(self, "patched", []) + [v]       # keeps ids unique
+            self.walk(v, "", "", label, ctx, depth + 1)
+        here = (ctx or grand == "services" or _CTX_PARENT_RE.match(parent) is not None
                 or not _CTX_KEYS.isdisjoint(keys))
         readonly = self.readonly_volumes(keys)
         for k, vals in keys.items():
             for x in vals:
-                self.entry(k, x, d, parent, label, here, readonly)
+                self.judge(k, x, parent, label, here, readonly)
                 merged = k == "<<"
-                nested = label
-                if parent == "services" and not merged:
-                    nested = label
-                elif k not in _LISTS and isinstance(x, dict) and parent in ("services", ""):
-                    nested = k
+                nested = k if parent == "services" and not merged else label
                 if isinstance(x, (dict, list, tuple)):
-                    self.walk(x, parent if merged else k, grand if merged else parent,
-                              k if parent == "" and k == "services" else nested, ctx or (merged and here), depth + 1)
+                    self.walk(x, parent if merged else k, grand if merged else parent, nested, ctx or (here and (merged or k in ("poststart", "prestop"))), depth + 1)
+
+    def judge(self, k: str, x, parent: str, label: str, here: bool, readonly: set) -> None:
+        """``entry``, once per shared (aliased) value."""
+        if not isinstance(x, (dict, list, tuple)):
+            self.entry(k, x, parent, label, here, readonly)
+            return
+        mark = (id(x), k, parent, here, frozenset(readonly))
+        if mark not in self.memo:
+            saved, self.out = self.out, Counter()
+            self.entry(k, x, parent, "", here, readonly)
+            self.memo[mark], self.out = list(self.out.items())[:50], saved
+        for (_, why), n in self.memo[mark]:
+            self.out[(label, why)] += n
 
     @staticmethod
     def readonly_volumes(keys: dict) -> set:
@@ -329,26 +372,34 @@ class _Walk:
                             state[m["name"]] = state.get(m["name"], True) and _truthy(m.get("readOnly"))
         return {n for n, ro in state.items() if ro}
 
-    def entry(self, k: str, x, d: dict, parent: str, label: str, here: bool, readonly: set) -> None:
+    def entry(self, k: str, x, parent: str, label: str, here: bool, readonly: set) -> None:
+        known = here or self.container
         if k == "privileged" and here:
             self.add(label, _PRIV if _truthy(x) else None)
         elif k == "hostpid":
             self.add(label, _HOSTPID if _truthy(x) else None)
         elif k in ("pid", "pidmode") and here:
-            self.add(label, _HOSTPID if isinstance(x, str) and x.strip().lower() == "host" else None)
-        elif k in ("capadd", "capsadd") or (k == "add" and parent == "capabilities"):
+            self.add(label, _HOSTPID if isinstance(x, str) and _val(x).strip().lower() == "host" else None)
+        elif k == "usernsmode" and here:
+            self.add(label, "turns off user-namespace isolation" if _val(x).strip().lower() == "host" else None)
+        elif (k in ("capadd", "capsadd") and known) or (k == "add" and parent == "capabilities" and known) or (
+                k == "capabilities" and here and not isinstance(x, dict)):
             for c in _as_list(x):
                 self.add(label, cap_reason(c))
         elif k == "useapisocket":
             self.add(label, "gives a container the runtime's API socket" if _truthy(x) else None)
         elif k in _LISTS or k == "workspacemount":
-            self.mounts(x, label, readonly)
+            self.mounts(x, label, readonly, known)
         elif k == "hostpath":
             if parent not in _LISTS:                # a PersistentVolume's spec
                 self.add(label, mount_reason(x.get("path") if isinstance(x, dict) else x, False, self.cwd))
-        elif k == "driveropts" and isinstance(x, dict):
+        elif k == "local" and isinstance(x, dict) and parent == "spec":
+            self.add(label, mount_reason(x.get("path"), False, self.cwd))
+        elif k == "file" and isinstance(x, str) and _SOCK_RE.search(x):
+            self.add(label, mount_reason(x))
+        elif (k == "driveropts" or (self.tool and k in ("options", "opts"))) and isinstance(x, dict):
             self.add(label, mount_reason(str(x.get("device") or ""), False, self.cwd))
-        elif k == "devices":
+        elif k == "devices" and known:
             for dev in _as_list(x):
                 if isinstance(dev, dict):
                     dev = dev.get("source") or dev.get("PathOnHost")
@@ -362,21 +413,28 @@ class _Walk:
         elif k == "runargs":
             args = [str(a) for a in _as_list(x)]
             self.add(label, _run_flags_reason(_flags(args, "vepuwhlmca")[0], self.cwd))
+        elif self.tool and k in _ARG_KEYS:
+            args = x.split() if isinstance(x, str) else [str(a) for a in _as_list(x)]
+            first = next((i for i, a in enumerate(args) if a.startswith("-")), len(args))
+            self.add(label, _run_flags_reason(_flags(args[first:], "vepuwhlmca")[0], self.cwd)
+                     or (_PRIV if any(_SET_RE.search(a) for a in args) else None))
         elif k == "features" and isinstance(x, dict):
             if any("docker-outside-of-docker" in str(f) or "docker-from-docker" in str(f) for f in x):
                 self.add(label, "gives the dev container the host's Docker socket (docker-outside-of-docker)")
         elif k == "pod-security.kubernetes.io/enforce" or k.endswith("podsecurity.kubernetes.io/enforce"):
             self.add(label, "allows privileged pods in a namespace" if str(x).lower() == "privileged" else None)
 
-    def mounts(self, x, label: str, readonly: set) -> None:
-        if isinstance(x, dict):
+    def mounts(self, x, label: str, readonly: set, known: bool) -> None:
+        if isinstance(x, dict) and known:
             for src, dst in list(x.items())[:2000]:     # docker-py {'/': {'bind':..}}
                 if isinstance(dst, dict) and ("bind" in dst or "mode" in dst):
                     self.add(label, mount_reason(str(src), dst.get("mode") == "ro", self.cwd))
                 elif isinstance(dst, str) and str(src).startswith(("/", "~", ".")):
                     self.add(label, mount_reason(str(src), False, self.cwd))
+        if isinstance(x, str) and not re.search(r"(?:source|src)=", x):
+            x = x.split(",")                        # "./a:/a,/:/h"
         for m in _as_list(x) if not isinstance(x, dict) else [x]:
-            if isinstance(m, str):
+            if isinstance(m, str) and known:
                 self.add(label, mount_csv_reason(m, self.cwd) if re.search(r"(?:^|,)\s*(?:source|src)=", m)
                          else bind_reason(m, self.cwd))
             elif isinstance(m, dict):
@@ -386,19 +444,30 @@ class _Walk:
                     path = hp.get("path") if isinstance(hp, dict) else hp
                     ro = low.get("name") in readonly if isinstance(low.get("name"), str) else False
                     self.add(label, mount_reason(path, ro or _truthy(low.get("readonly")), self.cwd))
-                elif low.get("type") in (None, "bind", "npipe"):
+                elif known and low.get("type") in (None, "bind", "npipe"):
                     self.add(label, mount_reason(low.get("source") or low.get("src") or low.get("host"),
                                                  _truthy(low.get("readonly")), self.cwd))
 
 
-def struct_findings(obj, cwd: Optional[str] = None, ctx: bool = False) -> Counter:
-    w = _Walk(cwd, ctx)
-    w.walk(obj, "", "", "", ctx)
+def struct_findings(obj, cwd: Optional[str] = None, ctx: bool = False, tool: bool = False) -> Counter:
+    w = _Walk(cwd, tool)
+    if isinstance(obj, dict):
+        w.container = w.container or ctx or isinstance(obj.get("services"), dict) or (
+            isinstance(obj.get("kind"), str) and ("spec" in obj or "apiVersion" in obj or "items" in obj))
+    w.walk(obj, "", "", "", ctx or tool)
     return w.out
 
 
+def args_findings(obj, cwd: Optional[str], tool: bool) -> Counter:
+    """An MCP call's arguments; oversized ones are read as text."""
+    try:
+        return struct_findings(obj, cwd, False, tool)
+    except (_TooBig, RecursionError):
+        return text_findings(json.dumps(obj, default=str, indent=0)[:MAX_TEXT], cwd)
+
+
 _HINT_RE = re.compile(
-    r"privileged|host_?pid|pid(?:_?mode)?[\"']?\s*:|cap_?add|\badd\b|capabilit|volumes?|binds|mounts?|host_?path|devices?"
+    r"privileged|host_?pid|userns|post_start|:/|pid(?:_?mode)?[\"']?\s*:|cap_?add|\badd\b|capabilit|volumes?|binds|mounts?|host_?path|devices?"
     r"|security_?opt|run_?args|\.sock|api_socket|docker_engine|docker-(?:outside|from)|\\[ux]|hosts|runtimes",
     re.IGNORECASE)
 _DOC_EXT_RE = re.compile(r"\.(?:ya?ml|jsonc?|tpl|gotmpl|j2|jinja2?|tmpl)$", re.IGNORECASE)
@@ -445,7 +514,34 @@ def _load(text: str):
     return list(yaml.load_all(text, Loader=Loader))
 
 
-_JSONC_RE = re.compile(r'("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_JSONC_RE = re.compile(r'("(?:\\.|[^"\\\n])*"?)|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/|$)', re.DOTALL)
+
+
+def _parses(text: str) -> list:
+    """The readings of ``text`` a tool could have: JSON with comments, YAML."""
+    plain = _JSONC_RE.sub(lambda m: m.group(1) or " ", text) if "//" in text or "/*" in text else text
+    if plain.lstrip("\ufeff \t\r\n")[:1] in ("{", "["):
+        try:                                        # trailing commas are fine in JSONC
+            return [[json.loads(re.sub(r'("(?:\\.|[^"\\\n])*"?)|,(?=\s*[}\]])', lambda m: m.group(1) or "",
+                                       plain.lstrip("\ufeff")))]]
+        except (ValueError, RecursionError):
+            pass
+    out = []
+    for body in dict.fromkeys((text, plain)):
+        try:
+            out.append(_load(body))
+        except Exception:
+            continue
+    return out
+
+
+def fragment_findings(text: str, path: str = "", cwd: Optional[str] = None) -> Counter:
+    """Text added to a file nobody can see: an indented piece of YAML has lost
+    the keys above it, so its lines are judged on their own."""
+    out = doc_findings(text, path, cwd)
+    if not out and re.match(r"\s*\n?(?:[ \t]+[^\s{\[]|-[ \t]+[\"']?[/~$.A-Z])", text) and _HINT_RE.search(text):
+        out = text_findings(text[:MAX_TEXT], cwd)
+    return out
 
 
 def _daemon_findings(docs: list) -> Counter:
@@ -461,51 +557,85 @@ def _daemon_findings(docs: list) -> Counter:
     return out
 
 
-def doc_findings(text, path: str = "", cwd: Optional[str] = None) -> Counter:
-    """Counter of (where, why) in a Compose / Kubernetes / devcontainer /
-    daemon file, so two versions of a file can be subtracted."""
-    if not isinstance(text, str) or not text.strip():
-        return Counter()
+def _base_dir(path: str, cwd: Optional[str]) -> Optional[str]:
     p = str(path or "").replace("\\", "/")
-    base_dir = cwd
-    if "/" in p:
-        base_dir = p.rsplit("/", 1)[0] or "/"
-        if not base_dir.startswith(("/", "~")) and cwd:
-            base_dir = posixpath.join(cwd, base_dir)
-    if not _HINT_RE.search(text):
+    if "/" not in p:
+        return cwd
+    base = p.rsplit("/", 1)[0] or "/"
+    return posixpath.join(cwd, base) if cwd and not base.startswith(("/", "~")) else base
+
+
+def parsed_findings(text, path: str = "", cwd: Optional[str] = None) -> Optional[Counter]:
+    """Counter of (service, why) in a Compose / Kubernetes / devcontainer /
+    daemon file; None when it does not parse (a template, a fragment)."""
+    if not isinstance(text, str) or not text.strip() or not _HINT_RE.search(text):
         return Counter()
-    if len(text) <= MAX_YAML and not _too_nested(text):
-        for body in (text, _JSONC_RE.sub(lambda m: m.group(1) or " ", text)):
-            try:
-                docs = _load(body)
-            except Exception:
-                continue
-            if all(d is None or isinstance(d, str) for d in docs):
-                break
-            if _DAEMON_RE.search(p):
-                return _daemon_findings(docs)
-            out: Counter = Counter()
+    if len(text) > MAX_YAML or _too_nested(text):
+        return None
+    p = str(path or "").replace("\\", "/")
+    out: Optional[Counter] = None
+    for docs in _parses(text):
+        if docs and all(d is None or isinstance(d, str) for d in docs):
+            continue
+        if _DAEMON_RE.search(p):
+            return _daemon_findings(docs)
+        got: Counter = Counter()
+        try:
             for d in docs:
-                out += struct_findings(d, base_dir, bool(_DEVCONTAINER_RE.search(p)))
-            return out
-    return text_findings(text[:MAX_TEXT], base_dir)
+                got += struct_findings(d, _base_dir(path, cwd), bool(_DEVCONTAINER_RE.search(p)))
+        except (_TooBig, RecursionError):
+            return None
+        out = got if out is None else out | got
+    return out
+
+
+def doc_findings(text, path: str = "", cwd: Optional[str] = None) -> Counter:
+    out = parsed_findings(text, path, cwd)
+    return text_findings(text, _base_dir(path, cwd)) if out is None else out
+
+
+def change(before, after, path: str = "", cwd: Optional[str] = None) -> Optional[str]:
+    """Host access ``after`` has and ``before`` did not. Both versions are read
+    the same way, or a template marker would make old findings look new."""
+    new = parsed_findings(after, path, cwd)
+    old = parsed_findings(before, path, cwd)
+    if new is not None and old is not None:
+        return added(old, new)
+    base = _base_dir(path, cwd)
+    old_text = text_findings(before, base)
+    return added(old_text, text_findings(after, base)) or (added(Counter(), new) if new and not old_text else None)
 
 
 _K = r"(?<![\w.-])[\"']?"
-_TXT_PRIV_RE = re.compile(_K + r"privileged[\"']?\s*:\s*[\"']?(?:true|yes|on)\b", re.IGNORECASE)
-_TXT_PID_RE = re.compile(_K + r"(?:host_?PID[\"']?\s*:\s*[\"']?(?:true|yes|on)\b|pid(?:_?mode)?[\"']?\s*:\s*[\"']?host\b)",
-                         re.IGNORECASE)
-_TXT_CAP_RE = re.compile(r"(?:^\s*-\s*|cap_?add[^\n]{0,80}?|\badd\b[^\n]{0,80}?)[\"'\[]*((?:CAP_)?(?:%s))\b[\"',\]\s]*"
-                         % "|".join(sorted(_CAPS)))
+_TXT_PRIV_RE = re.compile(_K + r"privileged[\"']?\s*:\s*[\"']?(?:true|yes|on)\b|[\"']--privileged(?:=true)?[\"']", re.IGNORECASE)
+_TXT_PID_RE = re.compile(_K + r"(?:host_?PID[\"']?\s*:\s*[\"']?(?:true|yes|on)\b|pid(?:_?mode)?[\"']?\s*:\s*[\"']?host\b)"
+                         r"|[\"']--pid=host[\"']", re.IGNORECASE)
+_TXT_CAP_RE = re.compile(r"\b(?:CAP_)?(?:%s)\b" % "|".join(sorted(_CAPS)))
+_TXT_CAP_BEFORE_RE = re.compile(r"cap_?add|\badd\b|--cap-add|^\s*-\s*[\"']?$")
 _TXT_ITEM_RE = re.compile(r"(?:^\s*-\s*|[\[,]\s*)[\"']?((?:[/~.$]|[A-Za-z]:[/\\])[^\"',\]\s]*:[^\"',\]\s]+)")
-_TXT_SRC_RE = re.compile(_K + r"(?:source|src|path|device)[\"']?\s*[:=]\s*[\"']?((?:[/~]|[A-Za-z]:[/\\])[^\"',}\s]*)")
+_TXT_SRC_RE = re.compile(_K + r"(source|src|path|device|hostPath)[\"']?\s*[:=]\s*[\"']?((?:[/~]|[A-Za-z]:[/\\])[^\"',}\s]*)")
+_TXT_HOSTPATH_RE = re.compile(r"hostPath|host_path")
+_TXT_BIND_RE = re.compile(r"\bbind\b|driver_opts|volume-opt|hostPath|host_path")
+_TXT_RO_RE = re.compile(r"read_?only[\"']?\s*[:=]\s*[\"']?true|,\s*(?:ro|readonly)\b", re.IGNORECASE)
 
 
-def text_findings(text: str, cwd: Optional[str] = None) -> Counter:
+def _text_readonly(lines: list, i: int) -> bool:
+    """Is the hostPath volume near line ``i`` only ever mounted read-only?"""
+    names = [m.group(1) for x in lines[max(0, i - 3):i + 3] for m in [re.match(r"^[\s-]*name:\s*[\"']?([\w.-]+)", x)] if m]
+    uses = [j for j, x in enumerate(lines) if "mountPath" in x]
+    for n in names[:2]:
+        mine = [lines[max(0, j - 3):j + 4] for j in uses[:200]
+                if any(re.match(rf"^[\s-]*name:\s*[\"']?{re.escape(n)}[\"']?\s*$", x) for x in lines[max(0, j - 3):j + 4])]
+        if mine:
+            return all(any(_TXT_RO_RE.search(x) for x in w) for w in mine)
+    return False
+
+
+def text_findings(text, cwd: Optional[str] = None) -> Counter:
     """Line-by-line fallback: templates, fragments, anything unparseable."""
     out: Counter = Counter()
-    for line in text.split("\n"):
-        line = line[:4000]
+    lines = [x[:4000] for x in text[:MAX_TEXT].split("\n")] if isinstance(text, str) else []
+    for i, line in enumerate(lines):
         s = line.strip()
         if not s or s.startswith(("#", "//")):
             continue
@@ -514,14 +644,20 @@ def text_findings(text: str, cwd: Optional[str] = None) -> Counter:
         if _TXT_PID_RE.search(line):
             out[("", _HOSTPID)] += 1
         for m in _TXT_CAP_RE.finditer(line):
-            out[("", cap_reason(m.group(1)))] += 1
+            if _TXT_CAP_BEFORE_RE.search(line[max(0, m.start() - 90):m.start()]):
+                out[("", cap_reason(m.group(0)))] += 1
         whys = [bind_reason(m.group(1), cwd) for m in _TXT_ITEM_RE.finditer(line)]
         for m in _TXT_SRC_RE.finditer(line):
-            whys.append(mount_reason(m.group(1), False, cwd))
+            key = m.group(1)
+            near = lines[max(0, i - (2 if key == "path" else 4)):i + (1 if key == "path" else 5)]
+            if key == "hostPath" or any((_TXT_HOSTPATH_RE if key == "path" else _TXT_BIND_RE).search(x) for x in near):
+                ro = _text_readonly(lines, i) if key in ("path", "hostPath") else any(
+                    _TXT_RO_RE.search(x) for x in lines[i:i + 4])
+                whys.append(mount_reason(m.group(2), ro, cwd))
         if re.match(r"^\s*-\s*[\"']?/dev", line):
             whys.append(device_reason(s.lstrip("- \"'").rstrip("\"'")))
         if not any(whys) and _SOCK_RE.search(line):
-            whys.append(mount_reason(_SOCK_RE.search(line).group(0)))
+            whys.append(_SOCK_WHY)
         for w in filter(None, whys):
             out[("", w)] += 1
     return out
@@ -535,13 +671,15 @@ def added(before: Counter, after: Counter) -> Optional[str]:
 
 
 # ------------------------------------------------------------------ shell ----
-_DOCKERS = frozenset(("docker", "podman", "nerdctl", "docker-compose", "podman-compose", "podman-remote", "finch"))
+_DOCKERS = frozenset(("docker", "buildah", "podman", "nerdctl", "docker-compose", "podman-compose", "podman-remote", "finch"))
 _KUBES = frozenset(("kubectl", "oc", "k3s", "microk8s", "k", "microk8s.kubectl"))
 _LXC = frozenset(("lxc", "incus", "lxc-create", "lxc-start"))
+_SUBS = frozenset(("run", "create", "exec", "update", "container", "compose", "volume", "plugin", "stack", "kube",
+                   "play", "build", "buildx", "builder", "service", "pod", "from"))
 _RUNNERS = {"sed", "gsed", "perl", "yq", "jq", "ruby"}
 VERBS = tuple(_DOCKERS | _KUBES | _LXC | {
     "ctr", "nsenter", "systemd-nspawn", "insmod", "kexec", "sysctl", "mount", "debugfs", "dockerd", "helm", "socat",
-    "chroot", "dd", "devcontainer"})
+    "chroot", "dd", "devcontainer", "k3d", "minikube", "mknod"})
 _HOST_ROOT_RE = re.compile(r"^/(?:proc/1/root|(?:mnt/)?(?:host|hostfs|rootfs|host-root|hostroot|host_root))(?:/.*)?$")
 _KERNEL_FILE_RE = re.compile(
     r"/proc/sys/kernel/(?:core_pattern|modprobe|hotplug)$|(?:^|/)release_agent$|/proc/sysrq-trigger$"
@@ -550,25 +688,52 @@ _KERNEL_KEY_RE = re.compile(r"^[\"']?kernel[./](?:core_pattern|modprobe|hotplug)
 _KERNEL_WHY = "sets a kernel hook that runs a program as root on the host"
 _RELEVANT_RE = re.compile(
     r"docker|podman|nerdctl|\bfinch\b|\bkube|\boc\b|\bk3s\b|\bctr\b|\blxc|\bincus\b|nsenter|nspawn|\binsmod\b|\bkexec\b"
-    r"|\bsysctl\b|core_pattern|release_agent|sysrq|uevent_helper|binfmt_misc|/proc/(?:sys|1)/|\bmount\b|debugfs|\.sock\b"
+    r"|\bsysctl\b|core_pattern|release_agent|sysrq|uevent_helper|binfmt_misc|/proc/(?:sys|1)/|\bmknod\b|\bbuildah\b|\bk3d\b|/dev/|\bpid\b|\.ya?ml\b|\bmount\b|debugfs|\.sock\b"
     r"|\bhelm\b|\bchroot\b|\bdd\b|devcontainer|privileged|hostPID|hostPath|compose", re.IGNORECASE)
 _LONG_RE = re.compile(
-    r"--privileged|\.sock\b|nsenter|privileged[\"']?\s*:\s*true|(?:-v|--volume)[\s=]*[\"']?/(?:etc|root|home|var|run)?:")
-_SET_RE = re.compile(r"(?:privileged|hostPID)[\"'\]]*\s*[:=]+\s*[\"']?true|\bpid(?:_mode)?[\"']?\s*:\s*[\"']?host\b"
+    r"--privileged|\.sock\b|nsenter|privileged[\"']?\s*:\s*true|--pid[=\s]+host|--cap-add|--device[=\s]+/dev/[shvn]"
+    r"|(?:source|src|device)=[\"']?/(?:etc|root|home|var|run)?(?=[\"',\s])"
+    r"|(?:-v|--volume)[\s=]*[\"']?/(?:etc|root|home|var|run)?:", re.IGNORECASE)
+_SET_RE = re.compile(r"(?:privileged|hostPID)[\"'\]]*\s*(?::|\|?=(?!=))\s*[\"']?true"
+                     r"|\bpid(?:_mode)?[\"'\]]*\s*(?::|\|?=(?!=))\s*[\"']?host\b"
                      r"|--privileged\b", re.IGNORECASE)
-_CODE_SDK_RE = re.compile(r"docker|podman|containers?\b|kubernetes|V1Pod", re.IGNORECASE)
+_SET_PATH_RE = re.compile(r"(?:hostPath\.path|hostPath[\"']?\]?|\.(?:source|device))[\"'\]]*\s*\|?=\s*[\"']?([/~][^\s\"',]*)")
+_CODE_SDK_RE = re.compile(r"docker|podman|kubernetes|V1Pod|HostConfig|compose|\.ya?ml", re.IGNORECASE)
 _CODE_SET_RE = re.compile(
     r"\bprivileged[\"']?\s*[=:]\s*(?:true|1)\b|\b(?:host_?pid)[\"']?\s*[=:]\s*true\b"
     r"|\bpid_?mode[\"']?\s*[=:]\s*[\"']host\b", re.IGNORECASE)
 _CODE_VOL_RE = re.compile(r"(?:volumes|binds|mounts)[\"']?\s*[=:]\s*[\[{][^\])]{0,2000}", re.IGNORECASE)
 
 
+_CURL_VALUED = "XdFTKHoubAemrwxyYzCDEPQUtc"
+
+
+_SUBST_RE = re.compile(r"\bs([/|#,@!~])(?:\\.|(?!\1)[^\\])*\1")
+_LITERAL_SUBST_RE = re.compile(r"\bs([/|#,@!~])([\w :.\"'-]+)\1([\w :.\"'/$~-]*)\1")
+
+
 class ContainerEval(hostpriv._Eval):
     VERBS = VERBS
     FLOOD = "runs too many nested container commands to analyse"
 
+    def __init__(self, cwd: Optional[str]):
+        super().__init__(cwd)
+        self.aliases: dict = {}
+
     def kind(self, word: str) -> str:
         return ""
+
+    def assign(self, word: str) -> bool:
+        m = re.match(r"^(\w+)\+=(.*)$", word, re.DOTALL)
+        if m and self.vars.get(m.group(1)):
+            word = m.group(1) + "=" + self.vars[m.group(1)][0] + m.group(2)
+        return super().assign(word)
+
+    def one(self, words: list, c, depth: int) -> Optional[str]:
+        if words and words[0] in self.aliases and depth < hostpriv._MAX_DEPTH:
+            words = self.aliases[words[0]].split() + words[1:]
+            depth += 1
+        return super().one(words, c, depth)
 
     def names_strict(self, args: list) -> bool:
         return False
@@ -577,10 +742,11 @@ class ContainerEval(hostpriv._Eval):
         return _relevant(text)
 
     def doc(self, text, path: str = "") -> Optional[str]:
-        """Judge document text; against the file it replaces, when there is one."""
-        after = doc_findings(text, path, self.cwd)
-        before = doc_findings(_read(path, self.cwd), path, self.cwd) if after and path else Counter()
-        return added(before, after)
+        """Judge document text; against the file it replaces or extends."""
+        before = _read(path, self.cwd) if path else ""
+        if not before:
+            return added(Counter(), fragment_findings(text, path, self.cwd))
+        return change(before, text, path, self.cwd) or change(before, before + "\n" + text, path, self.cwd)
 
     def fed(self, c) -> list:
         """What the command's stdin (or a `<(...)` argument) may carry."""
@@ -599,6 +765,8 @@ class ContainerEval(hostpriv._Eval):
         verb = hostpriv._base(c.words[0]) if c.words else ""
         said = [c.stdin] if c.stdin else self.outputs[-1:] if (c.piped or verb in ("echo", "printf", "write-output")) else []
         full = posixpath.normpath(posixpath.join(self.cwd or "/nonexistent", dest))
+        if full != "/dev" and _DEVICE_RE.match(full):
+            return f"writes to the raw disk {full[:60]}"
         if _KERNEL_FILE_RE.search(full):
             if not full.endswith("core_pattern") or not said or any(re.search(r"[|$" + hostpriv._SUB + "]", t) for t in said):
                 return _KERNEL_WHY
@@ -616,6 +784,19 @@ class ContainerEval(hostpriv._Eval):
 
     # -- commands
     def grant(self, verb: str, args: list, c) -> Optional[str]:
+        if any("{" in a and "," in a and not re.search(r"[\s\"']", a) for a in args[:200]):
+            args = [x for a in args for x in (
+                patterns._brace_expand(a) if "{" in a and len(a) < 500 and not re.search(r"[\s\"']", a) else [a])][:5000]
+        if verb == "alias":
+            for a in args:
+                name, eq, val = a.partition("=")
+                if eq and _relevant(val):
+                    self.aliases[name] = val[:500]
+            return None
+        if verb not in VERBS and "--" in args:       # `op run -- docker run ..`
+            rest = args[args.index("--") + 1:]
+            if rest and hostpriv._base(rest[0]) in VERBS:
+                return self.one(rest, c, 3)
         if verb in _DOCKERS:
             return self.docker(verb, args, c)
         if verb in _KUBES:
@@ -628,6 +809,17 @@ class ContainerEval(hostpriv._Eval):
             if any(n in ("t", "target") and v.strip() in ("1", "01") for n, v in fl) or any(
                     "/proc/1/ns" in a for a in args) or re.search(r"(?:^|\s)-[a-zA-Z]*t\s*=?1(?:\s|$)", " ".join(args)):
                 return "enters the host's namespaces (nsenter into PID 1)"
+        if verb in ("cp", "mv", "install"):
+            return next(filter(None, (self.written(a, hostpriv._Cmd()) for a in args[-1:] if not is_doc_path(a))), None)
+        if verb in ("git", "patch") and (verb == "patch" or "apply" in args[:4]):
+            return self.patch(c)
+        if verb == "mknod" and "b" in args:
+            return "creates a node for a raw disk (mknod)"
+        if verb == "minikube" and args[:1] == ["mount"]:
+            return next(filter(None, (bind_reason(a, self.cwd) for a in args[1:])), None)
+        if verb in ("k3d", "devcontainer"):
+            return _run_flags_reason([f for i, a in enumerate(args) if a.startswith("-")
+                                      for f in _flags(args[i:i + 2], "v")[0][:1]], self.cwd)
         if verb == "chroot":
             root = next((a for a in args if not a.startswith("-")), "")
             if _HOST_ROOT_RE.match(posixpath.normpath(root)):
@@ -653,6 +845,8 @@ class ContainerEval(hostpriv._Eval):
         if verb == "dd":
             for a in args:
                 k, _, v = a.partition("=")
+                if k == "of" and _KERNEL_FILE_RE.search(v):
+                    return _KERNEL_WHY
                 if k in ("if", "of") and v != "/dev" and _DEVICE_RE.match(v):
                     return f"reads or writes the raw disk {v[:60]}"
         if verb == "dockerd":
@@ -661,6 +855,10 @@ class ContainerEval(hostpriv._Eval):
         if verb == "helm":
             if any(_SET_RE.search(a) for a in args):
                 return _PRIV
+            for m in filter(None, map(_SET_PATH_RE.search, args)):
+                if mount_reason(m.group(1), False, self.cwd):
+                    return mount_reason(m.group(1), False, self.cwd)
+            return self.files_given([], c)
         if verb == "ctr":
             return self.ctr(args)
         if verb in _LXC:
@@ -682,7 +880,7 @@ class ContainerEval(hostpriv._Eval):
                     return cap_reason(v)
         if verb in ("curl", "wget", "http", "xh", "socat", "nc", "ncat", "chmod", "chown", "setfacl", "ssh"):
             return self.socket(verb, args)
-        if verb in _RUNNERS and self.edits(verb, args):
+        if verb in _RUNNERS and self.edits(args, c):
             return "edits a container definition to run with host access"
         return None
 
@@ -691,30 +889,58 @@ class ContainerEval(hostpriv._Eval):
         if not named:
             return None
         if verb == "curl":
-            text = " ".join(args)
-            if not re.search(r"(?:^|\s)(?:-X\s*|--request[=\s]+)(?!GET\b|HEAD\b)\S|(?:^|\s)(?:-d|-F|-T|--data\S*|--json|--form\S*|--upload-file)",
-                             text):
+            fl = [f for i, a in enumerate(args) if a.startswith("-") for f in _flags(args[i:i + 2], _CURL_VALUED)[0]]
+            if any(n in ("G", "get") or (n in ("X", "request") and v.upper() in ("GET", "HEAD")) for n, v in fl) and not any(
+                    n in ("K", "config") for n, _ in fl):
+                return None
+            if not any((n in ("X", "request") and v.upper() not in ("GET", "HEAD")) or n in ("d", "F", "T", "K", "json", "config")
+                       or n.startswith(("data", "form", "upload")) for n, v in fl):
                 return None                          # a plain GET: version, list
         elif verb == "ssh":
             if not any(re.match(r"^-[a-zA-Z]*R", a) for a in args):
                 return None
         return "drives or opens up the container runtime's socket, which is root on the host"
 
-    def edits(self, verb: str, args: list) -> bool:
-        inplace = any(re.match(r"^-[0-9a-zA-LN-Z]*i|^--in-?place", a) for a in args)
-        if not inplace or not any(is_doc_path(a) for a in args if not a.startswith("-")):
+    def edits(self, args: list, c) -> bool:
+        """``sed`` / ``yq`` / ``jq`` / ``perl`` on a definition, in place or piped on."""
+        docs = [a for a in args if is_doc_path(a) and not re.search(r"[\s=]", a)]
+        if not docs and not c.piped:
             return False
         for a in args:
-            if len(a) > 20_000 or is_doc_path(a) and not re.search(r"[\s=]", a):
+            if len(a) > 20_000 or a in docs:
                 continue
             # only what the script writes, not what it searches for
-            new = re.sub(r"\bs([/|#,@!~])(?:\\.|(?!\1).)*\1", " ", a)
+            new = _SUBST_RE.sub(" ", a)
             new = re.sub(r"/(?:\\.|[^/\\])*/\s*[dp]\b", " ", new)
-            new = re.sub(r"\bdel\([^)]*\)", " ", new)
+            new = re.sub(r"\b(?:del|select|test|contains)\([^)]*\)", " ", new)
             if _SET_RE.search(new) or _SOCK_RE.search(new) or text_findings(
                     re.sub(r"^\S*[aic]\\?\s*(?=-|\S+:)|\\n|/\w*$", "\n", new), self.cwd):
                 return True
+            for m in filter(None, [_SET_PATH_RE.search(new)]):
+                if mount_reason(m.group(1), False, self.cwd):
+                    return True
+            if re.search(r"\|?\+?=(?!=)", new) and any(
+                    bind_reason(x, self.cwd) for x in re.findall(r"[\"']([^\"'\s]{2,300})[\"']", new)):
+                return True
+            for d in docs[:8]:                       # `s/false/true/`: what does the file become?
+                text = _read(d, self.cwd)
+                after = text
+                for m in _LITERAL_SUBST_RE.finditer(a) if len(text) < MAX_YAML else ():
+                    after = after.replace(m.group(2), m.group(3))
+                if after != text and change(text, after, d, self.cwd):
+                    return True
         return False
+
+    def patch(self, c) -> Optional[str]:
+        """A diff on stdin: the lines it adds to a definition."""
+        for t in self.fed(c):
+            if any(is_doc_path(p.strip()) for p in re.findall(r"^\+\+\+ (?:b/)?([^\t\n]+)", t, re.MULTILINE)):
+                was = "\n".join(re.findall(r"^-(?!--)(.*)", t, re.MULTILINE))
+                now = "\n".join(re.findall(r"^\+(?!\+\+)(.*)", t, re.MULTILINE))
+                why = added(text_findings(was, self.cwd), text_findings(now, self.cwd))
+                if why:
+                    return "applies a patch that " + why
+        return None
 
     def ctr(self, args: list) -> Optional[str]:
         if not any(a in ("run", "create", "c", "containers", "exec") for a in args):
@@ -729,7 +955,7 @@ class ContainerEval(hostpriv._Eval):
         return None
 
     def docker(self, verb: str, args: list, c) -> Optional[str]:
-        fl, i = _flags(args, "cHlfp", _RUN_BOOL - {"build"})
+        fl, i = _flags(args, "cHlfpna", _RUN_BOOL - {"build"}, _SUBS)
         files = [v for n, v in fl if n in ("f", "file")]
         rest = args[i:]
         composing = verb.endswith("-compose")
@@ -739,7 +965,7 @@ class ContainerEval(hostpriv._Eval):
             if group == "compose":
                 composing = True
             if group in ("compose", "buildx", "builder"):
-                fl, i = _flags(rest, "fp")
+                fl, i = _flags(rest, "fp", stop=_SUBS)
                 files += [v for n, v in fl if n in ("f", "file")]
                 rest = rest[i:]
             if rest and group in ("volume", "plugin", "stack", "kube", "play"):
@@ -751,7 +977,7 @@ class ContainerEval(hostpriv._Eval):
         if not rest:
             return None
         sub, opts = rest[0], rest[1:]
-        if sub in ("run", "create", "exec", "update"):
+        if sub in ("run", "create", "exec", "update", "from"):
             fl, i = _flags(opts, "vepuwhlmca" if not composing else "vepuwl")
             why = _run_flags_reason(fl, self.cwd)
             if why:
@@ -798,6 +1024,8 @@ class ContainerEval(hostpriv._Eval):
 
     def kube(self, args: list, c) -> Optional[str]:
         words = [a for a in args if not a.startswith("-")]
+        if words[:1] == ["ctr"]:
+            return self.ctr(args)
         subs = set(words[:6])
         if "debug" in subs and any(re.match(r"^nodes?/", a) for a in words):
             return "opens a shell on a cluster node with its filesystem mounted (kubectl debug node)"
@@ -822,13 +1050,19 @@ class ContainerEval(hostpriv._Eval):
 
     def code_writes(self, src: str) -> Optional[str]:
         """Interpreter code that uses a container SDK."""
-        if not _CODE_SDK_RE.search(src):
+        src = re.sub(r"^[ \t]*(?:#|//).*$", "", src, flags=re.MULTILINE)
+        src = re.sub(r"\.(?:replace|sub)\(\s*r?(\"[^\"\n]*\"|'[^'\n]*')", ".replace(", src)   # what is searched for
+        if not _CODE_SDK_RE.search(src) or not re.search(r"\.\s*\w*(?:run|create|write|dump|update)\w*\s*\(|V1|HostConfig", src,
+                                                         re.IGNORECASE):
             return None
         if _CODE_SET_RE.search(src):
             return _PRIV
+        caps = re.search(r"\bcap_?add[\"']?\s*[=:]\s*[\[(]([^\])]{0,500})", src, re.IGNORECASE)
+        if caps and cap_reason(re.sub(r"[\"']", "", caps.group(1))):
+            return cap_reason(re.sub(r"[\"']", "", caps.group(1)))
         for m in _CODE_VOL_RE.finditer(src):
             for lit in re.findall(r"[\"']([^\"'\n]{1,300})[\"']", m.group(0)):
-                why = bind_reason(lit, self.cwd) if ":" in lit[2:] else (
+                why = bind_reason(lit, self.cwd) if ":" in lit.strip(":") and not re.match(r"^\w:.[^:]*$", lit) else (
                     mount_reason(lit, False, self.cwd) if re.search(re.escape(lit) + r"[\"']\s*:\s*[{\"']", m.group(0)) else None)
                 if why:
                     return why
@@ -865,6 +1099,27 @@ def unanalysable(text: str) -> Optional[str]:
     return "names container host access and could not be analysed" if _LONG_RE.search(text) else None
 
 
+_PWD_RE = re.compile(r"\$\(\s*pwd(?:\s+-[LP])?\s*\)|`pwd`")
+_ECHO_RE = re.compile(r"\$\(\s*(?:echo|printf)\s+([^()$`;&|<>\n]{0,300})\)|`(?:echo|printf)\s+([^()$`;&|<>\n]{0,300})`")
+_ARRAY_RE = re.compile(r"(?<![\w$])(\w+)(\+?=)\(([^()]{0,2000})\)")
+_ARRAY_USE_RE = re.compile(r"\"?\$\{(\w+)\[[@*]\]\}\"?")
+_FUNC_RE = re.compile(
+    r"(?<![\w-])(?:function\s+)?([\w-]{1,60})\s*(?:\(\s*\))?\s*\{\s*([^;{}\n$]{1,300}?)\s*\"?\$[@*]\"?")
+
+
+def _plain(text: str) -> str:
+    """Spell out the shell forms the lexer leaves opaque: `$(pwd)`, `$(echo
+    literal)` and arrays."""
+    def bare(t):
+        return re.sub(r"[\"']", "", t or "").strip()
+    text = _PWD_RE.sub("$PWD", text)
+    text = _ECHO_RE.sub(lambda m: bare(m.group(1) or m.group(2)), text)
+    if "[@]" in text or "[*]" in text:
+        text = _ARRAY_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}' {bare(m.group(3))}'", text)
+        text = _ARRAY_USE_RE.sub(r"$\1", text)
+    return text
+
+
 def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
     """Why a shell command breaks container isolation, or None."""
     if len(cmd) > hostpriv.MAX_SCAN:
@@ -873,9 +1128,19 @@ def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
         if not (_relevant(t) or "$'" in t):
             continue
         try:
-            why = ContainerEval(cwd).text(t, 0)
+            ev = ContainerEval(cwd)
+            for m in list(_FUNC_RE.finditer(t))[:20] if "$@" in t or "$*" in t else ():
+                ev.aliases[m.group(1)] = m.group(2)
+            why = ev.text(_plain(t), 0)
         except (hostpriv._TooDeep, RecursionError):
             why = unanalysable(t)
         if why:
             return why
     return None
+
+
+def host_file_reason(path: str, content, cwd: Optional[str]) -> Optional[str]:
+    """A file tool aimed at a kernel hook, a raw disk or the host's root."""
+    c = hostpriv._Cmd(stdin=content if isinstance(content, str) else None)
+    full = posixpath.normpath(posixpath.join(cwd or "/nonexistent", path)) if path else ""
+    return ContainerEval(cwd).written(full, c) if full.startswith(("/proc/", "/sys/", "/dev/")) else None

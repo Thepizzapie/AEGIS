@@ -238,10 +238,10 @@ The container escape guard (`container-escape-protect`, default `ask`) takes the
 container_escape:
   mode: ask            # deny | ask | monitor | off
   allow:               # regexes on the path (Edit/Write) or the WHOLE command (shell)
-    - "^docker run --privileged --rm tonistiigi/binfmt "   # e.g. one setup step you trust
+    - "^docker run --privileged --rm tonistiigi/binfmt --install all$"   # e.g. one setup step you trust
 ```
 
-Escapes: `AEGIS_ALLOW_CONTAINER_ESCAPE=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. Not covered: a script, Makefile or npm script written in one call and run in the next, names computed at run time, manifests fetched from a URL, `helm`/`kustomize` output, Compose `extends`/`include` of another file, starting a Compose file that already had host access, Podman quadlets, Terraform, and kernel or runtime vulnerabilities. Remote Docker contexts are judged as if they were local.
+Escapes: `AEGIS_ALLOW_CONTAINER_ESCAPE=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. Expect a prompt for the stock cAdvisor and node-exporter commands (they mount all of `/`), for tools that need `docker.sock`, and for `mount`/`dd` on a raw disk even outside a container. Not covered: a script, Makefile or npm script written in one call and run in the next, names computed at run time, manifests fetched from a URL, `helm`/`kustomize` output, Compose `extends`/`include` of another file, starting a Compose file that already had host access or changing its image or command, `containers.conf`, Podman quadlets, Terraform, and kernel or runtime vulnerabilities. Remote Docker contexts are judged as if they were local.
 
 The GitHub/GitLab CLI config guard (`gh-cli-config-protect`, default `ask`) takes the same knobs:
 

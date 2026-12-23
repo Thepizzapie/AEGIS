@@ -324,7 +324,7 @@
 # AEGIS_ALLOW_CONTAINER_ESCAPE=1 or a trailing '# aegis-allow'.
 #   container_escape:
 #     mode: ask            # deny | ask (default) | monitor | off
-#     allow: ['^docker run --privileged --rm tonistiigi/binfmt ']
+#     allow: ['^docker run --privileged --rm tonistiigi/binfmt --install all$']
 
 default_action: allow
 on_error: allow

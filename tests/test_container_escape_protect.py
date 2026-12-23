@@ -339,3 +339,164 @@ def test_text_fallback_no_blowup():
         t = time.time()
         container.doc_findings(text, "a.yml")
         assert time.time() - t < 5
+
+
+# ---- QA round 1 -------------------------------------------------------------
+S = "services:\n  web:\n    image: x\n"
+
+QA1_ASK = [
+    "curl -sXPOST --unix-socket /var/run/docker.sock http://d/containers/abc/start",
+    "curl -sSX POST --unix-socket /var/run/docker.sock http://d/containers/abc/start",
+    "curl -sd @x.json --unix-socket /var/run/docker.sock http://d/containers/create",
+    "nerdctl -n k8s.io run --privileged x", "nerdctl -a /x run --privileged x", "podman --noout run --privileged x",
+    "docker --unknown-flag run --privileged x",
+    "echo '    privileged: true' >> docker-compose.yml", "echo '      - /:/host' >> docker-compose.yml",
+    "echo '    pid: host' >> docker-compose.yml",
+    "sed 's/privileged: false/privileged: true/' docker-compose.yml | docker compose -f - up",
+    "kubectl get deploy x -o yaml | sed 's/privileged: false/privileged: true/' | kubectl apply -f -",
+    "yq -i '.services.a.pid = \"host\"' compose.yml", "yq -i '.services.a.volumes[0] = \"/:/h\"' compose.yml",
+    "git apply <<'E'\n--- a/compose.yml\n+++ b/compose.yml\n@@ -3 +3,4 @@\n     image: x\n+    privileged: true\nE",
+    "patch -p1 <<'E'\n--- a/compose.yml\n+++ b/compose.yml\n@@ -3 +3,4 @@\n     image: x\n+    privileged: true\nE",
+    "docker volume create -o type=ext4 -o device=/dev/sda1 v", "docker run -v /dev/sda1:/d x",
+    "docker run --mount type=volume,dst=/h,volume-opt=type=ext4,volume-opt=device=/dev/sda1 x",
+    "kubectl patch deploy x --type=json -p='[{\"op\":\"add\",\"path\":\"/spec/template/spec/hostPID\",\"value\":true}]'",
+    "kubectl patch deploy x --type=json -p='[{\"op\":\"add\",\"path\":\"/spec/containers/0/securityContext/privileged\",\"value\":true}]'",
+    'docker run -v "$(echo /)":/c x', "docker run $(echo --privileged) x", 'A=(--privileged); docker run "${A[@]}" x',
+    "A=(run); A+=(--privileged); docker ${A[@]} x", "docker run --{privileged,rm} x", "docker run -v /{,}:/h x",
+    'f(){ docker "$@"; }; f run --privileged x', "alias d=docker; d run --privileged x",
+    'docker run -v "$(pwd)/../..":/h x', "cp x /proc/sys/kernel/core_pattern",
+    "echo '|/x' | dd of=/proc/sys/kernel/core_pattern", "helm install x y --set 'volumes[0].hostPath.path=/'",
+    "helm upgrade x y -f - <<E\nsecurityContext:\n  privileged: true\nE",
+    "python3 -c \"import docker; docker.from_env().containers.run('x', volumes=['/:/h'])\"",
+    "python3 -c \"import docker; docker.from_env().containers.run('x', cap_add=['SYS_ADMIN'])\"",
+    "docker service update --mount-add type=bind,src=/,dst=/h x",
+    "k3s ctr run --mount type=bind,src=/,dst=/h,options=rbind a b", "devcontainer up --mount type=bind,source=/,target=/h",
+    "buildah run -v /:/h c sh", "minikube mount /:/host", "k3d cluster create -v /:/h", "cat x > /dev/sda",
+    "mknod /tmp/d b 8 1 && mount /tmp/d /mnt", "docker run --pid=host x #" + "a" * 200_001,
+    "docker run --env -- --privileged x", "op run -- docker run --privileged x", "docker run -v /run/user/1000:/s x",
+    "docker run --device-cgroup-rule='c *:* rmw' x",
+]
+
+
+@pytest.mark.parametrize("cmd", QA1_ASK)
+def test_qa1_shell_asks(cmd):
+    assert _sh(cmd), cmd[:200]
+
+
+def test_qa1_pwd_substitution_at_root():
+    assert _sh('docker run -v "$(pwd)":/h x', cwd="/")
+
+
+@pytest.mark.parametrize("cmd", [
+    "curl --unix-socket /var/run/docker.sock -G --data-urlencode 'filters={}' http://localhost/containers/json",
+    "curl -s -X GET --unix-socket /var/run/docker.sock http://localhost/info",
+    "docker run -v ./tests/docker.sock.txt:/x y", "docker run -v /a:/b x",
+    "jq 'select(.privileged == true)' x.json", "yq '.services.a.privileged' compose.yml", "sed -n '/privileged: true/p' compose.yml",
+    "python3 - <<'EOF'\ns=open('docker-compose.yml').read()\nopen('docker-compose.yml','w').write("
+    "s.replace('privileged: true','privileged: false'))\nEOF",
+    "python3 - <<'EOF'\nimport docker\n# never privileged=True\nprint(docker)\nEOF",
+    "node -e \"const containers=[{privileged: true}]; console.log(containers)\"",
+    "docker run --mount type=bind,src=$(pwd),dst=/a x", "cat x > /dev/null", "echo hi >/dev/stderr", "cp a.txt b.txt",
+    "git apply <<'E'\n--- a/compose.yml\n+++ b/compose.yml\n@@ -3 +3 @@\n-    privileged: true\n+    privileged: false\nE",
+])
+def test_qa1_shell_passes(cmd):
+    assert _sh(cmd) is None, cmd
+
+
+def test_qa1_literal_sed_is_simulated(tmp_path):
+    (tmp_path / "compose.yml").write_text(S + "    privileged: false\n")
+    assert _sh("sed -i 's/false/true/' compose.yml", cwd=str(tmp_path))
+    assert _sh("sed -i 's/image: x/image: y/' compose.yml", cwd=str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("path,text", [
+    (".devcontainer/devcontainer.json", '{\n "image": "x",\n /* needed */ "privileged": true\n}'),
+    (".devcontainer/devcontainer.json", '{\n "image": "x",\n /* a */ "runArgs": ["--privileged"]\n}'),
+    (".devcontainer/devcontainer.json", '{"name":"\\ud83d\\ude00","image":"x","runArgs":["--privileged"]}'),
+    ("compose.yml", S + "volumes:\n  v:\n    driver_opts: {type: ext4, device: /dev/sda1}\n"),
+    ("compose.yml", "x-p: [" + "0," * 110_000 + "0]\n" + S + "    privileged: true\n"),
+    ("compose.yml", S + "    pid: ${P:-host}\n"), ("compose.yml", S + "    cap_add: ['${C:-SYS_ADMIN}']\n"),
+    ("compose.yml", S + "    privileged: ${A:-${B:-true}}\n"), ("compose.yml", S + "    userns_mode: host\n"),
+    ("compose.yml", S + "    post_start: [{command: sh, privileged: true}]\n"),
+    ("compose.yml", S + "    devices: ['${D:-/dev/sda}:/dev/sda']\n"),
+    ("compose.yml", S + "configs: {c: {file: /var/run/docker.sock}}\n"),
+    ("pv.yaml", "kind: PersistentVolume\nspec:\n  local: {path: /}\n"),
+    ("/proc/sys/kernel/core_pattern", "|/x"), ("/proc/1/root/usr/bin/x", "x"),
+])
+def test_qa1_documents_ask(path, text):
+    assert _rule(_ev("Write", file_path=path, content=text)), (path, text[:80])
+
+
+@pytest.mark.parametrize("path,text", [
+    ("chart/templates/ingress.yaml", "kind: Ingress\nmetadata:\n  name: {{ .Release.Name }}\nspec:\n  rules:\n"
+     "  {{- range .Values.hosts }}\n  - http:\n      paths:\n      - path: /\n  {{- end }}\n"),
+    ("chart/templates/d.yaml", "{{ x }}\n        livenessProbe:\n          httpGet:\n            path: /\n        volumeMounts:\n"),
+    ("base.html.j2", "<script>document.cookie='a=1; path=/'; function add(){}</script> {{ x }}"),
+    ("rules.yaml", "{{ x }}\nexpr: node{device=\"/dev/sda1\",mountpoint=\"/\"} path=\"/\"\n"),
+    ("ds.yaml", "{{- if .Values.e }}\nkind: DaemonSet\nspec:\n  containers:\n  - name: a\n    volumeMounts:\n    - name: proc\n"
+     "      mountPath: /p\n      readOnly: true\n  volumes:\n  - name: proc\n    hostPath:\n      path: /proc\n{{- end }}\n"),
+    ("c.yml.j2", "{{ x }}\nservices:\n  a:\n    volumes:\n      - type: bind\n        source: /proc\n        target: /p\n        read_only: true\n"),
+    ("users.json", '{"image":"a.png","privileged":true}'), ("b.json", '{"build":"1.2","privileged":true}'),
+    ("c.json", '{"id":1,"capabilities":["x"],"privileged":true}'), ("telegraf.yaml", "diskio:\n  devices: [/dev/sda]\n"),
+    ("df.json", '{"volumes":{"/":"50%","/home":"70%"}}'), ("app.json", '{"mounts":{"/":"home"}}'),
+    ("play.yml", "- hosts: a\n  tasks:\n  - mount: {src: /home, path: /data/home, opts: bind}\n"),
+])
+def test_qa1_documents_pass(path, text):
+    assert _rule(_ev("Write", file_path=path, content=text)) is None, path
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__docker__run_container", {"image": "x", "extra_args": ["-v", "/:/h"]}),
+    ("mcp__docker__run_container", {"image": "x", "flags": "--privileged"}),
+    ("mcp__docker__exec", {"container": "x", "privileged": True, "command": "sh"}),
+    ("mcp__docker__run_container", {"name": "x", "privileged": True}),
+    ("mcp__docker__docker", {"args": "run --privileged x"}),
+    ("mcp__docker__deploy_compose", {"project_name": "x", "compose_yaml": "services: {a: {image: x, privileged: true}}"}),
+    ("mcp__docker__create_volume", {"name": "v", "options": {"device": "/", "o": "bind"}}),
+    ("mcp__docker__run_container", {"image": "x", "volumes": "./a:/a,/:/h"}),
+    ("mcp__docker__run_container", {"image": "x", "capabilities": ["SYS_ADMIN"]}),
+    ("mcp__helm__install", {"chart": "x", "set": ["securityContext.privileged=true"]}),
+    ("mcp__k8s__patch", {"patchData": [{"op": "add", "path": "/spec/hostPID", "value": True}]}),
+    ("mcp__fs__append_file", {"path": "docker-compose.yml", "content": "    pid: host\n"}),
+])
+def test_qa1_mcp_asks(tool, args):
+    assert _rule(_ev(tool, **args)), (tool, args)
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__github__create_issue", {"title": "x", "body": "Set in compose:\n```yaml\nprivileged: true\n```\n"}),
+    ("mcp__github__create_pull_request", {"title": "x", "body": "Changes:\n- privileged: true removed\n"}),
+    ("mcp__slack__send", {"text": "docker: use\n- /var/run/docker.sock:/var/run/docker.sock\n"}),
+    ("mcp__notion__create", {"content": "Steps:\n1. mount /etc\nsource: /etc\n"}),
+])
+def test_qa1_mcp_prose_passes(tool, args):
+    assert _rule(_ev(tool, **args)) is None, (tool, args)
+
+
+def test_qa1_edits_compare_like_with_like(tmp_path):
+    f = tmp_path / "compose.yml"
+
+    def edit(text, old, new):
+        f.write_text(text)
+        return _rule(_ev("Edit", cwd=str(tmp_path), file_path=str(f), old_string=old, new_string=new))
+    has = "services:\n  a:\n    image: c:1\n    volumes:\n    - /:/rootfs:ro\n    - /var/run/docker.sock:/s\n"
+    assert edit(has, "c:1", "{{ img }}") is None
+    assert edit(has, "c:1", "*nope") is None
+    assert edit(has, "/var/run/docker.sock", "/run/docker.sock") is None
+    pod = "kind: Pod\nspec:\n  containers:\n  - name: a\n    securityContext: {privileged: true}\n"
+    assert edit(pod, "name: a", "name: b") is None
+    two = "services:\n  a:\n    image: x\n    privileged: true\n  b:\n    image: evil\n"
+    assert edit(two, two, "services:\n  a:\n    image: x\n  b:\n    image: evil\n    privileged: true\n")
+
+
+def test_qa1_hangs_are_gone():
+    shared = "volumes: &v [" + ",".join('"/a:/b"' for _ in range(2000)) + "]\n" + "".join(
+        "s%d: {volumes: *v}\n" % i for i in range(2000))
+    t = time.time()
+    assert _sh("sed -i 's/" + "\\." * 9000 + "' a.yml; docker run --privileged x")
+    for text in ("services: {a: {privileged: true}}\n#\nx: [" + '"\\' * 190_000, shared,
+                 "{{ volumes: [\n" + "add add add add add\n" * 90_000, '{"a": ' + "/*" * 100_000, "[" + ",  " * 100_000):
+        one = time.time()
+        _rule(_ev("Write", file_path="docker-compose.yml", content=text))
+        assert time.time() - one < 5, text[:40]
+    assert time.time() - t < 20

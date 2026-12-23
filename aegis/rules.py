@@ -34197,6 +34197,12 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     on what it ADDS to the file on disk. MCP container tools are judged on
     their arguments.
 
+    A file is judged only where it defines containers (a ``services`` map,
+    ``kind`` + ``spec``, a ``securityContext``...), so ``privileged`` or
+    ``volumes`` in application data passes. Templates and fragments that do
+    not parse are read line by line. ``mount /dev/sdb1`` and ``dd`` to a disk
+    ask even outside a container: from inside one they are the way out.
+
     Passes: project and named-volume mounts, read-only monitoring mounts
     (``/proc``, ``/sys``, ``/var/lib/docker/containers`` with ``:ro``),
     ``--network host``, ``--ipc host``, ``SYS_PTRACE``/``NET_ADMIN``,
@@ -34211,7 +34217,16 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``kustomize``/``helm`` output, ``extends``/``include`` of another file;
     running a Compose file that already had host access; Podman quadlets;
     Terraform; a symlink to ``/`` created in the same command; remote Docker
-    contexts (judged as if local); kernel or runtime vulnerabilities."""
+    contexts (judged as if local); changing the image or command of a
+    container that already had host access; ``containers.conf``, dev-container
+    features other than docker-outside-of-docker; kernel or runtime
+    vulnerabilities.
+
+    QA round 1 (two independent reviewers) FAILED the first version: two
+    regex hangs, bundled curl flags, global flags hiding the subcommand,
+    JSONC, appended fragments, JSON Patch and MCP argument shapes passed,
+    while templates, application JSON and issue text asked. Every must-fix
+    finding is pinned in the tests."""
     cfg = getattr(policy, "container_escape", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
@@ -34221,6 +34236,9 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
     action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
 
     ev, shell_cmds, cwd = _shell_commands_of(ev)
+    if (ev.action == ActionClass.MCP and not shell_cmds and isinstance(ev.args.get("args"), str)
+            and _CONTAINER_TOOL_RE.search(str(ev.tool or ""))):
+        shell_cmds = [ev.args["args"]]
     why, subject = None, ""
     for shell_cmd in shell_cmds:
         shell_cmd = _container_tool_command(ev, shell_cmd)
@@ -34243,8 +34261,8 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
             or _hg_config_allowed_by_policy(cfg, subject)):
         return None
     would = Decision(action, "container-escape-protect",
-                     why + " A container with this access controls the host and sidesteps "
-                     "every file guard. Drop the host access if it is not needed; otherwise a "
+                     why + " Access like this controls the whole machine and sidesteps "
+                     "every file guard. Drop it if it is not needed; otherwise a "
                      "human should confirm it (AEGIS_ALLOW_CONTAINER_ESCAPE=1, or "
                      "'# aegis-allow' on a shell command); a spawned agent cannot.")
     if mode == "monitor":
@@ -34254,6 +34272,7 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 _CONTAINER_TOOL_RE = re.compile(r"docker|podman|nerdctl|kubectl", re.IGNORECASE)
+_CONTAINER_API_RE = re.compile(r"docker|podman|nerdctl|kube|k8s|helm|container|compose", re.IGNORECASE)
 
 
 def _container_tool_command(ev: Event, cmd: str) -> str:
@@ -34273,25 +34292,31 @@ def _container_file_finding(ev: Event, p: str) -> Optional[str]:
         if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
             return None
     cwd = ev.cwd
+    why = container.host_file_reason(p, ev.args.get("content"), cwd)
+    if why:
+        return why
     if container.is_doc_path(p):
         pair = _hd_before_after(ev, p)
         if pair is not None:
             before, after = pair
-            return container.added(container.doc_findings(before, p, cwd), container.doc_findings(after, p, cwd))
+            return container.change(before, after, p, cwd)
     elif not is_mcp:
         return None
     new = _hd_new_side(ev.args) or {}
+    runtime = is_mcp and _CONTAINER_API_RE.search(str(ev.tool)) is not None
     if is_mcp:                              # {image, privileged: true, volumes: [..]}
-        why = container.added(container.Counter(), container.struct_findings(new, cwd))
+        why = container.added(container.Counter(), container.args_findings(new, cwd, runtime))
         if why:
             return why
         if p and not container.is_doc_path(p):
             return None
     for s in _flatten_strings(new):
         if s != p and (":" in s or "=" in s):
-            if is_mcp and not p and "\n" not in s and s.lstrip()[:1] not in ("{", "["):
-                continue                    # prose arguments
-            why = container.added(container.Counter(), container.doc_findings(s, p, cwd))
+            if not p and not runtime:       # prose, unless it is a whole definition
+                found = container.parsed_findings(s, "", cwd) or container.Counter()
+            else:
+                found = container.fragment_findings(s, p, cwd)
+            why = container.added(container.Counter(), found)
             if why:
                 return why
     return None
