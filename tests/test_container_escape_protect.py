@@ -801,3 +801,77 @@ def test_qa4_code_budget_spans_the_command():
         t = time.time()
         _sh(cmd)
         assert time.time() - t < 5
+
+
+# ---- QA round 5 -------------------------------------------------------------
+@pytest.mark.parametrize("cmd", [
+    'docker run ${args[@]+"${args[@]}"} --privileged x', 'args=(--rm); docker run ${args[@]+"${args[@]}"} -v /:/h x',
+    'args=(--privileged); docker run ${args[@]+"${args[@]}"} x', "docker run $A$B --privileged x", "docker run ${A}${B} --privileged x",
+    "docker run ${X:-${Y}} --privileged x", "`which docker` run --privileged x",
+    "python3 -c \"print('services:\\n  a:\\n    privileged: true')\" > c5.yml",
+    "python3 -c \"print('services:\\n  a:\\n    privileged: true')\" | docker compose -f - up",
+    "python3 - <<'E'\nd['services']['web']['volumes']=['/:/h']\nyaml.dump(d, open('compose.yml','w'))\nE",
+    "python3 - <<'E'\nd['services']['web']['cap_add']=['SYS_ADMIN']\nyaml.dump(d, open('compose.yml','w'))\nE",
+    "python3 - <<'E'\nd['services']['web']['pid']='host'\nyaml.dump(d, open('compose.yml','w'))\nE",
+    "jq '.privileged=true' %s > t && jq . t > t2 && mv t2 %s" % (DEV, DEV),
+])
+def test_qa5_shell_asks(cmd):
+    assert _sh(cmd), cmd
+
+
+def test_qa5_shell_passes():
+    for cmd in ("python3 -c \"print('privileged: true')\"", "docker run $IMAGE$TAG --privileged", "python3 -c \"print('a: 1')\" > a.yml"):
+        assert _sh(cmd) is None, cmd
+
+
+def test_qa5_code_adding_what_another_service_has(tmp_path):
+    (tmp_path / "docker-compose.yml").write_text("services:\n  a:\n    image: x\n    privileged: true\n  web:\n    image: y\n")
+    assert _sh(PY % "s=s+'    privileged: true\\n'", cwd=str(tmp_path))
+    assert _sh("python3 - <<'E'\nwith open('docker-compose.yml','a') as f:\n    f.write('    privileged: true\\n')\nE", cwd=str(tmp_path))
+
+
+def test_qa5_large_real_files(tmp_path):
+    one = "- name: a%d\n  image: x\n  securityContext: {privileged: false}\n  volumes: [\"./d:/d\"]\n"
+    (tmp_path / "big.yaml").write_text("kind: List\nspec:\n" + "".join(one % i for i in range(4500)))
+    subs = " ".join("-e 's/name: a%d$/name: b%d/'" % (i, i) for i in range(60))
+    live = " ".join("-e 's/a%d/{b%d}/'" % (i, i) for i in range(60))
+    for cmd in ("sed -i %s big.yaml" % subs, "sed -i %s big.yaml" % live, "; ".join("sed -i 's/a%d/b%d/' big.yaml" % (i, i) for i in range(15)),
+                "; ".join("sed -i 's/a%d/{b%d}/' big.yaml" % (i, i) for i in range(15)), "; ".join(["echo '# privileged' >> big.yaml"] * 15)):
+        t = time.time()
+        _sh(cmd, cwd=str(tmp_path))
+        assert time.time() - t < 5, cmd[:60]
+    assert _sh("sed -i 's/false/true/' big.yaml", cwd=str(tmp_path))
+
+
+@pytest.mark.parametrize("body", [
+    "for n,v in d['services'].items():\n    if v.get('privileged'): print(n, 'privileged: true')",
+    "issues=[]\nfor n,v in d['services'].items():\n    if v.get('privileged'): issues.append(f'{n}: privileged: true')\nprint(issues)",
+    "RISKY={'privileged': True, 'pid': 'host'}\nprint([n for n,v in d['services'].items() if RISKY.items() & v.items()])",
+    "print(d['services']['web'] == {'privileged': True})",
+    "s=open('docker-compose.yml').read()\nprint(re.findall(r'image: .*\\n\\s+privileged: true', s))",
+    "print('warn: privileged: true is set for this image', file=sys.stderr)",
+    "print(json.dumps({'image':'x','privileged':True}))",
+])
+def test_qa5_read_only_code_passes(body):
+    assert _sh("python3 - <<'EOF'\nimport yaml; d=yaml.safe_load(open('docker-compose.yml'))\n" + body + "\nEOF") is None
+
+
+def test_qa5_rewriting_two_definitions(tmp_path):
+    other = HAS.replace("web", "api")
+    for n, t in (("compose.yml", HAS), ("docker-compose.yml", other)):
+        (tmp_path / n).write_text(t)
+    code = "python3 - <<'EOF'\n" + "".join("open('%s','w').write('''%s''')\n" % (n, t.replace("a:1", "a:2"))
+                                          for n, t in (("compose.yml", HAS), ("docker-compose.yml", other))) + "EOF"
+    assert _sh(code, cwd=str(tmp_path)) is None
+    assert _sh(code.replace("a:2\n", "a:2\n    pid: host\n"), cwd=str(tmp_path))
+
+
+def test_qa5_repeated_literals_and_commands(tmp_path):
+    (tmp_path / "docker-compose.yml").write_text("services:\n" + "".join("  a%d:\n    image: x\n    volumes: ['./a:/a']\n" % i for i in range(4500)))
+    lit = "python3 - <<'EOF'\nopen('docker-compose.yml','w').write(x) # privileged: true\ny='volumes'\n"
+    for cmd in (lit + "x='''services:\n  a: {image: x}\n'''\n" * 50 + "EOF\n",
+                lit + "".join("x='''services:\n  a%d: {image: x}\n'''\n" % i for i in range(50)) + "EOF\n",
+                "sed -i 's/a1:/b1:/' docker-compose.yml;" * 50, "".join("sed -i 's/a%d:/b%d:/' docker-compose.yml;" % (i, i) for i in range(50))):
+        t = time.time()
+        assert _sh(cmd + "docker run --privileged x", cwd=str(tmp_path))
+        assert time.time() - t < 5, cmd[:90]

@@ -34241,6 +34241,7 @@ def rule_container_escape_protect(ev: Event, policy=None) -> Optional[Decision]:
         return None
     action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
 
+    container.reset()
     ev, shell_cmds, cwd = _shell_commands_of(ev)
     if (ev.action == ActionClass.MCP and not shell_cmds and isinstance(ev.args.get("args"), str)
             and _CONTAINER_TOOL_RE.search(str(ev.tool or ""))):
