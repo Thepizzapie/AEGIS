@@ -326,6 +326,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^docker run --privileged --rm tonistiigi/binfmt --install all$']
 
+# Remote access (optional tuning). Built in and ON by default (mode: ask):
+# reverse and bind shells, tunnels to a local port (ngrok, cloudflared,
+# ssh -R, ...), remote-control programs (tmate, code tunnel, sshd, ...) and
+# CI runner enrolment -- in commands and in scripts being written. Human
+# escapes: AEGIS_ALLOW_REMOTE_ACCESS=1 or a trailing '# aegis-allow'.
+#   remote_access:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^ngrok http 3000$']
+
 default_action: allow
 on_error: allow
 

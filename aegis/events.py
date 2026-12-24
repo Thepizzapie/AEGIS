@@ -100,6 +100,7 @@ _TOOL_CLASS = {
     "bash": ActionClass.SHELL,
     "powershell": ActionClass.SHELL,
     "shell": ActionClass.SHELL,
+    "monitor": ActionClass.SHELL,      # Claude Code: a background shell command
     "task": ActionClass.SUBAGENT,
     "agent": ActionClass.SUBAGENT,
     "webfetch": ActionClass.NET,
