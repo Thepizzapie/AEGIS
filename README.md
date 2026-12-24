@@ -253,7 +253,7 @@ remote_access:
     - "^ngrok http 3000$"   # e.g. the one tunnel your webhook tests need
 ```
 
-Escapes: `AEGIS_ALLOW_REMOTE_ACCESS=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. Anchor `allow` patterns with `^` and `$`: an unanchored one also matches a longer command that contains it. Not covered: a renamed or custom-built client, a tunnel opened by a program's own option or API (Gradio `share=True`, ngrok's SDK), package scripts, Makefiles, Dockerfiles and Compose files, source in compiled languages, a dev server bound to `0.0.0.0`, a program that polls a URL for commands (fetch-to-shell and the egress list are the controls there), and names computed at run time.
+Escapes: `AEGIS_ALLOW_REMOTE_ACCESS=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. Anchor `allow` patterns with `^` and `$`: an unanchored one also matches a longer command that contains it. A policy rule of your own that denies one of these tools is reached only when this guard passes, so set `mode: deny` (or `off`) to keep it a denial. Not covered: a renamed or custom-built client, a tunnel opened by a program's own option or API (Gradio `share=True`, ngrok's SDK), package scripts, Makefiles, Dockerfiles and Compose files, source in compiled languages, a dev server bound to `0.0.0.0`, a program that polls a URL for commands (fetch-to-shell and the egress list are the controls there), and names computed at run time.
 
 The GitHub/GitLab CLI config guard (`gh-cli-config-protect`, default `ask`) takes the same knobs:
 

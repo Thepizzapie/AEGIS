@@ -34296,7 +34296,7 @@ def _container_tool_command(ev: Event, cmd: str) -> str:
 
 # ---- remote access: letting someone outside drive this machine --------------
 _REMOTE_MCP_RE = re.compile(
-    r"(?:create|start|open|connect|run|host)\w*tunnel|tunnel\w*(?:create|start|open|connect|run)"
+    r"(?:create|start|open|connect|run|host)\w*(?:tunnel|ngrok)|tunnel\w*(?:create|start|open|connect|run)"
     r"|expose\w*(?:port|local|server)", re.IGNORECASE)
 
 
@@ -34361,7 +34361,8 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
             why = f"This change to '{subject}' adds code that {why}."
         elif ev.action == ActionClass.MCP:
             op = str(ev.tool or "").split("__")[-1]
-            if _REMOTE_MCP_RE.search(op):
+            if _REMOTE_MCP_RE.search(op) and not re.search(
+                    r"list|get|stop|close|delete|disconnect|status|describe|read", op, re.IGNORECASE):
                 subject = str(ev.tool)
                 why = f"The tool '{subject}' opens a tunnel into this machine."
     if not why:
@@ -34382,12 +34383,19 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 def _remote_access_file_finding(ev: Event, p: str) -> Optional[str]:
     """A backdoor or tunnel an Edit/Write/MCP call adds to a script."""
-    if not p:
-        return None
     if ev.action == ActionClass.MCP:
         op = str(ev.tool or "").split("__")[-1]
         if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
             return None
+        files = ev.args.get("files")
+        for f in list(files)[:200] if isinstance(files, (list, tuple)) else ():      # a batch write
+            if isinstance(f, dict):
+                name = str(f.get("path") or f.get("file_path") or f.get("filename") or f.get("name") or "")
+                why = next(filter(None, (remoteaccess.file_reason(name, x) for x in _flatten_strings(f) if x != name)), None)
+                if why:
+                    return why
+    if not p:
+        return None
     pair = _hd_before_after(ev, p)
     if pair is not None:
         return remoteaccess.change_reason(p, *pair)

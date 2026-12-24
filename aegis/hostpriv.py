@@ -503,7 +503,7 @@ class _Lexer:
             nonlocal cmd
             end_word()
             state[1] = None
-            if cmd.words or cmd.outs or cmd.stdin is not None:
+            if cmd.words or cmd.outs or cmd.ins or cmd.stdin is not None:
                 self.cmds.append(cmd)
             elif cmd.piped:
                 piped = True          # `| (`, `| {`: the pipe feeds what follows
