@@ -34330,7 +34330,8 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
     ask), ``allow`` (regexes on the path / whole command). Human escapes:
     ``# aegis-allow`` or ``AEGIS_ALLOW_REMOTE_ACCESS=1``.
 
-    Not covered: a renamed or custom-built client; a tunnel started by a
+    Not covered: a renamed or custom-built client; code that receives a
+    command in one function and runs it in another; a tunnel started by a
     program's own option or API (Gradio ``share=True``, ngrok's SDK); package
     scripts, Makefiles, Dockerfiles and Compose files; source in compiled
     languages; a dev server bound to 0.0.0.0; polling a URL for commands
@@ -34361,8 +34362,8 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
             why = f"This change to '{subject}' adds code that {why}."
         elif ev.action == ActionClass.MCP:
             op = str(ev.tool or "").split("__")[-1]
-            if _REMOTE_MCP_RE.search(op) and not re.search(
-                    r"list|get|stop|close|delete|disconnect|status|describe|read", op, re.IGNORECASE):
+            if _REMOTE_MCP_RE.search(op) and not _http_rc_words(op) & {
+                    "list", "get", "stop", "close", "delete", "disconnect", "status", "describe", "read"}:
                 subject = str(ev.tool)
                 why = f"The tool '{subject}' opens a tunnel into this machine."
     if not why:

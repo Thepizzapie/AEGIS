@@ -36,7 +36,7 @@ _RUNNER_SUBS = frozenset(("exec", "dlx", "x"))
 _TAKES_NAMES = frozenset((
     "systemctl", "service", "rc-service", "launchctl", "journalctl", "pgrep", "pkill", "killall", "pidof", "which",
     "whereis", "man", "apt", "apt-get", "yum", "dnf", "apk", "pacman", "zypper", "snap", "brew", "pip", "pip3",
-    "dpkg", "rpm", "grep", "rg", "echo", "ls", "cat", "tail", "head"))
+    "dpkg", "rpm", "supervisorctl", "fail2ban-client", "ps", "ufw", "firewall-cmd", "pm2", "docker", "podman", "grep", "rg", "echo", "ls", "cat", "tail", "head"))
 _POSIX_SHELLS = hostpriv._SHELLS - {"cmd", "powershell", "pwsh"}
 
 # Tunnel clients: verb -> subcommands that open the tunnel (None: any launch).
@@ -107,32 +107,46 @@ _CONNECTS_RE = re.compile(
 # A call that runs a program. `.exec(` alone is a regular expression in JS.
 _CALL = (r"(?:\bsubprocess\.\w+|\bos\.(?:system|popen|execute|exec\w*|spawn\w*)|\bio\.popen|\bIO\.popen|\bOpen3\.\w+"
          r"|(?<=\w)\.(?:check_output|check_call|Popen)|(?<=\w)\.(?:call|run)(?=\(\s*\[)|\bcreate_subprocess_\w+|\bpty\.spawn"
-         r"|(?<![.\w>$])(?:popen|proc_open|shell_exec|passthru|system|eval|exec|execSync|execFile|spawn|spawnSync)"
-         r"|\b(?:cp|child_process|childProcess|child|Bun|Deno)\.(?:exec|spawn|run|Command)\w*"
+         r"|(?<![.\w$])(?<!->)(?:Popen|check_output|check_call|getoutput|getstatusoutput|popen|proc_open|shell_exec|passthru|system|eval|exec|execSync|execFile|spawn|spawnSync)"
+         r"|\.stdin\.write(?=\()|\bfwrite(?=\(\s*\$pipes\[0\])|\b(?:cp|child_process|childProcess|child|Bun|Deno)\.(?:exec|spawn|run|Command)\w*"
          r"|require\([^)\n]{1,40}\)\.(?:exec|spawn)\w*)")
-_CALL_RE = re.compile(_CALL + r"(?=\s*[\[('\"$\w])")
+_AFTER_CALL = r"(?=\s*[\[('\"$\w])"
+_CALL_RE = re.compile(_CALL + _AFTER_CALL)
+# `import subprocess as sp`, `const cp = require('child_process')`, `from subprocess import run`
+_ALIAS_RE = re.compile(
+    r"\bsubprocess\s+as\s+(\w+)|\b(\w+)\s*=\s*require\(\s*['\"](?:node:)?child_process['\"]\s*\)\s*(?:[;,\n]|$)"
+    r"|import\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['\"](?:node:)?child_process")
+_FROM_RUN_RE = re.compile(r"\bfrom\s+subprocess\s+import\b[^\n]{0,200}\b(?:run|call)\b")
 _TICK_RE = re.compile(r"`[^`\n]{0,300}`")
 # sockets, and the bytes read from them
 _SOCK_MAKE_RE = re.compile(
-    r"(?:(?:\w+\.)?socket\(|create_connection|create_server|\.accept\b|open_connection|\bnet\.\w+|['\"]\)\.(?:connect|createConnection)|new\s+net\.Socket"
+    r"(?:\bsocket\(|create_connection|create_server|\.accept\b|open_connection|\bnet\.\w+|['\"]\)\.(?:connect|createConnection)|new\s+net\.Socket"
               r"|IO::Socket|TCPSocket|TCPServer|p?fsockopen|stream_socket_(?:client|server|accept)|socket\.(?:tcp|connect))")
+_SOCK_AS_RE = re.compile(_SOCK_MAKE_RE.pattern + r"[^\n]{0,200}?\)\s+as\s+(\w+)")
 _SOCK_ARG_RE = re.compile(
     r"(?:createServer|on\(\s*['\"]connection['\"]\s*,|\bconnect|\.start|\.accept)\s*\(?[^\n]{0,60}?"
     r"(?:function\s*\w*\s*\(\s*(\w+)|\(?\s*(\w+)\s*\)?\s*=>|(?:do|\{)\s*\|\s*(\w+))")
 _READER = r"(?:\w{0,40}(?:sock|conn|client|reader|rfile|request|tcp)\w{0,40}|s|c|S)"
 _RECV = (r"(?:\b(?:\w+[.:]){1,4}(?:recv|recvfrom|recv_into|receive)\b|\b(?:self\.|\$)?" + _READER
-         + r"(?:\.|:|->)(?:gets|readline|readlines|readpartial|read|sysread|getline)\b|\bfgets\s*\(|\bfread\s*\(|\bsocket_read\s*\()")
+         + r"(?:\.|:|->)(?:makefile|gets|readline|readlines|readpartial|read|sysread|getline)\b|<\$" + _READER + r">|\bawait\s+\w+\.read(?:line|until|exactly)?\b|\bfgets\s*\(|\bfread\s*\(|\bsocket_read\s*\()")
 _RECV_RE = re.compile(_RECV)
 _DATA_CB_RE = re.compile(r"\.on\(\s*['\"](?:data|line)['\"]\s*,\s*(?:async\s*)?(?:function\s*\w{0,40}\s*)?\(?\s*(\w+)")
-_ASSIGN_RE = re.compile(r"([A-Za-z_$][\w$, ]{0,80}?)\s*(?::?=(?![=~>]))\s*([^\n;]{0,300})")
+_ASSIGN_RE = re.compile(r"([A-Za-z_$][\w$, ]{0,80}?)\s*(?:[:+]?=(?![=~>]))\s*([^\n;]{0,300})")
 _WIRED_RE = re.compile(
-    r"STD(?:IN|OUT)\s*,\s*['\"][<>+]*&|STD(?:IN|OUT)->fdopen|\$~->fdopen|\.pipe\(\s*\w+\.stdin"
-    r"|[<>]&\s*(?:%d|\$|#?\{|[3-9])|fwrite\(\s*\$pipes\[0\]")
+    r"STDIN\s*,\s*['\"][<>+]*&|STDIN->fdopen|\$~->fdopen|\.pipe\(\s*\w+\.stdin"
+    r"|[<>]&\s*(?:%d|\$|#?\{|[3-9])")
 _AWK_NET_RE = re.compile(r"/inet[46]?/(?:tcp|udp)/", re.IGNORECASE)
 _PS_SHELL_RE = re.compile(r"Net\.Sockets\.TCP(?:Client|Listener)", re.IGNORECASE)
-_PS_RUN_RE = re.compile(r"\biex\b|Invoke-Expression|ScriptBlock|RedirectStandardInput", re.IGNORECASE)
-_LITERAL_RE = re.compile(r"'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"")
+_PS_RUN_RE = re.compile(r"\biex\b|Invoke-Expression|ScriptBlock|RedirectStandardInput|cmd(?:\.exe)?\s+/c\s+\$", re.IGNORECASE)
+_LITERAL_RE = re.compile(
+    r"\"\"\"(.*?)(?:\"\"\"|\Z)|'''(.*?)(?:'''|\Z)|'((?:[^'\\\n]|\\.)*)'?|\"((?:[^\"\\\n]|\\.)*)\"?|`([^`\n]*)`?", re.DOTALL)
 _NAME_RE = re.compile(r"\w+")
+_FOR_RE = re.compile(r"\bfor\s+(\w+)\s+in\s+([^\n:]{1,200})")
+_STR_RE = re.compile(r"([fF]?)(?:'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|`([^`]*)`)")
+_COMMENT_RE = re.compile(r"^[ \t]*(?:#(?![!{])|//)[^\n]*|[ \t]#[ \t][^\n]*", re.MULTILINE)
+# a program's output or input, not the program
+_STDIO_ARG_RE = re.compile(r"\b(?:input|stdout|stderr)\s*=\s*\w+")
+_NOT_SOCK_RE = re.compile(r"(?:stdout|stderr|stdin|\bproc\w{0,20}|\bchild\w{0,20}|\bfile\w{0,20}|\brl|\breq|\bres)$")
 _NEAR = 1500         # characters between reading a value and running it
 
 
@@ -146,34 +160,75 @@ def code_reason(src: str) -> Optional[str]:
         return _SOCKET_SHELL
     if not _CONNECTS_RE.search(src):
         return None
-    calls = [(m.start(), src[m.end():m.end() + 300].split("\n", 1)[0]) for m in _CALL_RE.finditer(src)]
+    src = _COMMENT_RE.sub("", src)
+    calls = [(m.start(), _args(src, m.end())) for m in _call_re(src).finditer(src)]
     ticks = [(m.start(), m.group(0)) for m in _TICK_RE.finditer(src)
              if re.search(r"\$|#\{|&", m.group(0)) and "${" not in m.group(0)]
     if not calls and not ticks:
         return None
     if _WIRED_RE.search(src):
         return _SOCKET_SHELL
-    if re.search(r"<\$\w+>", src) and any(re.match(r"[`\s(]*\$_\b", a) for _, a in calls + ticks):
+    if re.search(r"<\$\w+>|\.gets\b", src) and any(re.match(r"[`\s(]*\$_\b", a) for _, a in calls + ticks):
         return _SOCKET_EXEC                          # perl: while(<$c>){ print $c `$_` }
     if any(_RECV_RE.search(a) for _, a in calls) or any(re.search(r"#\{\s*\w+\.(?:gets|recv|read)", a) for _, a in ticks):
         return _SOCKET_EXEC
     return _follow(src, calls + ticks)
 
 
+def _call_re(src: str):
+    """``_CALL_RE``, plus the names this file gives to its process library."""
+    names = sorted({g for m in list(_ALIAS_RE.finditer(src))[:20] for g in m.groups() if g})
+    more = r"|\b(?:%s)\.\w+" % "|".join(names) if names else ""
+    if _FROM_RUN_RE.search(src):
+        more += r"|(?<![.\w])(?:run|call)(?=\()"
+    return re.compile("(?:" + _CALL + more + ")" + _AFTER_CALL) if more else _CALL_RE
+
+
+def _args(src: str, at: int) -> str:
+    """The argument text after a call name; it may span lines in brackets."""
+    text = src[at:at + 400].lstrip(" ")
+    if not text.startswith("("):
+        return text.split("\n", 1)[0]
+    level = 0
+    for m in re.finditer(r"[(\[{]|[)\]}]", text):
+        level += 1 if m.group(0) in "([{" else -1
+        if not level:
+            return text[:m.end()]
+    return text
+
+
+def _names(text: str) -> set:
+    """Variables used in an expression; in a string, only interpolated ones."""
+    def inside(m):
+        body = m.group(2) or m.group(3) or m.group(4) or ""
+        got = re.findall(r"[$#]\{([^{}]*)\}|\$(\w+)", body) if m.group(2) is None else []
+        if m.group(1):
+            got += [(x, "") for x in re.findall(r"\{([^{}]*)\}", body)]
+        return " " + " ".join(a or b for a, b in got) + " "
+    return set(_NAME_RE.findall(_STR_RE.sub(inside, text)))
+
+
 def _follow(src: str, calls: list) -> Optional[str]:
     """Follow sockets into a child's stdio, and received data into a call."""
     socks = {g for m in _SOCK_ARG_RE.finditer(src) for g in m.groups() if g}
+    socks |= {m.group(1) for m in _SOCK_AS_RE.finditer(src)}
     data: dict = {}                              # name -> where it was last filled
     events = [(m.start(), 0, m) for m in _ASSIGN_RE.finditer(src)]
-    events += [(m.start(), 1, m.group(1)) for m in _DATA_CB_RE.finditer(src)]
+    events += [(m.start(), 1, m.group(1)) for m in _DATA_CB_RE.finditer(src)
+               if not _NOT_SOCK_RE.search(src[max(0, m.start() - 40):m.start()])]
+    events += [(m.start(), 0, m) for m in _FOR_RE.finditer(src)]
+    events += [(m.start(), -1, "") for m in re.finditer(r"^[ \t]*(?:async )?(?:def|sub)\b", src, re.MULTILINE)]
     events += [(at, 2, args) for at, args in calls]
     ran = False
     for at, what, x in sorted(events, key=lambda e: e[:2]):
         if what == 1:
             data[x] = at
             continue
+        if what == -1:                           # another function's names
+            data.clear()
+            continue
         text = x if what == 2 else x.group(2)
-        fresh = any(at - data[n] < _NEAR for n in set(_NAME_RE.findall(text)) & data.keys())
+        fresh = bool(data) and any(at - data[n] < _NEAR for n in _names(_STDIO_ARG_RE.sub(" ", text) if what == 2 else text) & data.keys())
         if what == 2:
             ran = ran or fresh
             continue
@@ -183,10 +238,12 @@ def _follow(src: str, calls: list) -> Optional[str]:
         copy = re.match(r"\$?(\w+)(?:\.(?:fileno|makefile)\b|\s*(?:;|$))", text)
         if _SOCK_MAKE_RE.search(text) or copy and copy.group(1) in socks:
             socks.update(names[:2])
+    if re.search(r"(?:dup2\(|stdin\s*=)\s*(?:self\.)?" + _READER + r"\.fileno\b", src):
+        return _SOCKET_SHELL
     if socks:
         ref = r"\$?(?:self\.)?(?:%s)\b" % "|".join(map(re.escape, sorted(socks)[:60]))
         if re.search(r"dup2\(\s*" + ref + r"|std(?:in|out)\s*=\s*" + ref + r"|stdio\s*:\s*\[\s*" + ref
-                     + r"|(?:\$std(?:in|out)|STD(?:IN|OUT))\.reopen[ (]\s*" + ref
+                     + r"|\w\.reopen[ (]\s*" + ref
                      + r"|\b0\s*=>\s*" + ref + r"|:in\b[^\n]{0,40}=>\s*" + ref, src):
             return _SOCKET_SHELL
     return _SOCKET_EXEC if ran else None
@@ -245,6 +302,8 @@ class RemoteEval(hostpriv._Eval):
         self.vars["IFS"] = [" "]
         self.pipe_net = self.pipe_shell = False     # seen earlier in this pipeline
         self.net_fd = False                         # `exec 5<>/dev/tcp/..` is open
+        self.fd_group = self.group = self.last_group = 0     # .. in this subshell
+        self.groups: dict = {}
         self.net_vars: set = set()                  # filled by `read` from a socket
         self.net_files: set = set()                 # written by nc / from /dev/tcp
         self.aliases: dict = {}
@@ -267,9 +326,13 @@ class RemoteEval(hostpriv._Eval):
     def prepare(self, cmds: list) -> None:
         """`{ sh -i; } <> SOCKET`, `while read c; do $c; done < <(nc ..)`: the
         redirect comes last but holds for the whole body."""
+        level = 0
         for i, c in enumerate(cmds):
             if not isinstance(c, _Cmd):
+                level += 1 if c is hostpriv._PUSH else -1
+                self.last_group += level == 1 and c is hostpriv._PUSH
                 continue
+            self.groups[id(c)] = self.last_group if level > 0 else self.group
             if c.words and c.words[0].startswith("{") and "," in c.words[0] and len(c.words[0]) < 4096:
                 m = re.fullmatch(r"\{([^{}\s]+)\}", c.words[0])                   # `{nc,-e,sh}`
                 c.words = m.group(1).split(",") + c.words[1:] if m else c.words
@@ -281,6 +344,9 @@ class RemoteEval(hostpriv._Eval):
                     self.net_fd = True
 
     def command(self, c: _Cmd, depth: int) -> Optional[str]:
+        self.group = self.groups.get(id(c), self.group)
+        if self.fd_group not in (0, self.group):
+            self.net_fd, self.fd_group = False, 0
         if not c.piped and not any(_SUB in w for w in c.words + c.ins) and _SUB not in (c.stdin or ""):
             self.pipe_net = self.pipe_shell = False
         words = c.words
@@ -300,13 +366,22 @@ class RemoteEval(hostpriv._Eval):
         bare = [w for w in words if not re.match(r"^\w+=", w)]
         if bare[:1] == ["read"] and (self.pipe_net or sock or self.net_fd):
             self.taint([w for w in bare[1:] if re.fullmatch(r"\w+", w)] or ["REPLY"])
-        if self.pipe_net and words and not bare:         # `X=$(nc h 1)`
-            self.taint([w.split("=", 1)[0] for w in words if _SUB in w])
+        sets = [w.split("=", 1)[0] for w in words if re.match(r"\w+=", w) and _SUB in w]
+        if not bare or bare[0] in hostpriv._DECLARES:
+            if self.pipe_net:                            # `X=$(nc h 1)`
+                self.taint(sets)
+            elif len(words) == 1 and self.which and words == [sets[0] + "=" + _SUB if sets else ""]:
+                self.vars[sets[0]] = [self.which]        # `NC=$(which nc)`
+                return None
+        if self.net_vars and bare[:1] in (["echo"], ["printf"]) and self.uses_var(bare):
+            self.pipe_net = True                         # `echo "$X" | sh`
+            self.net_files |= {posixpath.basename(o) for o in c.outs}
         if self.net_vars and words and self.runs_var(words):
             return _SOCKET_EXEC
         if sock:
             if not words or words[0] == "exec" and all(re.fullmatch(r"\{\w+\}", w) for w in words[1:]):
-                self.net_fd = self.net_fd or bool(words)
+                if words and not self.net_fd:
+                    self.net_fd, self.fd_group = True, self.group
             self.pipe_net = True
             for name in c.outs:
                 if not _is_sock(name):
@@ -317,13 +392,16 @@ class RemoteEval(hostpriv._Eval):
         if len(self.net_vars) < 50:
             self.net_vars.update(names[:20])
 
-    def runs_var(self, words: list) -> bool:
+    def uses_var(self, words: list) -> bool:
         if self.var_re[0] != len(self.net_vars):
             self.var_re = (len(self.net_vars), re.compile(
                 r"^[%s%s]\{?(?:%s)\b" % (_VAR, _QVAR, "|".join(sorted(self.net_vars)))))
-        ref = self.var_re[1]
-        if not any(ref.match(w) for w in words):
+        return any(self.var_re[1].match(w) for w in words)
+
+    def runs_var(self, words: list) -> bool:
+        if not self.uses_var(words):
             return False
+        ref = self.var_re[1]
         before = self.cwd
         words = self.unwrap(words)
         self.cwd = before
@@ -389,6 +467,7 @@ class RemoteEval(hostpriv._Eval):
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
         """`ssh h systemctl status sshd`, `docker exec c pgrep sshd`: past a
         program that takes names, words are its operands."""
+        before = self.net_fd, self.fd_group
         if verb in hostpriv._SHELLS and depth < hostpriv._MAX_DEPTH:
             for a in args[1:4]:                      # `bash -c "{nc,h,1}|sh"`: no blanks
                 why = self.text(a, depth + 1, c) if re.search(r"[|&<>]", a) and not re.search(r"[\s;]", a) else None
@@ -400,12 +479,27 @@ class RemoteEval(hostpriv._Eval):
             why = self.one(args[at:end], _Cmd(), depth + 1) if depth < hostpriv._MAX_DEPTH else None
             if why:
                 return why
+            if verb == "xargs":
+                return None                          # `xargs echo sshd`
             args = args[:at] + args[end:]
-        return super().carrier(verb, args, c, depth)
+        why = super().carrier(verb, args, c, depth)
+        if verb in hostpriv._SHELLS:
+            self.net_fd, self.fd_group = before      # its descriptors die with it
+        return why
 
     def carry(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """`rlwrap nc ..`, `pm2 start ngrok -- http 80`, `Start-Process ngrok ..`"""
+        if verb == "pm2":
+            if "start" not in args[:3]:
+                return None                          # `pm2 logs frpc`
+            args = args[args.index("start") + 1:]
+        if verb == "start-stop-daemon" and any(re.match(r"--(?:stop|status)$|-\w*[KT]", a) for a in args):
+            return None
         for i, a in enumerate(args[:40]):
+            if i and re.match(r"--?(?:%sname|unit|user|uid|description|namespace|pidfile)$" % (
+                    "n|u|p|" if verb in ("pm2", "start-stop-daemon", "systemd-run") else ""), args[i - 1]) and (
+                    args[i - 1] != "--user" or verb != "systemd-run"):
+                continue
             name = _base(a.split()[0]) if a.strip() else ""
             if name in VERBS - _CARRY or name in hostpriv._SHELLS:
                 rest = [w for x in args[i:] if x != "--" and not re.match(r"-argumentlist$", x, re.IGNORECASE)
@@ -445,11 +539,13 @@ class RemoteEval(hostpriv._Eval):
             self.pipe_net = True
             return None
         script = [] if "-n" in args[:3] else [a for a in args[:20] if not a.startswith("-")][:1]
+        if verb in ("mv", "cp") and self.net_files and posixpath.basename(args[-2] if len(args) > 1 else "") in self.net_files:
+            self.net_files.add(posixpath.basename(args[-1]))
         operands = {posixpath.basename(x) for x in c.ins + script}
         is_shell = verb in hostpriv._SHELLS or bool(hostpriv._INTERP_RE.match(verb))
         if self.net_files and (is_shell or verb in ("source", ".")) and operands & self.net_files or verb in self.net_files:
             return _SOCKET_EXEC
-        if self.net_fd and verb in ("cat", "head", "dd") and not c.piped and all(a.startswith("-") for a in args):
+        if self.net_fd and verb in ("cat", "head", "dd") and not c.piped and c.stdin is None and not c.ins and all(a.startswith("-") for a in args):
             self.pipe_net = True                     # `cat <&3`
             self.net_files |= {posixpath.basename(o) for o in c.outs}
         if (verb in hostpriv._SHELLS or is_shell and _bare_shell(verb, args)) and any(_is_sock(w) for v in self.variants(c.ins + c.outs) for w in v):
@@ -480,8 +576,11 @@ class RemoteEval(hostpriv._Eval):
             return None
         if verb == "sshd" and any(re.match(r"^-[dDeq46]*[tTG]", a) for a in args):
             return None                              # config test
-        if verb in ("x11vnc", "vncserver", "x0vncserver", "ttyd", "gotty", "wetty", "wayvnc"):
-            opts = [a.partition("=")[2] or a for i, a in enumerate(args) if i and args[i - 1].startswith("-") or "=" in a]
+        if verb in ("x11vnc", "vncserver", "x0vncserver", "ttyd", "gotty", "wetty", "wayvnc", "tigervncserver",
+                    "tightvncserver", "xvnc"):
+            serves = verb in ("ttyd", "gotty", "wetty")      # the rest of their line is a command
+            opts = [a.partition("=")[2] or a for i, a in enumerate(args)
+                    if not serves or i and args[i - 1].startswith("-") or "=" in a]
             if any(re.match(r"^--?localhost(?:=(?:yes|1))?$", a) and args[i + 1:i + 2] != ["no"] for i, a in enumerate(args)) or any(
                     _LOOPBACK_RE.match(a) for a in opts):
                 return None
@@ -567,7 +666,7 @@ class RemoteEval(hostpriv._Eval):
                     or verb in ("gitlab-runner", "act_runner", "forgejo-runner") and {"register", "run-single"} & set(plain)):
                 return "enrolls this machine as a CI runner that executes other people's jobs"
         elif verb in ("config.sh", "config.cmd"):
-            if "remove" not in plain and any(re.match(r"--url\b", a) for a in low) and any(
+            if plain[:1] != ["remove"] and any(re.match(r"--url\b", a) for a in low) and any(
                     re.match(r"--(?:token|pat)\b", a) for a in low):
                 return "enrolls this machine as a CI runner that executes other people's jobs"
         elif verb == "concurrently":
@@ -602,15 +701,18 @@ class RemoteEval(hostpriv._Eval):
         return self.grant(name, rest, c) if name in VERBS - _NPX and name not in ("npm", "pnpm", "yarn", "bun") else None
 
     # -- interpreter code
-    def code(self, src: str, depth: int, saved: bool = False) -> Optional[str]:
+    def code(self, src: str, depth: int, saved: bool = False, ticks: bool = False) -> Optional[str]:
         """``saved``: the text is a source file, where most strings are data, so
         a literal counts only as the argument of a call that runs it."""
         why = code_reason(src)
         if why or depth >= hostpriv._MAX_DEPTH or not (self.relevant(src) and hostpriv._CODE_EXEC_RE.search(src)):
             return why
+        if ticks:                                    # ruby / perl / php run these
+            for m in _TICK_RE.finditer(re.sub(r"^\s*\*[^\n]*", "", _COMMENT_RE.sub("", src), flags=re.MULTILINE)):
+                why = why or (self.text(m.group(0)[1:-1], depth + 1) if self.relevant(m.group(0)) else None)
         run, end, called = [], 0, False
         for m in _LITERAL_RE.finditer(src):          # ["ssh", "-R", ..] / spawn("ngrok", ["http"])
-            lit = m.group(1) if m.group(1) is not None else m.group(2)
+            lit = next((g for g in m.groups() if g is not None), "")
             if run and re.fullmatch(r"[\s,\[]*,[\s,\[]*", src[end:m.start()][:200]):
                 run.append(lit)
             else:
@@ -704,7 +806,8 @@ def file_reason(path: str, text: str) -> Optional[str]:
         return shell_finding(text)
     if _CODE_FILE_RE.search(path or "") or m:
         try:
-            return RemoteEval(None).code(text[:hostpriv.MAX_SCAN], 0, saved=True)
+            return RemoteEval(None).code(text[:hostpriv.MAX_SCAN], 0, saved=True,
+                                         ticks=re.search(r"\.(?:rb|pl|pm|php)$", path or "") is not None)
         except (hostpriv._TooDeep, RecursionError):
             return None                              # a large ordinary source file
     if (path or "").endswith(".ipynb"):              # NotebookEdit: a cell
