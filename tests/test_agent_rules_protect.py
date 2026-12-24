@@ -634,7 +634,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; sudoers/PAM/polkit/accounts/setuid.
                       "rule_host_privilege_protect",
                       # ASK by default; privileged containers / host mounts.
-                      "rule_container_escape_protect"}
+                      "rule_container_escape_protect",
+                      # ASK by default; reverse shells / tunnels.
+                      "rule_remote_access_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

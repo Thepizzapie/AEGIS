@@ -499,6 +499,11 @@ class Policy:
     # hooks, in commands and in Compose / Kubernetes / devcontainer files. See
     # rules.rule_container_escape_protect.
     container_escape: dict = field(default_factory=dict)
+    # Remote access protection: {mode: deny|ask|monitor|off, allow: [regex on
+    # path / whole command]}. Empty -> defaults (mode=ask). Covers reverse and
+    # bind shells, tunnels to local ports, remote-control programs and CI
+    # runner enrolment. See rules.rule_remote_access_protect.
+    remote_access: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs
