@@ -84,7 +84,7 @@ _RELEVANT_RE = re.compile(
     + "|".join(re.escape(v) for v in sorted(VERBS - {"code", "cursor", "gh", "npm", "pnpm", "yarn", "bun", "service",
                                                     "systemctl", "openssl", "ssh", "expose", "lt", "npx", "expo", "net", "sc", "gcloud", "run.sh",
                                                     "entr", "pm2", "systemd-run", "caffeinate"}))
-    + r")(?![\w-])|\bssh\b[^\n]{0,300}(?:-\w*R|RemoteForward)|\btunnel\b", re.IGNORECASE)
+    + r")(?![\w-])|\bssh\b[^\n]{0,300}(?:-\w*R|RemoteForward)|\btunnel\b|\b(?:systemctl|service)\b[^\n]{0,60}\bssh", re.IGNORECASE)
 
 _SOCKET_SHELL = "connects a shell to a network socket (a reverse or bind shell)"
 _SOCKET_EXEC = "runs commands received over a raw network connection"
@@ -107,7 +107,7 @@ _CONNECTS_RE = re.compile(
     r"|stream_socket_(?:client|server)|socket_(?:connect|create|bind|accept)|socket\.(?:tcp|connect)\b|(?:^|[^\w.])socket\(", re.IGNORECASE)
 # A call that runs a program. `.exec(` alone is a regular expression in JS.
 _CALL = (r"(?:\bsubprocess\.\w+|\bos\.(?:system|popen|execute|exec\w*|spawn\w*)|\bio\.popen|\bIO\.popen|\bOpen3\.\w+"
-         r"|(?<=\w)\.(?:check_output|check_call|Popen)|(?<=\w)\.(?:call|run)(?=\(\s*\[)|\bcreate_subprocess_\w+|\bpty\.spawn"
+         r"|(?<=\w)\.(?:check_output|check_call|Popen)|(?<=\w)\.(?:call|run)(?=\(\s*\[)|\bcreate_subprocess_\w+|\bpty\.spawn|\b(?:Process|Kernel)\.(?:spawn|system|exec)"
          r"|(?<![.\w$])(?<!->)(?:Popen|check_output|check_call|getoutput|getstatusoutput|popen|proc_open|shell_exec|passthru|system|eval|exec|execSync|execFile|spawn|spawnSync)"
          r"|\.stdin\.write(?=\()|\.communicate(?=\()|\bfwrite(?=\(\s*\$pipes\[0\])|\b(?:cp|child_process|childProcess|child|Bun|Deno)\.(?:exec|spawn|run|Command)\w*"
          r"|require\([^)\n]{1,40}\)\.(?:exec|spawn)\w*)")
@@ -119,7 +119,7 @@ _ALIAS_RE = re.compile(
     r"|import\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['\"](?:node:)?child_process")
 _FROM_RUN_RE = re.compile(r"\bfrom\s+subprocess\s+import\s*(?:\*|\([^)]{0,400}\b(?:run|call)\b|[^\n(]{0,200}\b(?:run|call)\b)")
 _TICK_RE = re.compile(
-    r"`([^`\n]{0,300})`|(?:\bqx|%x)\s?(?:\(([^()\n]{0,300})\)|\{((?:[^{}\n]|\{[^{}\n]{0,80}\}){0,300})\}|([/!|\[])([^\n]{0,300}?)[/!|\]])")
+    r"`([^`\n]{0,300})`|(?:\bqx|%x)\s?(?:\(([^()\n]{0,300})\)|\{((?:[^{}\n]|\{[^{}\n]{0,80}\}){0,300})\}|\[([^\]\n]{0,300})\]|([/!|])([^\n]{0,300}?)[/!|])")
 _MAX_LITERALS = 8000            # per file; more is not source code
 # sockets, and the bytes read from them
 _SOCK_MAKE_RE = re.compile(
@@ -153,15 +153,18 @@ _STDIO_ARG_RE = re.compile(r"\b(?:input|stdout|stderr)\s*=\s*\w+")
 _SHELL_LIT_RE = re.compile(r"['\"](?:/[\w/]*/)?(?:(?:ba|z|da|k|a)?sh|cmd(?:\.exe)?|powershell|pwsh)['\"]")
 _NOT_SOCK_RE = re.compile(r"(?:stdout|stderr|stdin|\bproc\w{0,20}|\bchild\w{0,20}|\bfile\w{0,20}|\brl|\breq|\bres)$")
 # Where a backtick starts a command, not a quoted word in prose
-_TICK_AT_RE = re.compile(r"(?:^|[=(;{,]|<\?php|<\?=|\b(?:print|puts|echo|return|p|do|then))\s*$")
-_DOC_BLOCK_RE = re.compile(r"^=\w+.*?(?:^=(?:cut|end)\b[^\n]*|\Z)|/\*.*?(?:\*/|\Z)", re.MULTILINE | re.DOTALL)
+_TICK_AT_RE = re.compile(r"(?:^|[=(;{,]|&&|\|\||<\?php|<\?=|\b(?:print|puts|echo|return|p|do|then|if|unless|while|until|and|or))\s*$")
+_DOC_BLOCK_RE = re.compile(r"^=\w+.*?(?:^=(?:cut|end)\b[^\n]*|\Z)|^[ \t]*/\*.*?(?:\*/|\Z)|/\*[^\n]{0,300}?\*/", re.MULTILINE | re.DOTALL)
+_HEREDOC_RE = re.compile(r"<<[<~-]?(['\"]?)([A-Z]\w{0,30})\1[^\n]*\n.{0,4000}?^[ \t]*\2\b|^__(?:END|DATA)__.*",
+                         re.MULTILINE | re.DOTALL)
 _NEAR = 1500         # characters between reading a value and running it
 
 
 def code_reason(src: str) -> Optional[str]:
     """Interpreter source that joins a socket to a shell."""
     # the patterns below stack `\s*`: a long run of blanks must not be one
-    src = re.sub(r"\s{2,}", lambda m: "\n" if "\n" in m.group(0) else " ", src)
+    src = re.sub(r"\s{2,}", lambda m: " " if "\n" not in m.group(0) else
+                 "\n " if m.group(0)[-1] in " \t" else "\n", src)          # an indent stays visible
     if _AWK_NET_RE.search(src) and ("system(" in src or src.count("getline") > 1):
         return _SOCKET_SHELL
     if "GetStream" in src and _PS_SHELL_RE.search(src) and _PS_RUN_RE.search(src):
@@ -169,7 +172,9 @@ def code_reason(src: str) -> Optional[str]:
     if not _CONNECTS_RE.search(src):
         return None
     src = _COMMENT_RE.sub("", src)
-    calls = [(m.start(), _args(src, m.end())) for m in _call_re(src).finditer(src)]
+    calls = [(m.start(), _args(src, m.end())) for m in _call_re(src).finditer(src)
+             # feeding a program data is not running it, unless it is a shell
+             if not m.group(0).endswith((".write", ".communicate")) or _SHELL_LIT_RE.search(src)]
     ticks = [(m.start(), "`" + _tick_body(m) + "`") for m in islice(_TICK_RE.finditer(src), _MAX_LITERALS)
              if re.search(r"\$|#\{|&", m.group(0)) and "${" not in m.group(0)]
     if not calls and not ticks:
@@ -185,7 +190,7 @@ def code_reason(src: str) -> Optional[str]:
 
 def _tick_body(m) -> str:
     """The command in `..`, qx(..) or %x(..)."""
-    return next((g for g in (m.group(1), m.group(2), m.group(3), m.group(5)) if g is not None), "")
+    return next((g for g in (m.group(1), m.group(2), m.group(3), m.group(4), m.group(6)) if g is not None), "")
 
 
 def _call_re(src: str):
@@ -251,7 +256,10 @@ def _follow(src: str, calls: list) -> Optional[str]:
             ran = ran or fresh
             continue
         names = _NAME_RE.findall(x.group(1))
-        if fresh or _RECV_RE.search(text):
+        if not fresh and "(" in text and "+=" not in src[at:x.start(2)] and not _RECV_RE.search(text):
+            for n in names:                      # `out = check_output(..)`: no longer from the socket
+                data.pop(n, None)
+        elif fresh or _RECV_RE.search(text):
             data.update((n, at) for n in names)
             if src[src.rfind("\n", 0, at) + 1] in " \t":
                 inner.update(names)
@@ -731,7 +739,7 @@ class RemoteEval(hostpriv._Eval):
                 self.relevant(src) and (ticks or hostpriv._CODE_EXEC_RE.search(src))):
             return why
         if ticks:                                    # ruby / perl / php run these
-            text = _DOC_BLOCK_RE.sub("", _COMMENT_RE.sub("", src))
+            text = _DOC_BLOCK_RE.sub("", _COMMENT_RE.sub("", _HEREDOC_RE.sub("", src)))
             for m in islice(_TICK_RE.finditer(text), _MAX_LITERALS):
                 line = text[max(text.rfind("\n", 0, m.start()) + 1, m.start() - 300):m.start()]
                 if (m.group(1) is None or _TICK_AT_RE.search(line)) and not (line.count('"') % 2 or line.count("'") % 2):
@@ -764,8 +772,9 @@ class RemoteEval(hostpriv._Eval):
         return self.one(run, _Cmd(), depth + 1) if run and _base(run[0]) in _RUNNABLE else None
 
 
-_RUNNABLE = VERBS | hostpriv._CARRIERS
-_CALL_BEFORE_RE = re.compile(_CALL + r"\s*\(?\s*(?:\w+\s*=\s*)?[\[(]?\s*[fbru]?$")
+_RUNNABLE = VERBS | hostpriv._CARRIERS | frozenset(w for w in hostpriv._WRAPPERS if w.isalnum() and w not in (
+    "then", "do", "else", "elif", "if", "while", "until", "time", "command", "exec", "builtin"))
+_CALL_BEFORE_RE = re.compile(_CALL + r"\s*\(?\s*(?:\w+\s*=\s*)?(?:shlex\.split\(|[\[(])?\s*[fbru]?$")
 
 
 def _decode(verb: str, text: str) -> str:
