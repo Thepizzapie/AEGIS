@@ -150,7 +150,8 @@ _STR_RE = re.compile(r"([fF]?)(?:'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|
 _COMMENT_RE = re.compile(r"^[ \t]*(?:#(?![!{])|//)[^\n]*|[ \t]#[ \t][^\n]*", re.MULTILINE)
 # a program's output or input, not the program
 _STDIO_ARG_RE = re.compile(r"\b(?:input|stdout|stderr)\s*=\s*\w+")
-_SHELL_LIT_RE = re.compile(r"['\"](?:/[\w/]*/)?(?:(?:ba|z|da|k|a)?sh|cmd(?:\.exe)?|powershell|pwsh)['\"]")
+_SHELL_LIT_RE = re.compile(
+    r"['\"](?:[^'\"\s]{0,200}[/\\])?(?:(?:ba|z|da|k|a)?sh|cmd|powershell|pwsh)(?:\.exe)?(?=['\"\s])", re.IGNORECASE)
 _NOT_SOCK_RE = re.compile(r"(?:stdout|stderr|stdin|\bproc\w{0,20}|\bchild\w{0,20}|\bfile\w{0,20}|\brl|\breq|\bres)$")
 # Where a backtick starts a command, not a quoted word in prose
 _TICK_AT_RE = re.compile(r"(?:^|[=(;{,]|&&|\|\||<\?php|<\?=|\b(?:print|puts|echo|return|p|do|then|if|unless|while|until|and|or))\s*$")
@@ -172,9 +173,10 @@ def code_reason(src: str) -> Optional[str]:
     if not _CONNECTS_RE.search(src):
         return None
     src = _COMMENT_RE.sub("", src)
+    shell = _SHELL_LIT_RE.search(src) is not None
     calls = [(m.start(), _args(src, m.end())) for m in _call_re(src).finditer(src)
              # feeding a program data is not running it, unless it is a shell
-             if not m.group(0).endswith((".write", ".communicate")) or _SHELL_LIT_RE.search(src)]
+             if not m.group(0).endswith((".write", ".communicate")) or shell]
     ticks = [(m.start(), "`" + _tick_body(m) + "`") for m in islice(_TICK_RE.finditer(src), _MAX_LITERALS)
              if re.search(r"\$|#\{|&", m.group(0)) and "${" not in m.group(0)]
     if not calls and not ticks:
@@ -256,12 +258,14 @@ def _follow(src: str, calls: list) -> Optional[str]:
             ran = ran or fresh
             continue
         names = _NAME_RE.findall(x.group(1))
-        if not fresh and "(" in text and "+=" not in src[at:x.start(2)] and not _RECV_RE.search(text):
+        line = src.rfind("\n", 0, at) + 1
+        branch = src[max(0, line - 3):line].rstrip().endswith(":")       # `if not cmd:` / `cmd = input()`
+        if not fresh and not branch and "(" in text and "+=" not in src[at:x.start(2)] and not _RECV_RE.search(text):
             for n in names:                      # `out = check_output(..)`: no longer from the socket
                 data.pop(n, None)
         elif fresh or _RECV_RE.search(text):
             data.update((n, at) for n in names)
-            if src[src.rfind("\n", 0, at) + 1] in " \t":
+            if src[line] in " \t":
                 inner.update(names)
         copy = re.match(r"\$?(\w+)(?:\.(?:fileno|makefile)\b|\s*(?:;|$))", text)
         if _SOCK_MAKE_RE.search(text) or copy and copy.group(1) in socks:
