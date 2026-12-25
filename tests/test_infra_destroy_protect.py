@@ -92,6 +92,9 @@ ASK = [
     "docker run bitnami/kubectl delete ns prod", "docker run alpine/helm uninstall api", "kubectl get ns -o name | xargs kubectl delete",
     "python3 -c \"import boto3; boto3.resource('s3').Bucket('p').objects.filter(Prefix='x').delete()\"", "dropdb prod_test_results",
     "yarn workspace infra cdk destroy", "cf delete-space x", "az storage blob delete-batch -s c",
+    # QA round 3
+    "npm exec -w infra -- cdk destroy --all", "npm -w infra exec cdk destroy", "npx -w infra cdk destroy", "cross-env A=1 cdk destroy",
+    "railway run --service 'my svc' terraform destroy",
     # QA round 2
     "glab repo delete o/r --yes", "gcloud beta run services delete api --quiet", "gcloud alpha deploy delivery-pipelines delete x",
     "confluent connect cluster delete lcc-1 --force", "mise exec node@20 -- cdk destroy", "mise x aws-cli@2 -- aws s3 rb s3://b",
@@ -115,6 +118,9 @@ PASS = [
     "aws s3 ls", "aws s3 rm s3://b/one-key", "aws s3 sync dist s3://site --delete", "aws ec2 describe-instances",
     "aws sqs delete-message --queue-url q --receipt-handle h", "aws ec2 terminate-instances --instance-ids i --dry-run",
     "aws rds delete-db-instance help", "aws ssm terminate-session --session-id s", "aws cloudformation delete-change-set --change-set-name c",
+    # QA round 3
+    "npm -w apps/firebase remove lodash", "direnv exec . git commit -m 'terraform destroy now asks'", "railway run grep 'terraform destroy' x",
+    "direnv exec . grep -rn 'terraform destroy' .", "npx cross-env NODE_ENV=test sequelize db:drop",
     # QA round 2
     "poetry run bash -c 'docker rm -f web'", "uv run bash -c 'kubectl delete pod x'", "nix develop --command bash -c 'docker rm -f web'",
     "aws-vault exec dev -- bash -c 'kubectl delete pod x'", "npx dotenv -e .env -- bash -c 'docker compose down'",
@@ -189,10 +195,14 @@ def test_a_file_that_is_data_is_not_judged(tmp_path):
     cwd = str(tmp_path)
     for cmd in ("cat aws.py | python3 -c 'import sys; print(len(sys.stdin.read()))'", "cat aws.py | python3 -m black -",
                 "python3 parse.py < aws.py", "cat NOTES.md | bash -c 'wc -l'", "cat NOTES.md; echo hi | bash",
-                "cat NOTES.md | redis-cli -x SET notes", "ssh h 'cat > n' < NOTES.md", "bash up.sh < NOTES.md"):
+                "cat NOTES.md | redis-cli -x SET notes", "ssh h 'cat > n' < NOTES.md", "bash up.sh < NOTES.md", "ssh h wc -l < NOTES.md",
+                "poetry run python x.py < aws.py", 'git commit -m "$(cat NOTES.md)"', "uv run pytest < aws.py"):
         assert _sh(cmd, cwd=cwd) is None, cmd
     for cmd in ("cat aws.py | python3", "python3 - < aws.py", "redis-cli < NOTES.md", "sed s/a/b/ down.sh | bash", "sudo bash < down.sh",
-                'bash < "$PWD/down.sh"', "cat x.md; " * 9 + "bash down.sh", "cat down.sh | ssh h bash", "aws-vault exec p ./down.sh"):
+                'bash < "$PWD/down.sh"', "cat x.md; " * 9 + "bash down.sh", "cat down.sh | ssh h bash", "ssh -T prod < down.sh", "cat down.sh | ssh -A -p 22 u@prod",
+                "aws-vault exec prod -- bash < down.sh", "cat down.sh | doppler run -- bash", "heroku run bash -a prod < down.sh",
+                "poetry run bash < down.sh", "uv run python - < aws.py", "python manage.py shell < aws.py", 'eval "$(cat down.sh)"',
+                'bash -c "$(cat down.sh)"', "{ cat down.sh; } | bash", "sudo cat down.sh 2>/dev/null | bash", "aws-vault exec p ./down.sh"):
         assert _sh(cmd, cwd=cwd) is not None, cmd
 
 
@@ -210,7 +220,7 @@ def test_writing_a_script_is_not_judged():
     ("mcp__terraform__terraform_destroy", {}), ("mcp__pulumi__destroy", {}), ("mcp__kubernetes__uninstall_helm_chart", {}),
     ("mcp__az__delete_resource_group", {}), ("mcp__gcloud__run_gcloud_command", {"args": ["projects", "delete", "prod"]}),
     ("mcp__awslabs_terraform_mcp_server__ExecuteTerraformCommand", {"command": "destroy"}),
-    ("mcp__aws-tools__run_kubectl", {"command": "delete ns prod"}), ("mcp__x__delete_cluster_v2", {}), ("mcp__k8s__delete_pvc", {}),
+    ("mcp__aws-tools__run_kubectl", {"command": "delete ns prod"}), ("mcp__x__delete_cluster_v2", {}), ("mcp__opentofu__run", {"command": "destroy"}), ("mcp__k8s__delete_pvc", {}),
     ("mcp__k8s__resources_delete", {"kind": "Namespace", "name": "prod"}), ("mcp__k8s__kubectl_delete", {"resourceType": "pvc"}),
 ])
 def test_mcp_asks(tool, args):

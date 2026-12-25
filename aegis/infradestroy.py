@@ -71,7 +71,7 @@ _TF = frozenset(("terraform", "tofu", "terragrunt", "opentofu", "tf"))
 _KUBE = frozenset(("kubectl", "oc", "k", "kubecolor"))
 _RUNNERS = frozenset(("npx", "bunx", "pnpx", "uvx", "pipx", "npm", "pnpm", "yarn", "bun", "poetry", "uv", "pdm",
                       "hatch", "bundle", "mise", "devbox", "rye", "pipenv", "dotenv", "asdf", "microk8s", "k3s"))
-_RUNNER_ENVS = frozenset(("mise", "asdf", "dotenv", "dotenv-cli", "cross-env", "cross-env-shell", "env-cmd"))
+_RUNNER_ENVS = frozenset(("mise", "asdf", "dotenv", "dotenv-cli", "env-cmd"))
 _RUNNER_NAMES = {"aws-cdk": "cdk", "firebase-tools": "firebase", "netlify-cli": "netlify", "awscli": "aws"}
 _RUNNER_VALUED = frozenset(("-C", "--dir", "--cwd", "--filter", "-F", "--prefix", "--workspace", "-p", "--package", "--from",
                             "--with", "--python", "--project", "--directory", "-e", "--env-file", "--group", "--extra"))
@@ -83,7 +83,7 @@ _FETCH = frozenset(("curl", "wget", "http", "https", "xh", "xhs", "curlie", "inv
 _DOCKERS = frozenset(("docker", "podman", "nerdctl", "docker-compose", "podman-compose"))
 
 VERBS = frozenset(_CLIS) | _TF | _KUBE | _RUNNERS | _FETCH | _DOCKERS | _ENVS | frozenset((
-    "aws", "sail", "gsutil", "mc", "mcli", "s3cmd", "s5cmd", "gh", "npm", "nomad", "consul", "vault", "etcdctl", "restic",
+    "aws", "sail", "cross-env", "cross-env-shell", "gsutil", "mc", "mcli", "s3cmd", "s5cmd", "gh", "npm", "nomad", "consul", "vault", "etcdctl", "restic",
     "dropdb", "mongosh", "mongo", "redis-cli", "valkey-cli", "keydb-cli", "tmutil", "btrfs", "kafka-topics", "kafka-topics.sh",
     "mix", "artisan", "manage.py", "typeorm", "sequelize", "sequelize-cli"))
 
@@ -214,6 +214,7 @@ def _cli(verb: str, args: list) -> bool:
 
 _STDIN_PROGRAMS = hostpriv._SHELLS | {"mongosh", "mongo", "redis-cli", "valkey-cli", "keydb-cli"}
 _FILTERS = frozenset(("cat", "sed", "head", "tail", "envsubst", "tr", "grep", "bat"))      # text in, text out
+_EVALS = hostpriv._SHELLS | {"eval", "ssh"}
 
 
 class InfraEval(hostpriv._Eval):
@@ -261,9 +262,15 @@ class InfraEval(hostpriv._Eval):
         flowing = self.piping if c.piped else []
         if c.stdin is None and (c.ins or flowing) and self.runs_stdin(words):
             c.stdin = "\n".join(filter(None, map(self.read, (self._fill(c.ins, 0) or flowing)[:4]))) or None
+        if self.piping and not c.piped and any(hostpriv._SUB in w for w in c.words) and _base(c.words[0]) in _EVALS:
+            self.outputs = self.outputs[-7:] + list(filter(None, map(self.read, self.piping[:4])))       # `eval "$(cat down.sh)"`
         why = super().command(c, depth)
-        self.piping = (_plain(self._fill(c.words[1:], 0))[-4:] + self._fill(c.ins, 0) + flowing)[:8] if (
-            c.words and _base(c.words[0]) in _FILTERS and not c.outs) else []
+        if c.words != ["}"]:                         # `{ cat down.sh; } | bash`
+            before = self.cwd
+            words = self.unwrap(self._fill(c.words, 0)) if len(c.words) < 200 else c.words
+            self.cwd = before
+            self.piping = (_plain(words[1:])[-4:] + self._fill(c.ins, 0) + flowing)[:8] if (
+                words and _base(words[0]) in _FILTERS and all(o in ("/dev/null", "/dev/stderr") for o in c.outs)) else []
         return why
 
     def runs_stdin(self, words: list) -> bool:
@@ -273,9 +280,14 @@ class InfraEval(hostpriv._Eval):
         if not words:
             return False
         verb, args = _base(words[0]), words[1:]
-        if verb in hostpriv._CARRIERS and verb not in hostpriv._SHELLS:       # `ssh h 'bash -s'`, `docker exec -i c sh`
-            if verb == "ssh" and len(_plain(args)) == 1:
+        if (verb in hostpriv._CARRIERS or verb in _ENVS or verb in _RUNNERS and verb != "bun") and verb not in hostpriv._SHELLS:
+            # `ssh h 'bash -s'`, `docker exec -i c sh`, `poetry run bash`
+            if verb == "ssh" and sum(not a.startswith("-") and not (i and re.fullmatch(r"-\w*[bcDEeFIiJLlmOopQRSWw]", args[i - 1]))
+                                     for i, a in enumerate(args[:40])) == 1:
                 return True
+            if verb == "heroku":                     # its own options may come last
+                args = [a for i, a in enumerate(args) if not re.match(r"-[ar]$|--(?:app|remote|size)\b", a)
+                        and not (i and args[i - 1] in ("-a", "-r", "--app", "--remote", "--size"))]
             args = [w for a in args[:40] for w in a.split()]
             at = next((i for i, a in enumerate(args) if _base(a) in _STDIN_PROGRAMS or hostpriv._INTERP_RE.match(_base(a))), None)
             return at is not None and self.runs_stdin(args[at:])
@@ -289,6 +301,8 @@ class InfraEval(hostpriv._Eval):
                 i += 1 + (args[i][-1] in "oO" and not args[i].startswith("--"))
             return i >= len(args) or args[i] in ("-", "/dev/stdin")
         if hostpriv._INTERP_RE.match(verb):
+            if _base("".join(args[:1])) == "manage.py":
+                return "shell" in args[1:3] and "-c" not in args
             first = next((a for a in args if a == "-" or not a.startswith("-") or re.match(r"-\w*[cemrp]$|--(?:eval|print)", a)), "-")
             return first in ("-", "/dev/stdin")
         return verb in ("mongosh", "mongo") and "--eval" not in args or (
@@ -376,6 +390,8 @@ class InfraEval(hostpriv._Eval):
             return self.framework(verb, args)
         if verb == "console" or verb in ("artisan", "manage.py", "mix", "typeorm", "sequelize", "sequelize-cli"):
             return self.framework(verb, [verb] + args)
+        if verb.startswith("cross-env"):             # `cross-env A=b cdk destroy`
+            return self.one(args, c, self.depth + 1)
         if verb in _ENVS:
             why = self.env_runner(verb, args, c)
             if why:
@@ -427,8 +443,12 @@ class InfraEval(hostpriv._Eval):
         if at is None or verb == "gcloud":
             return None
         for i in range(at + 1, min(len(args), at + 8)):
-            if re.search(r"\s", args[i]):            # heroku run "dropdb prod"
-                return self.text(args[i], low)
+            if re.search(r"\s", args[i]):            # heroku run "dropdb prod"; not git commit -m ".."
+                early = len(_plain(args[at + 1:i])) <= (verb in ("fly", "flyctl", "direnv", "aws-vault", "chamber"))
+                why = self.text(args[i], low) if early else None
+                if why:
+                    return why
+                continue
             b = _base(args[i])
             if b in VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b) or args[i].startswith("./") or (
                     "/" in args[i] and args[i].endswith(".sh")):
@@ -553,7 +573,7 @@ class InfraEval(hostpriv._Eval):
             if args[i].startswith("-") and args[i] != "--":
                 if args[i] in ("-c", "--call") and verb != "dotenv":
                     return self.text("".join(args[i + 1:i + 2]), self.depth + 1)
-                i += 1 + (args[i] in _RUNNER_VALUED)
+                i += 1 + (args[i] in _RUNNER_VALUED or args[i] == "-w" and verb in ("npm", "npx"))      # a bare flag in pnpm
             elif args[i] in ("exec", "dlx", "x", "run", "tool", "--"):
                 i += 1
             elif args[i] == "workspace":             # `yarn workspace NAME cdk destroy`
@@ -572,7 +592,7 @@ class InfraEval(hostpriv._Eval):
         if "--" in rest:                             # `mise x aws-cli@2 -- aws s3 rb`
             return self.one(rest[rest.index("--") + 1:], c, low)
         at = next((i for i, a in enumerate(rest[1:9], 1) if _base(a) in VERBS), None)
-        return self.one(rest[at:], c, low) if at else None       # `cross-env A=b cdk destroy`
+        return self.one(rest[at:], c, low) if at else None
 
     def framework(self, verb: str, args: list) -> Optional[str]:
         """`php artisan migrate:fresh`, `python manage.py flush`, `mix ecto.drop`"""
@@ -691,7 +711,7 @@ _MCP_NOUNS = frozenset((
     "stack", "environment", "service", "backup", "snapshot", "repository", "repo", "zone", "vpc", "collection", "table",
     "app", "application", "deployment", "infrastructure", "release", "keyspace", "topic", "queue", "tenant", "warehouse"))
 _MCP_IAC_RE = re.compile(r"terraform|tofu|terragrunt|pulumi|cdk|cloudformation", re.IGNORECASE)
-_MCP_KUBE_RE = re.compile(r"kube|k8s|helm|openshift|gke|eks|aks", re.IGNORECASE)
+_MCP_KUBE_RE = re.compile(r"kube|k8s|helm|openshift|(?<![a-z])(?:gke|eks|aks)(?![a-z])", re.IGNORECASE)
 
 
 def tool_reason(tool: str, args: dict) -> Optional[str]:

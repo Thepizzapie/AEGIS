@@ -34385,7 +34385,7 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
 # ---- infrastructure destruction: deletes with no local undo -----------------
 # `mcp__terraform__ExecuteTerraformCommand {command: "destroy"}` leaves the CLI out
 _INFRA_TOOL_RE = re.compile(
-    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:terraform|tofu|terragrunt|pulumi|gcloud|kubectl|helm|aws|heroku|doctl|flyctl)")
+    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:terraform|(?:open)?tofu|terragrunt|pulumi|gcloud|kubectl|helm|aws|heroku|doctl|flyctl)")
 
 
 def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
