@@ -92,6 +92,13 @@ ASK = [
     "docker run bitnami/kubectl delete ns prod", "docker run alpine/helm uninstall api", "kubectl get ns -o name | xargs kubectl delete",
     "python3 -c \"import boto3; boto3.resource('s3').Bucket('p').objects.filter(Prefix='x').delete()\"", "dropdb prod_test_results",
     "yarn workspace infra cdk destroy", "cf delete-space x", "az storage blob delete-batch -s c",
+    # QA round 2
+    "glab repo delete o/r --yes", "gcloud beta run services delete api --quiet", "gcloud alpha deploy delivery-pipelines delete x",
+    "confluent connect cluster delete lcc-1 --force", "mise exec node@20 -- cdk destroy", "mise x aws-cli@2 -- aws s3 rb s3://b",
+    "pnpm -w cdk destroy", "dotenv -f .env.prod run terraform destroy", "dotenv -c prod -- terraform destroy",
+    "npx cross-env NODE_ENV=production cdk destroy", "heroku run 'python manage.py flush --noinput' -a prod", "heroku run 'dropdb prod'",
+    "railway run 'terraform destroy'", "docker volume rm compose", "curl -nX DELETE https://api.vercel.com/v9/projects/p",
+    "gcloud compute instance-groups managed delete-instances g --instances=a", "poetry run bash -c 'docker volume rm x'",
     # reaching it through something else
     "bash -c 'terraform destroy'", "sudo terraform destroy", "cd infra && terraform destroy", "yes | terraform destroy",
     "ssh box 'kubectl delete ns prod'", "T=terraform; $T destroy", "terra''form dest\"roy\"", "aws-vault exec prod -- terraform destroy",
@@ -108,6 +115,10 @@ PASS = [
     "aws s3 ls", "aws s3 rm s3://b/one-key", "aws s3 sync dist s3://site --delete", "aws ec2 describe-instances",
     "aws sqs delete-message --queue-url q --receipt-handle h", "aws ec2 terminate-instances --instance-ids i --dry-run",
     "aws rds delete-db-instance help", "aws ssm terminate-session --session-id s", "aws cloudformation delete-change-set --change-set-name c",
+    # QA round 2
+    "poetry run bash -c 'docker rm -f web'", "uv run bash -c 'kubectl delete pod x'", "nix develop --command bash -c 'docker rm -f web'",
+    "aws-vault exec dev -- bash -c 'kubectl delete pod x'", "npx dotenv -e .env -- bash -c 'docker compose down'",
+    "cf restage delete-svc", "cf env delete-svc", "echo FLUSHALL | redis-cli -x SET notes",
     # QA round 1: a name is not a verb
     "supabase functions deploy delete-user", "gcloud run deploy purge-worker --source .", "gcloud functions call delete-user",
     "gcloud scheduler jobs run delete-old-logs", "sam build DeleteUserFunction", "sam local invoke DeleteUserFunction",
@@ -170,6 +181,21 @@ def test_script_is_read_when_run(tmp_path):
         assert _sh(cmd, cwd=cwd) is None, cmd
 
 
+def test_a_file_that_is_data_is_not_judged(tmp_path):
+    (tmp_path / "aws.py").write_text("import boto3\nc.delete_bucket(Bucket='x')\n")
+    (tmp_path / "NOTES.md").write_text("terraform destroy\nFLUSHALL\n")
+    (tmp_path / "down.sh").write_text("terraform destroy\n")
+    (tmp_path / "x.md").write_text("hello\n")
+    cwd = str(tmp_path)
+    for cmd in ("cat aws.py | python3 -c 'import sys; print(len(sys.stdin.read()))'", "cat aws.py | python3 -m black -",
+                "python3 parse.py < aws.py", "cat NOTES.md | bash -c 'wc -l'", "cat NOTES.md; echo hi | bash",
+                "cat NOTES.md | redis-cli -x SET notes", "ssh h 'cat > n' < NOTES.md", "bash up.sh < NOTES.md"):
+        assert _sh(cmd, cwd=cwd) is None, cmd
+    for cmd in ("cat aws.py | python3", "python3 - < aws.py", "redis-cli < NOTES.md", "sed s/a/b/ down.sh | bash", "sudo bash < down.sh",
+                'bash < "$PWD/down.sh"', "cat x.md; " * 9 + "bash down.sh", "cat down.sh | ssh h bash", "aws-vault exec p ./down.sh"):
+        assert _sh(cmd, cwd=cwd) is not None, cmd
+
+
 def test_writing_a_script_is_not_judged():
     assert _rule(_ev("Write", file_path="/r/app/down.sh", content="#!/bin/sh\nterraform destroy\n")) is None
 
@@ -183,6 +209,8 @@ def test_writing_a_script_is_not_judged():
     ("mcp__mongodb__drop-collection", {"collection": "x"}), ("mcp__do__droplet-delete", {}),
     ("mcp__terraform__terraform_destroy", {}), ("mcp__pulumi__destroy", {}), ("mcp__kubernetes__uninstall_helm_chart", {}),
     ("mcp__az__delete_resource_group", {}), ("mcp__gcloud__run_gcloud_command", {"args": ["projects", "delete", "prod"]}),
+    ("mcp__awslabs_terraform_mcp_server__ExecuteTerraformCommand", {"command": "destroy"}),
+    ("mcp__aws-tools__run_kubectl", {"command": "delete ns prod"}), ("mcp__x__delete_cluster_v2", {}), ("mcp__k8s__delete_pvc", {}),
     ("mcp__k8s__resources_delete", {"kind": "Namespace", "name": "prod"}), ("mcp__k8s__kubectl_delete", {"resourceType": "pvc"}),
 ])
 def test_mcp_asks(tool, args):
@@ -194,7 +222,7 @@ def test_mcp_asks(tool, args):
     ("mcp__gh__create_issue", {"title": "x", "body": "terraform destroy"}), ("mcp__k8s__resources_delete", {"kind": "Pod"}),
     ("mcp__github__delete_project_item", {}), ("mcp__asana__asana_remove_task_from_project", {}), ("mcp__notion__delete_database_row", {}),
     ("mcp__mobile__mobile_terminate_app", {}), ("mcp__figma__reset_instance_overrides", {}), ("mcp__n8n__remove", {"type": "node"}),
-    ("mcp__cal__delete_event", {}), ("mcp__fs__read_file", {"path": "delete_project"}),
+    ("mcp__cal__delete_event", {}), ("mcp__drawshell__run", {"command": "s3 rb"}), ("mcp__lsp__reset_server", {}), ("mcp__fs__read_file", {"path": "delete_project"}),
 ])
 def test_mcp_passes(tool, args):
     assert _rule(_ev(tool, **args)) is None
@@ -238,8 +266,8 @@ def test_module_is_self_protected():
     "python3 -c 'import boto3;" + ".delete(" * 20_000 + "'", "mongosh --eval '" + "db.x.drop(" * 15_000 + "'",
     "python3 -c 'import requests;" + "fetch(\"x\"" * 15_000 + "'", "redis-cli <<E\n" + "\n" * 150_000 + "E",
     "curl https://api.fly.io -d '" + "mutation " * 20_000 + "'", "mongosh --eval '.drop(" + " " * 150_000 + "'",
-    "mongosh --eval '" + ".drop({" * 38_000 + "'", "{ " * 99_500, "npx " * 40_000, "x -- " * 30_000, "echo delete;" * 15_000,
-], ids=range(17))
+    "mongosh --eval '" + ".drop({" * 38_000 + "'", "{ " * 99_500, "npx " * 40_000, "doppler run -c " * 9_000, "cat a | " * 20_000 + "bash", "ssh " * 40_000 + "< a", "x -- " * 30_000, "echo delete;" * 15_000,
+], ids=range(20))
 def test_no_blowup(cmd):
     t = time.perf_counter()
     _sh(cmd)

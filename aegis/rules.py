@@ -34383,6 +34383,11 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
 
 
 # ---- infrastructure destruction: deletes with no local undo -----------------
+# `mcp__terraform__ExecuteTerraformCommand {command: "destroy"}` leaves the CLI out
+_INFRA_TOOL_RE = re.compile(
+    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:terraform|tofu|terragrunt|pulumi|gcloud|kubectl|helm|aws|heroku|doctl|flyctl)")
+
+
 def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
     """Ask before an agent irreversibly destroys infrastructure or stored data.
 
@@ -34428,9 +34433,8 @@ def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
     ev, shell_cmds, cwd = _shell_commands_of(ev)
     if ev.action == ActionClass.MCP:                 # {cli_command: "aws s3 rb .."}
         shell_cmds += [v for k, v in ev.args.items() if k in ("cli_command", "kubectl_command") and isinstance(v, str)]
-        m = re.search(r"terraform|tofu|terragrunt|pulumi|gcloud|kubectl|helm|aws|heroku|doctl|flyctl", str(ev.tool or ""), re.IGNORECASE)
-        if m:
-            shell_cmds += [m.group(0).lower() + " " + c for c in shell_cmds]
+        names = {m.group(0).lower() for m in _INFRA_TOOL_RE.finditer(str(ev.tool or ""))}
+        shell_cmds += [n + " " + c for c in shell_cmds for n in sorted(names)]
     why, subject = None, ""
     for shell_cmd in shell_cmds:
         try:

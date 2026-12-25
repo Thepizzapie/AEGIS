@@ -26,14 +26,14 @@ from .hostpriv import _Cmd, _base
 _D = "delete"
 # CLI -> (words that destroy, words whose objects are cheap to recreate).
 _CLIS = {
-    "gcloud": ("delete destroy purge", "configurations tags message acks"),
+    "gcloud": ("delete destroy purge delete-instances", "configurations tags message acks"),
     "az": ("delete purge delete-batch", "message tag blob entity"),
     "heroku": ("destroy delete reset", "keys domains access members drains buildpacks labs"),
     "fly": ("destroy delete remove", "ips certs"), "flyctl": ("destroy delete remove", "ips certs"),
     "railway": ("delete remove rm", "variables variable domain"), "supabase": ("delete", "secrets"),
     "neonctl": (_D, ""), "neon": (_D, ""), "pscale": (_D, "password"), "turso": ("destroy", ""),
     "wrangler": (_D, "object key secret consumer"), "netlify": (_D, ""), "render": (_D, ""),
-    "vercel": ("rm remove", "env alias domains dns certs git"), "now": ("rm remove", "env alias domains dns certs git"),
+    "vercel": ("rm remove delete-store", "env alias domains dns certs git"), "now": ("rm remove delete-store", "env alias domains dns certs git"),
     "firebase": ("delete remove", "target"),
     "doctl": ("delete rm d", "tag record ssh-key"), "hcloud": (_D, "ssh-key context"),
     "linode-cli": ("delete rm", "sshkeys"), "vultr-cli": ("delete destroy", "ssh-key"),
@@ -62,7 +62,7 @@ _OTHER = frozenset((
     "push", "pull", "sync", "tail", "dev", "up", "rollback", "submit", "execute", "plugin", "repo", "link", "init", "login"))
 # CLIs shaped `group group verb name`: the first word is never the verb, and
 # some groups are called what is a verb elsewhere (`gcloud logging logs delete`).
-_GROUPED = frozenset(("gcloud", "az", "oci", "openstack", "ibmcloud", "scw", "doctl", "hcloud", "argocd", "databricks"))
+_GROUPED = frozenset(("gcloud", "az", "oci", "openstack", "ibmcloud", "scw", "doctl", "hcloud", "argocd", "databricks", "glab", "confluent"))
 _GROUP_NOUNS = frozenset(("logs", "log", "repo", "config", "search", "test"))
 _DASHED = frozenset(("cf", "ibmcloud", "databricks", "oci"))
 _DESTROY_WORD_RE = re.compile(r"^(?:permanent-)?(?:delete|destroy|terminate|purge)(?:-[a-z][\w-]*)?$|^[\w-]+-(?:delete|destroy|rm)$")
@@ -70,9 +70,10 @@ _TEXT_OPT_RE = re.compile(r"^--?(?:filter|query|name|message|description|desc|ta
 _TF = frozenset(("terraform", "tofu", "terragrunt", "opentofu", "tf"))
 _KUBE = frozenset(("kubectl", "oc", "k", "kubecolor"))
 _RUNNERS = frozenset(("npx", "bunx", "pnpx", "uvx", "pipx", "npm", "pnpm", "yarn", "bun", "poetry", "uv", "pdm",
-                      "hatch", "bundle", "mise", "devbox", "rye", "pipenv", "dotenv", "microk8s", "k3s"))
+                      "hatch", "bundle", "mise", "devbox", "rye", "pipenv", "dotenv", "asdf", "microk8s", "k3s"))
+_RUNNER_ENVS = frozenset(("mise", "asdf", "dotenv", "dotenv-cli", "cross-env", "cross-env-shell", "env-cmd"))
 _RUNNER_NAMES = {"aws-cdk": "cdk", "firebase-tools": "firebase", "netlify-cli": "netlify", "awscli": "aws"}
-_RUNNER_VALUED = frozenset(("-C", "--dir", "--cwd", "--filter", "-F", "--prefix", "-w", "--workspace", "-p", "--package", "--from",
+_RUNNER_VALUED = frozenset(("-C", "--dir", "--cwd", "--filter", "-F", "--prefix", "--workspace", "-p", "--package", "--from",
                             "--with", "--python", "--project", "--directory", "-e", "--env-file", "--group", "--extra"))
 # Programs that run the rest of their line, or a string, in some environment.
 _ENVS = frozenset(("direnv", "aws-vault", "aws-okta", "saml2aws", "nix", "nix-shell", "doppler", "op", "chamber", "infisical",
@@ -91,7 +92,7 @@ _HOSTS_RE = re.compile(
     r"|api\.vercel\.com|api\.netlify\.com|api\.fly\.io|api\.machines\.dev|api\.hetzner\.cloud|api\.linode\.com|api\.vultr\.com"
     r"|api\.render\.com|console\.neon\.tech|api\.supabase\.com|api\.planetscale\.com|api\.turso\.tech|cloud\.mongodb\.com"
     r"|api\.scaleway\.com|management\.azure\.com"
-    r"|(?:compute|container|sqladmin|cloudresourcemanager|run|cloudfunctions|spanner|redis|file|bigquery)\.googleapis\.com)(?=[:/?]|$)", re.IGNORECASE)
+    r"|(?:compute|container|sqladmin|cloudresourcemanager|run|cloudfunctions|spanner|redis|file|bigquery|dns)\.googleapis\.com)(?=[:/?]|$)", re.IGNORECASE)
 _GH_REPO_RE = re.compile(r"^(?:https?://api\.github\.com)?/?repos/[^/?]+/[^/?]+/?$", re.IGNORECASE)
 _GL_PROJECT_RE = re.compile(r"^(?:https?://[^/]+/api/v4)?/?projects/[^/?]+/?$", re.IGNORECASE)
 _SEARCH_RE = re.compile(r"^(?:https?://)?(?:[^/@]*@)?([^/:]+):9200/(?:_all|[^_/?][^/?]*)/?(?:\?.*)?$")
@@ -173,7 +174,7 @@ def _value(args: list, *names: str) -> str:
                 got = a[len(n) + 1:]
             elif len(n) == 2 and a.startswith(n) and len(a) > 2:
                 got = a[2:].lstrip("=")
-            elif n == "-X" and re.match(r"-[sSfkLviIgN]+X", a):          # curl -sX DELETE, -sXDELETE
+            elif n == "-X" and re.match(r"-[sSfkLviIgNnjqOJ0-9#]+X", a):          # curl -sX DELETE, -sXDELETE
                 got = a.partition("X")[2] or "".join(args[i + 1:i + 2])
     return got
 
@@ -199,7 +200,9 @@ def _cli(verb: str, args: list) -> bool:
             continue
         low = a.lower()
         parts = set(low.split(":"))
-        if parts & words or verb in _DASHED and _DESTROY_WORD_RE.match(low):
+        if low in ("alpha", "beta") and not seen:
+            continue
+        if parts & words or verb in _DASHED and _DESTROY_WORD_RE.match(low) and not (seen and verb == "cf"):
             return low == "delete-batch" or not any(
                 b in cheap or b.rstrip("s") in cheap for w in seen + [low] for b in w.split(":"))
         if a in plain:
@@ -209,13 +212,19 @@ def _cli(verb: str, args: list) -> bool:
     return False
 
 
+_STDIN_PROGRAMS = hostpriv._SHELLS | {"mongosh", "mongo", "redis-cli", "valkey-cli", "keydb-cli"}
+_FILTERS = frozenset(("cat", "sed", "head", "tail", "envsubst", "tr", "grep", "bat"))      # text in, text out
+
+
 class InfraEval(hostpriv._Eval):
     VERBS = VERBS
     FLOOD = "runs too many nested commands to analyse and names destructive infrastructure tools"
 
     def __init__(self, cwd: Optional[str]):
         super().__init__(cwd)
-        self.scripts = 0
+        self.scripts = 0                             # files read because they will run
+        self.depth = 0
+        self.piping: list = []                       # files flowing down this pipeline
         if self.cwd:
             self.vars["PWD"] = [self.cwd]
 
@@ -239,12 +248,51 @@ class InfraEval(hostpriv._Eval):
         return code_reason(src)
 
     def one(self, words: list, c: _Cmd, depth: int) -> Optional[str]:
-        return super().one(words, c, depth) or self.script(words, depth)
+        before, self.depth = self.depth, depth
+        try:
+            return super().one(words, c, depth) or self.script(words, depth)
+        finally:
+            self.depth = before
 
     def command(self, c: _Cmd, depth: int) -> Optional[str]:
-        if c.ins and c.stdin is None:                # `bash < down.sh`
-            c.stdin = "\n".join(filter(None, (self.read(p) for p in c.ins[:4]))) or None
-        return super().command(c, depth)
+        """`bash < down.sh`, `cat down.sh | bash`: a file on stdin is judged
+        only where stdin is a program; for anything else it is data."""
+        words = self._fill(c.words, 0) if c.ins or self.piping else c.words
+        flowing = self.piping if c.piped else []
+        if c.stdin is None and (c.ins or flowing) and self.runs_stdin(words):
+            c.stdin = "\n".join(filter(None, map(self.read, (self._fill(c.ins, 0) or flowing)[:4]))) or None
+        why = super().command(c, depth)
+        self.piping = (_plain(self._fill(c.words[1:], 0))[-4:] + self._fill(c.ins, 0) + flowing)[:8] if (
+            c.words and _base(c.words[0]) in _FILTERS and not c.outs) else []
+        return why
+
+    def runs_stdin(self, words: list) -> bool:
+        before = self.cwd
+        words = self.unwrap(list(words))
+        self.cwd = before
+        if not words:
+            return False
+        verb, args = _base(words[0]), words[1:]
+        if verb in hostpriv._CARRIERS and verb not in hostpriv._SHELLS:       # `ssh h 'bash -s'`, `docker exec -i c sh`
+            if verb == "ssh" and len(_plain(args)) == 1:
+                return True
+            args = [w for a in args[:40] for w in a.split()]
+            at = next((i for i, a in enumerate(args) if _base(a) in _STDIN_PROGRAMS or hostpriv._INTERP_RE.match(_base(a))), None)
+            return at is not None and self.runs_stdin(args[at:])
+        if verb in hostpriv._SHELLS:
+            i = 0
+            while i < len(args) and args[i][:1] in ("-", "+") and len(args[i]) > 1:
+                if not args[i].startswith("--") and ("c" in args[i] or "n" in args[i]):
+                    return False
+                if not args[i].startswith("--") and "s" in args[i]:
+                    return True
+                i += 1 + (args[i][-1] in "oO" and not args[i].startswith("--"))
+            return i >= len(args) or args[i] in ("-", "/dev/stdin")
+        if hostpriv._INTERP_RE.match(verb):
+            first = next((a for a in args if a == "-" or not a.startswith("-") or re.match(r"-\w*[cemrp]$|--(?:eval|print)", a)), "-")
+            return first in ("-", "/dev/stdin")
+        return verb in ("mongosh", "mongo") and "--eval" not in args or (
+            verb.endswith("-cli") and verb in _STDIN_PROGRAMS and "-x" not in args)
 
     def chdir(self, verb: str, args: list) -> None:
         super().chdir(verb, args)
@@ -253,9 +301,7 @@ class InfraEval(hostpriv._Eval):
     def remember_output(self, verb: str, args: list, c: _Cmd) -> None:
         super().remember_output(verb, args, c)
         said = None
-        if verb == "cat" and c.stdin is None and not c.outs:                  # `cat down.sh | bash`
-            said = "\n".join(filter(None, map(self.read, _plain(args)[:4])))
-        elif verb in _KUBE and "get" in args and {"name", "-oname", "--output=name", "-o=name"} & set(args):
+        if verb in _KUBE and "get" in args and {"name", "-oname", "--output=name", "-o=name"} & set(args):
             at = args.index("get")                   # `kubectl get ns -o name | xargs kubectl delete`
             said = "".join(k.split(",")[0] + "/x" for k in _plain(args[at + 1:])[:1])
         if said:
@@ -335,7 +381,7 @@ class InfraEval(hostpriv._Eval):
             if why:
                 return why
         if "--" in args[1:] and verb not in VERBS and verb not in hostpriv._CARRIERS:
-            return self.one(args[args.index("--") + 1:], c, hostpriv._MAX_DEPTH - 1)     # aws-vault exec prod -- X
+            return self.one(args[args.index("--") + 1:], c, self.depth + 1)     # aws-vault exec prod -- X
         if verb.startswith("mkfs") and any(a.startswith("/dev/") for a in args):
             return "formats a disk"
         if verb not in VERBS:
@@ -367,8 +413,8 @@ class InfraEval(hostpriv._Eval):
 
     def env_runner(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """`aws-vault exec prod terraform destroy`, `doppler run --command "…"`"""
-        low = hostpriv._MAX_DEPTH - 1
-        for i, a in enumerate(args[:40]):
+        low = self.depth + 1
+        for i, a in enumerate(args[:args.index("--")] if "--" in args else args[:40]):
             name, eq, val = a.partition("=")
             if name in ("--command", "--run", "-c", "-C"):
                 rest = [val] if eq else args[i + 1:]
@@ -377,12 +423,15 @@ class InfraEval(hostpriv._Eval):
                     return why
         if "--" in args:
             return self.one(args[args.index("--") + 1:], c, low)
-        at = next((i for i, a in enumerate(args[:20]) if a in ("exec", "run", "run:detached")), None)
+        at = next((i for i, a in enumerate(args[:20]) if a in ("exec", "run", "run:detached", "ssh")), None)
         if at is None or verb == "gcloud":
             return None
         for i in range(at + 1, min(len(args), at + 8)):
+            if re.search(r"\s", args[i]):            # heroku run "dropdb prod"
+                return self.text(args[i], low)
             b = _base(args[i])
-            if b in VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b) or args[i].startswith("./"):
+            if b in VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b) or args[i].startswith("./") or (
+                    "/" in args[i] and args[i].endswith(".sh")):
                 return self.one(args[i:], c, low)
         return None
 
@@ -444,7 +493,8 @@ class InfraEval(hostpriv._Eval):
         return None
 
     def docker(self, verb: str, args: list) -> Optional[str]:
-        if verb.endswith("-compose") or "compose" in args[:8]:
+        top = next((a for a in args if a in ("compose", "volume", "system", "run", "exec", "container", "image", "network")), "")
+        if verb.endswith("-compose") or top == "compose":
             i = 0 if verb.endswith("-compose") else args.index("compose") + 1
             while i < len(args) and args[i].startswith("-"):
                 i += 1 + (args[i] in ("-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory",
@@ -501,8 +551,8 @@ class InfraEval(hostpriv._Eval):
         i = 0
         while i < len(args):
             if args[i].startswith("-") and args[i] != "--":
-                if args[i] in ("-c", "--call"):
-                    return self.text("".join(args[i + 1:i + 2]), hostpriv._MAX_DEPTH - 1)
+                if args[i] in ("-c", "--call") and verb != "dotenv":
+                    return self.text("".join(args[i + 1:i + 2]), self.depth + 1)
                 i += 1 + (args[i] in _RUNNER_VALUED)
             elif args[i] in ("exec", "dlx", "x", "run", "tool", "--"):
                 i += 1
@@ -515,7 +565,14 @@ class InfraEval(hostpriv._Eval):
             return None                              # the package manager's own
         name = re.sub(r"(?<=[\w])@[^/]*$", "", rest[0])
         name = _RUNNER_NAMES.get(_base(name), name)
-        return self.one([name] + [a for k, a in enumerate(rest[1:]) if k or a != "--"], c, hostpriv._MAX_DEPTH - 1)
+        low = self.depth + 1
+        why = self.one([name] + [a for k, a in enumerate(rest[1:]) if k or a != "--"], c, low)
+        if why or not {verb, name} & _RUNNER_ENVS:
+            return why
+        if "--" in rest:                             # `mise x aws-cli@2 -- aws s3 rb`
+            return self.one(rest[rest.index("--") + 1:], c, low)
+        at = next((i for i, a in enumerate(rest[1:9], 1) if _base(a) in VERBS), None)
+        return self.one(rest[at:], c, low) if at else None       # `cross-env A=b cdk destroy`
 
     def framework(self, verb: str, args: list) -> Optional[str]:
         """`php artisan migrate:fresh`, `python manage.py flush`, `mix ecto.drop`"""
@@ -580,6 +637,7 @@ class InfraEval(hostpriv._Eval):
             if _MONGO_RE.search("\n".join(args) + "\n" + said):
                 return "drops MongoDB data"
         elif verb.endswith("-cli"):
+            said = "" if "-x" in args else said      # stdin is a value
             if any(a.upper() in ("FLUSHALL", "FLUSHDB") for a in args) or _REDIS_RE.search(said) or any(
                     re.search(r"flush(?:all|db)", a, re.IGNORECASE) and re.search(r"redis\.p?call", a) for a in args):
                 return f"empties a Redis database (`{verb}`)"
@@ -633,7 +691,7 @@ _MCP_NOUNS = frozenset((
     "stack", "environment", "service", "backup", "snapshot", "repository", "repo", "zone", "vpc", "collection", "table",
     "app", "application", "deployment", "infrastructure", "release", "keyspace", "topic", "queue", "tenant", "warehouse"))
 _MCP_IAC_RE = re.compile(r"terraform|tofu|terragrunt|pulumi|cdk|cloudformation", re.IGNORECASE)
-_MCP_KUBE_RE = re.compile(r"kube|k8s|helm|openshift", re.IGNORECASE)
+_MCP_KUBE_RE = re.compile(r"kube|k8s|helm|openshift|gke|eks|aks", re.IGNORECASE)
 
 
 def tool_reason(tool: str, args: dict) -> Optional[str]:
@@ -650,8 +708,10 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
     if {"destroy", "teardown"} & verbs and _MCP_IAC_RE.search(tool):
         return gone
     rest = [w for w in words if w not in _MCP_VERBS]
-    if rest[-2:-1] == ["by"]:                        # delete_project_by_id
-        rest = rest[:-2]
+    while len(rest) > 1 and (rest[-1] in ("id", "name", "by", "v", "tool", "permanently", "all") or rest[-1].isdigit()):
+        rest.pop()                                   # delete_project_by_id, delete_cluster_v2
+    if verbs == {"reset"} and not {"database", "db", "cluster"} & set(rest):
+        return None
     last = rest[-1] if rest else ""
     noun = last if last in _MCP_NOUNS else last[:-1]
     if noun in _MCP_NOUNS and not (noun.startswith("app") and verbs <= {"terminate", "reset"}) or rest[-2:] == ["resource", "group"]:
@@ -660,7 +720,7 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
         if "uninstall" in verbs:
             return gone
         kind = next((str(args[k]) for k in ("kind", "resourceType", "resource_type", "resource", "type") if isinstance(args.get(k), str)), "")
-        k = kind.lower().split(".")[0]
+        k = re.split(r"[./]", kind.lower())[0] if kind else "".join(rest)
         k = k if k in _KUBE_KINDS else k.rstrip("s")
         if k in _KUBE_KINDS:
             return f"deletes {_KUBE_KINDS[k]}"
