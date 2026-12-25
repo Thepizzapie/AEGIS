@@ -34415,7 +34415,8 @@ def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
     edit or a saved destroy plan); ``aws s3 sync --delete`` and ``rclone
     sync``; ``kubectl delete -f``; Makefiles, package scripts and Python/JS
     files run by name; deletes through a web console or an unlisted CLI or
-    API; names computed at run time."""
+    API; scripts over 64 KB; names computed at run time. A script is judged
+    on everything in it, whichever branch would run."""
     cfg = getattr(policy, "infra_destroy", None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
@@ -34427,7 +34428,7 @@ def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
     ev, shell_cmds, cwd = _shell_commands_of(ev)
     if ev.action == ActionClass.MCP:                 # {cli_command: "aws s3 rb .."}
         shell_cmds += [v for k, v in ev.args.items() if k in ("cli_command", "kubectl_command") and isinstance(v, str)]
-        m = re.search(r"terraform|tofu|terragrunt", str(ev.tool or ""), re.IGNORECASE)
+        m = re.search(r"terraform|tofu|terragrunt|pulumi|gcloud|kubectl|helm|aws|heroku|doctl|flyctl", str(ev.tool or ""), re.IGNORECASE)
         if m:
             shell_cmds += [m.group(0).lower() + " " + c for c in shell_cmds]
     why, subject = None, ""

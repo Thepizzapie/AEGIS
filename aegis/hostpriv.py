@@ -851,8 +851,10 @@ class _Eval:
     # -- one command
     def command(self, c: _Cmd, depth: int) -> Optional[str]:
         raw = c.words
-        while raw and raw[0] in ("do", "then", "else", "{"):
-            raw = raw[1:]
+        skip = 0
+        while skip < len(raw) and raw[skip] in ("do", "then", "else", "{"):
+            skip += 1
+        raw = raw[skip:]
         if raw and raw[0] in ("for", "select") and len(raw) > 2 and raw[2] == "in":
             self.vars[raw[1]] = self._fill(raw[3:], 0)[:16]
             return None

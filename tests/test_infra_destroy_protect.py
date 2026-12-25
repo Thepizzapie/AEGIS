@@ -76,6 +76,22 @@ ASK = [
     "curl -XDELETE https://api.cloudflare.com/client/v4/zones/z", "http DELETE https://api.vercel.com/v9/projects/p",
     "curl https://backboard.railway.app/graphql/v2 -H 'x: y' -d '{\"query\":\"mutation { volumeDelete(volumeId: \\\"x\\\") }\"}'",
     "curl -X DELETE http://es.prod:9200/logs", "Remove-AzResourceGroup -Name prod -Force",
+    # QA round 1: spellings that passed
+    "curl -sX DELETE https://api.digitalocean.com/v2/droplets/1", "curl -sSXDELETE https://api.digitalocean.com/v2/droplets/1",
+    "gh api -iX DELETE repos/o/r", "uv run python -c \"import boto3;boto3.client('s3').delete_bucket(Bucket='p')\"",
+    "uv run python - <<E\nimport boto3\nboto3.client('s3').delete_bucket(Bucket='p')\nE", "poetry run bash -c \"terraform destroy\"",
+    "poetry run docker compose down -v", "ssh prod docker compose down -v", "ssh prod docker volume rm pgdata",
+    "docker volume ls -q | xargs docker volume rm", "direnv exec . terraform destroy", "aws-vault exec prod terraform destroy",
+    "nix develop -c terraform destroy", "nix-shell -p terraform --run 'terraform destroy'", "doppler run --command 'terraform destroy'",
+    "railway run -- terraform destroy", "railway run dropdb prod", "heroku run -a prod python manage.py flush --noinput",
+    "fly ssh console -C 'redis-cli FLUSHALL'", "gcloud compute ssh db --command 'dropdb prod'", "kubectl delete ns prod help",
+    "docker volume rm pgdata help", "kubectl --request-timeout 5s delete ns prod", "kubectl -v 6 delete ns prod",
+    "az search service delete -n x", "gcloud logging logs delete L", "gcloud run services delete api", "ibmcloud ks cluster rm --cluster c",
+    "terragrunt destroy-all", "php artisan migrate:refresh", "sail artisan migrate:fresh", "sail down -v", "podman system reset -f",
+    "etcdctl del / --prefix=true", "restic forget --tag x --prune", "npm run cdk -- destroy", "bun x cdk destroy", "uvx awscli s3 rb s3://b",
+    "docker run bitnami/kubectl delete ns prod", "docker run alpine/helm uninstall api", "kubectl get ns -o name | xargs kubectl delete",
+    "python3 -c \"import boto3; boto3.resource('s3').Bucket('p').objects.filter(Prefix='x').delete()\"", "dropdb prod_test_results",
+    "yarn workspace infra cdk destroy", "cf delete-space x", "az storage blob delete-batch -s c",
     # reaching it through something else
     "bash -c 'terraform destroy'", "sudo terraform destroy", "cd infra && terraform destroy", "yes | terraform destroy",
     "ssh box 'kubectl delete ns prod'", "T=terraform; $T destroy", "terra''form dest\"roy\"", "aws-vault exec prod -- terraform destroy",
@@ -91,7 +107,19 @@ PASS = [
     "terraform state list", "terraform workspace show", "pulumi preview", "pulumi up --yes", "cdk diff", "sam deploy", "sst dev",
     "aws s3 ls", "aws s3 rm s3://b/one-key", "aws s3 sync dist s3://site --delete", "aws ec2 describe-instances",
     "aws sqs delete-message --queue-url q --receipt-handle h", "aws ec2 terminate-instances --instance-ids i --dry-run",
-    "aws rds delete-db-instance help", "aws --endpoint-url http://localhost:4566 s3 rb s3://b", "aws iam get-role --role-name delete-me",
+    "aws rds delete-db-instance help", "aws ssm terminate-session --session-id s", "aws cloudformation delete-change-set --change-set-name c",
+    # QA round 1: a name is not a verb
+    "supabase functions deploy delete-user", "gcloud run deploy purge-worker --source .", "gcloud functions call delete-user",
+    "gcloud scheduler jobs run delete-old-logs", "sam build DeleteUserFunction", "sam local invoke DeleteUserFunction",
+    "serverless invoke -f delete-user", "helm upgrade --install delete-worker ./chart", "fly deploy -a purge-worker",
+    "heroku run npm run delete-old-users", "pulumi config set purge-interval 5", "yarn workspace firebase remove lodash",
+    "pnpm --filter @acme/serverless remove lodash", "pnpm -C apps/firebase remove lodash", "npm --prefix packages/serverless remove lodash",
+    "dropdb --if-exists myapp_test", "dropdb -f myapp_test", "docker compose exec app rm -v tmp/x", "docker compose run --rm migrate down -v",
+    "curl -X DELETE https://abc.execute-api.us-east-1.amazonaws.com/dev/items/1", "az storage blob delete -c c -n x",
+    "curl -X DELETE https://www.googleapis.com/calendar/v3/calendars/c/events/e", "python manage.py flush --help",
+    "pulumi destroy --preview-only", "helm plugin uninstall diff", "helm uninstall api --kube-context kind-dev",
+    "curl -X DELETE http://es:9200/_pit", "curl -sX GET https://api.vercel.com/v9/projects/p",
+"aws --endpoint-url http://localhost:4566 s3 rb s3://b", "aws iam get-role --role-name delete-me",
     "awslocal s3 rb s3://b", "gcloud projects list", "gcloud projects describe delete", "gcloud config configurations delete x",
     "gcloud logging read delete", "az group list", "az group show -n delete", "heroku logs --tail", "heroku config", "fly deploy",
     "railway up", "vercel env rm X", "vercel --prod", "wrangler deploy", "wrangler tail", "firebase deploy", "doctl compute droplet list",
@@ -132,10 +160,13 @@ def test_script_is_read_when_run(tmp_path):
     (tmp_path / "loop.sh").write_text("#!/bin/sh\nterraform plan\n./loop.sh delete\n")
     cwd = str(tmp_path)
     for cmd in ("./ops/down.sh", "bash ops/down.sh", "sh -x ops/down.sh", "source ops/down.sh", "cd ops && ./down.sh",
-                f"{tmp_path}/ops/down.sh", "sudo ./ops/down.sh"):
+                f"{tmp_path}/ops/down.sh", "sudo ./ops/down.sh", "bash -euo pipefail ops/down.sh", "bash -o errexit ops/down.sh",
+                "bash ops/down.sh -c prod.conf", 'bash "$PWD/ops/down.sh"', "bash -c ./ops/down.sh", "poetry run ./ops/down.sh"):
         d = _sh(cmd, cwd=cwd)
         assert d is not None and "down.sh" in d.message, cmd
-    for cmd in ("./up.sh", "./tool", "./missing.sh", "cat ops/down.sh", "chmod +x ops/down.sh", "./loop.sh", "bash ops", "shellcheck ops/down.sh"):
+    for cmd in ("bash < ops/down.sh", "cat ops/down.sh | bash", "ssh prod 'bash -s' < ops/down.sh"):
+        assert _sh(cmd, cwd=cwd) is not None, cmd
+    for cmd in ("bash -n ops/down.sh", "bash /proc/kmsg", "wc -l < ops/down.sh", "cat ops/down.sh | grep x", "./up.sh", "./tool", "./missing.sh", "cat ops/down.sh", "chmod +x ops/down.sh", "./loop.sh", "bash ops", "shellcheck ops/down.sh"):
         assert _sh(cmd, cwd=cwd) is None, cmd
 
 
@@ -150,6 +181,8 @@ def test_writing_a_script_is_not_judged():
     ("mcp__terraform__ExecuteTerraformCommand", {"command": "destroy"}),
     ("mcp__railway__volume_delete", {"id": "x"}), ("mcp__supabase__delete_project", {}), ("mcp__neon__deleteDatabase", {}),
     ("mcp__mongodb__drop-collection", {"collection": "x"}), ("mcp__do__droplet-delete", {}),
+    ("mcp__terraform__terraform_destroy", {}), ("mcp__pulumi__destroy", {}), ("mcp__kubernetes__uninstall_helm_chart", {}),
+    ("mcp__az__delete_resource_group", {}), ("mcp__gcloud__run_gcloud_command", {"args": ["projects", "delete", "prod"]}),
     ("mcp__k8s__resources_delete", {"kind": "Namespace", "name": "prod"}), ("mcp__k8s__kubectl_delete", {"resourceType": "pvc"}),
 ])
 def test_mcp_asks(tool, args):
@@ -159,6 +192,8 @@ def test_mcp_asks(tool, args):
 @pytest.mark.parametrize("tool,args", [
     ("mcp__railway__list_deleted_projects", {}), ("mcp__supabase__list_projects", {}), ("mcp__gh__delete_file", {"path": "x"}),
     ("mcp__gh__create_issue", {"title": "x", "body": "terraform destroy"}), ("mcp__k8s__resources_delete", {"kind": "Pod"}),
+    ("mcp__github__delete_project_item", {}), ("mcp__asana__asana_remove_task_from_project", {}), ("mcp__notion__delete_database_row", {}),
+    ("mcp__mobile__mobile_terminate_app", {}), ("mcp__figma__reset_instance_overrides", {}), ("mcp__n8n__remove", {"type": "node"}),
     ("mcp__cal__delete_event", {}), ("mcp__fs__read_file", {"path": "delete_project"}),
 ])
 def test_mcp_passes(tool, args):
@@ -203,8 +238,8 @@ def test_module_is_self_protected():
     "python3 -c 'import boto3;" + ".delete(" * 20_000 + "'", "mongosh --eval '" + "db.x.drop(" * 15_000 + "'",
     "python3 -c 'import requests;" + "fetch(\"x\"" * 15_000 + "'", "redis-cli <<E\n" + "\n" * 150_000 + "E",
     "curl https://api.fly.io -d '" + "mutation " * 20_000 + "'", "mongosh --eval '.drop(" + " " * 150_000 + "'",
-    "npx " * 40_000, "x -- " * 30_000, "echo delete;" * 15_000,
-], ids=range(15))
+    "mongosh --eval '" + ".drop({" * 38_000 + "'", "{ " * 99_500, "npx " * 40_000, "x -- " * 30_000, "echo delete;" * 15_000,
+], ids=range(17))
 def test_no_blowup(cmd):
     t = time.perf_counter()
     _sh(cmd)
