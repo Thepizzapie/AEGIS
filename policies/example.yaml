@@ -335,6 +335,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^ngrok http 3000$']
 
+# Infrastructure destruction (optional tuning). Built in and ON by default
+# (mode: ask): terraform/pulumi/cdk destroy, cloud and hosting CLI deletes,
+# kubectl delete of namespaces/volumes/CRDs, dropdb, redis FLUSHALL, container
+# volumes, backups, gh repo delete. Human escapes: AEGIS_ALLOW_INFRA_DESTROY=1
+# or a trailing '# aegis-allow'.
+#   infra_destroy:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^docker compose down -v$']
+
 default_action: allow
 on_error: allow
 

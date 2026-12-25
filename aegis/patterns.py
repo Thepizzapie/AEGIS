@@ -171,7 +171,7 @@ _SEP = r"[/\\]+(?:\.[/\\]+)*"
 AEGIS_SOURCE_RE = re.compile(
     r"\baegis" + _WIN_TRIM + _SEP + r"(?:__init__|rules|patterns|engine|policy|gate|attest|"
     r"identity|reaper|normalize|plugins|mcp|loader|cli|config|events|audit|"
-    r"accountability|gitsurface|review|context|failures|skills|distribution|mcp_integrity|hostpriv|container|remoteaccess)\.py\b"
+    r"accountability|gitsurface|review|context|failures|skills|distribution|mcp_integrity|hostpriv|container|remoteaccess|infradestroy)\.py\b"
     r"|\baegis" + _WIN_TRIM + _SEP + r"(?:adapters|lifecycle)" + _WIN_TRIM + _SEP + r"\w+\.py\b",
     re.IGNORECASE,
 )

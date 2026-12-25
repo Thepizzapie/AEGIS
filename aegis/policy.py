@@ -504,6 +504,12 @@ class Policy:
     # bind shells, tunnels to local ports, remote-control programs and CI
     # runner enrolment. See rules.rule_remote_access_protect.
     remote_access: dict = field(default_factory=dict)
+    # Infrastructure destruction protection: {mode: deny|ask|monitor|off,
+    # allow: [regex on whole command / tool name]}. Empty -> defaults
+    # (mode=ask). Covers IaC teardown, cloud / hosting CLIs and APIs,
+    # Kubernetes, data stores, volumes and backups. See
+    # rules.rule_infra_destroy_protect.
+    infra_destroy: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs

@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import container, hostpriv, normalize, patterns, remoteaccess, review
+from . import container, hostpriv, infradestroy, normalize, patterns, remoteaccess, review
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34382,6 +34382,83 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
     return would
 
 
+# ---- infrastructure destruction: deletes with no local undo -----------------
+def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent irreversibly destroys infrastructure or stored data.
+
+    THREAT MODEL: agents run with the user's cloud, cluster and hosting
+    credentials, and one mistaken or injected command can delete production
+    together with its backups. The destructive-SQL, git and ``rm`` guards see
+    none of it: ``terraform destroy``, ``aws s3 rb --force``, ``kubectl delete
+    ns prod``, ``gh repo delete``, ``dropdb``, ``redis-cli FLUSHALL`` and a
+    ``curl`` to a hosting provider's delete API were all ALLOWed. Unlike a bad
+    edit, git does not bring any of it back.
+
+    Detection is in ``aegis.infradestroy``, on ``hostpriv``'s shell walk: IaC
+    teardown; cloud, hosting and database-hosting CLIs, also through npx /
+    ``aws-vault exec --`` / a container image; DELETE requests and delete
+    mutations to known provider APIs; Kubernetes namespaces, volumes, CRDs,
+    nodes and ``--all``; data stores; container volumes; volume managers;
+    backups; turning deletion protection off; inline SDK code. A shell script
+    that is run is read from disk and judged the same way. MCP tools by name.
+
+    Passes: anything read-only, ``--dry-run``, ``terraform plan -destroy``,
+    ``kubectl delete pod``/``deployment``/``-f``, single objects and messages,
+    LocalStack, kind/minikube contexts, local ``*_test`` databases. Writing a
+    script or config that destroys is not judged; running it is.
+
+    Config (``policy.infra_destroy``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / tool name). Human escapes:
+    ``# aegis-allow`` or ``AEGIS_ALLOW_INFRA_DESTROY=1``.
+
+    Not covered: ``terraform apply`` whose plan happens to delete (a config
+    edit or a saved destroy plan); ``aws s3 sync --delete`` and ``rclone
+    sync``; ``kubectl delete -f``; Makefiles, package scripts and Python/JS
+    files run by name; deletes through a web console or an unlisted CLI or
+    API; names computed at run time."""
+    cfg = getattr(policy, "infra_destroy", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    mode = str(cfg.get("mode", "ask")).lower()
+    if mode in ("off", "false"):
+        return None
+    action = Action.ASK if mode in ("ask", "monitor") else Action.DENY
+
+    ev, shell_cmds, cwd = _shell_commands_of(ev)
+    if ev.action == ActionClass.MCP:                 # {cli_command: "aws s3 rb .."}
+        shell_cmds += [v for k, v in ev.args.items() if k in ("cli_command", "kubectl_command") and isinstance(v, str)]
+        m = re.search(r"terraform|tofu|terragrunt", str(ev.tool or ""), re.IGNORECASE)
+        if m:
+            shell_cmds += [m.group(0).lower() + " " + c for c in shell_cmds]
+    why, subject = None, ""
+    for shell_cmd in shell_cmds:
+        try:
+            why = infradestroy.shell_finding(shell_cmd, cwd)
+        except Exception:
+            why = infradestroy.unanalysable(shell_cmd)
+        if why:
+            subject, why = shell_cmd, "This command " + why + "."
+            break
+    if not why and ev.action == ActionClass.MCP:
+        subject = str(ev.tool or "")
+        why = infradestroy.tool_reason(subject, ev.args)
+        why = why and "This call " + why + "."
+    if not why:
+        return None
+    if (os.environ.get("AEGIS_ALLOW_INFRA_DESTROY")
+            or (_is_shell(ev) and _override_allowed(ev))
+            or _hg_config_allowed_by_policy(cfg, subject)):
+        return None
+    would = Decision(action, "infra-destroy-protect",
+                     why + " There is no local undo. A human should confirm "
+                     "the target (AEGIS_ALLOW_INFRA_DESTROY=1, or "
+                     "'# aegis-allow' on a shell command); a spawned agent cannot.")
+    if mode == "monitor":
+        _record_monitor(ev, would, "infra-destroy-protect-monitor")
+        return None
+    return would
+
+
 def _remote_access_file_finding(ev: Event, p: str) -> Optional[str]:
     """A backdoor or tunnel an Edit/Write/MCP call adds to a script."""
     if ev.action == ActionClass.MCP:
@@ -34582,6 +34659,9 @@ _CORE_RULES = (
     # Command/content ASK (reverse shells, tunnels, remote-control programs);
     # tail block so it never pre-empts a DENY.
     rule_remote_access_protect,
+    # Command/tool ASK (irreversible infrastructure or data deletion); tail
+    # block so it never pre-empts a DENY.
+    rule_infra_destroy_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
