@@ -450,7 +450,7 @@ class InfraEval(hostpriv._Eval):
                     return why
                 continue
             b = _base(args[i])
-            if b in VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b) or args[i].startswith("./") or (
+            if b in self.VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b) or args[i].startswith("./") or (
                     "/" in args[i] and args[i].endswith(".sh")):
                 return self.one(args[i:], c, low)
         return None
@@ -591,7 +591,7 @@ class InfraEval(hostpriv._Eval):
             return why
         if "--" in rest:                             # `mise x aws-cli@2 -- aws s3 rb`
             return self.one(rest[rest.index("--") + 1:], c, low)
-        at = next((i for i, a in enumerate(rest[1:9], 1) if _base(a) in VERBS), None)
+        at = next((i for i, a in enumerate(rest[1:9], 1) if _base(a) in self.VERBS), None)
         return self.one(rest[at:], c, low) if at else None
 
     def framework(self, verb: str, args: list) -> Optional[str]:

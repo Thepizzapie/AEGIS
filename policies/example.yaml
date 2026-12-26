@@ -344,6 +344,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^docker compose down -v$']
 
+# Hosted access grants (optional tuning). Built in and ON by default (mode:
+# ask): IAM policy attachments and access keys, public buckets and firewalls,
+# Kubernetes role bindings, repository visibility / collaborators / keys /
+# branch protection, package owners, audit logs switched off. Human escapes:
+# AEGIS_ALLOW_ACCESS_GRANT=1 or a trailing '# aegis-allow'.
+#   access_grant:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^gcloud run deploy web --allow-unauthenticated$']
+
 default_action: allow
 on_error: allow
 
