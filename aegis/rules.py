@@ -34456,7 +34456,8 @@ def rule_access_grant_protect(ev: Event, policy=None) -> Optional[Decision]:
     role bindings in a manifest unless they name ``cluster-admin`` or an
     anonymous group; SQL ``GRANT``; provider REST APIs other than GitHub and
     GitLab; sharing a document; reading a secret; an unlisted CLI; Makefiles,
-    package scripts and Python/JS files run by name; names computed at run
+    package scripts and Python/JS files run by name; a script started from
+    inline Python/JS (``os.system("./up.sh")``); names computed at run
     time."""
     return _hosted_rule(
         ev, policy, "access_grant", accessgrant, "A human should confirm who gets access, and to what")
