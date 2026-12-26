@@ -414,3 +414,32 @@ def test_round_3_no_blowup(body):
     t = time.perf_counter()
     _sh("python3 - <<'EOF'\nimport subprocess, token\n" + body + "\nEOF")
     assert time.perf_counter() - t < 6
+
+
+@pytest.mark.parametrize("src", [
+    "s = \'\'\'\n#!/usr/bin/env bash\nset -euo pipefail\n\n# make key\naws iam create-access-key\n\'\'\'\nsubprocess.run(s, shell=True)",
+    "s = \'\'\'\nset -e\ncd infra\naws iam create-access-key\n\'\'\'\nsubprocess.run(s, shell=True)",
+    "cmd='aws-vault exec prod -- aws iam create-access-key'; os.system(cmd)", "cmd='uv run aws iam create-access-key'\nos.system(cmd)",
+    "cmd = 'ls' if a else 'aws iam create-access-key'\nos.system(cmd)", "cmd='echo hi && aws iam create-access-key'\nos.system(cmd)",
+])
+def test_round_4_python_asks(src):
+    assert _sh("python3 - <<'EOF'\n" + IMP + src + "\nEOF")
+
+
+@pytest.mark.parametrize("src", ['system "gh pr merge #{n} --admin"', 'system("gh repo edit #{r} --visibility public")', "puts `gh pr merge #{n} --admin`",
+                                 "system 'gh','pr','merge',n.to_s,'--admin'"])
+def test_round_4_ruby_asks(src):
+    assert _sh("ruby - <<'EOF'\n" + src + "\nEOF")
+
+
+@pytest.mark.parametrize("src", ["cur.execute('select 1')\nt = 'gh pr merge --admin now asks'", "import subprocess\nn = s.count('gh pr merge --admin')",
+                                 "import subprocess\nnew = 'Now `gh pr merge --admin` asks'\nopen('d','w').write(new)\nsubprocess.run(['git','add','d'])"])
+def test_round_4_passes(src):
+    assert _sh("python3 - <<'EOF'\n" + src + "\nEOF") is None
+
+
+@pytest.mark.parametrize("body", ["x = (" * 20000 + "\nos.system(x)", "x=x=" * 30000 + "\nos.system(x)", "x='a'\n" * 4000 + "os.system(x)", "#{" * 40000 + "'" + "#{" * 40000 + "'"])
+def test_round_4_no_blowup(body):
+    t = time.perf_counter()
+    _sh("python3 - <<'EOF'\nimport subprocess, token\n" + body + "\nEOF")
+    assert time.perf_counter() - t < 6

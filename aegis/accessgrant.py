@@ -150,16 +150,20 @@ _FETCH_CALL_RE = re.compile(
     r"\bfetch\s*\(\s*['\"`]([^'\"`\s]+)['\"`][^)]{0,300}?method['\"]?\s*:\s*['\"](PUT|POST|PATCH|DELETE)['\"]", re.IGNORECASE)
 
 # -- processes started by interpreter code
-_PROC_RE = re.compile(r"\bsystem\s*[( ]|subprocess|popen|\bexec|\bspawn|child_process|check_output|check_call|shell_exec|passthru|getoutput", re.IGNORECASE)
-_RUNS_RE = re.compile(r"(?:\bsystem|popen\d?|\brun|\bcall|check_call|check_output|getoutput|getstatusoutput|\bexec\w*|\bspawn\w*|subprocess_shell|passthru|\bsh)$", re.IGNORECASE)
-_SAYS_RE = re.compile(r"(?:\bwrite\w*|\bprint\w*|\blog|\binfo|\bwarn\w*|\berror|\bdebug|\bputs|\breplace|\bsub|\bfind|\bindex|with|\bassert\w*)$", re.IGNORECASE)
+_PROC_RE = re.compile(r"\bsystem\s*[( ]|subprocess|popen|\bexec(?!ute)|\bspawn|child_process|check_output|check_call|shell_exec|passthru|getoutput", re.IGNORECASE)
+_RUNS_RE = re.compile(r"(?:\bsystem|popen\d?|\brun|\bcall|check_call|check_output|getoutput|getstatusoutput|\bexec(?!ute)\w*|\bspawn\w*|subprocess_shell|passthru|\bsh)$", re.IGNORECASE)
+_SAYS_RE = re.compile(r"(?:\bwrite\w*|\bprint\w*|\blog|\binfo|\bwarn\w*|\berror|\bdebug|\bputs|\breplace|\bsub|\bfind|\bindex|\bcount|(?<!shlex)\.split|with|\bassert\w*)$", re.IGNORECASE)
 # text that is a command or a script; prose that quotes one starts otherwise
 _CMD_LINE_RE = re.compile(r"\s*(?:(?:#!|set [-+])[^\n]*\n\s*)*(?:(?:cd|set|export|source)\s[^\n;&|]{0,200}(?:&&|;)\s*)*"
     r"(?:sudo |env |nohup |time |timeout \S+ |\w+=\S* )*(?:/[\w./-]{1,100}/)?(?:ba|z)?(?:sh|aws|gh|glab|gcloud|gsutil|az|kubectl|oc|npm|npx|curl|vault|eksctl|cargo|gem|heroku)\s")
 _QX_RE = re.compile(r"(?:\bqx|%x)\s*[({\[]([^)}\]]{1,2000})")
 _CODE_TOKEN_RE = re.compile(r"\0(\d+)\0|([\[\](){},:+;\n])|[^\0\[\](){},:+;\n]+")
 _CODE_PUBLIC_RE = re.compile(r"[{,(]\s*(?:visibility\s*[:=]\s*['\"]public|private\s*[:=]\s*(?:false|False))\b")
-_BARE_CALL_RE = re.compile(r"\b(?:system|exec|spawn|popen)\s+(\0\d+\0(?:\s*,\s*\0\d+\0){0,60})")      # Ruby, Perl
+_BARE_CALL_RE = re.compile(r"\b(?:system|exec|spawn|popen)\s+(\0\d+\0(?:\s*,\s*(?:\0\d+\0|[\w.]+)){0,60})")      # Ruby, Perl
+# `subprocess.run(cmd`: whatever `cmd` was assigned is a command
+_RUN_NAME_RE = re.compile(r"(?:\bsystem|popen\d?|\brun|\bcall|check_call|check_output|getoutput|getstatusoutput|\bexec(?:Sync)?|subprocess_shell|passthru)"
+                          r"\s{0,9}[( ]\s{0,9}(?:args\s?=\s?)?([A-Za-z_]\w{0,80})\s{0,9}(?=[,)\n;]|$)", re.IGNORECASE)
+_ASSIGN_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w{0,80})\s{0,9}=(?!=)")
 _COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))(?:#(?!\{)|//)[^\n]*")
 _HOLE = "$x"                          # an argument computed at run time
 
@@ -315,19 +319,27 @@ class AccessEval(infradestroy.InfraEval):
         lits, runs = [], [m.group(1) for m in _QX_RE.finditer(src)]
 
         def keep(m):
-            lits.append(re.sub(r"\\(['\"])", r"\1", next((g for g in m.groups() if g), "")))
+            lits.append(re.sub(r"\\(['\"])", r"\1", re.sub(r"#\{[^{}]{0,200}\}", lambda _: _HOLE, next((g for g in m.groups() if g), ""))))
             before = src[max(0, m.start() - 20):m.start()].rstrip()
             if m.group(5) and (before[-1:] == "$" or before[-1:] not in tuple("(,+:") and _CMD_LINE_RE.match(m.group(5))):
-                runs.append(m.group(5))              # Ruby / Perl `..`, zx $`..`
+                runs.append(lits[-1])              # Ruby / Perl `..`, zx $`..`
             return "\0%d\0" % (len(lits) - 1)
 
         flat = hostpriv._CODE_STR_RE.sub(keep, src.replace("\0", ""))
         flat = _COMMENT_RE.sub("", re.sub(r"\b[frbuFRBU]{1,2}(?=\0)", "", flat))
         for m in _BARE_CALL_RE.finditer(flat):
-            words = [lits[int(n)] for n in re.findall(r"\d+", m.group(1))]
+            words = [lits[int(n)] if n else _HOLE for n in re.findall(r"\0(\d+)\0|[\w.]+", m.group(1))]
             why = self.one(words, _Cmd(), depth + 1) if len(words) > 1 else self.text(words[0], depth + 1)
             if why:
                 return why
+        ran = {m.group(1) for m in _RUN_NAME_RE.finditer(flat)}
+        done = 0
+        for m in _ASSIGN_RE.finditer(flat) if ran else ():
+            if m.group(1) in ran and m.start() >= done:                    # to the end of the statement; adjacent strings are one
+                rest = re.match(r"\s{0,9}(?:\((?:[^()\n]|\n){0,4000}|[^\n;]{0,4000})", flat[m.end():m.end() + 5000]).group(0)
+                done = m.end() + len(rest)
+                runs += ["".join(lits[int(n)] for n in re.findall(r"\0(\d+)\0", part))
+                         for part in re.split(r"\bif\b|\belse\b|[?:]", rest) if "\0" in part and "[" not in part][:20]
         if len(lits) > 5000:
             return unanalysable(src)
         for bracket, callee, items in _groups(flat, lits) if _PROC_RE.search(flat) or {"child_process", "node:child_process"} & set(lits) else ():
