@@ -638,7 +638,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; reverse shells / tunnels.
                       "rule_remote_access_protect",
                       # ASK by default; terraform destroy / cloud deletes.
-                      "rule_infra_destroy_protect"}
+                      "rule_infra_destroy_protect",
+                      # ASK by default; IAM grants / repo access / exposure.
+                      "rule_access_grant_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

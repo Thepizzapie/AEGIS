@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import container, hostpriv, infradestroy, normalize, patterns, remoteaccess, review
+from . import accessgrant, container, hostpriv, infradestroy, normalize, patterns, remoteaccess, review
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34422,7 +34422,49 @@ def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
     files run by name; deletes through a web console or an unlisted CLI or
     API; scripts over 64 KB; names computed at run time. A script is judged
     on everything in it, whichever branch would run."""
-    cfg = getattr(policy, "infra_destroy", None) or {}
+    return _hosted_rule(
+        ev, policy, "infra_destroy", infradestroy, "There is no local undo. A human should confirm the target")
+
+
+def rule_access_grant_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent changes who can get into a hosted account.
+
+    THREAT MODEL: agents run with the user's cloud, cluster and code-hosting
+    credentials. One injected command turns that borrowed session into access
+    that outlives it: ``aws iam create-access-key``, ``add-iam-policy-binding
+    --role=roles/owner``, ``kubectl create clusterrolebinding``, a deploy key
+    or collaborator on the repository. Others drop the control a human relies
+    on (``gh pr merge --admin``, deleting branch protection, ``cloudtrail
+    stop-logging``) or publish what was private (``gh repo edit --visibility
+    public``, a public bucket, port 22 open to 0.0.0.0/0). All were ALLOWed.
+
+    Detection is in ``aegis.accessgrant``, on the shell walk the
+    infrastructure guard uses, so wrappers, runners, container images, scripts
+    that are run and inline code are followed. GitHub / GitLab calls are
+    judged by REST path and method, from ``gh api`` or an HTTP client. MCP
+    tools by name.
+
+    Passes: reads, ``--dry-run``, revoking access (removing a key, member or
+    binding), ports 80/443, service principals, LocalStack, kind/minikube.
+
+    Config (``policy.access_grant``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / tool name). Human escapes:
+    ``# aegis-allow`` or ``AEGIS_ALLOW_ACCESS_GRANT=1``.
+
+    Not covered: grants inside Terraform / CloudFormation / Pulumi code;
+    role bindings in a manifest unless they name ``cluster-admin`` or an
+    anonymous group; SQL ``GRANT``; provider REST APIs other than GitHub and
+    GitLab; sharing a document; reading a secret; an unlisted CLI; Makefiles,
+    package scripts and Python/JS files run by name; names computed at run
+    time."""
+    return _hosted_rule(
+        ev, policy, "access_grant", accessgrant, "A human should confirm who gets access, and to what")
+
+
+def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[Decision]:
+    """The shared body of the guards on commands sent to hosted services."""
+    rule, escape = key.replace("_", "-") + "-protect", "AEGIS_ALLOW_" + key.upper()
+    cfg = getattr(policy, key, None) or {}
     if not isinstance(cfg, dict):
         cfg = {}
     mode = str(cfg.get("mode", "ask")).lower()
@@ -34438,28 +34480,27 @@ def rule_infra_destroy_protect(ev: Event, policy=None) -> Optional[Decision]:
     why, subject = None, ""
     for shell_cmd in shell_cmds:
         try:
-            why = infradestroy.shell_finding(shell_cmd, cwd)
+            why = detector.shell_finding(shell_cmd, cwd)
         except Exception:
-            why = infradestroy.unanalysable(shell_cmd)
+            why = detector.unanalysable(shell_cmd)
         if why:
             subject, why = shell_cmd, "This command " + why + "."
             break
     if not why and ev.action == ActionClass.MCP:
         subject = str(ev.tool or "")
-        why = infradestroy.tool_reason(subject, ev.args)
+        why = detector.tool_reason(subject, ev.args)
         why = why and "This call " + why + "."
     if not why:
         return None
-    if (os.environ.get("AEGIS_ALLOW_INFRA_DESTROY")
+    if (os.environ.get(escape)
             or (_is_shell(ev) and _override_allowed(ev))
             or _hg_config_allowed_by_policy(cfg, subject)):
         return None
-    would = Decision(action, "infra-destroy-protect",
-                     why + " There is no local undo. A human should confirm "
-                     "the target (AEGIS_ALLOW_INFRA_DESTROY=1, or "
-                     "'# aegis-allow' on a shell command); a spawned agent cannot.")
+    would = Decision(action, rule,
+                     f"{why} {tail} ({escape}=1, or '# aegis-allow' on a shell "
+                     "command); a spawned agent cannot.")
     if mode == "monitor":
-        _record_monitor(ev, would, "infra-destroy-protect-monitor")
+        _record_monitor(ev, would, rule + "-monitor")
         return None
     return would
 
@@ -34667,6 +34708,9 @@ _CORE_RULES = (
     # Command/tool ASK (irreversible infrastructure or data deletion); tail
     # block so it never pre-empts a DENY.
     rule_infra_destroy_protect,
+    # Command/tool ASK (IAM grants, keys, public exposure, repository access
+    # and protection); tail block so it never pre-empts a DENY.
+    rule_access_grant_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
