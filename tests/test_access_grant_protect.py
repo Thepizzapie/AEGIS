@@ -372,3 +372,45 @@ def test_round_2_manifest_scope(tmp_path):
 ])
 def test_round_2_mcp(tool, args, asks):
     assert bool(_rule(_ev(tool, **args))) == asks
+
+
+DOC = '"""Run this system command:\n\naws iam create-access-key --user-name ci\n"""'
+
+
+@pytest.mark.parametrize("src", [
+    f"new = {DOC}\nopen('a.md','a').write(new)", f"import subprocess\nbody = {DOC}\nsubprocess.run(['gh','pr','create','--body',body])",
+    f"import textwrap, pathlib\npathlib.Path('a.md').write_text(textwrap.dedent({DOC}))",
+    "T = [('gh pr merge 5 --admin','ask'), ('system command','x')]", "x = 'gh pr merge 5 --admin'  # a command",
+])
+def test_round_3_doc_edits_pass(src):
+    assert _sh("python3 - <<'EOF'\n" + src + "\nEOF") is None
+
+
+@pytest.mark.parametrize("src", [
+    "cmd = 'cd infra && aws iam create-access-key'\nsubprocess.run(cmd, shell=True)", "cmd = 'timeout 30 /usr/bin/aws iam create-access-key'\nsubprocess.run(cmd, shell=True)",
+    "cmds = {'key': 'aws iam create-access-key'}\nfor c in cmds.values(): subprocess.run(c, shell=True)",
+    "# note (see docs, don't skip\ncmd = 'aws iam create-access-key'\nsubprocess.run(cmd, shell=True)",
+    "subprocess.run(['sudo','-u',u,'aws','iam','create-access-key'])", "subprocess.run(shell=True, args='aws iam create-access-key')",
+])
+def test_round_3_python_asks(src):
+    assert _sh("python3 - <<'EOF'\n" + IMP + src + "\nEOF")
+
+
+@pytest.mark.parametrize("cmd", [
+    "ruby -e 'system \"aws iam create-access-key\"'", "perl -e 'system \"aws\",\"iam\",\"create-access-key\"'",
+    "kubectl patch clusterrolebinding cluster-admin --type=json -p '[{\"op\":\"add\",\"path\":\"/subjects/-\",\"value\":{}}]'",
+])
+def test_round_3_asks(cmd):
+    assert _sh(cmd)
+    assert _rule(_ev("mcp__aws__set_default_policy_version"))
+
+
+@pytest.mark.parametrize("body", [
+    "x = \'\'\'" + "\n" * 60000 + "\'\'\'\nsubprocess.run(x)", "x = \'" + "cd a && " * 8000 + "\'\nsubprocess.run(x)",
+    "x = \'\'\'" + "set -e\n" * 9000 + "\'\'\'\nsubprocess.run(x)", "x = \'" + "A=1 " * 15000 + "\'\nsubprocess.run(x)",
+    "[(" * 20000, "system " * 10000, "# " * 30000, "\n" * 60000, "x: " * 20000,
+])
+def test_round_3_no_blowup(body):
+    t = time.perf_counter()
+    _sh("python3 - <<'EOF'\nimport subprocess, token\n" + body + "\nEOF")
+    assert time.perf_counter() - t < 6
