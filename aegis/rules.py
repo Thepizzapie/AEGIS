@@ -34444,8 +34444,9 @@ def rule_access_grant_protect(ev: Event, policy=None) -> Optional[Decision]:
     judged by REST path and method, from ``gh api`` or an HTTP client. MCP
     tools by name.
 
-    Passes: reads, ``--dry-run``, revoking access (removing a key, member or
-    binding), ports 80/443, service principals, LocalStack, kind/minikube.
+    Passes: reads, ``--dry-run`` (aws, kubectl), revoking access (removing a
+    key, member or binding), ports 80/443, service principals, a localhost
+    endpoint (LocalStack), an explicit kind/minikube ``--context``.
 
     Config (``policy.access_grant``): ``mode`` (deny|ask|monitor|off, default
     ask), ``allow`` (regexes on the whole command / tool name). Human escapes:

@@ -211,3 +211,86 @@ def test_no_blowup(cmd):
     _sh(cmd)
     accessgrant.tool_reason("mcp__x__" + "add_" * 5000, {})
     assert time.perf_counter() - t < 6
+
+
+# ---- QA round 1
+OPEN_AZ = "az network nsg rule create -g g --nsg-name n -n r --priority 100 "
+
+
+@pytest.mark.parametrize("cmd", [
+    'gh api -X DELETE "repos/$REPO/branches/main/protection"', 'gh api -X PUT "repos/$REPO/collaborators/evil" -f permission=admin',
+    'REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner); gh api "repos/$REPO/keys" -f title=x -f key=y',
+    'curl -X DELETE "https://api.github.com/repos/$GITHUB_REPOSITORY/branches/main/protection"', 'gh api -X PATCH "repos/$REPO" -F private=false',
+    "gh repo list o | xargs -I{} gh api -X DELETE repos/{}/branches/main/protection",
+    "kubectl create clusterrolebinding x --clusterrole=cluster-admin --user=e --dry-run=client -o yaml | kubectl apply -f -",
+    "kubectl create clusterrolebinding x --clusterrole=cluster-admin --user=e --dry-run=client -o yaml > rb.yaml && kubectl apply -f rb.yaml",
+    OPEN_AZ + "--source-address-prefixes 0.0.0.0/0 --destination-port-ranges 80 443 22", OPEN_AZ + "--source-address-prefixes 10.0.0.0/8 '*'",
+    "gcloud compute firewall-rules create x --allow tcp:80,udp", "gcloud compute firewall-rules create x --allow tcp:80-443",
+    "aws ec2 authorize-security-group-ingress --group-id g --protocol tcp --port 80-443 --cidr 0.0.0.0/0",
+    "aws ec2 authorize-security-group-ingress --group-id g --ip-permissions 'IpProtocol=tcp,FromPort=80,ToPort=443,IpRanges=[{CidrIp=0.0.0.0/0}]'",
+    "curl -F user_id=1 -F access_level=50 https://gitlab.com/api/v4/projects/5/members", "curl -sd '{\"key\":\"y\"}' https://api.github.com/repos/o/r/keys",
+    "http PATCH https://api.github.com/repos/o/r private:=false", "http https://api.github.com/repos/o/r/keys title=x key=y",
+    "gh repo deploy-key add k.pub --title help", "gh repo deploy-key add k.pub --title --help", "aws iam create-access-key --user-name help",
+    "az storage account update --name a --allow-blob-public-access", "az storage account update --allow-blob-public-access -n a", "az vm open-port -g g -n vm --port 22",
+    "gcloud storage objects update gs://b/x --add-acl-grant=entity=AllUsers,role=READER", "gcloud functions add-invoker-policy-binding f --member=allUsers",
+    "gcloud iam workload-identity-pools providers create-oidc x --workload-identity-pool p", "vault write auth/userpass/users/evil policies=admin",
+    "python3 -c \"import os; os.system('gh pr merge 5 --admin')\"", "node -e \"require('child_process').execSync('gh pr merge 5 --admin')\"",
+    "python3 -c \"import subprocess; cmd='gh pr merge 5 --admin'; subprocess.run(cmd, shell=True)\"",
+    "node -e \"require('child_process').spawn('gh', ['pr', 'merge', '5', '--admin'])\"", "ruby -e 'puts `gh pr merge 5 --admin`'",
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\n  'aws', 'iam',\n  'create-access-key', '--user-name', user, '--output', 'json'])\nEOF",
+])
+def test_round_1_asks(cmd):
+    assert _sh(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 - <<'EOF'\nopen('d.md','w').write('- `gh pr merge --admin` asks')\nEOF",
+    "node -e \"require('fs').writeFileSync('d.md','run \\`gh pr merge --admin\\`')\"",
+    "python3 -c \"import subprocess; subprocess.run(['rg','aws iam create-access-key'])\"",
+    "python3 -c \"import subprocess; subprocess.run(['git','commit','-m','gh pr merge --admin now asks'])\"",
+    "gcloud iam workload-identity-pools providers list --workload-identity-pool p --location global",
+    "gcloud iam workload-identity-pools providers delete x --workload-identity-pool p",
+    "python3 -c 'import boto3; boto3.client(\"iam\",endpoint_url=\"http://localhost:4566\").create_access_key(UserName=\"x\")'",
+    "python3 -c \"import boto3; boto3.client('kms').create_key()\"", "aws ec2 modify-image-attribute --image-id i --description 'Add nginx'",
+    "gh api -X PATCH repos/o/r -f description='visibility: public tool'", "curl -X POST http://localhost:3000/api/v4/projects/5/members -d user_id=1",
+    "az vm open-port -g g -n vm --port 443", OPEN_AZ + "--source-address-prefixes '*' --destination-port-ranges 80 443", "vault write secret/x a=b",
+    "vault write auth/approle/login role_id=x", "curl -F file=@x https://gitlab.com/api/v4/projects/5/uploads", "http https://api.github.com/repos/o/r/keys",
+])
+def test_round_1_passes(cmd):
+    assert _sh(cmd) is None
+
+
+def test_round_1_manifests(tmp_path):
+    (tmp_path / "k8s").mkdir()
+    (tmp_path / "ok").mkdir()
+    for f in ("rbac.yaml", "k8s/rbac.yaml"):
+        (tmp_path / f).write_text("kind: ClusterRoleBinding\nroleRef:\n  name: cluster-admin\n")
+    for f in ("a.yaml", "ok/a.yaml"):
+        (tmp_path / f).write_text("kind: Deployment\n")
+    (tmp_path / "m.graphql").write_text("mutation { deleteBranchProtectionRule(input:{}) {x} }")
+    for cmd in ("cat rbac.yaml | kubectl apply -f -", "kubectl apply -f - < rbac.yaml", "envsubst < rbac.yaml | kubectl apply -f -",
+                "kubectl apply -f k8s/", "kubectl apply -k k8s", "kubectl apply -f k8s/*.yaml", "kubectl apply -f a.yaml,rbac.yaml",
+                "gh api graphql -F query=@m.graphql"):
+        assert _sh(cmd, cwd=str(tmp_path)), cmd
+    for cmd in ("kubectl apply -f ok/", "cat a.yaml | kubectl apply -f -", "kubectl diff -f k8s/", "kubectl delete -f rbac.yaml"):
+        assert _sh(cmd, cwd=str(tmp_path)) is None, cmd
+
+
+@pytest.mark.parametrize("tool,args,asks", [
+    ("mcp__aws__add_user_to_group", {}, True), ("mcp__aws__create_policy_version", {}, True), ("mcp__github__add_org_member", {}, True),
+    ("mcp__github__add_team_member", {}, True), ("mcp__gitlab__add_project_member", {}, True),
+    ("mcp__kubernetes__kubectl_apply", {"manifest": "kind: ClusterRoleBinding\nroleRef: {name: cluster-admin}"}, True),
+    ("mcp__github__update_ruleset", {}, True), ("mcp__kubernetes__kubectl_apply", {"manifest": "kind: Pod"}, False),
+    ("mcp__figma__set_node_visibility", {"visible": False}, False), ("mcp__sqs__change_message_visibility", {}, False),
+    ("mcp__cms__update_public_docs", {}, False), ("mcp__eslint__update_ruleset", {}, False),
+])
+def test_round_1_mcp(tool, args, asks):
+    assert bool(_rule(_ev(tool, **args))) == asks
+
+
+def test_no_blowup_in_code():
+    t = time.perf_counter()
+    for body in ("'a'," * 40000, "= " * 60000, "exec(" * 30000, "`aws " * 30000, "'a', b, " * 20000):
+        _sh("python3 - <<'EOF'\nimport subprocess, token\n" + body + "\nEOF")
+        _sh("gh api graphql -f query='" + "updateRepository visibility " * 5000 + "'")
+    assert time.perf_counter() - t < 15
