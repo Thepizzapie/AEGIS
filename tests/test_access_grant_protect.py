@@ -443,3 +443,21 @@ def test_round_4_no_blowup(body):
     t = time.perf_counter()
     _sh("python3 - <<'EOF'\nimport subprocess, token\n" + body + "\nEOF")
     assert time.perf_counter() - t < 6
+
+
+SCRIPT = "s = \'\'\'\n#!/bin/bash\nset -e\n# make key\naws iam create-access-key\n\'\'\'\n"
+
+
+@pytest.mark.parametrize("src", [
+    SCRIPT + "subprocess.run(['bash','-c',s])", SCRIPT + "subprocess.run(['bash'], input=s, text=True)", SCRIPT + "subprocess.run(['ssh','h','bash','-lc',s])",
+    "cmd = 'uv run aws iam create-access-key'\nsubprocess.run(shlex.split(cmd))", "cmd = 'uv run aws iam create-access-key'\nsubprocess.run(cmd.split())",
+    "cmd: str = 'uv run aws iam create-access-key'\nos.system(cmd)", 'c="cd x\\naws iam create-access-key"; subprocess.run(c,shell=True)',
+])
+def test_round_5_python_asks(src):
+    assert _sh("python3 - <<'EOF'\n" + IMP + src + "\nEOF")
+
+
+def test_round_5():
+    assert _sh("node - <<'EOF'\nconst {spawnSync}=require('child_process')\nconst s='echo a; aws iam create-access-key'\nspawnSync('bash',['-c',s])\nEOF")
+    for use in ("subprocess.run(['gh','pr','create','--body',s])", "subprocess.run(['gh','pr','create','-F','-'], input=s, text=True)", "open('a','w').write(s)"):
+        assert _sh("python3 - <<'EOF'\n" + IMP + SCRIPT.replace("#!/bin/bash\nset -e", "Example:") + use + "\nEOF") is None, use

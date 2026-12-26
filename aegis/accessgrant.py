@@ -162,8 +162,10 @@ _CODE_PUBLIC_RE = re.compile(r"[{,(]\s*(?:visibility\s*[:=]\s*['\"]public|privat
 _BARE_CALL_RE = re.compile(r"\b(?:system|exec|spawn|popen)\s+(\0\d+\0(?:\s*,\s*(?:\0\d+\0|[\w.]+)){0,60})")      # Ruby, Perl
 # `subprocess.run(cmd`: whatever `cmd` was assigned is a command
 _RUN_NAME_RE = re.compile(r"(?:\bsystem|popen\d?|\brun|\bcall|check_call|check_output|getoutput|getstatusoutput|\bexec(?:Sync)?|subprocess_shell|passthru)"
-                          r"\s{0,9}[( ]\s{0,9}(?:args\s?=\s?)?([A-Za-z_]\w{0,80})\s{0,9}(?=[,)\n;]|$)", re.IGNORECASE)
-_ASSIGN_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w{0,80})\s{0,9}=(?!=)")
+                          r"\s{0,9}[( ]\s{0,9}(?:args\s?=\s?)?(?:shlex\.split\s?\(\s?)?(?:self\.)?([A-Za-z_]\w{0,80})\s{0,9}(?=[,)\n;.+]|$)", re.IGNORECASE)
+_DASH_C_NAME_RE = re.compile(r"\0(\d+)\0\s{0,9},\s{0,9}(?:self\.)?([A-Za-z_]\w{0,80})")            # ["bash", "-c", script]
+_INPUT_NAME_RE = re.compile(r"\binput\s?[=:]\s?(?:self\.)?([A-Za-z_]\w{0,80})")
+_ASSIGN_RE = re.compile(r"(?<!\w)([A-Za-z_]\w{0,80})\s{0,9}(?::\s?\w{1,40}\s?)?\+?=(?!=)")
 _COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))(?:#(?!\{)|//)[^\n]*")
 _HOLE = "$x"                          # an argument computed at run time
 
@@ -320,6 +322,7 @@ class AccessEval(infradestroy.InfraEval):
 
         def keep(m):
             lits.append(re.sub(r"\\(['\"])", r"\1", re.sub(r"#\{[^{}]{0,200}\}", lambda _: _HOLE, next((g for g in m.groups() if g), ""))))
+            lits[-1] = re.sub(r"(?<!\\)\\n", "\n", lits[-1])
             before = src[max(0, m.start() - 20):m.start()].rstrip()
             if m.group(5) and (before[-1:] == "$" or before[-1:] not in tuple("(,+:") and _CMD_LINE_RE.match(m.group(5))):
                 runs.append(lits[-1])              # Ruby / Perl `..`, zx $`..`
@@ -333,6 +336,9 @@ class AccessEval(infradestroy.InfraEval):
             if why:
                 return why
         ran = {m.group(1) for m in _RUN_NAME_RE.finditer(flat)}
+        ran |= {m.group(2) for m in _DASH_C_NAME_RE.finditer(flat) if re.fullmatch(r"-\w{0,4}c|/c", lits[int(m.group(1))])}
+        if any(_base(x) in hostpriv._SHELLS for x in lits if len(x) < 40):
+            ran |= set(_INPUT_NAME_RE.findall(flat))
         done = 0
         for m in _ASSIGN_RE.finditer(flat) if ran else ():
             if m.group(1) in ran and m.start() >= done:                    # to the end of the statement; adjacent strings are one
