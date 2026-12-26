@@ -294,3 +294,81 @@ def test_no_blowup_in_code():
         _sh("python3 - <<'EOF'\nimport subprocess, token\n" + body + "\nEOF")
         _sh("gh api graphql -f query='" + "updateRepository visibility " * 5000 + "'")
     assert time.perf_counter() - t < 15
+
+
+# ---- QA round 2
+IMP = "import subprocess, os, shlex\n"
+
+
+@pytest.mark.parametrize("src", [
+    "subprocess.run(['gh','pr','merge',str(n),'--squash','--admin'])", "subprocess.run(['aws','--profile',profile,'iam','create-access-key'])",
+    "subprocess.run(['aws','--profile',os.environ['P'],'iam','create-access-key'])",
+    "subprocess.run(['gh','api','-X','DELETE','repos/'+repo+'/branches/main/protection'])",
+    "subprocess.run(['gh','api','-X','DELETE',f'repos/{repo}/branches/main/protection'], check=True)",
+    "cmds = ['aws iam create-access-key', 'ls']\nfor c in cmds: subprocess.run(c, shell=True)",
+    "script = '''\nset -e\naws iam create-access-key\n'''\nsubprocess.run(script, shell=True)",
+    "cmd = ('aws iam create-access-key '\n '--user-name x')\nsubprocess.run(cmd, shell=True)",
+    "def run_cmd(c): subprocess.run(c, shell=True)\nrun_cmd('aws iam create-access-key')",
+    "subprocess.run(shlex.split('aws iam create-access-key'))", "os.execvp('aws',['aws','iam','create-access-key'])",
+    "cmd = ['gh','pr','merge']\ncmd = ['gh', 'pr', 'merge', '5', '--admin']\nsubprocess.run(cmd)",
+])
+def test_round_2_python_asks(src):
+    assert _sh("python3 - <<'EOF'\n" + IMP + src + "\nEOF")
+
+
+@pytest.mark.parametrize("src", [
+    "open('d.md','w').write('gh pr merge --admin asks')", "print('gh pr merge --admin asks')", "subprocess.run(['rg','gh pr merge --admin', path])",
+    "subprocess.run(['git','commit','-m',f'gh pr merge --admin {x}'])", "subprocess.run(['gh','pr','merge',n,'--squash'])",
+    "s = s.replace('gh pr merge --admin', 'gh pr merge')", "subprocess.run(['pytest', '-q'], cwd='x')",
+])
+def test_round_2_python_passes(src):
+    assert _sh("python3 - <<'EOF'\n" + IMP + src + "\nEOF") is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "node -e \"fetch('https://api.github.com/repos/o/r',{method:'PATCH',body:JSON.stringify({private:false})})\"",
+    "node -e \"axios.patch('https://api.github.com/repos/o/r',{visibility:'public'})\"", "perl -e 'print qx(gh pr merge 5 --admin)'",
+    'curl -X DELETE "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/branches/main/protection"',
+    "aws ec2 authorize-security-group-ingress --group-id g --ip-permissions 'IpProtocol=-1,IpRanges=[{CidrIp=0.0.0.0/0}]' 'IpProtocol=tcp,FromPort=443,ToPort=443,IpRanges=[{CidrIp=0.0.0.0/0}]'",
+])
+def test_round_2_asks(cmd):
+    assert _sh(cmd)
+
+
+def test_round_2_manifests(tmp_path):
+    (tmp_path / "k8s").mkdir()
+    (tmp_path / "k8s/rbac.yaml").write_text("kind: ClusterRoleBinding\nroleRef:\n  name: cluster-admin\n")
+    for cmd in ("cat k8s/*.yaml | kubectl apply -f -", "kubectl apply -Rf k8s", "kustomize build k8s | kubectl apply -f -", "kubectl kustomize k8s | kubectl apply -f -"):
+        assert _sh(cmd, cwd=str(tmp_path)), cmd
+    for cmd in ("cat k8s/*.yaml | grep x", "kustomize build k8s", "kustomize build k8s | kubectl diff -f -"):
+        assert _sh(cmd, cwd=str(tmp_path)) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "AWS_ENDPOINT_URL=http://localhost:4566 python3 -c \"import boto3; boto3.client('iam').create_access_key(UserName='x')\"",
+    "node -e 'new IAMClient({endpoint:\"http://localhost:4566\"}).send(new CreateAccessKeyCommand({})) // aws-sdk'",
+    "vault policy write -address=http://localhost:8200 a b", "curl -G -d per_page=5 https://api.github.com/repos/o/r/hooks",
+    "curl --get -d per_page=5 https://api.github.com/repos/o/r/hooks", "http --timeout=5 https://api.github.com/repos/o/r/keys",
+    "gh pr merge 5 --admin --help", "az role assignment create -h", "gcloud compute firewall-rules create w --allow=tcp:80,tcp:443,icmp",
+    "gh api graphql -f query='mutation { addComment(input:{body:\"use createDeployKey\"}) {x} }'",
+])
+def test_round_2_passes(cmd):
+    assert _sh(cmd) is None
+
+
+def test_round_2_manifest_scope(tmp_path):
+    (tmp_path / "k8s/local").mkdir(parents=True)
+    (tmp_path / "k8s/d.yaml").write_text("kind: RoleBinding\nroleRef: {name: view}\n")
+    (tmp_path / "k8s/e.yaml").write_text("kind: Deployment\n# never bind cluster-admin here\n")
+    (tmp_path / "k8s/local/admin.yaml").write_text("kind: ClusterRoleBinding\nroleRef: {name: cluster-admin}\n")
+    assert _sh("kubectl apply -f k8s/", cwd=str(tmp_path)) is None
+    assert _sh("kubectl apply -R -f k8s/", cwd=str(tmp_path))
+
+
+@pytest.mark.parametrize("tool,args,asks", [
+    ("mcp__x__create_project_members_report", {}, False), ("mcp__docs__create_policy_version", {}, False),
+    ("mcp__k8s__create_note", {"text": "ClusterRoleBinding to cluster-admin"}, False), ("mcp__github__add_user_to_organization", {}, True),
+    ("mcp__github__invite_member", {}, True), ("mcp__k8s__apply_manifest", {"manifest": {"kind": "ClusterRoleBinding", "roleRef": {"name": "cluster-admin"}}}, True),
+])
+def test_round_2_mcp(tool, args, asks):
+    assert bool(_rule(_ev(tool, **args))) == asks
