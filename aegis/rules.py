@@ -34477,11 +34477,12 @@ def rule_secret_read_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     Detection is in ``aegis.secretread``, on the shell walk the infrastructure
     guards use, so wrappers, runners, scripts that are run, inline code and
-    SDK calls are followed. MCP tools by name.
+    SDK calls are followed. MCP tools by name,
+    and any file tool on another process' ``/proc/<pid>/environ``.
 
     Passes: listing names and metadata; commands that inject secrets into a
     child process without showing them (``op run``, ``doppler run``); output
-    sent to ``/dev/null`` or counted; a registry token piped into a ``docker
+    sent by its own redirect to ``/dev/null`` or counted; a registry token piped into a ``docker
     login`` at that provider's own registry; an access token used in a
     ``curl`` header to that provider's own API; LocalStack, a local Vault, an
     explicit kind/minikube ``--context``.
@@ -34531,7 +34532,7 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
         why = why and "This call " + why + "."
     if not why and not shell_cmds and hasattr(detector, "file_reason"):
         subject = str(ev.args.get("file_path") or ev.args.get("path") or "")
-        why = detector.file_reason(subject)
+        why = detector.file_reason(subject) if ev.action != ActionClass.EDIT else None
         why = why and "This call " + why + "."
     if not why:
         return None

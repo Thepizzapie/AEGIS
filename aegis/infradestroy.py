@@ -215,7 +215,7 @@ def _cli(verb: str, args: list) -> bool:
 _STDIN_PROGRAMS = hostpriv._SHELLS | {"mongosh", "mongo", "redis-cli", "valkey-cli", "keydb-cli"}
 _FILTERS = frozenset(("cat", "sed", "head", "tail", "envsubst", "tr", "grep", "bat"))      # text in, text out
 _ASSIGNS_RE = re.compile(r"(\w+)\+?=")
-_KEYWORDS = frozenset(("if", "then", "do", "else", "elif", "while", "until", "!", "{", "}"))
+_KEYWORDS = frozenset(("if", "then", "do", "else", "elif", "while", "until", "!", "{", "}", "time", "command", "builtin"))
 _EVALS = hostpriv._SHELLS | {"eval", "ssh"}
 
 
@@ -254,7 +254,11 @@ class InfraEval(hostpriv._Eval):
         """`A=1 cmd`, `env A=1 cmd`: A is set for that command only. The
         values to put back after it."""
         names = [m.group(1) for m in (_ASSIGNS_RE.match(w) for w in words[:20]) if m]
-        if not names or _base(words[0]) in hostpriv._DECLARES or all(_ASSIGNS_RE.match(w) or w in _KEYWORDS for w in words):
+        i = 0                                        # `time A=1`, `function f { A=1`: not a command yet
+        while names and i < len(words) and (words[i] in _KEYWORDS or words[i] == "function"):
+            i += 1 + (words[i] == "function")
+        rest = words[i:]
+        if not rest or rest[0] in hostpriv._DECLARES or all(_ASSIGNS_RE.match(w) or w == "}" for w in rest):
             return {}
         return {n: self.vars.get(n) for n in names}
 
