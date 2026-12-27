@@ -256,7 +256,7 @@ class InfraEval(hostpriv._Eval):
         names = [m.group(1) for m in (_ASSIGNS_RE.match(w) for w in words[:20]) if m]
         i = 0                                        # `time A=1`, `function f { A=1`: not a command yet
         while names and i < len(words) and (words[i] in _KEYWORDS or words[i] == "function"):
-            i += 1 + (words[i] == "function")
+            i += 1 + (words[i] == "function" or words[i:i + 2] == ["time", "-p"])
         rest = words[i:]
         if not rest or rest[0] in hostpriv._DECLARES or all(_ASSIGNS_RE.match(w) or w == "}" for w in rest):
             return {}

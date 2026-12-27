@@ -107,7 +107,7 @@ _SECRETISH_RE = re.compile(
     r"passw|passphrase|secret|token|credential|(?:api|access|private|signing|encryption|service|master|auth)[_-]?key|_key$|conn(?:ection)?[_-]?str|dsn$"
     r"|(?:database|db|redis|mongo|postgres|mysql|amqp|rabbit|smtp|broker|cloudinary)\w{0,40}_ur[il]$", re.IGNORECASE)
 _KUBE_VALUED = re.compile(infradestroy._KUBE_VALUED.pattern + r"|^--(?:template|sort-by|chunk-size|raw|subresource)$")
-_KUBE_TPL_RE = re.compile(r"[\s=]\.\s*\}|(?<!meta)data|annotations|token|\.\.|\{\s*[.@$]\s*\}|items(?:\[[^\]]*\])?\s*\}|toJson", re.IGNORECASE)
+_KUBE_TPL_RE = re.compile(r"[\s=]\.\s*\}|(?<!meta)data|annotations|token|\.\.|\{\s*[.@$]\s*\}|items(?:\[[^\]\[]{0,40}\])?\s*\}|toJson", re.IGNORECASE)
 _KUBE_RAW_RE = re.compile(r"/api/v1/(?:namespaces/[^/]+/)?secrets(?:[/?]|$)")
 # another process' environment or memory; `self` and `$$` are the agent's own
 _PROC_RE = re.compile(r"^/proc/(?!self/|thread-self/|\$\$/)[^/]+/(?:task/[^/]+/)?(?:environ|mem)$")
@@ -127,7 +127,7 @@ _RELEVANT_RE = re.compile(
 _SDK_CALL_RE = re.compile(
     r"\.(?:batch_)?get_secret_value\s*\(\s*[^)\s]|\.access_secret_version\s*\(|\baccessSecretVersion\s*\(|\b(?:Batch)?GetSecretValueCommand\s*\(|\.getSecretValue\s*\("
     r"|\bSecretClient\b[^\0]{0,2000}?\.get_?[sS]ecret\s*\(|\.(?:read|list)_(?:namespaced_)?secret(?:_for_all_namespaces)?\s*\("
-    r"|\.(?:read|list)Namespaced?Secret\s*\(|\.read_secret(?:_version)?\s*\(|\bkeyring\b[^\0]{0,2000}?\bget_(?:password|credential)\s*\(|\bget_credentials\(\)\s*\.\s*(?:secret_key|token)\b|\bsecretstorage\b[^\0]{0,2000}?\.get_secret\s*\(|\bpsutil\b[^\0]{0,2000}?\.environ\s*\(|\bhvac\b[^\0]{0,2000}?\.read\s*\(\s*(?:path\s*=\s*)?['\"]|\bkeytar\b[^\0]{0,2000}?\.(?:getPassword|findCredentials)\s*\("
+    r"|\.(?:read|list)Namespaced?Secret\s*\(|\.read_secret(?:_version)?\s*\(|\bkeyring\b[^\0]{0,2000}?\bget_(?:password|credential)\s*\(|\bget_credentials\(\)\s*\.\s*(?:secret_key|token)\b|\bsecretstorage\b[^\0]{0,2000}?\.get_secret\s*\(|\bpsutil\b[^\0]{0,2000}?\.environ\s*\(|\bhvac\b[^\0]{0,2000}?\.read\s*\(\s*(?:path\s*=\s*)?f?['\"]|\bkeytar\b[^\0]{0,2000}?\.(?:getPassword|findCredentials)\s*\("
     r"|\bwin32cred\.Cred(?:Read|Enumerate)\s*\(|\bbrowser_?cookie3\b|\bget_frozen_credentials\s*\(|\bCryptUnprotectData\s*\(")
 _SDK_SSM_RE = re.compile(r"get_?parameters?(?:_by_path|ByPath|Command)?\s*\([^\0]{0,600}?With_?Decryption['\"]?\s*[=:]\s*[Tt]rue", re.IGNORECASE)
 _MOCK_RE = re.compile(r"\bMagicMock\b|\bStubber\b|\bjest\.mock\b|(?<!\.)\bpatch\(|\bmock(?:er)?\.patch\b|\bmock_(?:aws|secretsmanager|ssm)\b|\bmoto\b")
@@ -149,7 +149,7 @@ _CURL_VALUED = frozenset(("-X", "--request", "-H", "--header", "-d", "--data", "
                           "-o", "--output", "-w", "--write-out", "-m", "--max-time", "--connect-timeout", "--retry"))
 _JQ_KEYS_RE = re.compile(               # names and metadata, no values
     r"\s*(?:(?:\.data(?:\.data)?\s*\|\s*)?(?:keys(?:_unsorted)?|length)(?:\s*\[\s*\]|\s*\|\s*length)?"
-    r"|(?:\.data(?:\.data)?\s*\|\s*)to_entries\s*\[\s*\]\s*\|\s*\.key|(?:\.items\[\]\s*\|?\s*)?\.metadata\.(?:name|namespace)|\.serial)\s*")
+    r"|(?:\.data(?:\.data)?\s*\|\s*)to_entries\s*\[\s*\]\s*\|\s*\.key|(?:\.items\[\]\s*\|?\s*)?\.metadata\.(?:name|namespace)|\.serial|\.(?:items|resources)\s*\|\s*length)\s*")
 
 
 _NOT_SECRET_RE = re.compile(
@@ -163,21 +163,27 @@ def _secretish(name: str) -> bool:
 
 # `pass() { echo ok; }`, `age() { date ..; }`: words scripts use for their own
 # helpers. Not when the body runs the program of that name.
-_FUNCTION_RE = re.compile(r"(?:^|[\n;&|{(])\s{0,20}(?:(?:function\s{1,4})?(pass|age)\s{0,4}\(\s{0,4}\)|function\s{1,4}(pass|age))\s{0,4}[{(]([^}]{0,2000})")
+_FUNCTION_RE = re.compile(r"(?:^|[\n;&|{(])\s{0,20}(?:(?:function\s{1,4})?(pass|age)\s{0,4}\(\s{0,4}\)|function\s{1,4}(pass|age))\s{0,4}[{(]((?:\$\{[^}]{0,200}\}|\$(?!\{)|[^}$]){0,2000})")
+# such a body that runs the real program
+_RUNS_IT_RE = re.compile(r"(?:^|[;&|({\n]|\b(?:then|do|else|exec)\s)\s{0,20}(?:command\s+)?(?:pass|age)\b(?!\s{0,4}[-=+)])|\bcommand\s")
 # a `pass` / `fail` pair, or a sourced library that may define them
 _HELPERS_RE = re.compile(
-    r"(?:^|[\n;&|]\s{0,20})(?:(?:source|\.)\s{1,4}(?![^\s;&|]*(?:rc|profile|env|activate)(?:\.\w{1,5})?(?:[\s;&|]|$))[^\s;&|]{1,200}\.(?:sh|bash|bats)\b"
+    r"(?:^|[\n;&|]\s{0,20})(?:(?:source|\.)\s{1,4}(?![^\n;&|]{0,200}(?:(?:rc|profile|env|activate)(?:\.\w{1,5})?(?:[\s;&|\"']|$)|profile\.d/))[^\n;&|]{1,200}\.(?:sh|bash|bats)\b"
     r"|(?:else\s+|then\s+|\{\s*)?fail(?:\s|\())")
 
 
-_HARMLESS_RE = re.compile(r"(?:REGION|ENV|HOME|PATH|USER|PORT|HOST|VERSION|LEVEL|DEBUG|LANG|SHELL|PWD|TZ)$", re.IGNORECASE)
+_HARMLESS_RE = re.compile(r"(?:REGION|ACCOUNT_ID|AWS_VAULT|EXPIRATION|NAME|FORMAT|ENV|HOME|PATH|USER|PORT|HOST|VERSION|LEVEL|DEBUG|LANG|SHELL|PWD|TZ)$", re.IGNORECASE)
+
+
+_BEFORE = infradestroy._KEYWORDS | {"sudo", "exec", "nohup", "timeout", "nice"}
 
 
 def _shows_env(text: str) -> bool:
     """Does this command line print its own environment?"""
-    for part in re.split(r"&&|\|\||[;|&\n]", text[:4000])[:50]:
+    text = re.sub(r"\d?&?>{1,2}\s{0,9}(?:&\d|[^\s;&|)]{1,300})", " ", re.sub(r"['\"]", "", text[:4000]))
+    for part in re.split(r"&&|\|\||\$?\(|[;|&\n)`]", text)[:80]:
         words = part.split()
-        while words and (_base(words[0]) in hostpriv._SHELLS or words[0] in ("sudo", "exec", "command", "{", "(") or re.match(r"-\w*c$", words[0])):
+        while words and (_base(words[0]) in hostpriv._SHELLS or words[0] in _BEFORE or re.match(r"-|\d+[smh]?$|pipefail$", words[0])):
             words.pop(0)
         verb, rest = _base("".join(words[:1])), words[1:]
         if verb == "printenv":
@@ -187,9 +193,13 @@ def _shows_env(text: str) -> bool:
         elif verb == "env":
             if not [a for i, a in enumerate(rest) if not a.startswith("-") and "=" not in a and not (i and rest[i - 1] in ("-u", "-C"))]:
                 return True
+        elif hostpriv._INTERP_RE.match(verb) and re.search(r"\bprocess\.env\b(?![.\[])|\bprint .{0,40}\bos\.environ\b(?![.\[])", part + " " + text.replace("(", " ")):
+            return True
+        elif verb in hostpriv._READERS and any(re.match(r"/proc/(?:self|\$\$)/environ$", a) for a in rest):
+            return True
         elif verb == "set" and not rest or verb in ("export", "declare") and rest[:1] in (["-p"], ["-x"], ["-xp"]):
             return True
-        elif verb in ("echo", "printf") and any(map(_secretish, re.findall(r"\$\{?(\w{1,100})", " ".join(rest)))):
+        elif verb in ("echo", "printf") and any(map(_secretish, re.findall(r"\$\{?(\w{1,100})\b(?!:?\+)", " ".join(rest)))):
             return True
     return False
 
@@ -229,7 +239,7 @@ def _sinks(cmds: list) -> dict:
 def _logs_in(verb: str, words: list, piped: bool) -> bool:
     """`docker login --password-stdin REGISTRY`, at the token's own registry."""
     if not words or _base(words[0]) not in _LOGINS or "login" not in words[1:4] or any(
-            re.match(r"-H|-c|--host|--context|-[^-]", w) for w in words[1:words.index("login")]):              # `docker -H tcp://..`
+            re.match(r"-H|-c|--host|--context|--url|--connection|--remote|-[^-]", w) for w in words[1:words.index("login")]):              # `docker -H tcp://..`
         return False
     if not (_flag(words, "--password-stdin") if piped else any(
             a in ("-p", "--password") and b == _SUB or a in ("-p" + _SUB, "--password=" + _SUB) for a, b in zip(words, words[1:] + [""]))):
@@ -339,7 +349,7 @@ class SecretEval(accessgrant.AccessEval):
         for i, a in enumerate(args[:60] if "run" in args[:60] else ()):
             name = re.split(r"[:@]", a.rsplit("/", 1)[-1])[0]
             name = {"openbao": "bao", "aws-cli": "aws"}.get(name, name)
-            if name in ("vault", "bao", "sops", "aws", "kubectl") and i > args.index("run"):
+            if name in ("vault", "bao", "sops", "aws", "kubectl") and i > args.index("run") and args[i - 1] not in ("--name", "--hostname", "--network", "--net", "--link"):
                 why = self.one([entry or name] + args[i + 1:], c, self.depth + 1)
                 if why:
                     return why
@@ -348,12 +358,15 @@ class SecretEval(accessgrant.AccessEval):
     def shows(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         reads = args
         if verb in ("grep", "egrep", "fgrep", "rg"):         # not the pattern
-            reads = [] if _short(args, "q") or "--quiet" in args else [
-                a for a in args if not a.startswith("-")][not any(re.match(r"-\w*e|--regexp", a) for a in args):]
+            named = [i for i, a in enumerate(args) if re.match(r"-\w*[ef]$|--(?:regexp|file)$", a)]
+            files = [a for i, a in enumerate(args) if not a.startswith("-") and i - 1 not in named]
+            reads = [] if _short(args, "q") or "--quiet" in args else files[not named and not any(re.match(r"-e.|--regexp=", a) for a in args):]
         if verb not in ("ls", "stat", "test", "[", "echo", "printf", "git") and any(map(_PROC_RE.match, [a[3:] if a.startswith("if=") else a for a in reads] + (self._fill(c.ins, 0) if c.ins else []))):
             return "reads another process' environment or memory"
-        if verb in self.functions and "command" not in c.words[:4]:
+        if verb in self.functions and next((w for w in c.words if w not in infradestroy._KEYWORDS - {"command", "time"}), "") == verb:
             return None                              # its body is judged where it is defined
+        if self.mounted(verb, reads + (self._fill(c.ins, 0) if c.ins else [])):
+            return "reads a secret mounted into this container"
         if verb in _DUMPERS:
             return "dumps stored credentials (`%s`)" % verb
         if verb.startswith(("docker-credential-", "git-credential-")) and args[:1] == ["get"]:
@@ -362,8 +375,6 @@ class SecretEval(accessgrant.AccessEval):
             return "dumps stored credentials"
         if hostpriv._INTERP_RE.match(verb) and args[:2] == ["-m", "awscli"]:
             return self._aws(args[2:])
-        if verb in hostpriv._READERS - {"ls", "stat", "test", "[", "[[", "echo", "printf"} and any(re.match(r"/(?:var/)?run/secrets/(?!.*/(?:namespace|ca\.crt)$)[^/]", a) for a in args + (self._fill(c.ins, 0) if c.ins else [])):
-            return "prints a secret mounted into this container"
         if hostpriv._INTERP_RE.match(verb) and re.search(r"(?:^| )-m keyring .*\bget\b", " ".join(args[:12])):
             return _SECRET + " (`keyring get`)"
         if verb in _INJECTS and self.dumps_env(verb, args):
@@ -379,7 +390,7 @@ class SecretEval(accessgrant.AccessEval):
                 return None                          # `vault server -dev`
             if _is(own, ["write"]) and any(re.search(r"^/?(?!secret/|kv/)[^/]+/creds/|(?:^|/)transit/decrypt/|/sts/|/issue/", a) for a in own):
                 return f"{_SECRET} (`{verb} write`)"  # issues one
-            if _is(own, ["read"]) and any(re.match(r"/?(?:sys|auth)/|(?!secret/|kv\b|cubbyhole/)[^/]+/(?:roles?|cert|config|issuer)/", a) for a in own):
+            if _is(own, ["read"]) and any(re.match(r"/?(?:sys|auth)/|(?:aws|azure|gcp|database|pki[\w-]*|ssh[\w-]*|transit|kubernetes|consul|nomad|rabbitmq)/(?:roles?|cert|config|issuer)/", a) for a in own):
                 return None                          # configuration
         for words, why in _TABLE.get(verb, ()):
             if verb == "az" and (_value(own, "--query") in ("id", "name", "[].name", "attributes.expires") or _value(own, "-o", "--output") == "none"):
@@ -410,13 +421,26 @@ class SecretEval(accessgrant.AccessEval):
         return judge(own) if judge else None
 
     def text(self, text: str, depth: int, outer: Optional[_Cmd] = None) -> Optional[str]:
-        self.functions |= {a or b for a, b, body in _FUNCTION_RE.findall(text) if not re.search(r"\b(?:pass|age|command)\b(?!\s*:)", re.sub(r"(['\"]).*?\1", "", body))}
+        for a, b, body in _FUNCTION_RE.findall(text):
+            body = re.sub(r"(?m)(?:^|(?<=\s))#.*$", "", re.sub(r"\"(?:(?!\$\()[^\"])*\"|'[^']*'", "''", body))
+            if not _RUNS_IT_RE.search(body):
+                self.functions.add(a or b)
         self.helpers = self.helpers or _HELPERS_RE.search(text) is not None
         return super().text(text, depth, outer)
 
+    @staticmethod
+    def mounted(verb: str, reads: list) -> bool:
+        if verb in ("curl", "wget"):
+            reads = [m.group(1) for m in (re.match(r"(?:--?[\w-]+=|-[dFT])?(?:[\w.-]+=)?[@<](/.*)", a) for a in reads) if m]
+        elif verb in ("sed", "gsed") or verb in hostpriv._AWKS:
+            reads = [a for a in reads if not a.startswith("-")][1:]
+        elif verb not in hostpriv._READERS - {"ls", "stat", "test", "[", "[[", "echo", "printf", "find", "wc", "du", "file", "tree", "cd"} | {"cp"}:
+            return False
+        return any(re.match(r"/(?:var/)?run/secrets/(?!.*/(?:namespace|ca\.crt)$)[^/]", a) for a in reads)
+
     def helper(self, verb: str, args: list) -> bool:
         """`pass "it works"` in a test script, not `pass show x`, `pass a/b`"""
-        return self.helpers and verb == "pass" and args[0] != "show" and not any(a.startswith("-") for a in args) and "/" not in args[0]
+        return self.helpers and verb == "pass" and args[0] != "show" and not any(a.startswith("-") for a in args) and ("/" not in args[0] or " " in args[0])
 
     @staticmethod
     def setting(args: list) -> list:
@@ -438,7 +462,7 @@ class SecretEval(accessgrant.AccessEval):
             children = [rest[rest.index("--") + 1:]]
         else:                                        # `aws-vault exec PROFILE env`, `heroku run -a APP env`
             words = [a.partition("=")[2] if a.startswith("--command=") else a for a in rest if not a.startswith("-") or a.startswith("--command=")]
-            stop = next((i for i, a in enumerate(words) if _base(a) in _RUNNERS or hostpriv._INTERP_RE.match(_base(a))), 3)
+            stop = next((i for i, a in enumerate(words) if _base(a) in _RUNNERS or a in ("rake", "rails") or hostpriv._INTERP_RE.match(_base(a))), 3)
             children = [words[i:] for i in range(min(3, stop, len(words)))]
         return any(_shows_env(" ".join(c)) for c in children)
 
@@ -589,7 +613,7 @@ class SecretEval(accessgrant.AccessEval):
         if not {"secret", "secrets"} & set(kinds):
             return None
         if words[0] == "describe":                   # sizes only, except for service-account tokens
-            return said if any(re.search(r"-token-\w+$|\bsa-token$", w) for w in words[1:]) else None
+            return said if any(re.search(r"-token-[a-z0-9]{5}$|\bsa-token$", w) for w in words[1:]) else None
         form = _value(args, "-o", "--output") or ("go-template" if _value(args, "--template") else "")
         if words[0] != "get" or not form:
             return None
@@ -604,7 +628,7 @@ class SecretEval(accessgrant.AccessEval):
     def fetch(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """A secret manager's REST API"""
         urls = [a[6:] if a.startswith("--url=") else a for a in args]
-        urls = [u for u in urls if (_URL_RE.match(u[:2000]) or _VAULT_URL_RE.match(u)) and not _LOCAL_RE.match(u)]
+        urls = [u for u in urls if (_URL_RE.match(u[:2000]) or _VAULT_URL_RE.match(u)) and (not _LOCAL_RE.match(u) or "/api/v1/namespaces/" in u)]
         if not urls:
             return None
         low = [a.lower() for a in args]

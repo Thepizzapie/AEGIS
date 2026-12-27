@@ -34478,7 +34478,8 @@ def rule_secret_read_protect(ev: Event, policy=None) -> Optional[Decision]:
     Detection is in ``aegis.secretread``, on the shell walk the infrastructure
     guards use, so wrappers, runners, scripts that are run, inline code and
     SDK calls are followed. MCP tools by name,
-    and any file tool on another process' ``/proc/<pid>/environ``.
+    and any file tool on another process' ``/proc/<pid>/environ``. Files under
+    ``/run/secrets`` count as a store.
 
     Passes: listing names and metadata; commands that inject secrets into a
     child process without showing them (``op run``, ``doppler run``); output
@@ -34492,7 +34493,8 @@ def rule_secret_read_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``# aegis-allow`` or ``AEGIS_ALLOW_SECRET_READ=1``.
 
     Not covered: ``env`` / ``printenv`` and ``echo $TOKEN`` (the agent's own
-    environment); a program under ``doppler run`` that prints its environment;
+    environment); a program under ``doppler run`` that prints or sends its
+    environment (``env``, ``printenv`` and ``echo $SECRET`` there do ask);
     ``terraform output -json``; secrets shown by a describe
     call, a log or a pod's environment; Python/JS files run by name,
     Makefiles and package scripts; an unlisted store; names computed at run
@@ -34532,7 +34534,7 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
         why = why and "This call " + why + "."
     if not why and not shell_cmds and hasattr(detector, "file_reason"):
         subject = str(ev.args.get("file_path") or ev.args.get("path") or "")
-        why = detector.file_reason(subject) if ev.action != ActionClass.EDIT else None
+        why = detector.file_reason(subject) if ev.action not in (ActionClass.EDIT, ActionClass.WRITE) else None
         why = why and "This call " + why + "."
     if not why:
         return None
