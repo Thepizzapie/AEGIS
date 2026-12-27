@@ -516,6 +516,12 @@ class Policy:
     # repository access and protection, audit logs. See
     # rules.rule_access_grant_protect.
     access_grant: dict = field(default_factory=dict)
+    # Secret-read protection: {mode: deny|ask|monitor|off, allow: [regex on
+    # whole command / tool name]}. Empty -> defaults (mode=ask). Covers
+    # commands that print a stored secret or a live access token: secret
+    # managers, password managers, keychains, CLI tokens. See
+    # rules.rule_secret_read_protect.
+    secret_read: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs

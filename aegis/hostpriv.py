@@ -328,11 +328,13 @@ class _TooDeep(Exception):
 
 class _Cmd:
     """One simple command: de-quoted words, output-redirect targets, the text
-    of a heredoc / here-string, `<` files, and whether a pipe feeds it."""
-    __slots__ = ("words", "outs", "stdin", "piped", "ins", "appends")
+    of a heredoc / here-string, `<` files, and whether a pipe feeds it.
+    ``errs``: the targets in ``outs`` that are not stdout's (`2>x`), and `&`
+    when stdout is sent to another descriptor (`>&2`)."""
+    __slots__ = ("words", "outs", "stdin", "piped", "ins", "appends", "errs")
 
     def __init__(self, words=None, outs=None, stdin=None, piped=False):
-        self.words, self.outs, self.ins = words or [], outs or [], []
+        self.words, self.outs, self.ins, self.errs = words or [], outs or [], [], []
         self.stdin, self.piped, self.appends = stdin, piped, False
 
 
@@ -474,8 +476,8 @@ class _Lexer:
         self.depth += 1
         if self.depth > _MAX_NEST:
             raise _TooDeep
-        t, cmd, buf, state = self.t, _Cmd(), [], [False, None, False]
-        # state: [a word is open, pending redirect operator, word had quotes]
+        t, cmd, buf, state = self.t, _Cmd(), [], [False, None, False, ""]
+        # state: [a word is open, pending redirect operator, word had quotes, its descriptor]
         parens = cases = 0
 
         def end_word():
@@ -492,6 +494,8 @@ class _Lexer:
                 cmd.ins.append(w)
             elif op in (">", ">>"):
                 cmd.outs.append(w)
+                if state[3] not in ("", "1"):
+                    cmd.errs.append(w)
                 cmd.appends = cmd.appends or op == ">>"
             elif op == "<<<":
                 cmd.stdin = (cmd.stdin or "") + w
@@ -574,7 +578,9 @@ class _Lexer:
                     if state[1] is None and c == "<" and not nested:
                         cmd.piped = True                  # `bash <(echo ...)`
                     continue
+                fd = ""
                 if state[0] and not state[2] and "".join(buf).isdigit():
+                    fd = "".join(buf)
                     buf.clear()
                     state[0] = False
                 end_word()
@@ -583,7 +589,10 @@ class _Lexer:
                 self.i = m.end()
                 if op in ("<&", ">&") and re.compile(r"\s*[\d-]").match(t, self.i):
                     op = "dup"
+                    if m.group(0) == ">&" and fd in ("", "1"):
+                        cmd.errs.append("&")
                 state[1] = op if op == ">>" else ">" if op[0] == ">" or op == "<>" else op
+                state[3] = fd
             elif c == "|":
                 self.i += 2 if t[self.i + 1:self.i + 2] in ("|", "&") else 1
                 end_cmd(piped=t[self.i - 2:self.i] != "||")

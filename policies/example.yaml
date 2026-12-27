@@ -353,6 +353,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^gcloud run deploy web --allow-unauthenticated$']
 
+# Secret reads (optional tuning). Built in and ON by default (mode: ask):
+# commands that print a stored secret or a live access token -- cloud secret
+# managers, Vault, Kubernetes secrets, password managers, OS keychains,
+# `gh auth token`, `gcloud auth print-access-token`, decryption (sops, gpg).
+# Human escapes: AEGIS_ALLOW_SECRET_READ=1 or a trailing '# aegis-allow'.
+#   secret_read:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^op read op://dev/[\w/-]+$']
+
 default_action: allow
 on_error: allow
 
