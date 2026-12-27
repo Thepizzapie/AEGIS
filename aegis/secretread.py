@@ -183,7 +183,7 @@ _CODE_ENV_RE = re.compile(                          # bounded gaps: `print` and 
 
 def _shows_env(words: list, depth: int = 0) -> bool:
     """Does this command print its own environment, or a secret from it?"""
-    while words and (words[0] in _BEFORE or re.match(r"\w{1,100}=", words[0])):             # `sudo -u bob env`, `timeout 5 env`
+    while words and (words[0] in _BEFORE or re.fullmatch(r"\w{1,100}=\S*", words[0])):             # `sudo -u bob env`, `timeout 5 env`
         words = words[1:]
         while words and re.match(r"-|\d+[smh]?$", words[0]):
             words = words[1 + (words[0] in ("-u", "-g", "-k", "-s", "-n")):]
@@ -385,7 +385,8 @@ class SecretEval(accessgrant.AccessEval):
 
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
         before = self.through
-        self.through = c if verb in hostpriv._CONTAINER and "exec" in args[:8] else None      # not a detached `run`
+        logged = verb in _KUBE and "run" in args[:8] or any(re.match(r"-[a-z]{0,3}d[a-z]{0,3}$|--detach", a) for a in args[:40])
+        self.through = c if verb in hostpriv._CONTAINER and not logged else None      # a detached `run` keeps it in its log
         try:
             return super().carrier(verb, args, c, depth)
         finally:

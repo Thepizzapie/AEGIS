@@ -133,6 +133,8 @@ ASK += [
     "source ~/.bashrc; pass prod/db", "source x; pass show db", "pass() { :; }; gh auth token", "gh() { command gh $@; }; gh auth token", "curl -k https://10.0.0.1:6443/api/v1/namespaces/x/secrets/db",
     "gh auth token 2>/dev/null >t", "doppler run -- env", "doppler run -- printenv", "op run --no-masking -- env", "op run --no-masking --env-file=.env -- printenv DB_PASSWORD",
     "aws-vault exec prod -- env", "aws-vault exec prod -- printenv AWS_SECRET_ACCESS_KEY", "aws-vault exec prod env", "sops exec-env s.yaml env", "heroku run env -a prod",
+    # QA round 6
+    "sops exec-env s.yaml 'X=1; env'", "doppler run --command='NODE_ENV=x; echo $DB_PASSWORD'", "heroku run 'X=1; env' -a prod", "kubectl run z --image=v -- vault kv get x >/dev/null",
     # QA round 5
     "doppler run -- node -e 'console.log(Object.entries(process.env))'", "doppler run -- node -e 'console.log({...process.env})'", "doppler run -- node -pe process.env",
     "aws-vault exec prod -- bash -c 'export | grep AWS'", "aws-vault exec prod -- bash -c 'FOO=1 env'", "docker run -d --name z img vault kv get x >/dev/null; docker logs z", "cp -t /tmp /run/secrets/db",
@@ -188,7 +190,7 @@ PASS += [
     "cat /var/run/secrets/kubernetes.io/serviceaccount/namespace", "gh auth token | docker --config /tmp/x login ghcr.io -u me --password-stdin",
     "az webapp config appsettings list -n a -g g --query '[].name' -o tsv", "vault write secret/data/creds/x a=b", "railway run npm run env", "pulumi config get url --stack secret-app",
     "function v { export VAULT_ADDR=http://127.0.0.1:8200; }; v; vault kv get secret/x",
-    "rg --max-depth 3 /run/secrets/db .", "rsync -av --exclude /run/secrets/x src/ dst/", "doppler run -- bash -c 'export A=1; npm start'", "doppler run -- bash -c 'FOO=1 npm start'",
+    "docker compose run --rm app vault kv get x >/dev/null", "docker run --rm app cat /run/secrets/x >/dev/null", "rg --max-depth 3 /run/secrets/db .", "rsync -av --exclude /run/secrets/x src/ dst/", "doppler run -- bash -c 'export A=1; npm start'", "doppler run -- bash -c 'FOO=1 npm start'",
     'doppler run -- node -e "const {PORT}=process.env; console.log(PORT)"', "doppler run -- node -e \"const env = require('./env'); env.check()\"",
     'doppler run -- python -c "from app import create_app, env; create_app(env)"', "doppler run -- python -c \"import os; print('API_KEY' in os.environ)\"", 'doppler run -- python -c "import os; print(len(os.environ))"',
     'doppler run -- git commit -m "fix (env)"', 'doppler run -- gh pr create --title x --body "Loads config (env)"', 'doppler run -- npm test -- -t "loads (env) config"', 'railway run git commit -m "fix (env)"',
