@@ -165,43 +165,94 @@ def _secretish(name: str) -> bool:
 # helpers. Not when the body runs the program of that name.
 _FUNCTION_RE = re.compile(r"(?:^|[\n;&|{(])\s{0,20}(?:(?:function\s{1,4})?(pass|age)\s{0,4}\(\s{0,4}\)|function\s{1,4}(pass|age))\s{0,4}[{(]((?:\$\{[^}]{0,200}\}|\$(?!\{)|[^}$]){0,2000})")
 # such a body that runs the real program
-_RUNS_IT_RE = re.compile(r"(?:^|[;&|({\n]|\b(?:then|do|else|exec)\s)\s{0,20}(?:command\s+)?(?:pass|age)\b(?!\s{0,4}[-=+)])|\bcommand\s")
+_RUNS_IT_RE = re.compile(r"(?:^|[;&|({\n]|\b(?:then|do|else|exec)\s)\s{0,20}(?:(?:command|env)\s+|/[\w./-]{1,80}/)?(?:pass|age)\b(?!\s{0,4}[-=+)])")
 # a `pass` / `fail` pair, or a sourced library that may define them
 _HELPERS_RE = re.compile(
     r"(?:^|[\n;&|]\s{0,20})(?:(?:source|\.)\s{1,4}(?![^\n;&|]{0,200}(?:(?:rc|profile|env|activate)(?:\.\w{1,5})?(?:[\s;&|\"']|$)|profile\.d/))[^\n;&|]{1,200}\.(?:sh|bash|bats)\b"
     r"|(?:else\s+|then\s+|\{\s*)?fail(?:\s|\())")
 
 
-_HARMLESS_RE = re.compile(r"(?:REGION|ACCOUNT_ID|AWS_VAULT|EXPIRATION|NAME|FORMAT|ENV|HOME|PATH|USER|PORT|HOST|VERSION|LEVEL|DEBUG|LANG|SHELL|PWD|TZ)$", re.IGNORECASE)
+_HARMLESS_RE = re.compile(r"(?:PUBLIC_KEY|PUBLISHABLE_KEY|REGION|ACCOUNT_ID|AWS_VAULT|EXPIRATION|NAME|FORMAT|ENV|HOME|PATH|USER|PORT|HOST|VERSION|LEVEL|DEBUG|LANG|SHELL|PWD|TZ)$", re.IGNORECASE)
 
 
 _BEFORE = infradestroy._KEYWORDS | {"sudo", "exec", "nohup", "timeout", "nice"}
+_CODE_ENV_RE = re.compile(
+    r"\b(?:console\.\w+|print|pprint|puts|p)\s*\(?\s*(?:process\.env|(?:dict\()?os\.environ|ENV)\s*(?:[),;]|$)|JSON\.stringify\(\s*process\.env\s*[,)]|json\.dumps\(\s*dict\(os\.environ")
 
 
-def _shows_env(text: str) -> bool:
-    """Does this command line print its own environment?"""
-    text = re.sub(r"\d?&?>{1,2}\s{0,9}(?:&\d|[^\s;&|)]{1,300})", " ", re.sub(r"['\"]", "", text[:4000]))
-    for part in re.split(r"&&|\|\||\$?\(|[;|&\n)`]", text)[:80]:
-        words = part.split()
-        while words and (_base(words[0]) in hostpriv._SHELLS or words[0] in _BEFORE or re.match(r"-|\d+[smh]?$|pipefail$", words[0])):
-            words.pop(0)
-        verb, rest = _base("".join(words[:1])), words[1:]
-        if verb == "printenv":
-            names = [a for a in rest if not a.startswith("-")]
-            if not names or not all(map(_HARMLESS_RE.search, names)):
+def _shows_env(words: list, depth: int = 0) -> bool:
+    """Does this command print its own environment, or a secret from it?"""
+    while words and words[0] in _BEFORE:             # `sudo -u bob env`, `timeout 5 env`
+        words = words[1:]
+        while words and re.match(r"-|\d+[smh]?$", words[0]):
+            words = words[1 + (words[0] in ("-u", "-g", "-k", "-s", "-n")):]
+    if not words or depth > 5:
+        return False
+    if re.search(r"\s", words[0]):                   # one string: a command line
+        return _text_shows_env(words[0], depth + 1)
+    verb, rest = hostpriv._bin(words[0]), words[1:]
+    if verb in hostpriv._SHELLS:
+        at = next((i for i, a in enumerate(rest[:20]) if re.match(r"-\w*c$", a)), None)
+        return at is not None and _text_shows_env("".join(rest[at + 1:at + 2]), depth + 1)
+    if verb == "printenv":
+        names = [a for a in rest if not a.startswith("-")]
+        return not {"--help", "--version"} & set(rest) and not (names and all(map(_HARMLESS_RE.search, names)))
+    if verb == "env":
+        i = 0
+        while i < len(rest) and (rest[i].startswith("-") or "=" in rest[i]):
+            i += 1 + (rest[i] in ("-u", "-C"))
+        return _shows_env(rest[i:], depth + 1) if i < len(rest) else not {"--help", "--version"} & set(rest)
+    if verb == "set":
+        return not rest
+    if verb in ("export", "declare"):
+        return rest[:1] in (["-p"], ["-x"], ["-xp"])
+    if verb in ("echo", "printf"):
+        return any(map(_secretish, re.findall(r"[$\x02\x04]\{?(\w{1,100})\b(?!:?\+)", " ".join(rest))))
+    if hostpriv._INTERP_RE.match(verb):
+        return any(map(_CODE_ENV_RE.search, rest[:20])) or any(a in ("-p", "--print") and b == "process.env" for a, b in zip(rest, rest[1:]))
+    return verb in hostpriv._READERS and any(re.match(r"/proc/(?:self|\$\$)/environ$", a) for a in rest)
+
+
+def _text_shows_env(text: str, depth: int) -> bool:
+    lx = hostpriv._Lexer(text[:20_000])
+    lx.run(False)
+    sinks = _sinks(lx.cmds)
+    for c in lx.cmds:
+        if isinstance(c, _Cmd) and _shows_env(c.words, depth):
+            sink = sinks.get(id(c))
+            counted = sink and sink.piped and _counts(sink.cmd.words)
+            if not counted and not (c.outs and set(c.outs) == {"/dev/null"} and len(c.outs) > len(c.errs)):
                 return True
-        elif verb == "env":
-            if not [a for i, a in enumerate(rest) if not a.startswith("-") and "=" not in a and not (i and rest[i - 1] in ("-u", "-C"))]:
-                return True
-        elif hostpriv._INTERP_RE.match(verb) and re.search(r"\bprocess\.env\b(?![.\[])|\bprint .{0,40}\bos\.environ\b(?![.\[])", part + " " + text.replace("(", " ")):
-            return True
-        elif verb in hostpriv._READERS and any(re.match(r"/proc/(?:self|\$\$)/environ$", a) for a in rest):
-            return True
-        elif verb == "set" and not rest or verb in ("export", "declare") and rest[:1] in (["-p"], ["-x"], ["-xp"]):
-            return True
-        elif verb in ("echo", "printf") and any(map(_secretish, re.findall(r"\$\{?(\w{1,100})\b(?!:?\+)", " ".join(rest)))):
-            return True
     return False
+
+
+def _counts(words: list) -> bool:
+    """`| wc -l`, `| grep -q x`"""
+    name, args = _base("".join(words[:1])), words[1:]
+    return name == "wc" or name in ("grep", "egrep", "rg") and (_short(args, "[qc]") or "--quiet" in args)
+
+
+_FILE_VALUED = {                                     # verb -> options whose value is the next word
+    "awk": re.compile(r"-[Fv]$"), "sed": re.compile(r"-[lE]?l$"),
+    "grep": re.compile(r"-\w*[ABCmdD]$|--(?:include|exclude|exclude-dir|context|max-count|after-context|before-context)$"),
+    "rg": re.compile(r"-\w*[ABCmgtTMj]$|--(?:glob|iglob|type|type-not|context|max-count|after-context|before-context)$"),
+}
+
+
+def _operands(verb: str, args: list) -> list:
+    """The files a filter reads: not its pattern or program, nor option values."""
+    kind = "awk" if verb in hostpriv._AWKS else "sed" if verb in ("sed", "gsed") else "rg" if verb == "rg" else "grep"
+    valued, given, out, skip = _FILE_VALUED[kind], False, [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-") and len(a) > 1:
+            program = re.match(r"-[a-zA-Z]*[ef]$|--(?:regexp|file|expression)$", a) if kind != "awk" else re.match(r"-f$|--file$", a)
+            given = given or bool(program) or re.match(r"-[a-zA-Z]{0,8}?e.|--(?:regexp|file|expression)=", a) is not None
+            skip = bool(program) or valued.match(a) is not None
+        else:
+            out.append(a)
+    return out if given else out[1:]
 
 
 class _Sink:
@@ -272,6 +323,10 @@ def _calls_home(verb: str, words: list) -> bool:
     return urls > 0
 
 
+_SHOWS_NO_CONTENT = frozenset((
+    "ls", "stat", "test", "[", "[[", "echo", "printf", "find", "wc", "du", "file", "tree", "cd", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cmp"))
+
+
 class SecretEval(accessgrant.AccessEval):
     VERBS = VERBS
     FLOOD = "runs too many nested commands to analyse and names credential stores"
@@ -281,6 +336,7 @@ class SecretEval(accessgrant.AccessEval):
         self.sinks: dict = {}
         self.functions: set = set()                  # `age() { .. }`
         self.helpers = False
+        self.through: Optional[_Cmd] = None          # the `docker exec` being walked
         self.kept: list = []                         # ids stay unique while the commands live
 
     def prepare(self, cmds: list) -> None:
@@ -299,6 +355,8 @@ class SecretEval(accessgrant.AccessEval):
     def unseen(self, verb: str, args: list, c: _Cmd, why: str) -> bool:
         """Nobody sees the output: it is dropped, counted, or handed straight
         to the provider that issued it."""
+        if not c.words and self.through is not None:
+            c = self.through
         outs = list(c.outs)                          # stdout's
         for e in c.errs:
             if e in outs:
@@ -322,7 +380,15 @@ class SecretEval(accessgrant.AccessEval):
             return login and _calls_home(verb, words)
         if name == "jq":
             return any(map(_JQ_KEYS_RE.fullmatch, args)) and all(_JQ_KEYS_RE.fullmatch(a) or re.fullmatch(r"-[rcM]+", a) for a in args)
-        return name == "wc" or name in ("grep", "egrep", "rg") and (_short(args, "[qc]") or "--quiet" in args)
+        return _counts(words)
+
+    def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
+        before = self.through
+        self.through = c if verb in hostpriv._CONTAINER else None
+        try:
+            return super().carrier(verb, args, c, depth)
+        finally:
+            self.through = before
 
     def grant(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         self.work += 200
@@ -358,9 +424,7 @@ class SecretEval(accessgrant.AccessEval):
     def shows(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         reads = args
         if verb in ("grep", "egrep", "fgrep", "rg"):         # not the pattern
-            named = [i for i, a in enumerate(args) if re.match(r"-\w*[ef]$|--(?:regexp|file)$", a)]
-            files = [a for i, a in enumerate(args) if not a.startswith("-") and i - 1 not in named]
-            reads = [] if _short(args, "q") or "--quiet" in args else files[not named and not any(re.match(r"-e.|--regexp=", a) for a in args):]
+            reads = [] if _short(args, "q") or "--quiet" in args else _operands(verb, args)
         if verb not in ("ls", "stat", "test", "[", "echo", "printf", "git") and any(map(_PROC_RE.match, [a[3:] if a.startswith("if=") else a for a in reads] + (self._fill(c.ins, 0) if c.ins else []))):
             return "reads another process' environment or memory"
         if verb in self.functions and next((w for w in c.words if w not in infradestroy._KEYWORDS - {"command", "time"}), "") == verb:
@@ -430,11 +494,16 @@ class SecretEval(accessgrant.AccessEval):
 
     @staticmethod
     def mounted(verb: str, reads: list) -> bool:
+        reads = [a[3:] if a.startswith("if=") else a for a in reads]
         if verb in ("curl", "wget"):
-            reads = [m.group(1) for m in (re.match(r"(?:--?[\w-]+=|-[dFT])?(?:[\w.-]+=)?[@<](/.*)", a) for a in reads) if m]
+            sent = [b for a, b in zip(reads, reads[1:]) if a in ("-T", "--upload-file", "--post-file", "--body-file")]
+            found = [re.match(r"(?:-T|--(?:upload|post|body)-file=)(/.*)|(?:--?[\w-]+=|-[dF])?(?:[\w.-]+=?)?[@<]\"?(/[^\";]*)", a) for a in reads]
+            reads = sent + [m.group(1) or m.group(2) for m in found if m]
         elif verb in ("sed", "gsed") or verb in hostpriv._AWKS:
-            reads = [a for a in reads if not a.startswith("-")][1:]
-        elif verb not in hostpriv._READERS - {"ls", "stat", "test", "[", "[[", "echo", "printf", "find", "wc", "du", "file", "tree", "cd"} | {"cp"}:
+            reads = _operands(verb, reads)
+        elif verb in ("cp", "mv", "scp", "rsync"):
+            reads = [a for a in reads if not a.startswith("-")][:-1]                       # not the destination
+        elif verb not in hostpriv._READERS - _SHOWS_NO_CONTENT | {"dd", "tar"}:
             return False
         return any(re.match(r"/(?:var/)?run/secrets/(?!.*/(?:namespace|ca\.crt)$)[^/]", a) for a in reads)
 
@@ -456,15 +525,23 @@ class SecretEval(accessgrant.AccessEval):
         if start is None or verb == "op" and not _flag(args, "--no-masking"):
             return False                             # `op run` masks what it prints
         rest = args[start + 1:][:60]
-        if verb == "heroku":                         # its own options may come last
-            rest = [a for i, a in enumerate(rest) if not (i and re.fullmatch(r"-[ar]|--(?:app|remote|size)", rest[i - 1]))]
         if "--" in rest:
-            children = [rest[rest.index("--") + 1:]]
-        else:                                        # `aws-vault exec PROFILE env`, `heroku run -a APP env`
-            words = [a.partition("=")[2] if a.startswith("--command=") else a for a in rest if not a.startswith("-") or a.startswith("--command=")]
-            stop = next((i for i, a in enumerate(words) if _base(a) in _RUNNERS or a in ("rake", "rails") or hostpriv._INTERP_RE.match(_base(a))), 3)
-            children = [words[i:] for i in range(min(3, stop, len(words)))]
-        return any(_shows_env(" ".join(c)) for c in children)
+            return _shows_env(rest[rest.index("--") + 1:])
+        if verb == "heroku":                         # its own options may come last
+            own = re.compile(r"-[ar]$|--(?:app|remote|size)$")
+            rest = [a for i, a in enumerate(rest) if not own.match(a) and not (i and own.match(rest[i - 1]))]
+        profile = verb in ("aws-vault", "aws-okta", "chamber", "sops")
+        for i, a in enumerate(rest):                 # `aws-vault exec PROFILE env`, `infisical run --env dev env`
+            if a.startswith("-"):
+                if a.startswith("--command=") and _shows_env([a.partition("=")[2]]):
+                    return True
+                continue
+            if _shows_env(rest[i:]):
+                return True
+            if not (profile or i and rest[i - 1].startswith("-")):
+                return False                         # that was the command
+            profile = False if not (i and rest[i - 1].startswith("-")) else profile
+        return False
 
     # -- one method per CLI whose options decide
     def _aws(self, args: list) -> Optional[str]:
