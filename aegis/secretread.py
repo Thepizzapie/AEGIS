@@ -176,13 +176,14 @@ _HARMLESS_RE = re.compile(r"(?:PUBLIC_KEY|PUBLISHABLE_KEY|REGION|ACCOUNT_ID|AWS_
 
 
 _BEFORE = infradestroy._KEYWORDS | {"sudo", "exec", "nohup", "timeout", "nice"}
-_CODE_ENV_RE = re.compile(
-    r"\b(?:console\.\w+|print|pprint|puts|p)\s*\(?\s*(?:process\.env|(?:dict\()?os\.environ|ENV)\s*(?:[),;]|$)|JSON\.stringify\(\s*process\.env\s*[,)]|json\.dumps\(\s*dict\(os\.environ")
+_CODE_ENV_RE = re.compile(                          # bounded gaps: `print` and 100 KB of spaces
+    r"\b(?:console\.\w{1,10}|print|pprint|puts|p)\s{0,4}(?:\(\s{0,4})?(?:Object\.entries\(\s{0,4}|\{\s{0,4}\.\.\.)?(?:process\.env|(?:dict\()?os\.environ|ENV)(?:\.to_h)?\s{0,4}(?:[)}\],;]|$)"
+    r"|JSON\.stringify\(\s{0,4}process\.env\s{0,4}[,)]|json\.dumps\(\s{0,4}dict\(os\.environ")
 
 
 def _shows_env(words: list, depth: int = 0) -> bool:
     """Does this command print its own environment, or a secret from it?"""
-    while words and words[0] in _BEFORE:             # `sudo -u bob env`, `timeout 5 env`
+    while words and (words[0] in _BEFORE or re.match(r"\w{1,100}=", words[0])):             # `sudo -u bob env`, `timeout 5 env`
         words = words[1:]
         while words and re.match(r"-|\d+[smh]?$", words[0]):
             words = words[1 + (words[0] in ("-u", "-g", "-k", "-s", "-n")):]
@@ -205,11 +206,11 @@ def _shows_env(words: list, depth: int = 0) -> bool:
     if verb == "set":
         return not rest
     if verb in ("export", "declare"):
-        return rest[:1] in (["-p"], ["-x"], ["-xp"])
+        return not rest or re.fullmatch(r"-[px]{1,2}", rest[0]) is not None and len(rest) == 1
     if verb in ("echo", "printf"):
         return any(map(_secretish, re.findall(r"[$\x02\x04]\{?(\w{1,100})\b(?!:?\+)", " ".join(rest))))
     if hostpriv._INTERP_RE.match(verb):
-        return any(map(_CODE_ENV_RE.search, rest[:20])) or any(a in ("-p", "--print") and b == "process.env" for a, b in zip(rest, rest[1:]))
+        return any(_CODE_ENV_RE.search(a[:20_000]) for a in rest[:20]) or any(a in ("-p", "-pe", "--print") and b == "process.env" for a, b in zip(rest, rest[1:]))
     return verb in hostpriv._READERS and any(re.match(r"/proc/(?:self|\$\$)/environ$", a) for a in rest)
 
 
@@ -235,7 +236,7 @@ def _counts(words: list) -> bool:
 _FILE_VALUED = {                                     # verb -> options whose value is the next word
     "awk": re.compile(r"-[Fv]$"), "sed": re.compile(r"-[lE]?l$"),
     "grep": re.compile(r"-\w*[ABCmdD]$|--(?:include|exclude|exclude-dir|context|max-count|after-context|before-context)$"),
-    "rg": re.compile(r"-\w*[ABCmgtTMj]$|--(?:glob|iglob|type|type-not|context|max-count|after-context|before-context)$"),
+    "rg": re.compile(r"-\w*[ABCmgtTMjrd]$|--(?:sort|sortr|max-depth|replace|glob|iglob|type|type-not|context|max-count|after-context|before-context)$"),
 }
 
 
@@ -379,12 +380,12 @@ class SecretEval(accessgrant.AccessEval):
         if not sink.piped:
             return login and _calls_home(verb, words)
         if name == "jq":
-            return any(map(_JQ_KEYS_RE.fullmatch, args)) and all(_JQ_KEYS_RE.fullmatch(a) or re.fullmatch(r"-[rcM]+", a) for a in args)
+            return all(len(a) < 200 for a in args) and any(map(_JQ_KEYS_RE.fullmatch, args)) and all(_JQ_KEYS_RE.fullmatch(a) or re.fullmatch(r"-[rcM]+", a) for a in args)
         return _counts(words)
 
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
         before = self.through
-        self.through = c if verb in hostpriv._CONTAINER else None
+        self.through = c if verb in hostpriv._CONTAINER and "exec" in args[:8] else None      # not a detached `run`
         try:
             return super().carrier(verb, args, c, depth)
         finally:
@@ -502,7 +503,8 @@ class SecretEval(accessgrant.AccessEval):
         elif verb in ("sed", "gsed") or verb in hostpriv._AWKS:
             reads = _operands(verb, reads)
         elif verb in ("cp", "mv", "scp", "rsync"):
-            reads = [a for a in reads if not a.startswith("-")][:-1]                       # not the destination
+            into = any(re.match(r"-t$|--target-directory", a) for a in reads)
+            reads = [a for i, a in enumerate(reads) if not a.startswith("-") and not (i and reads[i - 1] == "--exclude")][:None if into else -1]                       # not the destination
         elif verb not in hostpriv._READERS - _SHOWS_NO_CONTENT | {"dd", "tar"}:
             return False
         return any(re.match(r"/(?:var/)?run/secrets/(?!.*/(?:namespace|ca\.crt)$)[^/]", a) for a in reads)
