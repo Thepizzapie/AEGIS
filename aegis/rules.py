@@ -34491,7 +34491,8 @@ def rule_secret_read_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``# aegis-allow`` or ``AEGIS_ALLOW_SECRET_READ=1``.
 
     Not covered: ``env`` / ``printenv`` and ``echo $TOKEN`` (the agent's own
-    environment); ``terraform output -json``; secrets shown by a describe
+    environment); a program under ``doppler run`` that prints its environment;
+    ``terraform output -json``; secrets shown by a describe
     call, a log or a pod's environment; Python/JS files run by name,
     Makefiles and package scripts; an unlisted store; names computed at run
     time."""
@@ -34527,6 +34528,10 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
     if not why and ev.action == ActionClass.MCP:
         subject = str(ev.tool or "")
         why = detector.tool_reason(subject, ev.args)
+        why = why and "This call " + why + "."
+    if not why and not shell_cmds and hasattr(detector, "file_reason"):
+        subject = str(ev.args.get("file_path") or ev.args.get("path") or "")
+        why = detector.file_reason(subject)
         why = why and "This call " + why + "."
     if not why:
         return None

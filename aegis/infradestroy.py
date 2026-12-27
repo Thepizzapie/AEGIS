@@ -214,6 +214,8 @@ def _cli(verb: str, args: list) -> bool:
 
 _STDIN_PROGRAMS = hostpriv._SHELLS | {"mongosh", "mongo", "redis-cli", "valkey-cli", "keydb-cli"}
 _FILTERS = frozenset(("cat", "sed", "head", "tail", "envsubst", "tr", "grep", "bat"))      # text in, text out
+_ASSIGNS_RE = re.compile(r"(\w+)\+?=")
+_KEYWORDS = frozenset(("if", "then", "do", "else", "elif", "while", "until", "!", "{", "}"))
 _EVALS = hostpriv._SHELLS | {"eval", "ssh"}
 
 
@@ -248,16 +250,33 @@ class InfraEval(hostpriv._Eval):
     def code_writes(self, src: str) -> Optional[str]:
         return code_reason(src)
 
+    def scoped(self, words: list) -> dict:
+        """`A=1 cmd`, `env A=1 cmd`: A is set for that command only. The
+        values to put back after it."""
+        names = [m.group(1) for m in (_ASSIGNS_RE.match(w) for w in words[:20]) if m]
+        if not names or _base(words[0]) in hostpriv._DECLARES or all(_ASSIGNS_RE.match(w) or w in _KEYWORDS for w in words):
+            return {}
+        return {n: self.vars.get(n) for n in names}
+
     def one(self, words: list, c: _Cmd, depth: int) -> Optional[str]:
         before, self.depth = self.depth, depth
+        scoped = self.scoped(words)
         try:
             return super().one(words, c, depth) or self.script(words, depth)
         finally:
             self.depth = before
+            self.vars.update(scoped)
 
     def command(self, c: _Cmd, depth: int) -> Optional[str]:
         """`bash < down.sh`, `cat down.sh | bash`: a file on stdin is judged
         only where stdin is a program; for anything else it is data."""
+        scoped = self.scoped(c.words)
+        try:
+            return self.fed(c, depth)
+        finally:
+            self.vars.update(scoped)
+
+    def fed(self, c: _Cmd, depth: int) -> Optional[str]:
         words = self._fill(c.words, 0) if c.ins or self.piping else c.words
         flowing = self.piping if c.piped else []
         if c.stdin is None and (c.ins or flowing) and self.runs_stdin(words):

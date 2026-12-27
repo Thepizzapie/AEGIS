@@ -289,7 +289,7 @@ secret_read:
     - "^op read op://dev/[\\w/-]+$"      # e.g. a vault of throwaway credentials
 ```
 
-Escapes: `AEGIS_ALLOW_SECRET_READ=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. When an agent needs a secret to do its work, prefer a command that injects it without showing it (`op run --`, `doppler run --`, `aws-vault exec --`). Not covered: `env`/`printenv` and `echo $TOKEN` (the agent's own environment), `terraform output -json`, secrets visible in a describe call, a log or a pod's environment, Makefiles, package scripts and Python/JS files run by name, an unlisted store, and names computed at run time. A policy rule of your own that denies one of these commands is reached only when this guard passes, so set `mode: deny` (or `off`) to keep it a denial.
+Escapes: `AEGIS_ALLOW_SECRET_READ=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. When an agent needs a secret to do its work, prefer a command that injects it without showing it (`op run --`, `doppler run --`, `aws-vault exec --`; the guard asks when that command is just `env` or `printenv`, but not when a script it starts prints one). Not covered: `env`/`printenv` and `echo $TOKEN` (the agent's own environment), `terraform output -json`, secrets visible in a describe call, a log or a pod's environment, Makefiles, package scripts and Python/JS files run by name, an unlisted store, and names computed at run time. A policy rule of your own that denies one of these commands is reached only when this guard passes, so set `mode: deny` (or `off`) to keep it a denial.
 
 The GitHub/GitLab CLI config guard (`gh-cli-config-protect`, default `ask`) takes the same knobs:
 
