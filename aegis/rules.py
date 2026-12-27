@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, container, hostpriv, infradestroy, normalize, patterns, remoteaccess, review
+from . import accessgrant, container, hostpriv, infradestroy, normalize, patterns, remoteaccess, review, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34463,6 +34463,46 @@ def rule_access_grant_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "access_grant", accessgrant, "A human should confirm who gets access, and to what")
 
 
+def rule_secret_read_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent reads a secret out of a credential store.
+
+    THREAT MODEL: containment denies ``cat ~/.aws/credentials``, but the same
+    secret, or a better one, is one CLI call away: ``aws secretsmanager
+    get-secret-value``, ``vault kv get``, ``kubectl get secret -o yaml``, ``op
+    read``, ``security find-generic-password -w``, ``gh auth token``, ``gcloud
+    auth print-access-token``. The user is already signed in, so nothing
+    prompts. What is printed enters the model's context and the transcript,
+    from where a prompt injection can send it anywhere, and it stays valid
+    after the session. All were ALLOWed.
+
+    Detection is in ``aegis.secretread``, on the shell walk the infrastructure
+    guards use, so wrappers, runners, scripts that are run, inline code and
+    SDK calls are followed. MCP tools by name,
+    and any file tool on another process' ``/proc/<pid>/environ``. Files under
+    ``/run/secrets`` count as a store.
+
+    Passes: listing names and metadata; commands that inject secrets into a
+    child process without showing them (``op run``, ``doppler run``); output
+    sent by its own redirect to ``/dev/null`` or counted; a registry token piped into a ``docker
+    login`` at that provider's own registry; an access token used in a
+    ``curl`` header to that provider's own API; LocalStack, a local Vault, an
+    explicit kind/minikube ``--context``.
+
+    Config (``policy.secret_read``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / tool name). Human escapes:
+    ``# aegis-allow`` or ``AEGIS_ALLOW_SECRET_READ=1``.
+
+    Not covered: ``env`` / ``printenv`` and ``echo $TOKEN`` (the agent's own
+    environment); a program under ``doppler run`` that prints or sends its
+    environment (``env``, ``printenv`` and ``echo $SECRET`` there do ask);
+    ``terraform output -json``; secrets shown by a describe
+    call, a log or a pod's environment; Python/JS files run by name,
+    Makefiles and package scripts; an unlisted store; names computed at run
+    time."""
+    return _hosted_rule(
+        ev, policy, "secret_read", secretread, "A human should confirm that the agent may see it")
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services."""
     rule, escape = key.replace("_", "-") + "-protect", "AEGIS_ALLOW_" + key.upper()
@@ -34491,6 +34531,10 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
     if not why and ev.action == ActionClass.MCP:
         subject = str(ev.tool or "")
         why = detector.tool_reason(subject, ev.args)
+        why = why and "This call " + why + "."
+    if not why and not shell_cmds and hasattr(detector, "file_reason"):
+        subject = str(ev.args.get("file_path") or ev.args.get("path") or "")
+        why = detector.file_reason(subject) if ev.action not in (ActionClass.EDIT, ActionClass.WRITE) else None
         why = why and "This call " + why + "."
     if not why:
         return None
@@ -34713,6 +34757,9 @@ _CORE_RULES = (
     # Command/tool ASK (IAM grants, keys, public exposure, repository access
     # and protection); tail block so it never pre-empts a DENY.
     rule_access_grant_protect,
+    # Command/tool ASK (printing a stored secret or live token); tail block so
+    # it never pre-empts a DENY.
+    rule_secret_read_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

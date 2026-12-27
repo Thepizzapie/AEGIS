@@ -283,3 +283,15 @@ def test_no_blowup(cmd):
     _sh(cmd)
     infradestroy.code_reason(cmd)
     assert time.perf_counter() - t < 5
+
+
+@pytest.mark.parametrize("cmd,hit", [
+    ("function down { T=terraform; $T destroy; }; down", True), ("function down { local T=terraform; $T destroy; }; down", True),
+    ("time T=terraform; $T destroy", True), ("command export T=terraform; $T destroy", True), ("builtin export T=terraform; $T destroy", True),
+    ("if true; then export X=namespace; fi; kubectl delete $X prod", True), ("for i in 1; do export X=namespace; kubectl delete $X prod; done", True),
+    ("if true; then T=terraform; fi; $T destroy", True), ("export T=terraform; $T destroy", True), ("T=terraform; T=q true; $T destroy", True),
+    ("T=terraform true; $T destroy", False), ("env T=terraform true; $T destroy", False),
+])
+def test_an_assignment_before_a_command_ends_with_it(cmd, hit):
+    from aegis import infradestroy
+    assert bool(infradestroy.shell_finding(cmd, "/r/app")) is hit
