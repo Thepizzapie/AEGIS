@@ -126,6 +126,8 @@ ASK += [
     "docker buildx build --push -t localhost:5000/x -t myapp .", "npm publish --registry http://localhost:4873 --@me:registry=https://registry.npmjs.org", "python -Im twine upload x", "uvx --index-url https://i twine upload x",
     "gh release edit v1 --draft=False", "lein do clean, test, uberjar, deploy clojars", "npx lerna --loglevel info exec -- npm publish", "helm push x.tgz oci://ghcr.io/me --ca-file localhost",
     "npx lerna publish --registry https://r",
+    # QA round 3
+    "mvn nexus-staging:release -DdryRun", "./gradlew publishReportToolPublicationToMavenCentralRepository", "uvx --keyring-provider subprocess twine upload x", "nvm exec v18.1 npm publish",
 ]
 PASS += [
     "python3 - <<'E'\nimport json, urllib.request\nreq = urllib.request.Request(\"https://api.github.com/repos/cli/cli/releases\", headers={\"User-Agent\": \"x\"})\nprint(json.load(urllib.request.urlopen(req))[0])\nE",
@@ -133,7 +135,7 @@ PASS += [
     "python3 -c \"u.Request('https://api.github.com/gists', None, {'a': 'b'})\"", "python3 -c \"u.Request('https://api.github.com/gists', data=None)\"", "node -e \"new Request('https://api.github.com/gists', opts)\"",
     "node -e \"fetch('https://api.github.com/gists'); fetch('https://x.io', {method:'POST'})\"", "semantic-release --noop version", "semantic-release version --noop", "./gradlew publishTestReportToSlack", "./gradlew publishCoverageToCodecov",
     "conda run -n np python x.py", "goreleaser --debug check", "docker run --entrypoint sh goreleaser/goreleaser -c ls", "lein with-profile deploy test", "gist --delete abc", "helm push x.tgz oci://localhost:5000 --ca-file ca.crt",
-    "npx lerna publish --registry http://localhost:4873", "mvn release:perform -DdryRun",
+    "npx lerna publish --registry http://localhost:4873", "mvn release:perform -DdryRun", "conda run -n x pytest -k gist", "conda run -n x ruff check np", "nvm exec 18 eslint np",
 ]
 
 
@@ -166,6 +168,11 @@ def test_passes(cmd):
     ("mcp__docker__push_image", {"draft": True}, True), ("mcp__github__create_gist", {"draft": True}, True), ("mcp__github__release_create", {}, True), ("mcp__vscode__publish_extension", {}, True), ("mcp__vsce__publish", {}, True),
     ("mcp__docker__image_push_to_registry", {}, True), ("mcp__docker__compose_push", {}, True), ("mcp__docker__docker", {"command": "push", "args": ["me/app"]}, True), ("mcp__event_hub__push", {}, False), ("mcp__schema-registry__push", {}, False),
     ("mcp__github__add_release_to_board", {}, False), ("mcp__github__create_draft_release", {}, False), ("mcp__npm__publish", {"args": ["--dry-run"]}, False),
+    # QA round 3
+    ("mcp__release-tools__publish_to_npm", {}, True), ("mcp__release-tools__publish_to_pypi", {}, True), ("mcp__x__upload_to_pypi", {}, True), ("mcp__aws__push_image_to_ecr", {}, True), ("mcp__x__push_to_docker_hub", {}, True),
+    ("mcp__x__push_to_ghcr", {}, True), ("mcp__docker__tag_and_push_image", {}, True), ("mcp__github__upload_asset_to_release", {}, True), ("mcp__x__upload_to_huggingface", {}, True), ("mcp__x__publish_to_crates_io", {}, True), ("mcp__github__add_release_asset", {}, True),
+    ("mcp__github__create_release_with_notes", {}, True), ("mcp__docker__docker", {"command": "push me/app"}, True), ("mcp__docker__push_image", {"registry": "localhost:5000", "image": "ghcr.io/me/app"}, True),
+    ("mcp__docker__push_image", {"registry": "localhost:5000", "image": "me/app"}, False), ("mcp__slack__upload_image_to_channel", {}, False), ("mcp__s3__upload_file_to_bucket", {}, False), ("mcp__kafka__publish_to_topic", {}, False),
 ])
 def test_mcp_tools(tool, args, hit):
     assert bool(_rule(_ev(tool, **args))) is hit
@@ -196,7 +203,7 @@ def test_package_script_that_is_run(tmp_path):
         assert _sh(cmd, cwd=cwd), cmd
     for cmd in ("pnpm --filter foo release", "npm run release -w foo", "npm --workspace foo run release", "yarn workspace foo run release", "pnpm pack"):
         assert _sh(cmd, cwd=cwd) is None, cmd
-    for cmd in ("pnpm -w run ship", "pnpm -w release", "yarn release -r minor", "yarn release -w", "pnpm release -r", "yarn deploy", "yarn ci", "bun deploy"):
+    for cmd in ("pnpm -w run ship", "pnpm -w release", "yarn release -r minor", "yarn release -w", "pnpm release -r", "yarn deploy", "yarn ci", "bun deploy", "pnpm release --dir dist", "yarn release --cwd /tmp/x"):
         assert _sh(cmd, cwd=cwd), cmd
     (tmp_path / "go.sh").write_text("npm run ship\n")
     assert _sh("bash go.sh", cwd=cwd)

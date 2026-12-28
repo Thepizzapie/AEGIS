@@ -126,11 +126,11 @@ _PM_OWN = {k: frozenset(v.split()) for k, v in _PM_OWN.items()}
 # options a runner reads before the program's name
 _LEAD_VALUED = frozenset((
     "--registry", "--loglevel", "--cache", "--userconfig", "--only-group", "--spec", "--index", "--default-index", "--index-url", "--extra-index-url", "--constraints",
-    "--constraint", "--with-requirements", "--with-editable", "--override", "--resolution", "--config-file", "--pip-args"))
+    "--constraint", "--keyring-provider", "--index-strategy", "--with-requirements", "--with-editable", "--override", "--resolution", "--config-file", "--pip-args"))
 _SPEC_RE = re.compile(r"^([\w.-]{1,100})(?:\[[\w,.-]{0,100}\])?(?:(?:[=<>~!]=|[<>]).*)?$")
 _GORELEASER_VALUED = frozenset(("-f", "--config", "-p", "--parallelism", "--timeout", "--release-notes", "--release-header", "--release-footer", "--skip", "--id"))
 _GRADLE_TASK_RE = re.compile(
-    r"^:?(?:[\w.-]{1,80}:){0,8}(?:publish(?:(?!\w{0,80}(?:Report|Result|Coverage))\w{0,200}?To(?!\w{0,60}Local(?:Repo(?:sitory)?){0,2}$|BuildDir)[A-Z]\w{0,200}|Plugins?|Mods|\w{0,80}(?:Bundle|Apks?)|(?:Release)?Apps?)?|uploadArchives|closeAndRelease\w{0,80}|jib)$")
+    r"^:?(?:[\w.-]{1,80}:){0,8}(?:publish(?:(?!\w{0,80}(?:Reports?|Results?|Coverage)To[A-Z])\w{0,200}?To(?!\w{0,60}Local(?:Repo(?:sitory)?){0,2}$|BuildDir)[A-Z]\w{0,200}|Plugins?|Mods|\w{0,80}(?:Bundle|Apks?)|(?:Release)?Apps?)?|uploadArchives|closeAndRelease\w{0,80}|jib)$")
 _MVN_GOAL_RE = re.compile(r"^(?:deploy|(?:[\w.-]{1,80}:){0,2}(?:(?:maven-)?(?:deploy|gpg|release|nexus-staging|central-publishing)(?:-maven)?(?:-plugin)?(?::[\w.-]{1,40})?"
                           r":(?:deploy|deploy-file|sign-and-deploy-file|perform|release|publish)|jib(?:-maven-plugin)?(?::[\w.-]{1,40})?:build)(?:@[\w-]{1,40})?)$")
 _SBT_RE = re.compile(r"(?:[\w-]{1,80}\s{0,4}/\s{0,4}){0,4}(?:publish|publishSigned|sonatypeRelease|sonatypeBundleRelease|sonaRelease|ci-release|release)(?:\s+[^/\s].*)?$", re.DOTALL)
@@ -378,6 +378,8 @@ class PublishEval(accessgrant.AccessEval):
             name = _base(re.sub(r"(?<=\w)@.*$", "", a))
             if name not in ("run", "exec") and (name in self.VERBS or name in hostpriv._CARRIERS or name in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(name)):
                 return self.one([name] + args[i + 1:], c, self.depth + 1)
+            if not a.startswith("-") and name not in ("run", "exec") and not re.match(r"v?\d|lts|stable$|default$|system$", a):
+                return None                          # some other program
         return None
 
     def module(self, args: list, c: _Cmd) -> Optional[str]:
@@ -424,7 +426,7 @@ class PublishEval(accessgrant.AccessEval):
         if verb in _MVN:
             hit = next((g for g in _without(args, _MVN_VALUED) if _MVN_GOAL_RE.match(g)), "")
             jib = "jib" in hit
-            skips = any(re.match(r"-DdryRun(?:=true)?$" if "release" in hit else r"-D(?:maven\.deploy\.skip(?:=true)?$|alt\w*DeploymentRepository=[^:]*::(?:default::)?file:)", a) for a in args)
+            skips = any(re.match(r"-DdryRun(?:=true)?$" if re.match(r"(?:[\w.-]+:)?(?:maven-)?release(?:-plugin)?:", hit) else r"-D(?:maven\.deploy\.skip(?:=true)?$|alt\w*DeploymentRepository=[^:]*::(?:default::)?file:)", a) for a in args)
             return f"{_IMG if jib else _PKG} (`{verb} {hit}`)" if hit and not (self.jib_local(args) if jib else skips) else None
         if verb == "sbt":
             return _PKG + " (`sbt publish`)" if any(
@@ -577,24 +579,24 @@ class PublishEval(accessgrant.AccessEval):
             extra = extra or rest[rest.index(name) + 1:]
         if self.depth >= hostpriv._MAX_DEPTH:
             return None
-        where = _value(own, "--prefix", "-C", "--cwd", "--dir")
+        where = _value(before, "--prefix", "-C", "--cwd", "--dir")
         try:
             scripts = json.loads(self.read((where.rstrip("/") + "/" if where else "") + "package.json") or "{}")["scripts"]
         except (ValueError, KeyError, TypeError, RecursionError):
             return None
         if not isinstance(scripts, dict):
             return None
-        before = self.cwd
+        home = self.cwd
         for key in ("pre" + name, name, "post" + name):
             body = scripts.get(key)
             if not isinstance(body, str):
                 continue
             body = body[:infradestroy._MAX_SCRIPT] + (" " + " ".join(map(shlex.quote, extra)) if extra and key == name else "")
-            self.cwd = None if where else before
+            self.cwd = None if where else home
             try:
                 why = self.text(body, self.depth + 1)
             finally:
-                self.cwd = before
+                self.cwd = home
             if why:
                 return f"runs the package script '{key}', which {why}"
         return None
@@ -689,8 +691,8 @@ def _split_name(name: str) -> list:
 def _mcp_publishes(server: set, words: list, args: dict) -> str:
     """What the call publishes, if it does. Judged by what kind of server it
     is: a picture upload is no release."""
-    words = re.sub(r"(?<=\w) (?:to|in|on|for|from) .*$", "", " ".join(words)).split()
-    said, every = set(words), server | set(words)
+    said, every = set(words), server | set(words)             # `publish_to_npm`: where it goes counts here only
+    words = re.sub(r"(?<=\w) (?:to|in|on|for|from|with) .*$", "", " ".join(words)).split()
     last = words[-1] in _MCP_PUTS | _MCP_MAKES and words[0] in ("release", "gist", "paste", "snippet", "package", "image") or words[0] not in _MCP_PUTS | _MCP_MAKES | {"build"}
     verb = words[-1] if last else words[0]
     noun = ((words[-2] if len(words) > 1 else "") if last else words[-1]).rstrip("s")
@@ -700,12 +702,11 @@ def _mcp_publishes(server: set, words: list, args: dict) -> str:
                               or noun in ("extension", "plugin") and {"vscode", "marketplace", "chrome"} & every):
         return "package"
     if every & _MCP_DOCKER and verb == "push" and noun in ("push", "image", "docker", "podman", "tag", "manifest", "compose", "") or every & _MCP_IMAGES and (
-            verb == "push" and noun == "image" or {"build", "push"} <= said or "build" in said and str(args.get("push", "")).lower() == "true"):
+            verb == "push" and noun == "image" or {"build", "push"} <= said or {"and", "push"} <= said or "build" in said and str(args.get("push", "")).lower() == "true"):
         return "image"
     if "helm" in every and verb in ("push", "publish") and noun in ("push", "publish", "chart", "helm"):
         return "package"
-    makes = _MCP_MAKES - {"add"}
-    if every & _MCP_GIT and verb in makes and (noun == "release" or noun == "asset" and "release" in said):
+    if every & _MCP_GIT and verb in _MCP_MAKES and (noun == "release" and verb != "add" or noun == "asset" and "release" in said):
         draft = verb == "create" and "draft" in said
         return "release" if not draft and verb not in ("update", "edit") or str(args.get("draft", "")).lower() == "false" else ""
     if verb in _MCP_MAKES and (noun == "gist" or "gist" in server and len(words) == 1):
@@ -723,7 +724,7 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
     parts = str(tool or "").split("__")
     words, server = _split_name(parts[-1]), set(_split_name(" ".join(parts[1:-1])))
     listed = args["args"][:200] if isinstance(args.get("args"), list) else []
-    listed = ([args["command"]] if isinstance(args.get("command"), str) else []) + [str(a) for a in listed]
+    listed = [w for k in ("command", "args") if isinstance(args.get(k), str) for w in args[k][:20_000].split()] + [str(a) for a in listed]
     if words and _MCP_CLI_RE.match(words[0]) and listed:                 # docker {args: ["push", ..]}
         why = shell_finding(" ".join(map(shlex.quote, [words[0]] + listed)))
         if why:
@@ -739,7 +740,7 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
         return None
     if what in ("package", "image"):
         to = [args[k] for k in ("registry", "image", "imageName", "image_name", "repository") if isinstance(args.get(k), str)]
-        if to and _LOCAL_RE.match(to[0]):
+        if to and _LOCAL_RE.match(to[0]) and not any(re.match(r"[\w-]+\.[\w.-]+[:/]", t) and not _LOCAL_RE.match(t) for t in to[1:]):
             return None
     return f"publishes something under the user's account (tool '{tool}')"
 

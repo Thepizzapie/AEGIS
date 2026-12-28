@@ -34535,14 +34535,16 @@ def rule_publish_protect(ev: Event, policy=None) -> Optional[Decision]:
     package scripts reached through a workspace filter, ``npm-run-all`` or
     ``turbo``; a registry named in a config file (a localhost one there still
     asks); ``docker run --entrypoint npm``; an unlisted tool or paste site;
-    names computed at run time.
+    an image manifest sent by ``curl`` without its content type to a registry
+    not named like one; names computed at run time.
 
     QA round 1 (two independent reviewers) FAILED the first version: a
     localhost registry set for one tool excused every other, ``-nfixed`` read
     as ``-d``, option values hid ``mvn -am deploy`` and ``docker --builder x
     build --push``, and MCP picture uploads asked. Round 2 FAILED on the fix:
     ``urlopen(url, timeout=5)`` read as a POST, a ``#`` in a string hid the
-    call after it, and one slow input. Every must-fix finding is pinned in the
+    call after it, and one slow input. Round 3: MCP tools named for where they
+    publish (``publish_to_npm``). Every must-fix finding is pinned in the
     tests."""
     return _hosted_rule(
         ev, policy, "publish", publish, "It cannot be recalled once others have it. A human should confirm what is published, and where")
