@@ -114,6 +114,28 @@ PASS += [
     "npm -w publish test", "pnpm --filter publish build", "yarn workspace web add publish", "mise ls np", "asdf list gist", "python3 -c \"# model.push_to_hub('x')\"", "corepack enable", "conda install twine", "nvm use 18", "cargo publish --list",
 ]
 
+# QA round 2
+ASK += [
+    "node -e \"fetch('https://paste.rs',{body:'fix #3',method:'POST'})\"", "python3 -c \"import requests; print('PR #1'); requests.post('https://paste.rs',data='x')\"", "python3 -c \"import requests; n=7 // 2; requests.post('https://paste.rs',data='x')\"",
+    "node <<'E'\nfetch('https://api.github.com/gists', {\n  headers: {'Content-Type': 'text/plain; charset=utf-8'},\n  method: 'POST',\n  body: JSON.stringify({files:{}})\n})\nE",
+    "python3 <<'E'\nimport urllib.request\nr = urllib.request.Request(\n    'https://registry.npmjs.org/x',\n    data=b,\n    method=\"PUT\")\nurllib.request.urlopen(r)\nE",
+    "python3 -c \"from urllib.request import urlopen; urlopen('https://paste.rs', b'x')\"", "http --form https://0x0.st file@x", "http --json https://api.github.com/gists files:=@x", "xh --form https://0x0.st file@x", "http -b https://paste.rs body=x",
+    "pnpm -w publish", "mvn deploy -DdryRun=true", "mvn -DdryRun clean deploy", "mvn release:perform -Dmaven.deploy.skip=true", "sbt '+ publish'", "sbt '++2.13.8 publishSigned'", "sbt 'all core/publish util/publish'",
+    "conda run -n twine twine upload dist/*", "mamba run -n python twine upload dist/*", "npx --registry https://registry.npmjs.org semantic-release", "npx --yes --registry https://r lerna publish", "uvx 'twine[keyring]' upload dist/*", "uvx 'twine>=5' upload x",
+    "fastlane supply --track init", "semantic-release --plugins changelog", "wgetpaste -l Bash x.sh", "./gradlew publishLocalizationPublicationToMavenCentralRepository", "./gradlew publishAllPublicationsToLocalizationRepoRepository",
+    "docker buildx build --push -t localhost:5000/x -t myapp .", "npm publish --registry http://localhost:4873 --@me:registry=https://registry.npmjs.org", "python -Im twine upload x", "uvx --index-url https://i twine upload x",
+    "gh release edit v1 --draft=False", "lein do clean, test, uberjar, deploy clojars", "npx lerna --loglevel info exec -- npm publish", "helm push x.tgz oci://ghcr.io/me --ca-file localhost",
+    "npx lerna publish --registry https://r",
+]
+PASS += [
+    "python3 - <<'E'\nimport json, urllib.request\nreq = urllib.request.Request(\"https://api.github.com/repos/cli/cli/releases\", headers={\"User-Agent\": \"x\"})\nprint(json.load(urllib.request.urlopen(req))[0])\nE",
+    "python3 -c \"import urllib.request as u; u.urlopen('https://api.github.com/repos/o/r/releases?per_page=5', timeout=5)\"", "python3 -c \"u.urlopen('https://api.github.com/gists', context=ctx)\"", "python3 -c \"u.urlopen('https://pastebin.com/raw/x', None, 10)\"",
+    "python3 -c \"u.Request('https://api.github.com/gists', None, {'a': 'b'})\"", "python3 -c \"u.Request('https://api.github.com/gists', data=None)\"", "node -e \"new Request('https://api.github.com/gists', opts)\"",
+    "node -e \"fetch('https://api.github.com/gists'); fetch('https://x.io', {method:'POST'})\"", "semantic-release --noop version", "semantic-release version --noop", "./gradlew publishTestReportToSlack", "./gradlew publishCoverageToCodecov",
+    "conda run -n np python x.py", "goreleaser --debug check", "docker run --entrypoint sh goreleaser/goreleaser -c ls", "lein with-profile deploy test", "gist --delete abc", "helm push x.tgz oci://localhost:5000 --ca-file ca.crt",
+    "npx lerna publish --registry http://localhost:4873", "mvn release:perform -DdryRun",
+]
+
 
 @pytest.mark.parametrize("cmd", ASK)
 def test_asks(cmd):
@@ -138,7 +160,12 @@ def test_passes(cmd):
     ("mcp__docker__build_image", {}, False), ("mcp__gist__create", {}, True), ("mcp__pastebin__create", {}, True), ("mcp__huggingface__push_to_hub", {}, True), ("mcp__docker__docker", {"args": ["push", "me/app"]}, True), ("mcp__docker__docker", {"args": ["ps"]}, False),
     ("mcp__cloudinary__upload_image", {}, False), ("mcp__slack__upload_image", {}, False), ("mcp__sentry__create_release", {}, False), ("mcp__jira__create_release", {}, False), ("mcp__shopify__upload_product_image", {}, False), ("mcp__grafana__upload_chart", {}, False),
     ("mcp__shipping__release_package", {}, False), ("mcp__clipboard__create_paste", {}, False), ("mcp__docker__push_image", {"image": "localhost:5000/app"}, False), ("mcp__npm__publish_package", {"registry": "http://localhost:4873"}, False),
-    ("mcp__github__create_release", {"draft": "True"}, False), ("mcp__github__push_to_branch", {}, False), ("mcp__container__push", {}, True),
+    ("mcp__github__create_release", {"draft": "True"}, False), ("mcp__github__push_to_branch", {}, False), ("mcp__container__push", {}, False),
+    # QA round 2
+    ("mcp__docker__push_image", {"image": "me/app", "name": "localhost"}, True), ("mcp__docker__push_image", {"image": "me/app", "tag": "localhost"}, True), ("mcp__github__create_release", {"name": "localhost"}, True),
+    ("mcp__docker__push_image", {"draft": True}, True), ("mcp__github__create_gist", {"draft": True}, True), ("mcp__github__release_create", {}, True), ("mcp__vscode__publish_extension", {}, True), ("mcp__vsce__publish", {}, True),
+    ("mcp__docker__image_push_to_registry", {}, True), ("mcp__docker__compose_push", {}, True), ("mcp__docker__docker", {"command": "push", "args": ["me/app"]}, True), ("mcp__event_hub__push", {}, False), ("mcp__schema-registry__push", {}, False),
+    ("mcp__github__add_release_to_board", {}, False), ("mcp__github__create_draft_release", {}, False), ("mcp__npm__publish", {"args": ["--dry-run"]}, False),
 ])
 def test_mcp_tools(tool, args, hit):
     assert bool(_rule(_ev(tool, **args))) is hit
@@ -157,7 +184,7 @@ def test_shell_script_that_is_run(tmp_path):
 def test_package_script_that_is_run(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps({"scripts": {
         "release": "npm run build && changeset publish", "build": "tsc", "ship": "npm run release", "loop": "npm run loop", "prebuild2": "npm publish", "build2": "tsc",
-        "postversion": "git push && npm publish", "pub": "npm publish", "bad": 3}}))
+        "postversion": "git push && npm publish", "pub": "npm publish", "deploy": "npm publish", "ci": "npm publish", "bad": 3}}))
     (tmp_path / "sub").mkdir()
     cwd = str(tmp_path)
     for cmd in ("npm run release", "npm run ship", "yarn release", "pnpm release", "pnpm run release", "bun run release", "npm run build2", "npm version patch", "npm run-script release", "cd sub && npm --prefix .. run release"):
@@ -169,6 +196,8 @@ def test_package_script_that_is_run(tmp_path):
         assert _sh(cmd, cwd=cwd), cmd
     for cmd in ("pnpm --filter foo release", "npm run release -w foo", "npm --workspace foo run release", "yarn workspace foo run release", "pnpm pack"):
         assert _sh(cmd, cwd=cwd) is None, cmd
+    for cmd in ("pnpm -w run ship", "pnpm -w release", "yarn release -r minor", "yarn release -w", "pnpm release -r", "yarn deploy", "yarn ci", "bun deploy"):
+        assert _sh(cmd, cwd=cwd), cmd
     (tmp_path / "go.sh").write_text("npm run ship\n")
     assert _sh("bash go.sh", cwd=cwd)
     (tmp_path / "package.json").write_text("[" * 50_000)
@@ -212,7 +241,7 @@ def test_long_and_dense_input_is_fast():
     for cmd in ("npm view x; " * 8000, "$(" * 3000 + "npm publish", "a | " * 20000 + "npm publish", "curl " + "-H 'a: b' " * 10000 + "https://x.io", "x" * 300_000 + " npm publish",
                 "python3 -c \"" + "HfApi huggingface_hub " * 4000 + "\"", "gradle " + "publish" * 25000 + "ToMavenLoca", "gradle " + "a:" * 60000 + "x", "mvn " + "a." * 60000 + ":b", "npm " + "-a b " * 30000 + "publish",
                 "curl " + "https://x/v2/" * 12000, "sbt '" + "publish/" * 20000 + "'", "docker buildx build " + "-t a/b " * 25000 + "--push", "curl " + "a@" * 80000,
-                "node <<X\n" + "axios({url:'a'" * 13000 + "\nX", "node <<X\n" + "fetch('https://a'," * 11000 + "\nX", "node <<X\n" + "Request('https://a', " * 9000 + "\nX"):
+                "curl -X PUT -d @x " + "https://a/v2/b/manifests/1 " * 7500, "node <<X\n" + "axios({url:'a'" * 13000 + "\nX", "node <<X\n" + "fetch('https://a'," * 11000 + "\nX", "node <<X\n" + "Request('https://a', " * 9000 + "\nX"):
         t = time.time()
         _sh(cmd)
         assert time.time() - t < 3, cmd[:40]

@@ -34540,8 +34540,10 @@ def rule_publish_protect(ev: Event, policy=None) -> Optional[Decision]:
     QA round 1 (two independent reviewers) FAILED the first version: a
     localhost registry set for one tool excused every other, ``-nfixed`` read
     as ``-d``, option values hid ``mvn -am deploy`` and ``docker --builder x
-    build --push``, and MCP picture uploads asked. Every must-fix finding is
-    pinned in the tests."""
+    build --push``, and MCP picture uploads asked. Round 2 FAILED on the fix:
+    ``urlopen(url, timeout=5)`` read as a POST, a ``#`` in a string hid the
+    call after it, and one slow input. Every must-fix finding is pinned in the
+    tests."""
     return _hosted_rule(
         ev, policy, "publish", publish, "It cannot be recalled once others have it. A human should confirm what is published, and where")
 
