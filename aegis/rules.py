@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, container, hostpriv, infradestroy, normalize, patterns, remoteaccess, review, secretread
+from . import accessgrant, container, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34503,6 +34503,53 @@ def rule_secret_read_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "secret_read", secretread, "A human should confirm that the agent may see it")
 
 
+def rule_publish_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent publishes something under the user's name.
+
+    THREAT MODEL: a developer's machine is signed in to npm, PyPI, a container
+    registry and GitHub. One mistaken or injected ``npm publish`` / ``twine
+    upload`` / ``docker push`` / ``gh release upload`` ships whatever is in the
+    working tree to everyone who installs it; that is how npm worms spread
+    from one maintainer to the next. ``gh gist create`` or a paste site puts
+    private text on a public page. A published version cannot be recalled:
+    mirrors, lockfiles and caches keep it. All were ALLOWed.
+
+    Detection is in ``aegis.publish``, on the shell walk the infrastructure
+    guards use, so wrappers, runners (``npx``, ``uvx``), container images,
+    shell scripts and package.json scripts that are run, and inline code are
+    followed. Registry, GitHub / GitLab and paste-site HTTP calls are judged
+    by URL and method. MCP tools by name.
+
+    Passes: dry runs, ``npm pack``, building, publishing to the local Maven /
+    Ivy cache or a folder, any registry on localhost, draft GitHub releases,
+    ``goreleaser --snapshot``, everything read-only.
+
+    Config (``policy.publish``): ``mode`` (deny|ask|monitor|off, default ask),
+    ``allow`` (regexes on the whole command / tool name). Human escapes:
+    ``# aegis-allow`` or ``AEGIS_ALLOW_PUBLISH=1``.
+
+    Not covered: ``git push``, including a tag that starts a release workflow,
+    and ``gh workflow run``; deploying an application (``vercel --prod``,
+    ``kubectl apply``); issue and pull request text; cloud builds that push
+    (``gcloud builds submit``); Makefiles and Python/JS files run by name;
+    package scripts reached through a workspace filter, ``npm-run-all`` or
+    ``turbo``; a registry named in a config file (a localhost one there still
+    asks); ``docker run --entrypoint npm``; an unlisted tool or paste site;
+    an image manifest sent by ``curl`` without its content type to a registry
+    not named like one; names computed at run time.
+
+    QA round 1 (two independent reviewers) FAILED the first version: a
+    localhost registry set for one tool excused every other, ``-nfixed`` read
+    as ``-d``, option values hid ``mvn -am deploy`` and ``docker --builder x
+    build --push``, and MCP picture uploads asked. Round 2 FAILED on the fix:
+    ``urlopen(url, timeout=5)`` read as a POST, a ``#`` in a string hid the
+    call after it, and one slow input. Round 3: MCP tools named for where they
+    publish (``publish_to_npm``). Every must-fix finding is pinned in the
+    tests."""
+    return _hosted_rule(
+        ev, policy, "publish", publish, "It cannot be recalled once others have it. A human should confirm what is published, and where")
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services."""
     rule, escape = key.replace("_", "-") + "-protect", "AEGIS_ALLOW_" + key.upper()
@@ -34760,6 +34807,9 @@ _CORE_RULES = (
     # Command/tool ASK (printing a stored secret or live token); tail block so
     # it never pre-empts a DENY.
     rule_secret_read_protect,
+    # Command/tool ASK (publishing a package, image, release or paste); tail
+    # block so it never pre-empts a DENY.
+    rule_publish_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

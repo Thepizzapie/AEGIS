@@ -336,7 +336,8 @@ def test_unrelated_edit_allowed():
 
 def test_unrelated_shell_command_allowed():
     assert not _gated(evaluate(_shell("docker build -t myimage ."), EMPTY))
-    assert not _gated(evaluate(_shell("docker push myimage:latest"), EMPTY))
+    # publish-protect asks about any push; not this guard's concern
+    assert not _gated(evaluate(_shell("docker push myimage:latest"), Policy(publish={"mode": "off"})))
 
 
 def test_ordinary_auths_only_config_not_gated():

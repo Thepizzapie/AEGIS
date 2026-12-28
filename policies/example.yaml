@@ -362,6 +362,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^op read op://dev/[\w/-]+$']
 
+# Publishing (optional tuning). Built in and ON by default (mode: ask):
+# commands that put a package, image, extension, release, gist or paste where
+# others install or read it (`npm publish`, `twine upload`, `docker push`,
+# `gh release create`). Dry runs and registries on localhost pass.
+# Human escapes: AEGIS_ALLOW_PUBLISH=1 or a trailing '# aegis-allow'.
+#   publish:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^docker push registry\.example\.com/[\w./:-]+$']
+
 default_action: allow
 on_error: allow
 

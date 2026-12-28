@@ -96,7 +96,7 @@ _HOSTS_RE = re.compile(
 _GH_REPO_RE = re.compile(r"^(?:https?://api\.github\.com)?/?repos/[^/?]+/[^/?]+/?$", re.IGNORECASE)
 _GL_PROJECT_RE = re.compile(r"^(?:https?://[^/]+/api/v4)?/?projects/[^/?]+/?$", re.IGNORECASE)
 _SEARCH_RE = re.compile(r"^(?:https?://)?(?:[^/@]*@)?([^/:]+):9200/(?:_all|[^_/?][^/?]*)/?(?:\?.*)?$")
-_LOCAL_RE = re.compile(r"^(?:\w+://)?(?:[^/@]*@)?(?:localhost|127(?:\.\d+){3}|\[?::1\]?|0\.0\.0\.0|localstack|host\.docker\.internal)(?=[:/]|$)", re.IGNORECASE)
+_LOCAL_RE = re.compile(r"^(?:\w+://)?(?:[^/@]*@)?(?![^/?#]*@)(?:localhost|127(?:\.\d+){3}|\[?::1\]?|0\.0\.0\.0|localstack|host\.docker\.internal)(?=[:/]|$)", re.IGNORECASE)
 _MUTATION_RE = re.compile(r"\bmutation\b", re.IGNORECASE)
 _MUTATES_RE = re.compile(r"delete|destroy|remove|wipe", re.IGNORECASE)
 _MONGO_RE = re.compile(
