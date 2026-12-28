@@ -371,14 +371,18 @@ class PublishEval(accessgrant.AccessEval):
             return next(filter(None, (self.text(a, self.depth + 1) for a in args[:40] if re.search(r"\s", a))), None)
         if verb != "corepack" and not {"run", "exec"} & set(args[:2]):
             return None
-        args = _without(args[:12], frozenset(("-n", "--name", "-p", "--prefix", "--using", "--node", "--npm", "--cwd"))) + args[12:]
+        args = _without(args[:12], frozenset(("-n", "--name", "-p", "--prefix", "--using", "--node", "--npm", "--cwd", "-a", "--attach", "-e", "--env", "--log-level", "--arch",
+                                                  "--fnm-dir", "-r", "--root-prefix"))) + args[12:]
         for i, a in enumerate(args[:12]):
             if re.match(r"\.{0,2}/", a):
                 return self.one(args[i:], c, self.depth + 1)
             name = _base(re.sub(r"(?<=\w)@.*$", "", a))
             if name not in ("run", "exec") and (name in self.VERBS or name in hostpriv._CARRIERS or name in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(name)):
                 return self.one([name] + args[i + 1:], c, self.depth + 1)
-            if not a.startswith("-") and name not in ("run", "exec") and not re.match(r"v?\d|lts|stable$|default$|system$", a):
+            if verb == "nvm" and a == "exec":
+                version = next((k for k, b in enumerate(args[i + 1:], i + 1) if not b.startswith("-")), i)
+                return self.one(args[version + 1:], c, self.depth + 1)
+            if not a.startswith("-") and name not in ("run", "exec"):
                 return None                          # some other program
         return None
 
@@ -701,8 +705,8 @@ def _mcp_publishes(server: set, words: list, args: dict) -> str:
     if verb == "publish" and (noun in ("package", "crate", "gem", "npm", "pypi") or {"vsce", "ovsx", "openvsx"} & every
                               or noun in ("extension", "plugin") and {"vscode", "marketplace", "chrome"} & every):
         return "package"
-    if every & _MCP_DOCKER and verb == "push" and noun in ("push", "image", "docker", "podman", "tag", "manifest", "compose", "") or every & _MCP_IMAGES and (
-            verb == "push" and noun == "image" or {"build", "push"} <= said or {"and", "push"} <= said or "build" in said and str(args.get("push", "")).lower() == "true"):
+    if every & _MCP_DOCKER and verb == "push" and noun in ("push", "image", "docker", "podman", "tag", "manifest", "compose", "") or every & _MCP_DOCKER and {"and", "push"} <= said or every & _MCP_IMAGES and (
+            verb == "push" and noun == "image" or {"build", "push"} <= said or "build" in said and str(args.get("push", "")).lower() == "true"):
         return "image"
     if "helm" in every and verb in ("push", "publish") and noun in ("push", "publish", "chart", "helm"):
         return "package"

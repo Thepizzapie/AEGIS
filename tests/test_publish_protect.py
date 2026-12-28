@@ -128,6 +128,8 @@ ASK += [
     "npx lerna publish --registry https://r",
     # QA round 3
     "mvn nexus-staging:release -DdryRun", "./gradlew publishReportToolPublicationToMavenCentralRepository", "uvx --keyring-provider subprocess twine upload x", "nvm exec v18.1 npm publish",
+    # QA round 4
+    "micromamba run -a stdout -n rel twine upload x", "volta run --env A=b npm publish", "fnm exec --arch x64 --using 18 npm publish", "nvm exec current npm publish", "micromamba run -r /opt/mm -n rel twine upload x",
 ]
 PASS += [
     "python3 - <<'E'\nimport json, urllib.request\nreq = urllib.request.Request(\"https://api.github.com/repos/cli/cli/releases\", headers={\"User-Agent\": \"x\"})\nprint(json.load(urllib.request.urlopen(req))[0])\nE",
@@ -173,6 +175,7 @@ def test_passes(cmd):
     ("mcp__x__push_to_ghcr", {}, True), ("mcp__docker__tag_and_push_image", {}, True), ("mcp__github__upload_asset_to_release", {}, True), ("mcp__x__upload_to_huggingface", {}, True), ("mcp__x__publish_to_crates_io", {}, True), ("mcp__github__add_release_asset", {}, True),
     ("mcp__github__create_release_with_notes", {}, True), ("mcp__docker__docker", {"command": "push me/app"}, True), ("mcp__docker__push_image", {"registry": "localhost:5000", "image": "ghcr.io/me/app"}, True),
     ("mcp__docker__push_image", {"registry": "localhost:5000", "image": "me/app"}, False), ("mcp__slack__upload_image_to_channel", {}, False), ("mcp__s3__upload_file_to_bucket", {}, False), ("mcp__kafka__publish_to_topic", {}, False),
+    ("mcp__hub__commit_and_push", {}, False), ("mcp__container_apps__save_and_push_config", {}, False),
 ])
 def test_mcp_tools(tool, args, hit):
     assert bool(_rule(_ev(tool, **args))) is hit
