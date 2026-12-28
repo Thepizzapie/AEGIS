@@ -34534,7 +34534,14 @@ def rule_publish_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``gcloud builds submit``); Makefiles and Python/JS files run by name;
     package scripts reached through a workspace filter, ``npm-run-all`` or
     ``turbo``; a registry named in a config file (a localhost one there still
-    asks); an unlisted tool or paste site; names computed at run time."""
+    asks); ``docker run --entrypoint npm``; an unlisted tool or paste site;
+    names computed at run time.
+
+    QA round 1 (two independent reviewers) FAILED the first version: a
+    localhost registry set for one tool excused every other, ``-nfixed`` read
+    as ``-d``, option values hid ``mvn -am deploy`` and ``docker --builder x
+    build --push``, and MCP picture uploads asked. Every must-fix finding is
+    pinned in the tests."""
     return _hosted_rule(
         ev, policy, "publish", publish, "It cannot be recalled once others have it. A human should confirm what is published, and where")
 

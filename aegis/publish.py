@@ -46,17 +46,18 @@ _TABLE = {
     "maturin": (("publish", _PKG), ("upload", _PKG)), "anaconda": (("upload", _PKG),),
     "cargo": (("publish", _PKG), ("workspaces publish", _PKG), ("ws publish", _PKG)),
     "gem": (("push", _PKG), ("release", _PKG)), "lein": (("deploy", _PKG),), "rebar3": (("hex publish", _PKG),),
-    "dotnet": (("nuget push", _PKG),), "nuget": (("push", _PKG),), "dart": (("pub publish", _PKG),), "flutter": (("pub publish", _PKG),),
+    "dotnet": (("nuget push", _PKG),), "nuget": (("push", _PKG),), "dart": (("pub publish", _PKG),), "flutter": (("pub publish", _PKG), ("packages pub publish", _PKG)),
     "pod": (("trunk push", _PKG),), "swift": (("package-registry publish", _PKG),), "luarocks": (("upload", _PKG),),
     "cabal": (("upload", _PKG),), "stack": (("upload", _PKG),), "conan": (("upload", _PKG),), "opam": (("publish", _PKG),),
     "ansible-galaxy": (("collection publish", _PKG),), "helm": (("push", _PKG), ("cm-push", _PKG)), "cr": (("upload", _PKG),),
     "vsce": (("publish", _STORE),), "ovsx": (("publish", _STORE),), "web-ext": (("sign", _STORE),), "eas": (("submit", _STORE),),
     "snapcraft": (("upload", _STORE), ("push", _STORE), ("release", _STORE)),
     "fastlane": (("deliver", _STORE), ("supply", _STORE), ("pilot upload", _STORE), ("run upload_to_app_store", _STORE),
-                 ("run upload_to_play_store", _STORE), ("run upload_to_testflight", _STORE)),
+                 ("run upload_to_play_store", _STORE), ("run upload_to_testflight", _STORE),
+                 ("upload_to_app_store", _STORE), ("upload_to_play_store", _STORE), ("upload_to_testflight", _STORE)),
     "hf": (("upload", _DATA), ("upload-large-folder", _DATA)),
     "glab": (("release create", _REL), ("release upload", _REL), ("snippet create", _TEXT)),
-    "crane": (("push", _IMG), ("copy", _IMG), ("cp", _IMG), ("append", _IMG), ("tag", _IMG)),
+    "crane": (("push", _IMG), ("copy", _IMG), ("cp", _IMG), ("append", _IMG), ("tag", _IMG), ("mutate", _IMG)),
     "oras": (("push", _IMG), ("copy", _IMG), ("cp", _IMG), ("attach", _IMG), ("tag", _IMG)),
     "regctl": (("image copy", _IMG), ("image import", _IMG)),
     "buildah": (("push", _IMG), ("manifest push", _IMG)), "skopeo": (("copy", _IMG), ("sync", _IMG)),
@@ -71,20 +72,58 @@ _MVN, _GRADLE = frozenset(("mvn", "mvnw", "mvnd")), frozenset(("gradle", "gradle
 _NC = frozenset(("nc", "ncat", "netcat"))
 VERBS = frozenset(_TABLE) | frozenset(_TOOLS) | _PS | _MVN | _GRADLE | _NC | _RUNNERS | _FETCH | _DOCKERS | _ENVS | frozenset((
     "gh", "nx", "goreleaser", "sbt", "mix", "rake", "xcrun", "altool", "cross-env", "cross-env-shell"))
+# run the command that follows, after options and a version or environment name
+_WITH = frozenset(("corepack", "volta", "fnm", "nvm", "conda", "mamba", "micromamba", "concurrently", "rbenv", "nodenv", "pyenv"))
 
 # `npx @changesets/cli publish`: the package is not named like its command
 _PACKAGES = {"@changesets/cli": "changeset", "@vscode/vsce": "vsce", "eas-cli": "eas", "huggingface_hub": "hf", "@intuit-auto/auto": "auto"}
-_IMAGES = {"goreleaser": "goreleaser", "twine": "twine", "crane": "crane", "skopeo": "skopeo", "oras": "oras", "regctl": "regctl", "helm": "helm"}
+_IMAGES = {"goreleaser": "goreleaser", "twine": "twine", "crane": "crane", "skopeo": "skopeo", "maturin": "maturin", "oras": "oras", "regctl": "regctl", "helm": "helm"}
 
 _NPM_PUBLISH_RE = re.compile(r"pub(?:l(?:i(?:s(?:h)?)?)?)?$")      # npm takes any unambiguous prefix
-_NO_DRY_RUN = frozenset(("gh", "glab", "docker", "podman", "nerdctl", "twine", "gem", "vsce", "ovsx", "crane", "hf", "huggingface-cli"))
-_REGISTRY_OPTS = ("--registry", "--repository-url", "--publish-url", "--index", "--index-url", "--host", "--server", "--source", "--repo")
-_REGISTRY_VARS = ("npm_config_registry", "NPM_CONFIG_REGISTRY", "TWINE_REPOSITORY_URL", "UV_PUBLISH_URL", "HATCH_INDEX_REPO",
-                  "RUBYGEMS_HOST", "PDM_PUBLISH_REPO", "MATURIN_REPOSITORY_URL", "FLIT_INDEX_URL")
-_GRADLE_TASK_RE = re.compile(r"^:?(?:[\w.-]{1,80}:){0,8}(?:publish(?!\w{0,200}(?:ToMavenLocal|ToLocal|ToTest)\w{0,40}$)\w{0,200}|uploadArchives|closeAndRelease\w{0,80}|jib)$")
-_MVN_GOAL_RE = re.compile(r"^(?:deploy|(?:[\w.-]{1,80}:){0,2}(?:maven-)?(?:deploy|gpg|release|nexus-staging|central-publishing)(?:-maven)?(?:-plugin)?(?::[\w.-]{1,40})?"
-                          r":(?:deploy|deploy-file|sign-and-deploy-file|perform|release|publish)(?:@[\w-]{1,40})?)$")
-_SBT_RE = re.compile(r"(?:^|[\s;/+])(?:publish|publishSigned|sonatypeRelease|sonatypeBundleRelease|sonaRelease|ci-release)(?:[\s;]|$)")
+# `--dry-run` there is an error, an option's value, or ignored
+_NO_DRY_RUN = frozenset(("gh", "glab", "twine", "gem", "vsce", "ovsx", "crane", "hf", "huggingface-cli", "lerna", "changeset"))
+# what only prints
+_SHOWS = {
+    "np": re.compile(r"--preview$"), "release-it": re.compile(r"--(?:release-version|changelog)$"), "gist": re.compile(r"-[lr]$|--(?:list|read|login)\b"),
+    "pastebinit": re.compile(r"-l$"), "wgetpaste": re.compile(r"-[lLSE]$|--list"), "semantic-release": re.compile(r"--print|changelog$|generate-config$"),
+    "rake": re.compile(r"-[TDPWnA]|--(?:tasks|describe|prereqs|where|dry-run)\b"), "fastlane": re.compile(r"init$|download_\w+$"), "auto": re.compile(r"-d$"),
+    "dart": re.compile(r"-n$"), "flutter": re.compile(r"-n$"),
+}
+# tool -> (options that name its registry, variables that do)
+_JS = (("--registry",), ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_NPM_PUBLISH_REGISTRY", "YARN_NPM_REGISTRY_SERVER"))
+_REGISTRY = {
+    **dict.fromkeys(("npm", "pnpm", "yarn", "bun", "lerna", "changeset", "np", "jsr"), _JS),
+    "twine": (("--repository-url",), ("TWINE_REPOSITORY_URL",)), "uv": (("--publish-url",), ("UV_PUBLISH_URL",)), "hatch": (("--repo", "-r"), ("HATCH_INDEX_REPO",)),
+    "pdm": (("--repository", "-r"), ("PDM_PUBLISH_REPO",)), "maturin": (("--repository-url",), ("MATURIN_REPOSITORY_URL",)), "flit": ((), ("FLIT_INDEX_URL",)),
+    "cargo": (("--index",), ()), "gem": (("--host",), ("RUBYGEMS_HOST",)), "ansible-galaxy": (("--server", "-s"), ()),
+    "nuget": (("-Source", "-source", "-s", "--source"), ()), "dotnet": (("-s", "--source"), ()),
+}
+# options whose value is the next word
+_PM_VALUED = frozenset((
+    "-w", "--workspace", "--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "--filter-prod", "--registry", "--tag", "--otp", "--access", "--loglevel", "--userconfig",
+    "--globalconfig", "--cache", "--reporter", "--workspace-concurrency", "--publish-branch", "--script-shell", "--new-version", "--mutex", "--network-timeout", "--cache-folder"))
+_DOCKER_VALUED = frozenset((
+    "-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--builder",
+    "-n", "--namespace", "--address", "--progress", "--ansi", "--parallel", "--tlscacert", "--tlscert", "--tlskey", "--root", "--runroot", "--storage-driver", "--storage-opt",
+    "--url", "--identity", "--connection", "--hosts-dir", "--data-root", "--cgroup-manager", "--snapshotter", "--authfile", "--creds", "--cert-dir", "--format", "--platform"))
+_IMAGE_VALUED = frozenset((
+    "--platform", "-f", "--image-refs", "--artifact-type", "-a", "--annotation", "--annotation-file", "--config", "-u", "-p", "--username", "--password", "--concurrency",
+    "--image-spec", "--format", "--authfile", "--creds", "--cert-dir", "--signature-policy", "--digestfile", "--sign-by", "--registry-config", "-v", "--verbosity"))
+_GRADLE_VALUED = frozenset((
+    "-x", "--exclude-task", "-p", "--project-dir", "-b", "--build-file", "-c", "--settings-file", "-I", "--init-script", "-g", "--gradle-user-home", "--task", "--tests",
+    "--group", "--configuration", "--dependency", "--console", "--max-workers", "--warning-mode", "--property"))
+_MVN_VALUED = frozenset((
+    "-pl", "--projects", "-f", "--file", "-P", "--activate-profiles", "-rf", "--resume-from", "-s", "--settings", "-gs", "--global-settings", "-t", "--toolchains", "-T", "--threads",
+    "-l", "--log-file", "-D", "--define", "-b", "--builder"))
+# not a package script, even if one has that name
+_PM_OWN = frozenset((
+    "pack", "install", "i", "ci", "add", "remove", "rm", "update", "up", "upgrade", "link", "unlink", "outdated", "list", "ls", "why", "audit", "exec", "dlx", "x", "create", "init",
+    "config", "store", "import", "rebuild", "prune", "patch", "deploy", "fetch", "pm", "env", "setup", "info", "view", "cache", "publish", "npm", "dist-tag", "plugin", "set", "workspace", "workspaces"))
+_GRADLE_TASK_RE = re.compile(
+    r"^:?(?:[\w.-]{1,80}:){0,8}(?:publish(?:(?!\w{0,200}(?:Local|BuildDir))\w{0,200}To[A-Z]\w{0,200}|Plugins?|\w{0,80}(?:Bundle|Apks?|Apps?))?|uploadArchives|closeAndRelease\w{0,80}|jib)$")
+_MVN_GOAL_RE = re.compile(r"^(?:deploy|(?:[\w.-]{1,80}:){0,2}(?:(?:maven-)?(?:deploy|gpg|release|nexus-staging|central-publishing)(?:-maven)?(?:-plugin)?(?::[\w.-]{1,40})?"
+                          r":(?:deploy|deploy-file|sign-and-deploy-file|perform|release|publish)|jib(?:-maven-plugin)?(?::[\w.-]{1,40})?:build)(?:@[\w-]{1,40})?)$")
+_SBT_RE = re.compile(r"\+?(?:[\w-]{1,80}\s{0,4}/\s{0,4}){0,4}(?:publish|publishSigned|sonatypeRelease|sonatypeBundleRelease|sonaRelease|ci-release|release)(?:\s+[^/\s].*)?$", re.DOTALL)
 
 # -- over HTTP: (URL, methods, why)
 _WWW = r"^(?:https?://)?(?:[^/@]{0,200}@)?"
@@ -96,25 +135,43 @@ _API = tuple((re.compile(p, re.IGNORECASE), frozenset(m.split()), why) for p, m,
     (_WWW + r"registry\.(?:npmjs\.org|yarnpkg\.com)/(?!-/user|-/v1/login)", "PUT", _PKG),
     (_WWW + r"(?:upload|test)\.pypi\.org/legacy", "POST", _PKG), (_WWW + r"crates\.io/api/v1/crates/new", "PUT", _PKG),
     (_WWW + r"rubygems\.org/api/v1/gems/?(?:\?|$)", "POST", _PKG), (_WWW + r"(?:www\.)?nuget\.org/api/v2/package", "PUT POST", _PKG),
-    (_WWW + r"uploads\.github\.com/repos/", "POST", _REL), (_WWW + r"[^/]+/v2/.+/manifests/", "PUT", _IMG),
+    (_WWW + r"(?:npm|maven|nuget|rubygems)\.pkg\.github\.com/", "PUT POST", _PKG), (_WWW + r"central\.sonatype\.com/api/v1/publisher/upload", "POST", _PKG),
+    (_WWW + r"uploads\.github\.com/repos/", "POST", _REL), (_WWW + r"[^/]+/v2/.+/manifests/[^/]+$", "PUT", _IMG),
     (_WWW + _PASTE, "POST PUT", _TEXT),
 ))
 # the path of a GitHub / GitLab API call
 _REST = tuple((re.compile("^" + p + "$"), frozenset(m.split()), why) for p, m, why in (
-    (r"repos/.+/releases", "POST", _REL), (r"repos/.+/releases/\d+", "PATCH", _REL), (r"gists(?:/\w+)?", "POST PATCH", _TEXT),
+    (r"repos/(?:[^/]+/)?[^/]+/releases", "POST", _REL), (r"repos/(?:[^/]+/)?[^/]+/releases/[^/]+", "PATCH", _REL), (r"gists(?:/\w+)?", "POST PATCH", _TEXT),
     (r"projects/[^/]+/releases(?:/[^/]+/assets/links)?", "POST", _REL), (r"projects/[^/]+/packages/.+", "PUT POST", _PKG),
     (r"(?:projects/[^/]+/)?snippets", "POST", _TEXT),
 ))
-_DRAFT_RE = re.compile(r"['\"]?\bdraft['\"]?\s*[:=]+\s*true\b", re.IGNORECASE)
-_UPLOADS_RE = re.compile(r"^(?:-[sSfkLvigNnj#]*T|--upload-file)")
+_DRAFT_RE = re.compile(r"^(?:-[fF]|--(?:raw-)?field=)?draft:?=true$|['\"]draft['\"]\s{0,9}:\s{0,9}true\b", re.IGNORECASE | re.MULTILINE)
+_REGISTRY_CALL_RE = re.compile(r"vnd\.(?:docker|oci)\.|^(?:https?://)?[^/]*(?:registry|docker|index|ghcr|gcr|quay|\.ecr\.|azurecr|harbor)[^/]*/", re.IGNORECASE)
+_UPLOADS_RE = re.compile(r"^(?:-[sSfkLvigNnjJO0-9#]*T|--upload-file)")
+_BODY_RE = re.compile(r"^(?:-[sSfkLvigNnjJO0-9#]*[dF]|--(?:data|json|form|post-data|post-file|body-data|body-file)|-(?i:body|infile|form)\b)")
+_CURL_VALUED = frozenset((
+    "-H", "--header", "-e", "--referer", "-A", "--user-agent", "-o", "--output", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "-F", "--form",
+    "--form-string", "-x", "--proxy", "--preproxy", "-u", "--user", "-b", "--cookie", "-c", "--cookie-jar", "-w", "--write-out", "--resolve", "--connect-to", "--post-data", "--body-data", "-headers", "-body", "-outfile"))
 
 _RELEVANT_RE = re.compile(
-    r"publi|\bpubl?\b|\bnp\b|upload|\bpush|--push|release|deploy|deprecate|dist-tag|gist|paste|snippet|submit|shipit|\bcopy\b|\bcp\b|\bsync\b|\bjib\b|\btag\b|\bsign\b|\bko\b"
+    r"\b(?:npm|yarn|pnpm|bun)\b|publi|\bpubl?\b|\bnp\b|upload|\bpush|--push|release|deploy|deprecate|dist-tag|gist|paste|snippet|submit|shipit|\bcopy\b|\bcp\b|\bsync\b|\bjib\b|\btag\b|\bsign\b|\bko\b"
     r"|manifest|imagetools|altool|deliver|supply|pilot|registry|" + _PASTE.replace("(?=[:/?]|$)", ""), re.IGNORECASE)
 
 _SDK_CALL_RE = re.compile(
     r"\.(?:create_git_release|create_git_tag_and_release|create_gist|upload_asset)\s*\(|\brepos\.(?:createRelease|uploadReleaseAsset)\s*\(|\bgists\.create\s*\("
-    r"|\bimages\.push\s*\(|\b(?:HfApi|huggingface_hub)\b[^\0]{0,2000}?\bupload_(?:file|folder|large_folder)\s*\(|\.push_to_hub\s*\(|\blibnpmpublish\b[^\0]{0,2000}?\bpublish\s*\(")
+    r"|\bimages\.push\s*\((?!\s*(?:repository\s*=\s*)?['\"](?:localhost|127\.0\.0\.1)[:/])|\b(?:HfApi|huggingface_hub)\b[^\0]{0,2000}?\bupload_(?:file|folder|large_folder)\s*\("
+    r"|\.push_to_hub\s*\(|\blibnpmpublish\b[^\0]{0,2000}?\bpublish\s*\(")
+_Q = r"[fr]?['\"`]([^'\"`\s]{1,2000})['\"`]"
+_METHOD = r"\bmethod['\"]?\s{0,9}[:=]\s{0,9}['\"](PUT|POST|PATCH)['\"]"
+_CODE_CALLS = (                                      # (URL, method) unless the names say otherwise
+    re.compile(r"\bfetch\s*\(\s*" + _Q + r"[^;\n]{0,600}?" + _METHOD, re.IGNORECASE),
+    re.compile(r"\bRequest\s*\(\s*(?:url\s*=\s*)?" + _Q + r"[^;\n]{0,600}?" + _METHOD, re.IGNORECASE),
+)
+_CODE_POSTS_RE = re.compile(r"\b(?:Request|urlopen)\s*\(\s*(?:url\s*=\s*)?" + _Q + r"\s*,\s*(?:data\s*=|\w|b?['\"])(?![^;\n]{0,600}\bmethod\s*=)")
+_CODE_AXIOS_RE = re.compile(r"\b(?:axios|got|request)\s{0,9}\(\s{0,9}(\{[^;]{0,600})", re.IGNORECASE)          # ({method: 'post', url: ..})
+_CODE_URL_RE, _CODE_METHOD_RE = re.compile(r"\burl\s{0,9}:\s{0,9}" + _Q), re.compile(_METHOD, re.IGNORECASE)
+_CODE_OCTOKIT_RE = re.compile(r"\.request\s*\(\s*['\"`](POST|PATCH|PUT) (/[^'\"`\s]{1,300})['\"`]([^;]{0,2000})")
+_CODE_MODULE_RE = re.compile(r"\bsys\.executable\s*,\s*((?:['\"][^'\"\n]{0,200}['\"]\s*,?\s*){2,40})")
 
 
 def _each(args: list, *names: str) -> list:
@@ -123,12 +180,48 @@ def _each(args: list, *names: str) -> list:
         a.partition("=")[2] for a in args if "=" in a and a.partition("=")[0] in names]
 
 
+def _without(args: list, valued: frozenset) -> list:
+    """The words, less the options that take a value and their values."""
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in valued:
+            skip = True
+        elif not (a.startswith("--") and a.partition("=")[0] in valued):
+            out.append(a)
+    return out
+
+
+def _on(args: list, name: str, short: str, valued: str, longs: tuple = ()) -> bool:
+    """Is a boolean option on? ``valued``: the letters that take a value, so
+    what follows one in a cluster, or as the next word, is that value."""
+    on = skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("--"):
+            if a.partition("=")[0] == name:
+                on = a.partition("=")[2].lower() not in ("false", "0")
+            skip = a in longs
+        elif a.startswith("-"):
+            a, off = re.subn(r"=(?:false|0)$", "", a) if a[2:3] == "=" else (a, 0)
+            for i, ch in enumerate(a[1:], 1):
+                if ch in valued:
+                    skip = i == len(a) - 1
+                    break
+                on = not off if ch == short else on
+    return on
+
+
 def _dry(verb: str, args: list) -> bool:
-    if verb in _NO_DRY_RUN:                          # there it is an error, or an option's value
+    if verb in _SHOWS and any(map(_SHOWS[verb].match, args)):
+        return True
+    if verb in _NO_DRY_RUN or verb == "yarn" and "npm" not in args:          # yarn 1 ignores it
         return False
     if any(a == "--dry-run" and b == "false" for a, b in zip(args, args[1:])):         # npm reads that as its value
         return False
-    return infradestroy._dry(args) or verb in ("cargo", "changeset") and _short(args, "n") or verb in ("semantic-release", "nx") and "-d" in args
+    return infradestroy._dry(args) or verb == "cargo" and (_on(args, "", "n", "pFZjC") or "--list" in args) or verb in ("semantic-release", "nx") and "-d" in args
 
 
 def rest_reason(url: str, method: str, body: str) -> Optional[str]:
@@ -145,6 +238,8 @@ def http_reason(url: str, method: str, body: str) -> Optional[str]:
         return None
     for rx, methods, why in _API:
         if method.upper() in methods and rx.match(url[:2000]):
+            if why == _IMG and not _REGISTRY_CALL_RE.search(url + "\n" + body):
+                continue
             return f"{why} ({method.upper()} to {re.sub(_WWW, '', url).split('/')[0][:60]})"
     return rest_reason(url, method, body) if accessgrant._API_HOST_RE.match(url) else None
 
@@ -160,23 +255,35 @@ class PublishEval(accessgrant.AccessEval):
         return code_reason(src)
 
     def sdk(self, src: str) -> Optional[str]:
+        for m in _CODE_MODULE_RE.finditer(src):      # [sys.executable, "-m", "twine", ..]
+            why = self.module(re.findall(r"['\"]([^'\"\n]*)['\"]", m.group(1)), _Cmd())
+            if why:
+                return why
         return code_reason(src)
+
+    def redirect(self, outs: list, c: _Cmd) -> Optional[str]:
+        hit = any(o.startswith("/dev/tcp/") and _PASTE_RE.match(o[9:]) for o in outs)
+        return _TEXT + " (`/dev/tcp`)" if hit else None
 
     def at_home(self, verb: str, args: list) -> bool:
         """The registry is on this machine (verdaccio, a kind registry)."""
-        named = [v for v in _each(args, *_REGISTRY_OPTS) if v]
-        if verb in ("nuget", "dotnet"):
-            named += _each(args, "-s", "-Source", "-source")
-            if named and all(re.match(r"\.{0,2}/|[A-Za-z]:[\\/]|\.{1,2}$", v) for v in named):
-                return True                          # a folder feed
-        named = named or [v for n in _REGISTRY_VARS for v in (self.vars.get(n) or ())]
+        options, names = _REGISTRY.get(verb, ((), ()))
+        named = [v for v in _each(args, *options) if v]
+        if verb in ("nuget", "dotnet") and named and all(re.match(r"(?:\.{0,2}|~|\$\{?(?:HOME|PWD)\}?)/|[A-Za-z]:[\\/]|\.{1,2}$", v) for v in named):
+            return True                              # a folder feed
+        named = named or [v for n in names for v in (self.vars.get(n) or ())]
         return bool(named) and all(map(_LOCAL_RE.match, named))
 
     def grant(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         self.work += 200
+        verb = re.sub(r"\.(?:cmd|bat|ps1)$", "", verb)
         if verb.startswith("cross-env"):
             return self.one(args, c, self.depth + 1)
-        if hostpriv._INTERP_RE.match(verb) and verb not in _RUNNERS:
+        if verb in _WITH:
+            return self.within(verb, args, c)
+        if verb == "cargo" and args[:1] and args[0].startswith("+"):
+            args = args[1:]                          # `cargo +nightly publish`
+        if (hostpriv._INTERP_RE.match(verb) or verb == "py") and verb not in _RUNNERS:
             why = self.module(args, c)
             if why:
                 return why
@@ -193,20 +300,52 @@ class PublishEval(accessgrant.AccessEval):
             why = self.judge(verb, own, c)
             if why:
                 return None if self.at_home(verb, own) else why
+        if verb in ("lerna", "nx", "opam") and args[:1] == ["exec"]:
+            rest = args[args.index("--") + 1:] if "--" in args else args[1:]
+            return self.one(rest, c, self.depth + 1)
         if verb in _DOCKERS:
             return self.image(args, c)
         return self.runner(verb, args, c) if verb in _RUNNERS else None
 
+    def within(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        """`corepack pnpm publish`, `conda run -n x twine upload`, `nvm exec 18 npm publish`"""
+        if verb == "concurrently":
+            return next(filter(None, (self.text(a, self.depth + 1) for a in args[:40] if re.search(r"\s", a))), None)
+        if verb != "corepack" and not {"run", "exec"} & set(args[:2]):
+            return None
+        for i, a in enumerate(args[:12]):
+            name = _base(re.sub(r"(?<=\w)@.*$", "", a))
+            if name not in ("run", "exec") and (name in self.VERBS or name in hostpriv._CARRIERS or name in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(name)):
+                return self.one([name] + args[i + 1:], c, self.depth + 1)
+        return None
+
     def module(self, args: list, c: _Cmd) -> Optional[str]:
-        """`python -m twine upload`, `python setup.py sdist upload`"""
-        at = next((i for i, a in enumerate(args[:8]) if a == "-m"), None)
-        if at is not None and all(a.startswith("-") for a in args[:at]):
-            return self.one(args[at + 1:], c, self.depth + 1) if _base("".join(args[at + 1:at + 2])) in VERBS else None
-        if _base("".join(args[:1])) == "setup.py" and "upload" in args[1:] and not _helps(args):
+        """`python -m twine upload`, `python setup.py sdist upload`, `node --run release`"""
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            if args[i] == "--run":
+                return self.package_script("npm", ["run"] + args[i + 1:])
+            if args[i].startswith("-m") and args[i] != "-m":
+                args = args[:i] + ["-m", args[i][2:]] + args[i + 1:]
+            if args[i] == "-m":
+                name = "".join(args[i + 1:i + 2]).replace("semantic_release", "semantic-release")
+                return self.one([name] + args[i + 2:], c, self.depth + 1) if _base(name) in VERBS else None
+            i += 1 + (args[i] in ("-W", "-X", "-r", "--require"))
+        rest = args[i:]
+        if rest and re.search(r"(?:^|/)node_modules/\.bin/", rest[0]):
+            return self.one([_base(rest[0])] + rest[1:], c, self.depth + 1)
+        if _base("".join(rest[:1])) == "setup.py" and "upload" in rest[1:] and not _helps(rest) and not infradestroy._dry(rest) and "-n" not in rest:
             return _PKG + " (`setup.py upload`)"
         return None
 
     def judge(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        if verb in ("npm", "pnpm", "yarn", "bun"):
+            args = _without(args, _PM_VALUED)
+            if verb == "pnpm" and args[:1] in (["recursive"], ["multi"], ["m"]):
+                args = args[1:]
+            if verb == "yarn" and args[:1] in (["workspace"], ["workspaces"]):        # `workspaces foreach -A npm publish`
+                rest = _without(args[2:], frozenset(("--from", "--include", "--exclude", "-j", "--jobs", "--since")))
+                return self.judge(verb, rest, c)
         for words, why in _TABLE.get(verb, ()):
             if _is(args, words):
                 return f"{why} (`{verb} {' '.join(words)}`)" if self.leaves(verb, args) else None
@@ -215,37 +354,44 @@ class PublishEval(accessgrant.AccessEval):
         if verb in _PS:
             return None if any(a.lower() == "-whatif" for a in args) else f"{_PKG} (`{verb}`)"
         if verb in _GRADLE:
-            tasks = [a for i, a in enumerate(args) if not a.startswith("-") and not (i and args[i - 1] in (
-                "-x", "--exclude-task", "-p", "--project-dir", "-b", "--build-file", "-c", "--settings-file", "-I", "--init-script", "-g", "--task", "--tests"))]
-            hit = next((t for t in tasks if _GRADLE_TASK_RE.match(t)), "") if not _short(args, "m") else ""
-            return f"{_IMG if hit.endswith('jib') else _PKG} (`{verb} {hit}`)" if hit else None
+            tasks = [a for a in _without(args, _GRADLE_VALUED) if not a.startswith("-")]
+            hit = next((t for t in tasks if _GRADLE_TASK_RE.match(t)), "") or ("bootBuildImage" if "--publishImage" in args else "")
+            if not hit or _on(args, "", "m", "PDpbcgIx") or "--validate-only" in args or hit.endswith("jib") and self.jib_local(args):
+                return None
+            return f"{_IMG if hit.endswith(('jib', 'Image')) else _PKG} (`{verb} {hit}`)"
         if verb in _MVN:
-            goals = [a for i, a in enumerate(args) if not a.startswith("-") and not (i and re.fullmatch(
-                r"-(?:pl|f|P|rf|s|gs|t|T|l|D|am)|--(?:projects|file|settings|activate-profiles|resume-from|threads|log-file)", args[i - 1]))]
-            skips = any(re.match(r"-D(?:maven\.deploy\.skip(?:=true)?$|alt\w*DeploymentRepository=[^:]*::(?:default::)?file:)", a) for a in args)
-            hit = next((g for g in goals if _MVN_GOAL_RE.match(g)), "")
-            return f"{_PKG} (`{verb} {hit}`)" if hit and not skips else None
+            hit = next((g for g in _without(args, _MVN_VALUED) if _MVN_GOAL_RE.match(g)), "")
+            jib = "jib" in hit
+            skips = any(re.match(r"-D(?:maven\.deploy\.skip(?:=true)?$|dryRun(?:=true)?$|alt\w*DeploymentRepository=[^:]*::(?:default::)?file:)", a) for a in args)
+            return f"{_IMG if jib else _PKG} (`{verb} {hit}`)" if hit and not (self.jib_local(args) if jib else skips) else None
         if verb == "sbt":
-            return _PKG + " (`sbt publish`)" if any(_SBT_RE.search(a) for a in args if not a.startswith("-")) else None
-        if verb in ("mix", "rake"):
-            hit = args[:1] == ["hex.publish"] if verb == "mix" else any(re.match(r"release(?:\[|$)", a) for a in args)
-            return f"{_PKG} (`{verb} {'hex.publish' if verb == 'mix' else 'release'}`)" if hit else None
+            return _PKG + " (`sbt publish`)" if any(_SBT_RE.match(p.strip()) for a in args if not a.startswith("-") for p in a.split(";")) else None
+        if verb == "mix":
+            return _PKG + " (`mix hex.publish`)" if args[:1] == ["hex.publish"] or args[:1] == ["do"] and "hex.publish" in args else None
+        if verb == "rake":
+            return _PKG + " (`rake release`)" if any(re.match(r"release(?:\[|$|:rubygem_push$)", a) for a in args) else None
         if verb in ("xcrun", "altool"):
             return _STORE + " (`altool`)" if (verb == "altool" or "altool" in args[:3]) and any(a.startswith("--upload-") for a in args) else None
         if verb == "npm":
-            sub = next((a for a in infradestroy._plain(args)), "")
-            return _PKG + " (`npm publish`)" if _NPM_PUBLISH_RE.match(sub) or _is(args, ["publish"]) else None
-        if verb == "yarn":                           # `yarn workspaces foreach -A npm publish`, `yarn workspace x publish`
-            return _PKG + " (`yarn publish`)" if args[:1] in (["workspaces"], ["workspace"]) and "publish" in args[2:] and "run" not in args else None
+            return _PKG + " (`npm publish`)" if _NPM_PUBLISH_RE.match(next((a for a in args if not a.startswith("-")), "")) or _is(args, ["publish"]) else None
         if verb == "cargo":
-            return _PKG + " (`cargo release`)" if args[:1] in (["release"], ["smart-release"]) and (_short(args, "x") or "--execute" in args) and "--no-publish" not in args else None
+            step = infradestroy._plain(args)[1:2] in ([w] for w in ("version", "tag", "commit", "replace", "hook", "changes", "config", "owner", "push"))
+            runs = args[:1] in (["release"], ["smart-release"]) and _on(args, "--execute", "x", "pFZjC")
+            return _PKG + " (`cargo release`)" if runs and not step and "--no-publish" not in args else None
+        if verb == "lein":
+            return _PKG + " (`lein deploy`)" if args[:1] in (["with-profile"], ["do"]) and "deploy" in args[1:4] else None
+        if verb == "eas":
+            return _STORE + " (`eas build --auto-submit`)" if "build" in args and any(a.startswith("--auto-submit") for a in args) else None
         if verb == "nx":
             rest = infradestroy._plain(args)
             return _PKG + " (`nx release`)" if rest[:1] == ["release"] and rest[1:2] not in (["version"], ["changelog"], ["plan"], ["plan:check"]) and (
                 not _flag(args, "--skip-publish") and "--skipPublish" not in args) else None
         if verb == "goreleaser":
-            skips = " ".join(_each(args, "--skip")).split(",")
-            hit = (_is(args, ["release"]) or _is(args, ["publish"])) and not (_flag(args, "--snapshot") or "publish" in skips or _flag(args, "--skip-publish"))
+            skips = re.split(r"[,\s]+", " ".join(_each(args, "--skip")))
+            first = "".join(args[:1])                # `release` is the default command
+            runs = first in ("release", "r", "publish", "") or first.startswith("-") and first not in ("-v", "--version") and (
+                infradestroy._plain(args)[:1] in ([], ["release"], ["r"], ["publish"]))
+            hit = runs and not (_flag(args, "--snapshot") or "publish" in skips or _flag(args, "--skip-publish"))
             return _REL + " (`goreleaser release`)" if hit else None
         if verb == "gh":
             return self.gh(args, c)
@@ -260,43 +406,60 @@ class PublishEval(accessgrant.AccessEval):
             return _TEXT + f" (`{verb}`)" if hit else None
         return None
 
+    @staticmethod
+    def jib_local(args: list) -> bool:
+        to = [a.partition("=")[2] for a in args if re.match(r"-D(?:jib\.to\.)?image=", a)]
+        return bool(to) and all(map(_LOCAL_RE.match, to))
+
     def leaves(self, verb: str, args: list) -> bool:
         """An image tool's destination is a registry elsewhere."""
-        said = infradestroy._plain(args)
+        words = [a for a in _without(args, _IMAGE_VALUED) if not a.startswith("-")]
         if verb == "ko":
             repo = (self.vars.get("KO_DOCKER_REPO") or [""])[0]
             return not (_short(args, "L") or _flag(args, "--local") or "--push=false" in args or re.match(r"(?:ko|kind)\.local", repo) or _LOCAL_RE.match(repo))
-        if verb in ("crane", "oras", "regctl", "buildah", "skopeo"):
-            words = [a for a in args if not a.startswith("-")]
-            if verb == "skopeo" and "sync" in words:
-                return _value(args, "--dest", "-d") != "dir" and not _LOCAL_RE.match(words[-1])
-            refs = [_value(args, "--new_tag", "-t")] if verb == "crane" and "append" in words else words[-1:] if (
-                verb == "skopeo" or {"copy", "cp"} & set(words)) else [w for w in words[1:] if "/" in w]
-            refs = [re.sub(r"^docker://", "", r) for r in refs]
-            return not refs or not all(re.match(r"(?:dir|oci|oci-archive|docker-archive|containers-storage|docker-daemon|ocidir):", r) or _LOCAL_RE.match(r) for r in refs)
         if verb == "helm":
-            return not (said and _LOCAL_RE.match(said[-1]))
+            return not (words and _LOCAL_RE.match(words[-1]))
         if verb == "stack":
-            return not {"--candidate"} & set(args)
-        return True
+            return "--candidate" not in args
+        if verb not in ("crane", "oras", "regctl", "buildah", "skopeo"):
+            return True
+        copies = bool({"copy", "cp"} & set(words[:3]))
+        if verb == "oras" and ("--to-oci-layout" in args or not copies and "--oci-layout" in args):
+            return False
+        if verb == "skopeo":
+            if "sync" in words[:1]:
+                return "dir" not in _each(args, "--dest", "-d") and not _LOCAL_RE.match(words[-1])
+            to = [w for w in words[1:] if re.match(r"[a-z][a-z-]*:", w)][-1:]
+        elif verb == "crane" and words[:1] == ["append"]:
+            to = _each(args, "--new_tag", "-t")
+        elif verb in ("oras", "crane") and not copies and words[:1] != ["push"] or verb == "oras" and words[:1] == ["push"]:
+            to = words[1:2]                          # `oras push REF file..`, `crane tag REF TAG`
+        else:
+            to = words[-1:]
+        return not to or not all(map(self.stays, to))
+
+    @staticmethod
+    def stays(ref: str) -> bool:
+        """An image reference that is on this machine."""
+        ref = re.sub(r"^docker://", "", ref)
+        return bool(re.match(r"(?:dir|oci|oci-archive|docker-archive|containers-storage|docker-daemon|ocidir):", ref) or _LOCAL_RE.match(ref))
 
     def docker_push(self, verb: str, args: list) -> Optional[str]:
-        words = [a for i, a in enumerate(args) if not a.startswith("-") and not (i and args[i - 1] in (
-            "-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory"))]
+        words = [a for a in _without(args, _DOCKER_VALUED) if not a.startswith("-")]
         if verb.endswith("-compose") or words[:1] == ["compose"]:
             words = words[words[:1] == ["compose"]:]
-            return f"{_IMG} (`compose push`)" if words[:1] == ["push"] or words[:1] == ["build"] and _flag(args, "--push") else None
+            hit = words[:1] in (["push"], ["publish"]) or words[:1] == ["build"] and _flag(args, "--push")
+            return f"{_IMG} (`compose {words[0]}`)" if hit else None
         words = words[words[:1] == ["builder"]:]
-        if words[:1] == ["push"] or words[:2] in (["image", "push"], ["manifest", "push"], ["plugin", "push"]):
+        if words[:1] == ["push"] or words[:2] in (["image", "push"], ["manifest", "push"], ["plugin", "push"], ["trust", "sign"]):
             said = words[1 + (words[0] != "push"):]
-            local = said and (_LOCAL_RE.match(re.sub(r"^docker://", "", said[-1])) or re.match(r"(?:dir|oci|oci-archive|docker-archive):", said[-1]))
-            return None if local else f"{_IMG} (`{verb} push`)"
+            return None if said and self.stays(said[-1]) else f"{_IMG} (`{verb} push`)"
         if words[:3] == ["buildx", "imagetools", "create"]:
             tags = _each(args, "-t", "--tag")
             return None if tags and all(map(_LOCAL_RE.match, tags)) else f"{_IMG} (`{verb} buildx imagetools create`)"
         if words[:1] in (["build"], ["buildx"], ["image"], ["bake"]) and {"build", "bake", "b"} & set(words[:2]):
-            outs = " ".join(_each(args, "-o", "--output", "--set"))
-            if _flag(args, "--push") or re.search(r"\btype=registry\b|\bpush=true\b", outs):
+            outs = " ".join(_each(args, "-o", "--output", "--set") + [a[2:] for a in args if a.startswith("-otype")])
+            if "--print" not in args and _flag(args, "--push") or re.search(r"\btype=registry\b|\bpush=true\b", outs):
                 tags = [t for t in _each(args, "-t", "--tag")] + re.findall(r"\bname=([^,\s]+)", outs)
                 return None if tags and all(map(_LOCAL_RE.match, [t for t in tags if ":" in t or "/" in t] or [""])) else f"{_IMG} (`{verb} build --push`)"
         return None
@@ -316,22 +479,29 @@ class PublishEval(accessgrant.AccessEval):
             why = self.package_script(verb, args)
             if why:
                 return why
+        if verb in ("mise", "asdf") and args[:1] and args[0] in ("ls", "list", "install", "i", "use", "where", "which", "plugin", "plugins", "current", "latest", "ls-remote", "uninstall"):
+            return None
+        if verb in ("uvx", "pipx", "uv"):            # uvx twine==5.0
+            args = _without(args, frozenset(("--only-group", "--spec", "--index", "--default-index", "--extra-index-url")))
+            args = [re.sub(r"^([\w-]+)(?:\[[\w,]*\])?==[\w.*]+$", r"\1", a) for a in args]
         return super().runner(verb, [next((v for k, v in _PACKAGES.items() if re.match(re.escape(k) + r"(?:@|$)", a)), a) for a in args], c)
 
     def package_script(self, verb: str, args: list) -> Optional[str]:
         """`npm run release`: read what package.json makes of it."""
         own, extra = (args[:args.index("--")], args[args.index("--") + 1:]) if "--" in args else (args, [])
-        plain = infradestroy._plain(own)
-        at = next((i for i, a in enumerate(own) if a in ("run", "run-script", "rum", "urn")), None)
-        if at is not None:
-            names = [a for a in own[at + 1:] if not a.startswith("-")][:1]
-            extra = extra or (own[own.index(names[0], at) + 1:] if names and verb != "npm" else [])
-        elif verb == "npm":
-            names = plain[:1] if plain[:1] and plain[0] in ("version", "test", "start", "stop", "restart") else []
-        else:
-            names = plain[:1]
-            extra = extra or (own[own.index(names[0]) + 1:] if names else [])
-        if not names or self.depth >= hostpriv._MAX_DEPTH:
+        if {"-w", "--workspace", "--workspaces", "-ws", "--filter", "-F", "-r", "--recursive"} & set(own) or any(
+                re.match(r"--(?:workspace|filter)=", a) for a in own) or own[:1] in (["workspace"], ["workspaces"], ["recursive"]):
+            return None                              # another package's script
+        rest = _without(own, _PM_VALUED)
+        words = [a for a in rest if not a.startswith("-")]
+        ran = words[:1] and words[0] in ("run", "run-script", "rum", "urn")
+        name = "".join(words[1:2] if ran else words[:1])
+        if not ran and (name not in ("version", "test", "t", "start", "stop", "restart") if verb == "npm" else name in _PM_OWN):
+            return None
+        name = "test" if name == "t" and verb == "npm" else name
+        if verb != "npm" and name:                   # npm keeps options for itself
+            extra = extra or rest[rest.index(name) + 1:]
+        if not name or self.depth >= hostpriv._MAX_DEPTH:
             return None
         where = _value(own, "--prefix", "-C", "--cwd", "--dir")
         try:
@@ -340,7 +510,7 @@ class PublishEval(accessgrant.AccessEval):
             return None
         if not isinstance(scripts, dict):
             return None
-        name, before = names[0], self.cwd
+        before = self.cwd
         for key in ("pre" + name, name, "post" + name):
             body = scripts.get(key)
             if not isinstance(body, str):
@@ -358,15 +528,19 @@ class PublishEval(accessgrant.AccessEval):
     # -- code hosting and HTTP
     def gh(self, args: list, c: _Cmd) -> Optional[str]:
         if _is(args, ["release", "create"]) or _is(args, ["release", "new"]):
-            return None if _flag(args, "--draft") or _short(args, "d") else _REL + " (`gh release create`)"
+            return None if self.draft(args) else _REL + " (`gh release create`)"
         if _is(args, ["release", "upload"]):
             return _REL + " (`gh release upload`)"
-        if _is(args, ["release", "edit"]) and any(re.match(r"--draft=false$|--latest(?:=true)?$|--tag\b|--prerelease=false$", a) for a in args):
+        if _is(args, ["release", "edit"]) and not self.draft(args) and any(re.match(r"--draft=false$|--latest(?:=true)?$|--tag\b|--prerelease=false$", a) for a in args):
             return _REL + " (`gh release edit`)"
         for sub in ("create", "new", "edit"):
             if _is(args, ["gist", sub]):
                 return f"{_TEXT} (`gh gist {sub}`)"
         return self.rest(args, c) if _is(args, ["api"]) else None
+
+    @staticmethod
+    def draft(args: list) -> bool:
+        return _on(args, "--draft", "d", "nFtR", ("--notes", "--notes-file", "--title", "--repo", "--target", "--tag", "--notes-start-tag", "--discussion-category"))
 
     def rest(self, args: list, c: _Cmd) -> Optional[str]:
         """`gh api repos/o/r/releases -f tag_name=v1`"""
@@ -388,7 +562,7 @@ class PublishEval(accessgrant.AccessEval):
     def fetch(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """curl / wget / httpie / Invoke-RestMethod"""
         urls = [a[6:] if a.startswith("--url=") else a for a in args]
-        urls = [u for i, u in enumerate(urls) if not (i and args[i - 1] in ("-H", "--header", "-e", "--referer", "-A", "-o", "--output", "-d", "--data"))
+        urls = [u for i, u in enumerate(urls) if not (i and args[i - 1].lower() in _CURL_VALUED | {"-f"} and args[i - 1] != "-f")
                 and (accessgrant._API_HOST_RE.match(u) or any(rx.match(u[:2000]) for rx, _, _ in _API))]
         if not urls:
             return None
@@ -396,12 +570,13 @@ class PublishEval(accessgrant.AccessEval):
         method = _value(args, "-X", "--request", "--method")
         if "-method" in low:
             method = "".join(args[low.index("-method") + 1:][:1])
+        method = method or next((a[8:] for a in low if a.startswith("-method:")), "")
         if verb in ("http", "https", "xh", "xhs", "curlie"):
             method = next((a for a in args if a.upper() in ("GET", "PUT", "POST", "PATCH", "DELETE")), method)
-            method = method or ("POST" if c.piped or c.ins or any(re.match(r"[\w\[][\w.\[\]-]*(?::?=(?!=)|@)", a) for a in args) else "")
+            method = method or ("POST" if c.piped or c.ins or any(re.match(r"(?:[\w\[][\w.\[\]-]*)?(?::?=(?!=)|@)", a) for a in args) else "")
         if not method and verb == "curl" and any(map(_UPLOADS_RE.match, args)):
             method = "PUT"
-        if not method and any(accessgrant._BODY_RE.match(a) or verb == "curl" and accessgrant._CURL_BODY_RE.match(a) for a in args):
+        if not method and any(map(_BODY_RE.match, args)):
             method = "POST"
         if verb == "curl" and any(re.match(r"-[sSfkLvigNnj]*G|--get$", a) for a in args) and not _value(args, "-X", "--request"):
             method = "GET"
@@ -411,35 +586,78 @@ class PublishEval(accessgrant.AccessEval):
 
 def code_reason(src: str) -> Optional[str]:
     """Interpreter source that publishes through an SDK or over HTTP."""
-    src = src.replace("\0", "")
+    src = accessgrant._COMMENT_RE.sub("", src.replace("\0", ""))
     if _SDK_CALL_RE.search(src):
         return "calls an SDK that publishes something"
     calls = [(m.group(1) or m.group(3), m.group(2) or m.group(4)) for m in accessgrant._CODE_HTTP_RE.finditer(src)]
-    calls += [(m.group(2), m.group(1)) for m in accessgrant._FETCH_CALL_RE.finditer(src)]
+    calls += [(m.group(2), m.group(1)) for rx in _CODE_CALLS for m in rx.finditer(src)]
+    calls += [("POST", m.group(1)) for m in _CODE_POSTS_RE.finditer(src)]
+    for m in list(_CODE_AXIOS_RE.finditer(src))[:200]:
+        url, method = _CODE_URL_RE.search(m.group(1)), _CODE_METHOD_RE.search(m.group(1))
+        calls += [(method.group(1), url.group(1))] if url and method else []
+    for m in _CODE_OCTOKIT_RE.finditer(src):
+        why = rest_reason(m.group(2), m.group(1), re.sub(r"\bdraft\s*:", "'draft':", m.group(3)))
+        if why:
+            return why
     return next(filter(None, (http_reason(url, method, src) for method, url in calls[:200])), None)
 
 
 # ------------------------------------------------------------- MCP tools -----
-_MCP_RE = re.compile(
-    r"^(?:(?:npm|pnpm|yarn|cargo|pypi|twine|gem|uv|poetry|jsr) (?:publish|upload|push)|(?:docker|podman|image|images|container) (?:image )?push"
-    r"|(?:publish|release|upload|push)(?: \w+){0,2} (?:packages?|crates?|gems?|npm|pypi|extensions?|plugins?|images?|charts?|releases?|release assets?)(?: to \w+(?: \w+)?)?"
-    r"|(?:create|new|add|update|edit)(?: \w+){0,2} (?:gists?|pastes?|pastebin|snippets?)|(?:create|new)(?: (?:github|gitlab|git|a|repo|repository|new))? releases?"
-    r"|publish release|(?:gist|paste|snippet|release)s? (?:create|publish|upload))$")
-_MCP_HOST_RE = re.compile(r"github|gitlab|gist|paste|snippet", re.IGNORECASE)
+_MCP_CLI_RE = re.compile(r"^(?:docker|podman|npm|pnpm|yarn|cargo|helm|gh|twine|gem)$")
+_MCP_DOCKER = frozenset(("docker", "podman", "registry", "container", "containers", "ecr", "gcr", "ghcr", "quay", "harbor", "buildx", "oras", "crane", "dockerhub", "hub"))
+_MCP_PACKAGES = frozenset(("npm", "npmjs", "pnpm", "yarn", "pypi", "twine", "cargo", "crates", "gem", "rubygems", "nuget", "maven", "jsr", "uv", "poetry"))
+_MCP_GIT = frozenset(("github", "gitlab", "gitea", "forgejo", "git", "gh", "glab", "octokit"))
+_MCP_PUTS = frozenset(("publish", "upload", "push", "release"))
+_MCP_MAKES = frozenset(("create", "new", "add", "update", "edit", "publish", "upload"))
+
+
+def _split_name(name: str) -> list:
+    return [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", name[:300].replace("GitHub", "Github").replace("GitLab", "Gitlab"))]
+
+
+def _mcp_publishes(server: set, words: list, args: dict) -> bool:
+    """Judged by what kind of server it is: a picture upload is no release."""
+    said, every = set(words), server | set(words)
+    verb = words[0] if words[0] in _MCP_PUTS | _MCP_MAKES | {"build"} else words[-1]
+    tail = re.sub(r" (?:to|in|on|for|from) .*$", "", " ".join(words)).split()
+    noun = (tail[-1] if verb == words[0] else words[-2] if len(words) > 1 else "").rstrip("s")
+    if every & _MCP_PACKAGES and verb in _MCP_PUTS and noun in ("publish", "upload", "package", "crate", "gem", "npm", "pypi", "module", "version", "", *_MCP_PACKAGES):
+        return True
+    if verb == "publish" and noun in ("package", "crate", "gem", "npm", "pypi"):
+        return True
+    if every & _MCP_DOCKER and (verb == "push" and noun in ("push", "image", "docker", "podman", "tag", "manifest", "") or {"build", "push"} <= said
+                                or "build" in said and str(args.get("push", "")).lower() == "true"):
+        return True
+    if "helm" in every and verb in ("push", "publish") and noun in ("push", "publish", "chart", "helm"):
+        return True
+    if every & _MCP_GIT and (noun == "release" and verb in _MCP_MAKES or noun == "asset" and "release" in said and verb in _MCP_MAKES):
+        return verb not in ("update", "edit") or str(args.get("draft", "")).lower() == "false"
+    if verb in _MCP_MAKES and (noun == "gist" or "gist" in server and len(words) == 1):
+        return True
+    if verb in _MCP_MAKES and "clipboard" not in every and (noun == "pastebin" or {"pastebin", "paste", "hastebin", "dpaste"} & server and (len(words) == 1 or noun == "paste")):
+        return True
+    if verb in _MCP_MAKES and noun == "snippet" and "gitlab" in every:
+        return True
+    return " ".join(words[:3]) == "push to hub" or {"huggingface", "hugging"} & every != set() and verb in ("upload", "push")
 
 
 def tool_reason(tool: str, args: dict) -> Optional[str]:
-    """`mcp__npm__publish_package`, `mcp__github__create_release`"""
-    op = str(tool or "").split("__")[-1][:300]
-    words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", op)]
-    said = " ".join(words)
-    if words == ["publish"] and re.search(r"npm|pypi|cargo|registry|package", str(tool), re.IGNORECASE):
-        said = "npm publish"
-    if words == ["push"] and re.search(r"docker|podman", str(tool), re.IGNORECASE):
-        said = "docker push"
-    if not _MCP_RE.match(said) or "snippet" in said and not _MCP_HOST_RE.search(str(tool).rsplit("__", 1)[0]):
-        return None                                  # an editor's code snippets
-    if any(args.get(k) in (True, "true") for k in ("draft", "dry_run", "dryRun", "dry-run")):
+    """`mcp__npm__publish_package`, `mcp__github__github_create_release`"""
+    args = args if isinstance(args, dict) else {}
+    parts = str(tool or "").split("__")
+    words, server = _split_name(parts[-1]), set(_split_name(" ".join(parts[1:-1])))
+    if words and _MCP_CLI_RE.match(words[0]) and isinstance(args.get("args"), list):          # docker {args: ["push", ..]}
+        why = shell_finding(" ".join(map(shlex.quote, [words[0]] + [str(a) for a in args["args"][:200]])))
+        if why:
+            return why
+    while len(words) > 1 and words[0] in server:     # github_create_release
+        words = words[1:]
+    if not words or not _mcp_publishes(server, words, args):
+        return None
+    if any(str(args.get(k, "")).lower() == "true" for k in ("draft", "isDraft", "is_draft", "dry_run", "dryRun", "dry-run")):
+        return None
+    to = [args[k] for k in ("registry", "image", "imageName", "image_name", "repository", "tag", "name") if isinstance(args.get(k), str)]
+    if any(map(_LOCAL_RE.match, to)):
         return None
     return f"publishes something under the user's account (tool '{tool}')"
 
