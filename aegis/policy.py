@@ -522,6 +522,11 @@ class Policy:
     # managers, password managers, keychains, CLI tokens. See
     # rules.rule_secret_read_protect.
     secret_read: dict = field(default_factory=dict)
+    # Publish protection: {mode: deny|ask|monitor|off, allow: [regex on whole
+    # command / tool name]}. Empty -> defaults (mode=ask). Covers package
+    # registries, container registries, app stores, releases, gists and paste
+    # sites. See rules.rule_publish_protect.
+    publish: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs
