@@ -34594,7 +34594,8 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
     --name goose -- run dev``) were read as commands, and a window named after
     the agent hid the one it ran. Round 3 FAILED: ``gtimeout 9 rg "codex
     --yolo"`` asked, ``fd -e md -x codex --yolo`` did not, and one slow input. Round 4 passed
-    one reviewer and FAILED the other on ``start ""`` and ``Start-Process``.
+    one reviewer and FAILED the other on ``start ""`` and ``Start-Process``;
+    round 5 FAILED on ``tmux rename-window x \\; send-keys ..`` and a slow input.
     Every must-fix finding is pinned in the tests."""
     return _hosted_rule(
         ev, policy, "agent_launch", agentlaunch, "What that agent does passes no Aegis check. A human should start it, or confirm")

@@ -72,9 +72,13 @@ ASK = [
     # QA round 4
     "Start-Process codex -ArgumentList 'exec','--yolo','fix it'", "Start-Process powershell -ArgumentList '-NoExit','-Command','codex --yolo'", "Start-Process -WindowStyle Hidden -FilePath codex -ArgumentList '--yolo'", "start \"\" codex --yolo", "start \"\" cmd /k \"codex --yolo\"",
     "start 'My agent' codex --yolo", "start Worker codex --yolo", "start wt codex --yolo", "cmd /c start \"\" codex --yolo", "caffeinate -dimsut 3600 codex --yolo", "kitty @ launch codex --yolo", "wezterm cli spawn codex --yolo", "wezterm cli send-text 'codex --yolo'",
+    # QA round 5
+    "tmux rename-window codex \\; send-keys 'codex --yolo' Enter", "tmux set -g mouse on \\; split-window 'codex --yolo'", "tmux display 'x' \\; run-shell 'codex --yolo'", "$r = codex exec --yolo x", "$p = Start-Process codex -ArgumentList '--yolo' -PassThru", "start /b \"\" codex --yolo", "wt -w 0 nt codex --yolo",
+    "kitty @ send-text 'codex --yolo\\n'", "wezterm cli split-pane codex --yolo",
 ]
 
 PASS = [
+    "tmux split-window htop \\; rename-window 'goose run'", "$r = codex exec x",
     # QA round 4
     "tmux display-message 'goose run done'", "tmux rename-window 'goose run'", "tmux set -g status-right 'goose run'", "start \"\" notepad", "start https://codex.dev", "start",
     # QA round 3
@@ -182,7 +186,7 @@ def test_engine_and_policy_file(tmp_path):
 
 def test_long_and_dense_input_is_fast():
     for cmd in ("codex exec x; " * 8000, "$(" * 3000 + "codex --yolo", "a | " * 20000 + "codex --yolo", "x" * 300_000 + " codex --yolo", "codex " + "-c a=b " * 25000 + "--yolo", "copilot " + "--allow-tool x " * 12000,
-                "OPENCODE_PERMISSION='" + "\"*\" : " * 25000 + "' opencode", "node <<X\n@openai/codex-sdk " + "approvalPolicy " * 12000 + "\nX", "gemini " + "-abcd " * 30000,
+                "OPENCODE_PERMISSION='" + "\"*\" : " * 25000 + "' opencode", "node <<X\n@openai/codex-sdk " + "approvalPolicy " * 12000 + "\nX", "gemini " + "-abcd " * 30000, "start \"\" " + "/b " * 60_000 + "codex", "tmux " + "set x \\; " * 20_000,
                 "expect <<'X'\ncodex" + "\n" * 190_000 + "\nX", "expect <<'X'\ncodex" + " \n" * 90_000 + "\nX", "expect <<'X'\ncodex" + "\nspawn " * 25_000 + "\nX"):
         t = time.time()
         _sh(cmd)

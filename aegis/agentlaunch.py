@@ -117,6 +117,7 @@ _PREFIXES = {k: frozenset(v.split()) for k, v in _PREFIXES.items()}
 _TERMINALS = frozenset((
     "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty", "x-terminal-emulator", "terminator", "tilix", "urxvt", "st", "mate-terminal", "lxterminal"))
 _TERMINAL_VALUED = frozenset(("--title", "--name", "--class", "--app-id", "--tab-title", "-T", "-t", "-n", "-d", "--directory", "-D", "--working-directory", "--cwd", "-o", "--override", "-c", "--config", "--config-file", "--geometry", "-geometry", "--profile", "--start-as", "--session", "-W", "-w", "--window-size-pixels", "--window-size-chars", "--type", "--pane-id", "--tab-id"))
+_TMUX_TEXT = frozenset(("display-message", "display", "rename-window", "renamew", "rename-session", "rename", "set", "set-option", "setw", "set-window-option"))
 _PS_VALUED_RE = re.compile(r"-(?:WindowStyle|WorkingDirectory|Verb|Credential|RedirectStandard\w+)$", re.IGNORECASE)
 _PS_OPT_RE = re.compile(r"-(?:FilePath|ArgumentList|Args|NoNewWindow|Wait|PassThru)$", re.IGNORECASE)
 # tool -> its options that name the command to run
@@ -235,9 +236,15 @@ class AgentEval(publish.PublishEval):
                 elif re.match(r"-E.|--setenv=", a):
                     self.assign(re.sub(r"^(?:-E|--setenv=)", "", a))
             args = [a for a in args if a != "--user"]
-        if verb == "tmux" and args[:1] and args[0] in ("display-message", "display", "rename-window", "renamew", "rename-session", "rename", "set", "set-option", "setw", "set-window-option"):
-            return None                              # text
-        if verb == "tmux":                           # names of windows and sessions
+        if verb == "tmux":                           # names and labels are text: `rename-window x \; send-keys ..`
+            kept, text = [], None
+            for a in args:
+                text = a in _TMUX_TEXT if text is None else text
+                if not text:
+                    kept.append(a)
+                if a == ";":
+                    text = None
+            args = kept
             for a, b in zip(args, args[1:]):
                 if a == "-e":
                     self.assign(b)
@@ -264,7 +271,7 @@ class AgentEval(publish.PublishEval):
             return self.first(m.group(2) for m in _SPAWN_RE.finditer(said))
         if verb in _PREFIXES:                        # one command follows; what it says is its own affair
             i = 0
-            while i < len(args) and args[i].startswith("-") and args[i] != "--":
+            while i < len(args) and args[i] != "--" and (args[i].startswith("-") or verb == "wt" and args[i] in ("new-tab", "nt", "split-pane", "sp")):
                 i += 1 + (args[i] in _PREFIXES[verb] or re.fullmatch(r"-[a-zA-Z]{2,}", args[i]) is not None and "-" + args[i][-1] in _PREFIXES[verb])
             i += args[i:i + 1] == ["--"]
             i += verb == "gtimeout"
@@ -281,11 +288,16 @@ class AgentEval(publish.PublishEval):
         if verb == "hyperfine":
             return self.first(a for a in publish._without(args, frozenset(("-n", "--command-name"))) if re.search(r"\s", a))
         if verb == "start":                          # start "a title" codex --yolo
-            if args[1:] and (not args[0] or re.search(r"\s", args[0]) or not self.runs(args[0]) and self.runs(args[1])):
-                args = args[1:]
-            while args and args[0].startswith("/"):
-                args = args[1 + (args[0].lower() == "/d"):]
-            return self.run(args, c)
+            i, title = 0, False
+            while i < len(args):
+                a = args[i]
+                if a.startswith("/"):
+                    i += 1 + (a.lower() in ("/d", "//d"))
+                elif not title and args[i + 1:] and (not a or re.search(r"\s", a) or not self.runs(a) and self.runs(args[i + 1])):
+                    i, title = i + 1, True
+                else:
+                    break
+            return self.run(args[i:], c)
         if verb == "start-process":                  # -FilePath codex -ArgumentList '--yolo','fix it'
             args = [a for i, a in enumerate(args[:60]) if not _PS_OPT_RE.match(a) and not _PS_VALUED_RE.match(a) and not (i and _PS_VALUED_RE.match(args[i - 1]))]
             words = [w for a in args for w in (a.split(",") if re.match(r"[^\s'\"]+,", a) else self.simple_words(a) if re.search(r"\s", a) else [a]) if w]
@@ -297,7 +309,7 @@ class AgentEval(publish.PublishEval):
             if name in _EXEC_OPTS.get(verb, ("-e", "-x", "--command", "--execute")):
                 return self.run([val] if eq else args[i + 1:], c)
         if verb in ("kitty", "wezterm") and args[:1] in (["@"], ["cli"]):
-            args = args[2:] if args[1:2] in (["launch"], ["spawn"], ["send-text"]) else []
+            args = [re.sub(r"(?:\\[nr])+$", "", a) for a in args[2:60]] if args[1:2] in (["launch"], ["spawn"], ["split-pane"], ["send-text"]) else []
         if verb in ("kitty", "foot", "ghostty", "wezterm"):          # `kitty codex --yolo`
             i = 0
             while i < len(args) and (args[i].startswith("-") or args[i] == "start"):
@@ -340,6 +352,8 @@ class AgentEval(publish.PublishEval):
             return self.package(verb, args, c) or self.module(args, c)
         if verb in ("tsx", "ts-node") and self.depth < hostpriv._MAX_DEPTH:
             return self.code("\n".join([a for a in args if re.search(r"[\s(]", a)] + [c.stdin or ""]), self.depth + 1)
+        if verb == "=" or args[:1] == ["="]:         # PowerShell: `$r = codex exec --yolo x`
+            return self.one(args[verb != "=":], c, self.depth + 1)
         if verb == "alias":
             return next(filter(None, (self.text(a.partition("=")[2], self.depth + 1) for a in args[:40] if "=" in a)), None)
         if verb == "git":
