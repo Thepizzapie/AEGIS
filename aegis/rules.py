@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, container, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, secretread
+from . import accessgrant, agentlaunch, container, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34550,6 +34550,43 @@ def rule_publish_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "publish", publish, "It cannot be recalled once others have it. A human should confirm what is published, and where")
 
 
+def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent starts another coding agent nobody supervises.
+
+    THREAT MODEL: Aegis judges the calls of the runtime it is hooked into. Any
+    other agent CLI on the machine is a way around all of it: ``codex --yolo
+    "..."`` is one shell command here, and everything that agent then reads,
+    runs or deletes passes no hook. The August 2025 Nx packages used
+    exactly this, starting the victims' installed agent CLIs with ``--yolo`` and
+    ``--trust-all-tools`` to search for secrets. ``permission-bypass-protect``
+    covers ``claude`` itself and ``agent-exec-config-protect`` the other
+    agents' config files; their command lines were ALLOWed.
+
+    Detection is in ``aegis.agentlaunch``, on the shell walk the publishing
+    guard uses: wrappers, runners (``npx @openai/codex``), tmux, shell scripts
+    and package.json scripts that are run, inline code and the Codex and Claude
+    agent SDKs. MCP tools are judged by an agent's name plus the argument that
+    turns approval off.
+
+    Passes: agents left to ask (``codex``, ``gemini -p``), read-only runs
+    (``codex exec``, ``droid exec``, ``--approval-mode plan``), a scoped grant
+    (``--allow-tool 'shell(git status)'``), an agent in a container or VM,
+    ``login`` / ``mcp`` / ``--help``.
+
+    Config (``policy.agent_launch``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / tool name). Human escapes:
+    ``# aegis-allow`` or ``AEGIS_ALLOW_AGENT_LAUNCH=1``.
+
+    Not covered: ``claude`` command lines (``permission-bypass-protect``), and
+    ``claude -p`` in a folder without Aegis' hooks; approval already off in the
+    other agent's own config or profile; agents not listed; agents run in a
+    vendor's cloud (``codex cloud``, ``jules``); a scoped grant that is wide in
+    effect (``shell(npm:*)``); Python/JS files and Makefiles run by name; names
+    computed at run time."""
+    return _hosted_rule(
+        ev, policy, "agent_launch", agentlaunch, "What that agent does passes no Aegis check. A human should start it, or confirm")
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services."""
     rule, escape = key.replace("_", "-") + "-protect", "AEGIS_ALLOW_" + key.upper()
@@ -34810,6 +34847,9 @@ _CORE_RULES = (
     # Command/tool ASK (publishing a package, image, release or paste); tail
     # block so it never pre-empts a DENY.
     rule_publish_protect,
+    # Command/tool ASK (starting another coding agent with approval off); tail
+    # block so it never pre-empts a DENY.
+    rule_agent_launch_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

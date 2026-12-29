@@ -371,6 +371,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^docker push registry\.example\.com/[\w./:-]+$']
 
+# Launching other coding agents (optional tuning). Built in and ON by default
+# (mode: ask): starting another agent with its approval prompts off
+# (`codex --yolo`, `gemini -y`, `copilot --allow-all-tools`, `opencode run`).
+# Its tool calls do not pass Aegis. Read-only runs and agents inside a
+# container pass.
+# Human escapes: AEGIS_ALLOW_AGENT_LAUNCH=1 or a trailing '# aegis-allow'.
+#   agent_launch:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^codex exec -s workspace-write "[\w ,.]+"$']
+
 default_action: allow
 on_error: allow
 
