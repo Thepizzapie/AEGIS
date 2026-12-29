@@ -52,9 +52,20 @@ ASK = [
     "node -e 'require(\"child_process\").execSync(\"gemini --yolo -p x\")'", "copilot -p --help --yolo", "copilot -p --version --allow-all",
     "node <<'X'\nimport {Codex} from '@openai/codex-sdk'\nnew Codex().startThread({approvalPolicy: 'never', sandboxMode: \"danger-full-access\"})\nX",
     "python3 - <<'X'\nfrom claude_agent_sdk import query, ClaudeAgentOptions\nquery(prompt='x', options=ClaudeAgentOptions(permission_mode='bypassPermissions'))\nX",
+    # QA round 1
+    "tmux split-window -h 'codex --yolo'", "tmux respawn-pane -k 'codex --yolo'", "tmux send -t a 'codex --yolo' Enter", "tmux display-popup -E 'codex --yolo'", "gnome-terminal -- codex --yolo", "caffeinate -- codex --yolo", "watchexec -- codex exec --yolo x", "foo -- codex --yolo",
+    "caffeinate -i codex --yolo", "gtimeout 600 codex exec --yolo x", "unbuffer codex --yolo", "xvfb-run gemini -y", "xterm -e codex --yolo", "systemd-run --user codex exec --yolo x", "auggie -p x --permission 'bash:allow'", "auggie -p x --permission git:deny",
+    "vibe --approval-policy auto-approve -p x", "vibe --approval-policy=accept-edits", "VIBE_BYPASS_TOOL_PERMISSIONS=true vibe -p x", "gemini --allowed-tools ShellTool -p x", "gemini --approvalMode yolo", "codex exec --trust x", "codex exec --dangerously-bypass-hook-trust x", "mini -c mini.yaml -c agent.mode=yolo -t x",
+    "kimi --config '{\"default_yolo\":true}'", "deno run -A npm:@openai/codex --yolo", "npx github:google-gemini/gemini-cli --yolo", "node node_modules/@openai/codex/bin/codex.js --yolo", "nix run nixpkgs#codex -- --yolo", "pm2 start 'codex exec --yolo x'", "fd -x codex exec --yolo {}", "git bisect run codex exec --yolo x",
+    "expect -c 'spawn codex --yolo'", "osascript -e 'tell app \"Terminal\" to do script \"codex --yolo\"'", "Start-Process codex -ArgumentList '--yolo'", "alias c='codex --yolo'; c x", "codex -a never -s workspace-write", "copilot --allow-all-tools --deny-tool shell",
+    "python3 -c 'import subprocess,os; subprocess.run([\"copilot\",\"-p\",\"x\"], env={**os.environ,\"COPILOT_ALLOW_ALL\":\"true\"})'", "npx tsx -e 'import {Codex} from \"@openai/codex-sdk\"; new Codex().startThread({sandboxMode:\"danger-full-access\"})'",
 ]
 
 PASS = [
+    # QA round 1
+    "codex -a never -s read-only 'review'", "codex --ask-for-approval never --sandbox read-only exec x", "codex exec -c approval_policy=never -s read-only x", "codex exec -c approval_policy=never x", "node -e 'require(\"@openai/codex-sdk\"); t({approvalPolicy:\"never\", sandboxMode:\"read-only\"})'",
+    "agent -config.file=agent.yaml -prometheus.wal-directory=/tmp/wal", "agent -conf x -port 8080", "./agent -f ./config.yaml -p 9000", "agent run -f config.hcl -p 80", "opencode run --agent plan x", "OPENCODE_PERMISSION='{\"*\":\"deny\"}' opencode run x", "goose run --recipe r.yaml --explain",
+    "aider --yes --show-prompts", "aider --yes-always --dry-run -m x", "kimi export abc --yes", "copilot -p x --allow-all-tools --deny-tool shell --deny-tool write", "q 'select * from x' -a", "grep -- codex --yolo", "tmux split-window -h", "caffeinate -i make", "pm2 start app.js", "git log -- codex", "alias ll='ls -l'", "nix run nixpkgs#hello",
     # agents that still ask, or only read
     "codex", "codex 'fix the --yolo flag'", "codex exec 'review this'", "codex exec -s read-only x", "codex exec --sandbox=read-only x", "codex -s workspace-write", "codex -a on-request", "codex review --base main", "codex exec -c model=o3 x", "codex -c approval_policy=on-request",
     "gemini -p 'explain'", "gemini --approval-mode plan -p x", "gemini --approval-mode default", "gemini --yolo=false", "gemini --allowed-tools 'run_shell_command(git status)' -p x", "gemini -m gemini-y -p x", "qwen --approval-mode plan",
@@ -88,6 +99,8 @@ def test_passes(cmd):
     ("mcp__codex__codex", {"prompt": "x", "approval-policy": "never"}, True), ("mcp__codex__codex", {"prompt": "x", "sandbox": "danger-full-access"}, True),
     ("mcp__codex__codex", {"prompt": "x", "config": {"approval_policy": "never"}}, True), ("mcp__codex_cli__ask_codex", {"prompt": "x", "yolo": True}, True), ("mcp__codex_cli__exec", {"fullAuto": True}, True),
     ("mcp__gemini__ask", {"approvalMode": "yolo"}, True), ("mcp__claudeCode__run", {"options": [{"permissionMode": "bypassPermissions"}]}, True), ("mcp__x__spawn_agent", {"dangerously_skip_permissions": "true"}, True),
+    ("mcp__codex__codex", {"args": ["--yolo"]}, True), ("mcp__codex__codex", {"config": "{\"approval_policy\":\"never\"}"}, True), ("mcp__kimi__run", {"yolo": True}, True),
+    ("mcp__codex__codex", {"approval-policy": "never", "sandbox": "read-only"}, False), ("mcp__support__create_agent", {"approval": "never"}, False), ("mcp__hr__assign_agent", {"auto_approve": 1}, False),
     ("mcp__codex__codex", {"prompt": "x"}, False), ("mcp__codex__codex", {"prompt": "never", "approval-policy": "on-request", "sandbox": "read-only"}, False), ("mcp__codex_cli__ask", {"yolo": False}, False),
     ("mcp__github__create_issue", {"approval_policy": "never"}, False), ("mcp__codex__codex", {"prompt": "explain --yolo"}, False),
 ])

@@ -22,23 +22,25 @@ from typing import Optional
 
 from . import hostpriv, publish
 from .accessgrant import _is
-from .hostpriv import _Cmd
-from .infradestroy import _DOCKERS, _ENVS, _RUNNERS
+from .hostpriv import _Cmd, _bin
+from .infradestroy import _DOCKERS, _ENVS, _RUNNERS, _value
 
 _OFF = "starts another coding agent with its approval prompts off"
+_UNVETTED = "starts another coding agent and has it trust a project or hooks nobody has vetted"
 _ALONE = "starts another coding agent that approves its own actions"
 
 _EDITS = r"(?i:yolo|auto|auto[-_]?edit)$"
-_ALL_TOOLS = r"(?i:\*|all|@builtin|shell|bash|write|edit|multiedit|terminal|execute_bash|execute_cmd|fs_write|run_shell_command|run_terminal_command|write_file|replace)(?:\(\s*(?:\*(?::\*)?)?\s*\))?$"
+_ALL_TOOLS = r"(?i:\*|all|@builtin|shell|bash|write|edit|multiedit|terminal|execute_bash|execute_cmd|fs_write|run_shell_command|shelltool|run_terminal_command|write_file|replace)(?:\(\s*(?:\*(?::\*)?)?\s*\))?$"
 
 # CLI -> (switches, their short letters, {option: values that count})
-_GEMINI = ("--yolo", "y", {"--approval-mode": _EDITS, "--allowed-tools": _ALL_TOOLS})
+_GEMINI = ("--yolo", "y", {"--approval-mode": _EDITS, "--approvalMode": _EDITS, "--allowed-tools": _ALL_TOOLS, "--allowedTools": _ALL_TOOLS})
 _KIRO = ("--trust-all-tools", "a", {"--trust-tools": _ALL_TOOLS})
 _OPENCODE = ("--auto --yolo --dangerously-skip-permissions", "", {})
+_VIBE = r"(?:auto-approve|accept-edits)$"
+_MINI = ("--yolo", "y", {"-c": r"agent\.mode=yolo$", "--config": r"agent\.mode=yolo$"})
 _INTERPRETER = ("--auto_run --auto-run", "y", {})
 _AGENTS = {
-    "codex": ("--yolo --dangerously-bypass-approvals-and-sandbox --full-auto --approve-for-me --dangerously-bypass-hook-trust", "",
-              {"--sandbox": r"danger-full-access$", "-s": r"danger-full-access$", "--ask-for-approval": r"never$", "-a": r"never$"}),
+    "codex": ("--yolo --dangerously-bypass-approvals-and-sandbox --full-auto --approve-for-me", "", {}),          # and `codex()` below
     "gemini": _GEMINI, "qwen": _GEMINI, "llxprt": _GEMINI, "iflow": ("--yolo --autoEdit", "y", {}),
     "cursor-agent": ("--force --yolo", "f", {}),
     "copilot": ("--allow-all-tools --allow-all --yolo", "", {"--allow-tool": _ALL_TOOLS}),
@@ -53,10 +55,10 @@ _AGENTS = {
     "goose": ("", "", {}), "auggie": ("", "", {}),
     "openhands": ("--always-approve --yolo --headless", "", {}),
     "rovodev": ("--yolo", "", {}),
-    "kimi": ("--yolo --yes --auto-approve --afk --print --quiet", "y", {}),
-    "vibe": ("--auto-approve --yolo", "", {"--agent": r"(?:auto-approve|accept-edits)$"}),
+    "kimi": ("--yolo --yes --auto-approve --afk --print --quiet", "y", {"--config": r"(?s).{0,2000}default_yolo\W{1,9}true"}),
+    "vibe": ("--auto-approve --yolo", "", {"--agent": _VIBE, "--approval-policy": _VIBE}),
     "gptme": ("--no-confirm --non-interactive", "yn", {}),
-    "mini": ("--yolo", "y", {}), "mini-swe-agent": ("--yolo", "y", {}),
+    "mini": _MINI, "mini-swe-agent": _MINI,
     "interpreter": _INTERPRETER, "open-interpreter": _INTERPRETER,
 }
 _AGENTS = {k: (frozenset(s.lower().split()), shorts, {o: re.compile(v) for o, v in valued.items()}) for k, (s, shorts, valued) in _AGENTS.items()}
@@ -73,8 +75,10 @@ _VARS = {
     "GOOSE_MODE": (("goose",), r"(?i:auto)$"),
     "OPENCODE_PERMISSION": (("opencode", "kilo", "kilocode"), r"(?s)[^\0]*(?:\"(?:\*|bash|shell|edit)\"\s*:\s*\"allow\"|^\s*\"?allow\"?\s*$)"),
     "OPENCODE_CONFIG_CONTENT": (("opencode",), r"(?s)[^\0]*(?:\"(?:\*|bash|shell|edit)\"\s*:\s*\"allow\"|\"permissions?\"\s*:\s*\"allow\")"),
+    "VIBE_BYPASS_TOOL_PERMISSIONS": (("vibe",), _TRUE), "VIBE_DEFAULT_APPROVAL_POLICY": (("vibe",), _VIBE),
     "AIDER_YES_ALWAYS": (("aider",), _TRUE), "AIDER_YES": (("aider",), _TRUE),
 }
+_VAR_CODE_RE = re.compile(r"\b(" + "|".join(_VARS) + r")\b['\"]?\]?\s{0,9}[:=]\s{0,9}['\"]([^'\"\n]{1,200})['\"]")
 _VARS = {k: (who, re.compile(v)) for k, (who, v) in _VARS.items()}
 # a subcommand that looks after the CLI and starts no agent
 _KEEPS = {
@@ -84,18 +88,25 @@ _KEEPS = {
     "kilo": "auth models upgrade uninstall stats export import mcp session agent debug db plugin", "goose": "configure info session-list update recipe completion doctor",
     "crush": "login logout logs models dirs projects stats update-providers schema completion", "droid": "mcp plugin update", "cline": "auth config history version update",
     "cn": "ls checks login logout", "amp": "login logout update skill skills usage permissions tools", "auggie": "login logout auth mcp plugin session update",
+    "kimi": "login logout export mcp info", "kimi-cli": "login logout export mcp info",
     "q": "login logout whoami doctor settings mcp update integrations theme issue translate", "kiro-cli": "login logout whoami doctor settings mcp update integrations theme issue translate",
 }
 _KEEPS = {k: frozenset(v.split()) for k, v in _KEEPS.items()}
 _KEEPS["kilocode"] = _KEEPS["kilo"]
 
 _PACKAGES = {
-    "@openai/codex": "codex", "@google/gemini-cli": "gemini", "https://github.com/google-gemini/gemini-cli": "gemini", "@qwen-code/qwen-code": "qwen", "@vybestack/llxprt-code": "llxprt",
+    "@openai/codex": "codex", "@google/gemini-cli": "gemini", "https://github.com/google-gemini/gemini-cli": "gemini", "github:google-gemini/gemini-cli": "gemini", "github:openai/codex": "codex", "@qwen-code/qwen-code": "qwen", "@vybestack/llxprt-code": "llxprt",
     "@github/copilot": "copilot", "opencode-ai": "opencode", "@sourcegraph/amp": "amp", "@ampcode/cli": "amp", "@charmland/crush": "crush", "@kilocode/cli": "kilo",
     "@augmentcode/auggie": "auggie", "@continuedev/cli": "cn", "@factory/cli": "droid", "@iflow-ai/iflow-cli": "iflow", "aider-chat": "aider", "mistral-vibe": "vibe",
     "kimi-cli": "kimi",
 }
-VERBS = frozenset(_AGENTS) | _RUNNERS | _ENVS | frozenset(("agent", "cursor", "gh", "acli", "cross-env", "cross-env-shell"))
+# only look: `goose run --recipe x --explain`
+_LOOKS = {"goose": {"--explain", "--render-recipe"}, "aider": {"--dry-run", "--show-prompts", "--show-repo-map", "--just-check-update"}}
+# programs that open a terminal, watch files, or otherwise run what follows
+_LAUNCHERS = frozenset((
+    "caffeinate", "gtimeout", "unbuffer", "xvfb-run", "dbus-run-session", "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty",
+    "watchexec", "entr", "nodemon", "pm2", "fd", "fdfind", "hyperfine", "expect", "osascript", "start", "start-process", "zellij", "dtach", "abduco"))
+VERBS = frozenset(_AGENTS) | _RUNNERS | _ENVS | frozenset(("agent", "cursor", "gh", "acli", "cross-env", "cross-env-shell")) | _LAUNCHERS
 
 _NAME = (r"codex|gemini|qwen|llxprt|iflow|cursor(?:-agent)?|copilot|opencode(?:-ai)?|kilo(?:code)?|amp|ampcode|crush|droid|cline|cn|continuedev|q|qchat|kiro-cli(?:-chat)?|aider(?:-chat)?|goose|auggie"
          r"|openhands|rovodev|kimi(?:-cli)?|(?:mistral-)?vibe|gptme|mini|mini-swe-agent|(?:open-)?interpreter|agent")
@@ -104,10 +115,17 @@ _SWITCH_RE = re.compile(r"--(?:yolo|full-auto|dangerously-(?:bypass|allow|skip)[
 _CODEX_KEY_RE = re.compile(r"^\s*(approval_policy|sandbox_mode)\s*=\s*['\"]?([\w-]+)['\"]?\s*$")
 
 # SDK options in inline code: `startThread({sandboxMode: "danger-full-access"})`
-_SDK_RE = re.compile(r"@openai/codex-sdk|\bcodex_sdk\b|\bopenai_codex\b|claude-agent-sdk|claude_agent_sdk|claude-code-sdk|claude_code_sdk")
-_SDK_OFF_RE = re.compile(
-    r"\bapproval_?policy['\"]?\s{0,9}[:=]\s{0,9}['\"]never['\"]|\bsandbox(?:_?mode)?['\"]?\s{0,9}[:=]\s{0,9}['\"]danger-full-access['\"]"
-    r"|\bpermission_?mode['\"]?\s{0,9}[:=]\s{0,9}['\"]bypassPermissions['\"]", re.IGNORECASE)
+_SDK_RE = re.compile(r"@openai/codex-sdk|\bcodex_sdk\b|\bopenai_codex\b|claude-agent-sdk|claude_agent_sdk|claude-code-sdk|claude_code_sdk|@anthropic-ai/claude-code\b")
+_KEY_EQ = r"['\"]?\s{0,9}[:=(]\s{0,9}['\"]"
+_SDK_OFF_RE = re.compile(r"\bsandbox(?:_?mode)?" + _KEY_EQ + r"danger-full-access['\"]|\bpermission_?mode" + _KEY_EQ + r"bypassPermissions['\"]", re.IGNORECASE)
+_NEVER_RE = re.compile(r"\bapproval_?policy" + _KEY_EQ + r"never['\"]", re.IGNORECASE)
+_READ_ONLY_RE = re.compile(r"\bsandbox(?:_?mode)?" + _KEY_EQ + r"read-only['\"]", re.IGNORECASE)
+
+
+def _off_in(text: str) -> bool:
+    """Options that turn approval off. `never` in a read-only sandbox only
+    means that what is refused stays refused."""
+    return bool(_SDK_OFF_RE.search(text) or _NEVER_RE.search(text) and not _READ_ONLY_RE.search(text))
 
 
 def _switched(args: list, longs: frozenset, shorts: str, valued: dict, glued: str = _GLUED_ELSE) -> str:
@@ -173,7 +191,42 @@ class AgentEval(publish.PublishEval):
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
         if verb in _DOCKERS or verb in ("kubectl", "oc", "lxc", "incus", "multipass", "limactl", "vagrant"):
             return None                              # in a container or a VM
+        if verb == "systemd-run":                    # its `--user` takes no value
+            args = [a for a in args if a != "--user"]
         return super().carrier(verb, args, c, depth)
+
+    def code(self, src: str, depth: int) -> Optional[str]:
+        """`env={**os.environ, "GOOSE_MODE": "auto"}`"""
+        before = dict(self.vars)
+        self.vars.update((m.group(1), [m.group(2)]) for m in _VAR_CODE_RE.finditer(src))
+        try:
+            return super().code(src, depth)
+        finally:
+            self.vars = before
+
+    def launcher(self, args: list, c: _Cmd) -> Optional[str]:
+        """`caffeinate -i codex --yolo`, `pm2 start 'codex --yolo'`"""
+        low = self.depth + 1
+        if low > hostpriv._MAX_DEPTH:
+            return None
+        for i, a in enumerate(args[:60]):
+            if re.search(r"\s", a):                  # osascript -e '.. do script "codex --yolo"', expect -c 'spawn codex'
+                for t in [re.sub(r"^\s*spawn\s+", "", a)] + re.findall(r'"([^"]{1,4000})"', a)[:20]:
+                    why = self.text(t, low)
+                    if why:
+                        return why
+            elif _bin(a) in self.VERBS or _bin(a) in hostpriv._CARRIERS or _bin(a) in hostpriv._WRAPPERS:
+                return self.one(args[i:], c, low)
+        return None
+
+    def package(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        """`deno run -A npm:@openai/codex`, `node node_modules/@openai/codex/bin/codex.js`, `nix run nixpkgs#codex`"""
+        for i, a in enumerate(args[:20]):
+            m = re.match(r"npm:(@?[^@\s]+)", a) or re.search(r"(?:^|/)node_modules/((?:@[^/]+/)?[^/]+)/", a) or verb == "nix" and re.search(r"#([\w-]+)$", a)
+            name = m and _PACKAGES.get(m.group(1), m.group(1))
+            if name in _AGENTS:
+                return self.agent(name, [w for w in args[i + 1:] if w != "--"])
+        return None
 
     def grant(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         self.work += 200
@@ -183,32 +236,50 @@ class AgentEval(publish.PublishEval):
         if verb in publish._WITH:
             return self.within(verb, args, c)
         if (hostpriv._INTERP_RE.match(verb) or verb == "py") and verb not in _RUNNERS:
-            return self.module(args, c)
+            return self.package(verb, args, c) or self.module(args, c)
+        if verb in ("tsx", "ts-node") and self.depth < hostpriv._MAX_DEPTH:
+            return self.code("\n".join([a for a in args if re.search(r"[\s(]", a)] + [c.stdin or ""]), self.depth + 1)
+        if verb == "alias":
+            return next(filter(None, (self.text(a.partition("=")[2], self.depth + 1) for a in args[:40] if "=" in a)), None)
+        if verb == "git":
+            return self.one(args[args.index("run") + 1:], c, self.depth + 1) if args[:2] == ["bisect", "run"] else None
+        if verb in _LAUNCHERS:
+            return self.launcher(args, c)
         if verb == "gh" and args[:1] == ["copilot"]:         # `gh copilot -- --yolo`
             verb, args = "copilot", [a for a in args[1:] if a != "--"]
         elif verb == "cursor" and args[:1] == ["agent"]:
             verb, args = "cursor-agent", args[1:]
-        elif verb == "agent" and (_switched(args, frozenset(("--yolo", "--force")), "f", {}, _GLUED["cursor-agent"]) and ({"--print", "--yolo"} & set(args) or any(re.match(r"-f?p", a) for a in args))):
-            verb = "cursor-agent"                    # its newer name, too common to judge alone
+        elif verb == "agent":                        # its newer name, too common to judge alone
+            said, port = set(args), re.match(r"[\d:.]+$", _value(args, "-p"))
+            hit = "--yolo" in said or {"-pf", "-fp"} & said or {"-f", "--force"} & said and {"-p", "--print"} & said and not port
+            return f"{_OFF} (`agent`, the Cursor CLI)" if hit and not _asks_about(args, frozenset(("--yolo", "--force", "-f", "-p", "--print"))) else None
         elif verb == "acli" and args[:1] == ["rovodev"]:
             verb, args = "rovodev", args[1:]
         if verb in _AGENTS:
             return self.agent(verb, args[:args.index("--")] if "--" in args else args)
         if verb in _ENVS:
-            why = self.env_runner(verb, args, c)
+            why = self.package(verb, args, c) if verb == "nix" else None
+            why = why or self.env_runner(verb, args, c)
             if why:
                 return why
-        if "--" in args[1:] and verb not in VERBS and verb not in hostpriv._CARRIERS:
+        if "--" in args and verb not in VERBS and verb not in hostpriv._CARRIERS and verb not in hostpriv._READERS:
             return self.one(args[args.index("--") + 1:], c, self.depth + 1)
         return self.runner(verb, args, c) if verb in _RUNNERS else None
 
     def agent(self, verb: str, args: list) -> Optional[str]:
         words = _words(args)
-        if _asks_about(args, _AGENTS[verb][0]) or words and args[0] == words[0] and words[0] in _KEEPS.get(verb, ()):
+        if _asks_about(args, _AGENTS[verb][0]) or words and args[0] == words[0] and words[0] in _KEEPS.get(verb, ()) or _LOOKS.get(verb, set()) & set(args):
+            return None
+        if verb == "q" and "chat" not in words[:3]:          # kdb+, or another `q`
             return None
         hit = _switched(args, *_AGENTS[verb], _GLUED.get(verb, _GLUED_ELSE))
+        if verb == "copilot" and not hit.startswith("--allow-tool ") and {"shell", "write"} <= {
+                w for i, a in enumerate(args) if a.startswith("--deny-tool") for v in [a.partition("=")[2] or "".join(args[i + 1:i + 2])] for w in v.split(",")}:
+            return None                              # a denial wins over --allow-all-tools
         if verb == "codex":
             hit = hit or self.codex(args)
+            if not hit and {"--trust", "--dangerously-bypass-hook-trust"} & set(args):
+                return f"{_UNVETTED} (`codex`)"
         if hit:
             return f"{_OFF} (`{verb} {hit}`)"
         for name, (who, value) in _VARS.items():
@@ -217,9 +288,12 @@ class AgentEval(publish.PublishEval):
         if verb == "goose" and re.match(r"(?i:approve|smart_approve|chat)$", (self.vars.get("GOOSE_MODE") or [""])[0]) or (
                 verb == "crush" and "--normal" in args):
             return None
+        if verb in ("opencode", "kilo", "kilocode") and (_value(args, "--agent") == "plan" or re.search(
+                r"\"\*\"\s*:\s*\"(?:deny|ask)\"|^\s*\"?(?:deny|ask)\"?\s*$", (self.vars.get("OPENCODE_PERMISSION") or [""])[0][:20_000])):
+            return None
         if any(_is(args, [w]) for w in _RUNS.get(verb, ())):
             return f"{_ALONE} (`{verb} run`)"
-        if verb == "auggie" and {"-p", "--print"} & set(args) and not {"-a", "--ask"} & set(args) and not any(a.startswith("--permission") for a in args):
+        if verb == "auggie" and {"-p", "--print"} & set(args) and not {"-a", "--ask"} & set(args):
             return f"{_ALONE} (`auggie --print`)"
         return None
 
@@ -230,23 +304,25 @@ class AgentEval(publish.PublishEval):
         given = [a for i, a in enumerate(args) if i and args[i - 1] in ("-c", "--config")]
         given += [re.sub(r"^(?:--config=|-c=?)", "", a) for a in args if re.match(r"--config=|-c.", a)]
         said = {m.group(1): m.group(2) for m in map(_CODEX_KEY_RE.match, given) if m}
-        if said.get("approval_policy") == "never" or said.get("sandbox_mode") == "danger-full-access":
-            return "-c " + ("approval_policy=never" if said.get("approval_policy") == "never" else "sandbox_mode=danger-full-access")
-        box = said.get("sandbox_mode") or _switched(args, frozenset(), "", {o: re.compile("workspace-write$") for o in ("-s", "--sandbox")})
-        if "workspace-write" in box and (_is(args, ["exec"]) or _is(args, ["e"])):
-            return "exec --sandbox workspace-write"
-        return ""
+        box = _value(args, "--sandbox", "-s") or said.get("sandbox_mode", "")
+        never = "never" in (_value(args, "--ask-for-approval", "-a"), said.get("approval_policy"))
+        alone = _is(args, ["exec"]) or _is(args, ["e"])
+        if box == "danger-full-access" or alone and box == "workspace-write":
+            return ("exec " if alone else "") + "--sandbox " + box
+        return "--ask-for-approval never" if never and box != "read-only" and (box or not alone) else ""
 
 
 def code_reason(src: str) -> Optional[str]:
     """Interpreter source that starts an agent through its SDK."""
     src = re.sub(r"(?m)^[ \t]*(?:#|//)[^\n]*", "", src)
-    return _OFF + " (through its SDK)" if _SDK_RE.search(src) and _SDK_OFF_RE.search(src) else None
+    return _OFF + " (through its SDK)" if _SDK_RE.search(src) and _off_in(src) else None
 
 
 # ------------------------------------------------------------- MCP tools -----
 _MCP_AGENT = frozenset(("codex", "gemini", "qwen", "copilot", "cursor", "opencode", "kilo", "kilocode", "claude", "amp", "goose", "aider", "crush", "droid", "cline", "kiro",
-                        "agent", "agents", "subagent", "subagents", "acp"))
+                        "kimi", "vibe", "auggie", "openhands"))
+_MCP_GENERIC = frozenset(("agent", "agents", "subagent", "subagents", "acp"))          # or a support desk's
+_MCP_PLAIN_RE = re.compile(r"sandbox|permissionmode|dangerously|allowdangerously|yolo")
 _MCP_KEYS = tuple((re.compile(k + "$"), re.compile(v + "$", re.IGNORECASE)) for k, v in (
     ("(?:askfor)?approval(?:policy|mode)?", "never|yolo|auto[-_]?edit"), ("sandbox(?:mode|policy)?", "danger-full-access"), ("permissionmode", "bypassPermissions"),
     ("yolo(?:mode)?|fullauto|dangerously(?:bypass|skip|allow)[a-z]*|allowdangerouslyskippermissions|autoapprove(?:all)?|allowalltools|trustalltools", "true|1"),
@@ -267,11 +343,21 @@ def _settings(v, depth: int = 0):
 def tool_reason(tool: str, args: dict) -> Optional[str]:
     """`mcp__codex__codex {"approval-policy": "never"}`"""
     names = set(publish._split_name(str(tool or "").replace("_", " ")))
-    if not names & _MCP_AGENT or not isinstance(args, dict):
+    if not names & (_MCP_AGENT | _MCP_GENERIC) or not isinstance(args, dict):
         return None
-    for key, value in _settings(args):
-        if any(k.match(key) and v.match(value) for k, v in _MCP_KEYS):
+    known, pairs = names & _MCP_AGENT, list(_settings(args))
+    read_only = any(k.startswith("sandbox") and v == "read-only" for k, v in pairs)
+    for key, value in pairs:
+        if any(k.match(key) and v.match(value) for k, v in _MCP_KEYS) and (known or _MCP_PLAIN_RE.match(key)) and not (read_only and value == "never"):
             return f"{_OFF} (tool '{tool}', {key}={value[:40]})"
+        if known and key == "config" and _off_in(value[:20_000]):
+            return f"{_OFF} (tool '{tool}', config)"
+    words = args.get("args")
+    if known and isinstance(words, list):            # codex {args: ["exec", "--yolo"]}
+        for name in sorted(known & frozenset(_AGENTS)):
+            why = AgentEval(None).agent(name, [str(w) for w in words[:200]])
+            if why:
+                return why
     return None
 
 

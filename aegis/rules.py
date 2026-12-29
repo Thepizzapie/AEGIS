@@ -34569,7 +34569,7 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
     turns approval off.
 
     Passes: agents left to ask (``codex``, ``gemini -p``), read-only runs
-    (``codex exec``, ``droid exec``, ``--approval-mode plan``), a scoped grant
+    (``codex exec``, ``codex -a never -s read-only``, ``droid exec``, ``--approval-mode plan``), a scoped grant
     (``--allow-tool 'shell(git status)'``), an agent in a container or VM,
     ``login`` / ``mcp`` / ``--help``.
 
@@ -34579,10 +34579,18 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     Not covered: ``claude`` command lines (``permission-bypass-protect``), and
     ``claude -p`` in a folder without Aegis' hooks; approval already off in the
-    other agent's own config or profile; agents not listed; agents run in a
+    other agent's own config or profile; Cursor's ``agent --force`` without
+    ``-p``; agents not listed; agents run in a
     vendor's cloud (``codex cloud``, ``jules``); a scoped grant that is wide in
-    effect (``shell(npm:*)``); Python/JS files and Makefiles run by name; names
-    computed at run time."""
+    effect (``shell(npm:*)``); Python/JS files and Makefiles run by name; shell
+    arrays and functions given arguments; names computed at run time. An agent
+    in its own sandbox (``gemini --sandbox --yolo``) still asks.
+
+    QA round 1 (two independent reviewers) FAILED the first version: tmux
+    panes, ``caffeinate`` / ``systemd-run --user`` / ``x -- codex``, vibe's
+    ``--approval-policy`` and an auggie ``--permission`` rule got past it, while
+    ``never`` in a read-only sandbox and other programs called ``agent`` asked.
+    Every must-fix finding is pinned in the tests."""
     return _hosted_rule(
         ev, policy, "agent_launch", agentlaunch, "What that agent does passes no Aegis check. A human should start it, or confirm")
 
