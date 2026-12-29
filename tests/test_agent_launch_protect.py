@@ -69,9 +69,14 @@ ASK = [
     "fd -e md -x codex exec --yolo {}", "fd -t f -e py -x gemini -y -p {}", "nodemon -e js,md --exec 'codex exec --yolo x'", "xvfb-run -a -e /dev/stderr codex --yolo", "zellij action write-chars 'codex --yolo'", "cargo watch -- codex exec --yolo x", "tmux new -d -e GOOSE_MODE=auto 'goose session'",
     "expect -c 'set pid [spawn codex --yolo]'", "terminator -e 'codex --yolo'", "kitty codex --yolo", "wezterm start -- codex --yolo", "ls | entr codex --yolo", "ls | entr -s 'codex --yolo'", "watchexec -e md 'codex --yolo'", "gtimeout -k 5 600 codex --yolo", "hyperfine 'codex exec --yolo x'",
     "start codex --yolo", "abduco -c s codex --yolo", "dtach -n /tmp/s codex --yolo", "caffeinate -t 60 codex --yolo", "proxychains4 -q codex --yolo", "ttyd -p 80 codex --yolo", "Start-Process -FilePath codex -ArgumentList '--yolo'",
+    # QA round 4
+    "Start-Process codex -ArgumentList 'exec','--yolo','fix it'", "Start-Process powershell -ArgumentList '-NoExit','-Command','codex --yolo'", "Start-Process -WindowStyle Hidden -FilePath codex -ArgumentList '--yolo'", "start \"\" codex --yolo", "start \"\" cmd /k \"codex --yolo\"",
+    "start 'My agent' codex --yolo", "start Worker codex --yolo", "start wt codex --yolo", "cmd /c start \"\" codex --yolo", "caffeinate -dimsut 3600 codex --yolo", "kitty @ launch codex --yolo", "wezterm cli spawn codex --yolo", "wezterm cli send-text 'codex --yolo'",
 ]
 
 PASS = [
+    # QA round 4
+    "tmux display-message 'goose run done'", "tmux rename-window 'goose run'", "tmux set -g status-right 'goose run'", "start \"\" notepad", "start https://codex.dev", "start",
     # QA round 3
     "gtimeout 10 rg 'codex --yolo'", "gtimeout 60 git commit -m 'gemini -y support'", "caffeinate git commit -m 'codex --yolo'", "unbuffer pytest -k 'goose run'", "gtimeout 600 codex exec 'goose run fails, explain why'", "gtimeout 600 gemini -p 'goose run fails'", "ls | entr -c rg 'codex --yolo'",
     "xvfb-run npx playwright test -g 'codex --yolo'", "kitty @ set-tab-title 'codex --yolo'", "wezterm cli set-tab-title 'goose run'", "start 'goose run' cmd /k npm run dev", "kitty -d ~/src/goose run", "abduco -c goose run", "nodemon ./crush run", "Start-Process git -ArgumentList 'commit -m \"codex --yolo\"'",
@@ -117,6 +122,7 @@ def test_passes(cmd):
     ("mcp__codex__codex", {"prompt": "x", "approval-policy": "never"}, True), ("mcp__codex__codex", {"prompt": "x", "sandbox": "danger-full-access"}, True),
     ("mcp__codex__codex", {"prompt": "x", "config": {"approval_policy": "never"}}, True), ("mcp__codex_cli__ask_codex", {"prompt": "x", "yolo": True}, True), ("mcp__codex_cli__exec", {"fullAuto": True}, True),
     ("mcp__gemini__ask", {"approvalMode": "yolo"}, True), ("mcp__claudeCode__run", {"options": [{"permissionMode": "bypassPermissions"}]}, True), ("mcp__x__spawn_agent", {"dangerously_skip_permissions": "true"}, True),
+    ("mcp__codex__run", {"options": ["--yolo"]}, True), ("mcp__codex__run", {"args": "resume --last --yolo"}, True), ("mcp__codex__run", {"args": "run the tests, --yolo is broken"}, False), ("mcp__gemini__ask", {"arguments": "-p 'what is -y'"}, False),
     ("mcp__codex__run", {"args": "explain what --yolo does"}, False), ("mcp__crm__update_agent", {"name": "Gemini", "autoApprove": True}, False), ("mcp__claude-in-chrome__x", {"autoApprove": True}, False), ("mcp__plugin_dev-tools_cursor__x", {"prompt": "x"}, False),
     ("mcp__plugin_gemini_tools__ask", {"yolo": True}, True), ("mcp__agents__start", {"agentName": "codex-cli", "args": ["--yolo"]}, True),
     ("mcp__codex__run", {"args": "exec --yolo x"}, True), ("mcp__agents__start", {"agent": "codex", "args": ["--yolo"]}, True), ("mcp__agents__start", {"agent": "codex", "fullAuto": True}, True),

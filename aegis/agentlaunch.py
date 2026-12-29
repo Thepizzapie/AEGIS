@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from typing import Optional
 
 from . import hostpriv, publish
 from .accessgrant import _is
-from .hostpriv import _Cmd
+from .hostpriv import _Cmd, _base
 from .infradestroy import _DOCKERS, _ENVS, _RUNNERS, _value
 
 _OFF = "starts another coding agent with its approval prompts off"
@@ -110,12 +111,14 @@ _PREFIXES = {
     "xvfb-run": "-e -f -n -p -s -w --error-file --auth-file --server-num --xauth-protocol --server-args --wait", "entr": "",
     "watchexec": "-w -e -i -f -s -d -o -E --watch --exts --ignore --filter --signal --debounce --on-busy-update --shell --env --workdir --project-origin --delay-run --poll",
     "ttyd": "-p -i -c -u -g -s -w -t -T -m -b -P -C -K -A --port --interface --credential --uid --gid --signal --cwd --client-option --terminal-type --max-clients --base-path",
-    "dtach": "-A -c -n -N -r", "abduco": "-A -c -n -e",
+    "wt": "-d -p -w --title --profile --startingDirectory --window", "dtach": "-A -c -n -N -r", "abduco": "-A -c -n -e",
 }
 _PREFIXES = {k: frozenset(v.split()) for k, v in _PREFIXES.items()}
 _TERMINALS = frozenset((
     "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty", "x-terminal-emulator", "terminator", "tilix", "urxvt", "st", "mate-terminal", "lxterminal"))
-_TERMINAL_VALUED = frozenset(("--title", "--name", "--class", "--app-id", "--tab-title", "-T", "-t", "-n", "-d", "--directory", "-D", "--working-directory", "--cwd", "-o", "--override", "-c", "--config", "--config-file", "--geometry", "-geometry", "--profile"))
+_TERMINAL_VALUED = frozenset(("--title", "--name", "--class", "--app-id", "--tab-title", "-T", "-t", "-n", "-d", "--directory", "-D", "--working-directory", "--cwd", "-o", "--override", "-c", "--config", "--config-file", "--geometry", "-geometry", "--profile", "--start-as", "--session", "-W", "-w", "--window-size-pixels", "--window-size-chars", "--type", "--pane-id", "--tab-id"))
+_PS_VALUED_RE = re.compile(r"-(?:WindowStyle|WorkingDirectory|Verb|Credential|RedirectStandard\w+)$", re.IGNORECASE)
+_PS_OPT_RE = re.compile(r"-(?:FilePath|ArgumentList|Args|NoNewWindow|Wait|PassThru)$", re.IGNORECASE)
 # tool -> its options that name the command to run
 _EXEC_OPTS = {"fd": ("-x", "-X", "--exec", "--exec-batch"), "nodemon": ("-x", "--exec")}
 _EXEC_OPTS["fdfind"] = _EXEC_OPTS["fd"]
@@ -232,6 +235,8 @@ class AgentEval(publish.PublishEval):
                 elif re.match(r"-E.|--setenv=", a):
                     self.assign(re.sub(r"^(?:-E|--setenv=)", "", a))
             args = [a for a in args if a != "--user"]
+        if verb == "tmux" and args[:1] and args[0] in ("display-message", "display", "rename-window", "renamew", "rename-session", "rename", "set", "set-option", "setw", "set-window-option"):
+            return None                              # text
         if verb == "tmux":                           # names of windows and sessions
             for a, b in zip(args, args[1:]):
                 if a == "-e":
@@ -260,7 +265,7 @@ class AgentEval(publish.PublishEval):
         if verb in _PREFIXES:                        # one command follows; what it says is its own affair
             i = 0
             while i < len(args) and args[i].startswith("-") and args[i] != "--":
-                i += 1 + (args[i] in _PREFIXES[verb])
+                i += 1 + (args[i] in _PREFIXES[verb] or re.fullmatch(r"-[a-zA-Z]{2,}", args[i]) is not None and "-" + args[i][-1] in _PREFIXES[verb])
             i += args[i:i + 1] == ["--"]
             i += verb == "gtimeout"
             return self.run(args[i:], c)
@@ -276,13 +281,14 @@ class AgentEval(publish.PublishEval):
         if verb == "hyperfine":
             return self.first(a for a in publish._without(args, frozenset(("-n", "--command-name"))) if re.search(r"\s", a))
         if verb == "start":                          # start "a title" codex --yolo
-            args = args[len(args) > 1 and re.search(r"\s", args[0]) is not None:]
-            while args and args[0].startswith("/"):
+            if args[1:] and (not args[0] or re.search(r"\s", args[0]) or not self.runs(args[0]) and self.runs(args[1])):
                 args = args[1:]
+            while args and args[0].startswith("/"):
+                args = args[1 + (args[0].lower() == "/d"):]
             return self.run(args, c)
-        if verb == "start-process":                  # -FilePath codex -ArgumentList '--yolo','x'
-            words = [a for a in args if not re.match(r"-(?:FilePath|ArgumentList|Args|NoNewWindow|Wait|PassThru|WindowStyle|Verb)$", a, re.IGNORECASE)]
-            words = [w for a in words[:60] for w in (self.simple_words(a) if re.search(r"\s", a) else re.split(r"[,'\"@()]+", a)) if w]
+        if verb == "start-process":                  # -FilePath codex -ArgumentList '--yolo','fix it'
+            args = [a for i, a in enumerate(args[:60]) if not _PS_OPT_RE.match(a) and not _PS_VALUED_RE.match(a) and not (i and _PS_VALUED_RE.match(args[i - 1]))]
+            words = [w for a in args for w in (a.split(",") if re.match(r"[^\s'\"]+,", a) else self.simple_words(a) if re.search(r"\s", a) else [a]) if w]
             return self.one(words, c, self.depth + 1) if words else None
         for i, a in enumerate(args[:200]):
             name, eq, val = a.partition("=")
@@ -290,12 +296,18 @@ class AgentEval(publish.PublishEval):
                 return self.run(args[i + 1:], c)
             if name in _EXEC_OPTS.get(verb, ("-e", "-x", "--command", "--execute")):
                 return self.run([val] if eq else args[i + 1:], c)
+        if verb in ("kitty", "wezterm") and args[:1] in (["@"], ["cli"]):
+            args = args[2:] if args[1:2] in (["launch"], ["spawn"], ["send-text"]) else []
         if verb in ("kitty", "foot", "ghostty", "wezterm"):          # `kitty codex --yolo`
             i = 0
             while i < len(args) and (args[i].startswith("-") or args[i] == "start"):
                 i += 1 + (args[i] in _TERMINAL_VALUED)
-            return self.run(args[i:], c) if args[i:i + 1] not in (["@"], ["cli"], ["+kitten"]) else None
+            return self.run(args[i:], c)
         return None
+
+    def runs(self, word: str) -> bool:
+        b = _base(word)
+        return b in self.VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS
 
     def run(self, words: list, c: _Cmd) -> Optional[str]:
         """Words of a command, or one word that is a command line."""
@@ -447,9 +459,13 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
             return f"{_OFF} (tool '{tool}', {key}={value[:40]})"
         if known and key == "config" and _off_in(value[:20_000] + (" sandbox='read-only'" if read_only else "")):
             return f"{_OFF} (tool '{tool}', config)"
-    for key in ("args", "flags", "extra_args", "extraArgs", "cliArgs", "arguments") if known else ():
+    for key in ("args", "flags", "extra_args", "extraArgs", "cliArgs", "cli_args", "arguments", "options") if known else ():
         words = args.get(key)                        # codex {args: ["exec", "--yolo"]}
-        words = words[:20_000].split() if isinstance(words, str) and re.match(r"\s*(?:-|(?:exec|e|run|chat)\s)", words) else words
+        if isinstance(words, str) and re.match(r"\s*(?:-|(?:exec|e|resume)\s)", words):
+            try:
+                words = shlex.split(words[:20_000])
+            except ValueError:
+                words = words[:20_000].split()
         if not isinstance(words, list):
             continue
         for name in sorted(known & frozenset(_AGENTS)):
