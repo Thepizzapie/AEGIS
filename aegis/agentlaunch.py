@@ -116,7 +116,7 @@ _PREFIXES = {
 _PREFIXES = {k: frozenset(v.split()) for k, v in _PREFIXES.items()}
 _TERMINALS = frozenset((
     "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty", "x-terminal-emulator", "terminator", "tilix", "urxvt", "st", "mate-terminal", "lxterminal"))
-_TERMINAL_VALUED = frozenset(("--title", "--name", "--class", "--app-id", "--tab-title", "-T", "-t", "-n", "-d", "--directory", "-D", "--working-directory", "--cwd", "-o", "--override", "-c", "--config", "--config-file", "--geometry", "-geometry", "--profile", "--start-as", "--session", "-W", "-w", "--window-size-pixels", "--window-size-chars", "--type", "--pane-id", "--tab-id"))
+_TERMINAL_VALUED = frozenset(("--title", "--name", "--class", "--app-id", "--tab-title", "-T", "-t", "-n", "-d", "--directory", "-D", "--working-directory", "--cwd", "-o", "--override", "-c", "--config", "--config-file", "--geometry", "-geometry", "--profile", "--start-as", "--session", "-W", "-w", "--window-size-pixels", "--window-size-chars", "--type", "--match", "--location", "--percent", "--pane-id", "--tab-id"))
 _TMUX_TEXT = frozenset(("display-message", "display", "rename-window", "renamew", "rename-session", "rename", "set", "set-option", "setw", "set-window-option"))
 _PS_VALUED_RE = re.compile(r"-(?:WindowStyle|WorkingDirectory|Verb|Credential|RedirectStandard\w+)$", re.IGNORECASE)
 _PS_OPT_RE = re.compile(r"-(?:FilePath|ArgumentList|Args|NoNewWindow|Wait|PassThru)$", re.IGNORECASE)
@@ -192,6 +192,14 @@ def _said(args: list, name: str) -> bool:
     return any(a == name and not (i and args[i - 1] in ("-p", "--prompt", "-m", "--message", "--msg", "-i", "-t", "--text")) for i, a in enumerate(args))
 
 
+def _typed(text: str) -> str:
+    """`codex --yolo\\n`: without the Enter at its end."""
+    end = len(text)
+    while text.endswith(("\\n", "\\r"), 0, end):
+        end -= 2
+    return text[:end]
+
+
 def _closed(permission: str) -> bool:
     """OPENCODE_PERMISSION that denies, or asks about, everything."""
     try:
@@ -242,7 +250,7 @@ class AgentEval(publish.PublishEval):
                 text = a in _TMUX_TEXT if text is None else text
                 if not text:
                     kept.append(a)
-                if a == ";":
+                if a.endswith(";"):                  # `rename-window x\; send-keys ..` too
                     text = None
             args = kept
             for a, b in zip(args, args[1:]):
@@ -309,7 +317,7 @@ class AgentEval(publish.PublishEval):
             if name in _EXEC_OPTS.get(verb, ("-e", "-x", "--command", "--execute")):
                 return self.run([val] if eq else args[i + 1:], c)
         if verb in ("kitty", "wezterm") and args[:1] in (["@"], ["cli"]):
-            args = [re.sub(r"(?:\\[nr])+$", "", a) for a in args[2:60]] if args[1:2] in (["launch"], ["spawn"], ["split-pane"], ["send-text"]) else []
+            args = [_typed(a) for a in args[2:60]] if args[1:2] in (["launch"], ["spawn"], ["split-pane"], ["send-text"]) else []
         if verb in ("kitty", "foot", "ghostty", "wezterm"):          # `kitty codex --yolo`
             i = 0
             while i < len(args) and (args[i].startswith("-") or args[i] == "start"):
@@ -352,8 +360,15 @@ class AgentEval(publish.PublishEval):
             return self.package(verb, args, c) or self.module(args, c)
         if verb in ("tsx", "ts-node") and self.depth < hostpriv._MAX_DEPTH:
             return self.code("\n".join([a for a in args if re.search(r"[\s(]", a)] + [c.stdin or ""]), self.depth + 1)
-        if verb == "=" or args[:1] == ["="]:         # PowerShell: `$r = codex exec --yolo x`
-            return self.one(args[verb != "=":], c, self.depth + 1)
+        env = re.match(r"\W?env:(\w+)$", verb)
+        if env and args[:1] == ["="]:                # PowerShell: `$env:GOOSE_MODE = 'auto'`
+            self.assign(env.group(1).upper() + "=" + "".join(args[1:2]))
+            return None
+        if verb in ("=", "+=") or args[:1] in (["="], ["+="]):         # `$r = codex exec --yolo x`
+            return self.one(args[verb not in ("=", "+="):], c, self.depth + 1)
+        glued = re.match(r"[^\w/.-]\{?\w+\}?\+?=(.*)$", verb)
+        if glued:                                    # `$r=codex exec --yolo x`
+            return self.one([glued.group(1)] * bool(glued.group(1)) + args, c, self.depth + 1)
         if verb == "alias":
             return next(filter(None, (self.text(a.partition("=")[2], self.depth + 1) for a in args[:40] if "=" in a)), None)
         if verb == "git":
