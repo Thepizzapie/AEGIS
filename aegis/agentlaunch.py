@@ -23,7 +23,7 @@ from typing import Optional
 
 from . import hostpriv, publish
 from .accessgrant import _is
-from .hostpriv import _Cmd, _base
+from .hostpriv import _Cmd
 from .infradestroy import _DOCKERS, _ENVS, _RUNNERS, _value
 
 _OFF = "starts another coding agent with its approval prompts off"
@@ -79,7 +79,7 @@ _VARS = {
     "VIBE_BYPASS_TOOL_PERMISSIONS": (("vibe",), _TRUE), "VIBE_DEFAULT_APPROVAL_POLICY": (("vibe",), _VIBE),
     "AIDER_YES_ALWAYS": (("aider",), _TRUE), "AIDER_YES": (("aider",), _TRUE),
 }
-_VAR_CODE_RE = re.compile(r"\b(" + "|".join(_VARS) + r")\b['\"]?\]?\s{0,9}(?:=>|[:=,])\s{0,9}(?:(['\"])(.{1,400}?)\2|(true|1)\b)")
+_VAR_CODE_RE = re.compile(r"(?<!getenv\(['\"])(?<!\.get\(['\"])\b(" + "|".join(_VARS) + r")\b['\"]?\]?\s{0,9}(?:=>|[:=,])\s{0,9}(?:(['\"])(.{1,400}?)\2|(true|1)\b)")
 _VARS = {k: (who, re.compile(v)) for k, (who, v) in _VARS.items()}
 # a subcommand that looks after the CLI and starts no agent
 _KEEPS = {
@@ -104,18 +104,28 @@ _PACKAGES = {
 # only look: `goose run --recipe x --explain`
 _LOOKS = {"goose": {"--explain", "--render-recipe"}, "aider": {"--dry-run", "--show-prompts", "--show-repo-map", "--just-check-update"}}
 # programs that open a terminal, watch files, or otherwise run what follows
-_LAUNCHERS = frozenset((
-    "caffeinate", "gtimeout", "unbuffer", "xvfb-run", "dbus-run-session", "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty",
-    "watchexec", "entr", "nodemon", "pm2", "fd", "fdfind", "hyperfine", "expect", "osascript", "start", "start-process", "zellij", "dtach", "abduco", "firejail", "proxychains", "proxychains4", "ttyd"))
-# options that name a window or a process: talk, not a command
-_LABELS = frozenset(("--name", "--title", "--tab-title", "--command-name", "--class", "--app-id", "--namespace", "-T"))
-_SHORT_NAME = frozenset(("pm2", "hyperfine", "zellij", "xterm"))                    # `-n x` too
-_EXEC_OPTS = frozenset(("-e", "-x", "-X", "--command", "--execute", "--exec", "--exec-batch"))
+# prefix -> its options that take the next word; one command follows, and only that is judged
+_PREFIXES = {
+    "caffeinate": "-t -w", "gtimeout": "-k -s --kill-after --signal", "unbuffer": "", "dbus-run-session": "--config-file --dbus-daemon", "firejail": "", "proxychains": "-f", "proxychains4": "-f",
+    "xvfb-run": "-e -f -n -p -s -w --error-file --auth-file --server-num --xauth-protocol --server-args --wait", "entr": "",
+    "watchexec": "-w -e -i -f -s -d -o -E --watch --exts --ignore --filter --signal --debounce --on-busy-update --shell --env --workdir --project-origin --delay-run --poll",
+    "ttyd": "-p -i -c -u -g -s -w -t -T -m -b -P -C -K -A --port --interface --credential --uid --gid --signal --cwd --client-option --terminal-type --max-clients --base-path",
+    "dtach": "-A -c -n -N -r", "abduco": "-A -c -n -e",
+}
+_PREFIXES = {k: frozenset(v.split()) for k, v in _PREFIXES.items()}
+_TERMINALS = frozenset((
+    "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty", "x-terminal-emulator", "terminator", "tilix", "urxvt", "st", "mate-terminal", "lxterminal"))
+_TERMINAL_VALUED = frozenset(("--title", "--name", "--class", "--app-id", "--tab-title", "-T", "-t", "-n", "-d", "--directory", "-D", "--working-directory", "--cwd", "-o", "--override", "-c", "--config", "--config-file", "--geometry", "-geometry", "--profile"))
+# tool -> its options that name the command to run
+_EXEC_OPTS = {"fd": ("-x", "-X", "--exec", "--exec-batch"), "nodemon": ("-x", "--exec")}
+_EXEC_OPTS["fdfind"] = _EXEC_OPTS["fd"]
+_LAUNCHERS = frozenset(_PREFIXES) | _TERMINALS | frozenset(_EXEC_OPTS) | frozenset(("pm2", "hyperfine", "expect", "osascript", "start", "start-process", "zellij"))
+_PM2_LABELS = frozenset(("--name", "-n", "--namespace"))
 _PM2_VALUED = frozenset(("-i", "--instances", "--interpreter", "--node-args", "--cwd", "--watch-delay", "--max-memory-restart", "-l", "--log", "-o", "--output", "-e", "--error", "--cron", "--cron-restart", "--restart-delay", "--ignore-watch", "--env", "--user", "-u"))
-_OSA_RE = re.compile(r'\b(?:do (?:shell )?script|write text)\s+"((?:\\.|[^"\\]){1,4000})"')
-_SPAWN_RE = re.compile(r"(?:^|[;{\n])\s*spawn\s+((?:-\w+\s+)*)([^;\n}]+)")
+_OSA_RE = re.compile(r'\b(?:do (?:shell )?script|write text|default profile command)\s{1,9}\(?"((?:\\.|[^"\\]){1,4000})"')
+_SPAWN_RE = re.compile(r"(?:^|[;{\[\n])[ \t]{0,40}spawn[ \t]{1,40}((?:-\w+[ \t]+){0,5})([^;\n}\]]+)")
 # `rm -- x`: what follows is a file or a filter
-_OPERANDS = hostpriv._READERS | hostpriv._WRITERS | hostpriv._COPIERS | frozenset(("rm", "mv", "cp", "ag", "ack", "cargo", "pytest", "go", "sort", "touch", "mkdir", "kill", "pkill", "pgrep"))
+_OPERANDS = hostpriv._READERS | hostpriv._WRITERS | hostpriv._COPIERS | frozenset(("rm", "mv", "cp", "ag", "ack", "pytest", "go", "sort", "touch", "mkdir", "kill", "pkill", "pgrep"))
 VERBS = frozenset(_AGENTS) | _RUNNERS | _ENVS | frozenset(("agent", "cursor", "gh", "acli", "cross-env", "cross-env-shell")) | _LAUNCHERS
 
 _NAME = (r"codex|gemini|qwen|llxprt|iflow|cursor(?:-agent)?|copilot|opencode(?:-ai)?|kilo(?:code)?|amp|ampcode|crush|droid|cline|cn|continuedev|q|qchat|kiro-cli(?:-chat)?|aider(?:-chat)?|goose|auggie"
@@ -223,7 +233,10 @@ class AgentEval(publish.PublishEval):
                     self.assign(re.sub(r"^(?:-E|--setenv=)", "", a))
             args = [a for a in args if a != "--user"]
         if verb == "tmux":                           # names of windows and sessions
-            args = publish._without(args, frozenset(("-n", "-s", "-T")))
+            for a, b in zip(args, args[1:]):
+                if a == "-e":
+                    self.assign(b)
+            args = publish._without(args, frozenset(("-n", "-s", "-T", "-t")))
         return super().carrier(verb, args, c, depth)
 
     def code(self, src: str, depth: int) -> Optional[str]:
@@ -244,32 +257,44 @@ class AgentEval(publish.PublishEval):
             return self.first(re.sub(r"\\(.)", r"\1", m.group(1)) for m in _OSA_RE.finditer(said))
         if verb == "expect":
             return self.first(m.group(2) for m in _SPAWN_RE.finditer(said))
-        labels = _LABELS | {"-n"} if verb in _SHORT_NAME else _LABELS
+        if verb in _PREFIXES:                        # one command follows; what it says is its own affair
+            i = 0
+            while i < len(args) and args[i].startswith("-") and args[i] != "--":
+                i += 1 + (args[i] in _PREFIXES[verb])
+            i += args[i:i + 1] == ["--"]
+            i += verb == "gtimeout"
+            return self.run(args[i:], c)
         if verb == "pm2":
             own, rest = (args[:args.index("--")], args[args.index("--") + 1:]) if "--" in args else (args, [])
-            words = [a for a in publish._without(own, labels | _PM2_VALUED) if not a.startswith("-")]
+            words = [a for a in publish._without(own, _PM2_LABELS | _PM2_VALUED) if not a.startswith("-")]
             if words[:1] != ["start"] or not words[1:]:
                 return None
             return self.run([words[1]] + (rest or own[own.index(words[1]) + 1:]), c)
-        if verb == "zellij" and "--" not in args:
-            return None
-        if verb in ("start", "start-process"):       # Start-Process codex -ArgumentList '--yolo','x'
-            args = [w for a in args[:60] for w in re.split(r"[\s,'\"@()]+", a) if w]
-        args = publish._without(args, labels)
-        for i, a in enumerate(args[:60]):
+        if verb == "zellij":
+            at = args.index("--") + 1 if "--" in args else args.index("write-chars") + 1 if "write-chars" in args else len(args)
+            return self.run(args[at:], c)
+        if verb == "hyperfine":
+            return self.first(a for a in publish._without(args, frozenset(("-n", "--command-name"))) if re.search(r"\s", a))
+        if verb == "start":                          # start "a title" codex --yolo
+            args = args[len(args) > 1 and re.search(r"\s", args[0]) is not None:]
+            while args and args[0].startswith("/"):
+                args = args[1:]
+            return self.run(args, c)
+        if verb == "start-process":                  # -FilePath codex -ArgumentList '--yolo','x'
+            words = [a for a in args if not re.match(r"-(?:FilePath|ArgumentList|Args|NoNewWindow|Wait|PassThru|WindowStyle|Verb)$", a, re.IGNORECASE)]
+            words = [w for a in words[:60] for w in (self.simple_words(a) if re.search(r"\s", a) else re.split(r"[,'\"@()]+", a)) if w]
+            return self.one(words, c, self.depth + 1) if words else None
+        for i, a in enumerate(args[:200]):
             name, eq, val = a.partition("=")
-            if a == "--":
+            if verb in _TERMINALS and a == "--":
                 return self.run(args[i + 1:], c)
-            if name in _EXEC_OPTS and not (verb == "caffeinate" or verb == "watchexec"):
+            if name in _EXEC_OPTS.get(verb, ("-e", "-x", "--command", "--execute")):
                 return self.run([val] if eq else args[i + 1:], c)
-        if verb in ("fd", "fdfind"):
-            return None
-        for i, a in enumerate(args[:60]):
-            b = _base(a)
-            if re.search(r"\s", a) or b in self.VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b):
-                why = self.run(args[i:], c)
-                if why:
-                    return why
+        if verb in ("kitty", "foot", "ghostty", "wezterm"):          # `kitty codex --yolo`
+            i = 0
+            while i < len(args) and (args[i].startswith("-") or args[i] == "start"):
+                i += 1 + (args[i] in _TERMINAL_VALUED)
+            return self.run(args[i:], c) if args[i:i + 1] not in (["@"], ["cli"], ["+kitten"]) else None
         return None
 
     def run(self, words: list, c: _Cmd) -> Optional[str]:
@@ -326,7 +351,7 @@ class AgentEval(publish.PublishEval):
             why = why or self.env_runner(verb, args, c)
             if why:
                 return why
-        if "--" in args and verb not in VERBS and verb not in hostpriv._CARRIERS and verb not in _OPERANDS:
+        if "--" in args and verb not in VERBS and verb not in hostpriv._CARRIERS and verb not in _OPERANDS and not (verb == "cargo" and args[0] != "watch"):
             return self.one(args[args.index("--") + 1:], c, self.depth + 1)
         if verb == "bun":
             why = self.package(verb, args, c)
@@ -409,12 +434,12 @@ def _settings(v, depth: int = 0):
 
 def tool_reason(tool: str, args: dict) -> Optional[str]:
     """`mcp__codex__codex {"approval-policy": "never"}`"""
-    name = re.sub(r"__(?:claude_ai|plugin_[a-z]+)_", "__", str(tool or ""))              # who installed the server
-    names = set(publish._split_name(name.replace("_", " ")))
-    if not names & (_MCP_AGENT | _MCP_GENERIC) or not isinstance(args, dict):
+    name = re.sub(r"__(?:claude_ai|claude-in|plugin_[a-z-]+)[_-]", "__", str(tool or ""))              # who installed the server
+    names, every = (set(publish._split_name(re.sub(r"[_-]", " ", n))) for n in (name, str(tool or "")))
+    if not (names | every) & (_MCP_AGENT | _MCP_GENERIC) or not isinstance(args, dict):
         return None
     if names & _MCP_GENERIC:                         # start {agent: "codex", args: ["--yolo"]}
-        names |= {str(args.get(k)).lower() for k in ("agent", "cli", "provider", "agent_type", "agentType", "type", "name")} & _MCP_AGENT
+        names |= {re.sub(r"-cli$", "", str(args.get(k)).lower()) for k in ("agent", "cli", "provider", "agent_type", "agentType", "agentName", "agent_name", "tool")} & _MCP_AGENT
     known, pairs = names & _MCP_AGENT, list(_settings(args))
     read_only = any(k.startswith("sandbox") and v == "read-only" for k, v in pairs)
     for key, value in pairs:
@@ -422,9 +447,9 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
             return f"{_OFF} (tool '{tool}', {key}={value[:40]})"
         if known and key == "config" and _off_in(value[:20_000] + (" sandbox='read-only'" if read_only else "")):
             return f"{_OFF} (tool '{tool}', config)"
-    for key in ("args", "flags", "extra_args", "extraArgs", "options") if known else ():
+    for key in ("args", "flags", "extra_args", "extraArgs", "cliArgs", "arguments") if known else ():
         words = args.get(key)                        # codex {args: ["exec", "--yolo"]}
-        words = words[:20_000].split() if isinstance(words, str) else words
+        words = words[:20_000].split() if isinstance(words, str) and re.match(r"\s*(?:-|(?:exec|e|run|chat)\s)", words) else words
         if not isinstance(words, list):
             continue
         for name in sorted(known & frozenset(_AGENTS)):

@@ -34582,8 +34582,8 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
     other agent's own config or profile; Cursor's ``agent --force`` without
     ``-p``; agents not listed; agents run in a
     vendor's cloud (``codex cloud``, ``jules``); a scoped grant that is wide in
-    effect (``shell(npm:*)``); Python/JS files and Makefiles run by name; shell
-    arrays and functions given arguments; names computed at run time. An agent
+    effect (``shell(npm:*)``); Python/JS files and Makefiles run by name;
+    arguments kept in a shell array or given to a shell function; names computed at run time. An agent
     in its own sandbox (``gemini --sandbox --yolo``) still asks.
 
     QA round 1 (two independent reviewers) FAILED the first version: tmux
@@ -34592,8 +34592,9 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``never`` in a read-only sandbox and other programs called ``agent`` asked.
     Round 2 FAILED on the fix: window and process names (``pm2 start npm
     --name goose -- run dev``) were read as commands, and a window named after
-    the agent hid the one it ran. Every must-fix finding is pinned in the
-    tests."""
+    the agent hid the one it ran. Round 3 FAILED: ``gtimeout 9 rg "codex
+    --yolo"`` asked, ``fd -e md -x codex --yolo`` did not, and one slow input.
+    Every must-fix finding is pinned in the tests."""
     return _hosted_rule(
         ev, policy, "agent_launch", agentlaunch, "What that agent does passes no Aegis check. A human should start it, or confirm")
 

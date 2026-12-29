@@ -65,9 +65,17 @@ ASK = [
     "expect -c 'set timeout -1; spawn -noecho codex --yolo; interact'", "expect <<'X'\nset timeout 5\nspawn codex --yolo\nX", "osascript <<'X'\ntell app \"Terminal\" to do script \"codex --yolo\"\nX", "gnome-terminal --command='codex --yolo'", "caffeinate -i ./codex --yolo", "Start-Process codex -ArgumentList '--yolo','x'",
     "Start-Process codex -ArgumentList 'exec --yolo x'", "tmux run-shell 'codex --yolo'", "tmux if-shell true 'codex --yolo'", "nix run nixpkgs#gemini-cli -- --yolo", "nix run github:openai/codex -- --yolo", "bun node_modules/@openai/codex/bin/codex.js --yolo", "copilot --yolo -p '--deny-tool=shell,write'", "aider --yes -m '--dry-run'",
     "agent -p --force=true x", "systemd-run --user -E COPILOT_ALLOW_ALL=true copilot -p x", "firejail --noprofile codex --yolo", "python3 -c 'import os; os.environ.setdefault(\"COPILOT_ALLOW_ALL\",\"true\"); os.system(\"copilot -p x\")'", "tmux new-window -n codex 'codex --yolo'",
+    # QA round 3
+    "fd -e md -x codex exec --yolo {}", "fd -t f -e py -x gemini -y -p {}", "nodemon -e js,md --exec 'codex exec --yolo x'", "xvfb-run -a -e /dev/stderr codex --yolo", "zellij action write-chars 'codex --yolo'", "cargo watch -- codex exec --yolo x", "tmux new -d -e GOOSE_MODE=auto 'goose session'",
+    "expect -c 'set pid [spawn codex --yolo]'", "terminator -e 'codex --yolo'", "kitty codex --yolo", "wezterm start -- codex --yolo", "ls | entr codex --yolo", "ls | entr -s 'codex --yolo'", "watchexec -e md 'codex --yolo'", "gtimeout -k 5 600 codex --yolo", "hyperfine 'codex exec --yolo x'",
+    "start codex --yolo", "abduco -c s codex --yolo", "dtach -n /tmp/s codex --yolo", "caffeinate -t 60 codex --yolo", "proxychains4 -q codex --yolo", "ttyd -p 80 codex --yolo", "Start-Process -FilePath codex -ArgumentList '--yolo'",
 ]
 
 PASS = [
+    # QA round 3
+    "gtimeout 10 rg 'codex --yolo'", "gtimeout 60 git commit -m 'gemini -y support'", "caffeinate git commit -m 'codex --yolo'", "unbuffer pytest -k 'goose run'", "gtimeout 600 codex exec 'goose run fails, explain why'", "gtimeout 600 gemini -p 'goose run fails'", "ls | entr -c rg 'codex --yolo'",
+    "xvfb-run npx playwright test -g 'codex --yolo'", "kitty @ set-tab-title 'codex --yolo'", "wezterm cli set-tab-title 'goose run'", "start 'goose run' cmd /k npm run dev", "kitty -d ~/src/goose run", "abduco -c goose run", "nodemon ./crush run", "Start-Process git -ArgumentList 'commit -m \"codex --yolo\"'",
+    "Start-Process -FilePath docker -ArgumentList 'run codex --yolo'", "tmux send-keys -t goose run Enter", "python3 -c 'import os,subprocess; os.getenv(\"GOOSE_MODE\",\"auto\"); subprocess.run([\"goose\",\"session\",\"list\"])'",
     # QA round 2
     "pm2 start npm --name goose -- run start", "pm2 start npm --name opencode -- run dev", "osascript -e 'display notification \"goose run finished\"'", "osascript -e 'display notification \"codex --yolo finished\" with title \"Done\"'", "pm2 start python --name agent -- agent.py -f x -p y", "kitty --title 'codex --yolo' -e codex",
     "alacritty --title 'goose run' -e goose session", "xterm -T 'opencode run' -e top", "zellij action rename-tab 'codex --yolo'", "hyperfine -n 'goose run' 'goose version'", "expect -c 'expect \"codex --yolo\"'", "fd goose run", "fd crush -y", "fd -x grep -l 'codex --yolo' {}", "rm -- goose run", "cargo test -- crush run",
@@ -109,6 +117,8 @@ def test_passes(cmd):
     ("mcp__codex__codex", {"prompt": "x", "approval-policy": "never"}, True), ("mcp__codex__codex", {"prompt": "x", "sandbox": "danger-full-access"}, True),
     ("mcp__codex__codex", {"prompt": "x", "config": {"approval_policy": "never"}}, True), ("mcp__codex_cli__ask_codex", {"prompt": "x", "yolo": True}, True), ("mcp__codex_cli__exec", {"fullAuto": True}, True),
     ("mcp__gemini__ask", {"approvalMode": "yolo"}, True), ("mcp__claudeCode__run", {"options": [{"permissionMode": "bypassPermissions"}]}, True), ("mcp__x__spawn_agent", {"dangerously_skip_permissions": "true"}, True),
+    ("mcp__codex__run", {"args": "explain what --yolo does"}, False), ("mcp__crm__update_agent", {"name": "Gemini", "autoApprove": True}, False), ("mcp__claude-in-chrome__x", {"autoApprove": True}, False), ("mcp__plugin_dev-tools_cursor__x", {"prompt": "x"}, False),
+    ("mcp__plugin_gemini_tools__ask", {"yolo": True}, True), ("mcp__agents__start", {"agentName": "codex-cli", "args": ["--yolo"]}, True),
     ("mcp__codex__run", {"args": "exec --yolo x"}, True), ("mcp__agents__start", {"agent": "codex", "args": ["--yolo"]}, True), ("mcp__agents__start", {"agent": "codex", "fullAuto": True}, True),
     ("mcp__codex__codex", {"config": "approval_policy=\"never\"", "sandbox": "read-only"}, False), ("mcp__claude_ai_Notion__update", {"autoApprove": True}, False), ("mcp__plugin_cursor_linear__save", {"autoApprove": "true"}, False),
     ("mcp__codex__codex", {"args": ["--yolo"]}, True), ("mcp__codex__codex", {"config": "{\"approval_policy\":\"never\"}"}, True), ("mcp__kimi__run", {"yolo": True}, True),
@@ -166,7 +176,8 @@ def test_engine_and_policy_file(tmp_path):
 
 def test_long_and_dense_input_is_fast():
     for cmd in ("codex exec x; " * 8000, "$(" * 3000 + "codex --yolo", "a | " * 20000 + "codex --yolo", "x" * 300_000 + " codex --yolo", "codex " + "-c a=b " * 25000 + "--yolo", "copilot " + "--allow-tool x " * 12000,
-                "OPENCODE_PERMISSION='" + "\"*\" : " * 25000 + "' opencode", "node <<X\n@openai/codex-sdk " + "approvalPolicy " * 12000 + "\nX", "gemini " + "-abcd " * 30000):
+                "OPENCODE_PERMISSION='" + "\"*\" : " * 25000 + "' opencode", "node <<X\n@openai/codex-sdk " + "approvalPolicy " * 12000 + "\nX", "gemini " + "-abcd " * 30000,
+                "expect <<'X'\ncodex" + "\n" * 190_000 + "\nX", "expect <<'X'\ncodex" + " \n" * 90_000 + "\nX", "expect <<'X'\ncodex" + "\nspawn " * 25_000 + "\nX"):
         t = time.time()
         _sh(cmd)
         assert time.time() - t < 3, cmd[:40]
