@@ -17,12 +17,13 @@ a container is what the vendors recommend, and is not judged.
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Optional
 
 from . import hostpriv, publish
 from .accessgrant import _is
-from .hostpriv import _Cmd, _bin
+from .hostpriv import _Cmd, _base
 from .infradestroy import _DOCKERS, _ENVS, _RUNNERS, _value
 
 _OFF = "starts another coding agent with its approval prompts off"
@@ -78,7 +79,7 @@ _VARS = {
     "VIBE_BYPASS_TOOL_PERMISSIONS": (("vibe",), _TRUE), "VIBE_DEFAULT_APPROVAL_POLICY": (("vibe",), _VIBE),
     "AIDER_YES_ALWAYS": (("aider",), _TRUE), "AIDER_YES": (("aider",), _TRUE),
 }
-_VAR_CODE_RE = re.compile(r"\b(" + "|".join(_VARS) + r")\b['\"]?\]?\s{0,9}[:=]\s{0,9}['\"]([^'\"\n]{1,200})['\"]")
+_VAR_CODE_RE = re.compile(r"\b(" + "|".join(_VARS) + r")\b['\"]?\]?\s{0,9}(?:=>|[:=,])\s{0,9}(?:(['\"])(.{1,400}?)\2|(true|1)\b)")
 _VARS = {k: (who, re.compile(v)) for k, (who, v) in _VARS.items()}
 # a subcommand that looks after the CLI and starts no agent
 _KEEPS = {
@@ -105,19 +106,28 @@ _LOOKS = {"goose": {"--explain", "--render-recipe"}, "aider": {"--dry-run", "--s
 # programs that open a terminal, watch files, or otherwise run what follows
 _LAUNCHERS = frozenset((
     "caffeinate", "gtimeout", "unbuffer", "xvfb-run", "dbus-run-session", "xterm", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "ghostty",
-    "watchexec", "entr", "nodemon", "pm2", "fd", "fdfind", "hyperfine", "expect", "osascript", "start", "start-process", "zellij", "dtach", "abduco"))
+    "watchexec", "entr", "nodemon", "pm2", "fd", "fdfind", "hyperfine", "expect", "osascript", "start", "start-process", "zellij", "dtach", "abduco", "firejail", "proxychains", "proxychains4", "ttyd"))
+# options that name a window or a process: talk, not a command
+_LABELS = frozenset(("--name", "--title", "--tab-title", "--command-name", "--class", "--app-id", "--namespace", "-T"))
+_SHORT_NAME = frozenset(("pm2", "hyperfine", "zellij", "xterm"))                    # `-n x` too
+_EXEC_OPTS = frozenset(("-e", "-x", "-X", "--command", "--execute", "--exec", "--exec-batch"))
+_PM2_VALUED = frozenset(("-i", "--instances", "--interpreter", "--node-args", "--cwd", "--watch-delay", "--max-memory-restart", "-l", "--log", "-o", "--output", "-e", "--error", "--cron", "--cron-restart", "--restart-delay", "--ignore-watch", "--env", "--user", "-u"))
+_OSA_RE = re.compile(r'\b(?:do (?:shell )?script|write text)\s+"((?:\\.|[^"\\]){1,4000})"')
+_SPAWN_RE = re.compile(r"(?:^|[;{\n])\s*spawn\s+((?:-\w+\s+)*)([^;\n}]+)")
+# `rm -- x`: what follows is a file or a filter
+_OPERANDS = hostpriv._READERS | hostpriv._WRITERS | hostpriv._COPIERS | frozenset(("rm", "mv", "cp", "ag", "ack", "cargo", "pytest", "go", "sort", "touch", "mkdir", "kill", "pkill", "pgrep"))
 VERBS = frozenset(_AGENTS) | _RUNNERS | _ENVS | frozenset(("agent", "cursor", "gh", "acli", "cross-env", "cross-env-shell")) | _LAUNCHERS
 
 _NAME = (r"codex|gemini|qwen|llxprt|iflow|cursor(?:-agent)?|copilot|opencode(?:-ai)?|kilo(?:code)?|amp|ampcode|crush|droid|cline|cn|continuedev|q|qchat|kiro-cli(?:-chat)?|aider(?:-chat)?|goose|auggie"
          r"|openhands|rovodev|kimi(?:-cli)?|(?:mistral-)?vibe|gptme|mini|mini-swe-agent|(?:open-)?interpreter|agent")
-_NAME_RE = re.compile(r"(?<![\w-])(?:" + _NAME + r")(?![\w-])|claude_agent_sdk|claude-agent-sdk|minisweagent|\b(?:npm|pnpm|yarn|bun)\b", re.IGNORECASE)
+_NAME_RE = re.compile(r"(?<![\w-])(?:" + _NAME + r")(?![\w-])|claude[-_](?:agent|code)[-_]sdk|claude-code|minisweagent|\b(?:npm|pnpm|yarn|bun)\b", re.IGNORECASE)
 _SWITCH_RE = re.compile(r"--(?:yolo|full-auto|dangerously-(?:bypass|allow|skip)[\w-]*|allow-all(?:-tools)?|trust-all-tools|yes-always|skip-permissions-unsafe|sysadmin)(?![\w-])|danger-full-access")
 _CODEX_KEY_RE = re.compile(r"^\s*(approval_policy|sandbox_mode)\s*=\s*['\"]?([\w-]+)['\"]?\s*$")
 
 # SDK options in inline code: `startThread({sandboxMode: "danger-full-access"})`
 _SDK_RE = re.compile(r"@openai/codex-sdk|\bcodex_sdk\b|\bopenai_codex\b|claude-agent-sdk|claude_agent_sdk|claude-code-sdk|claude_code_sdk|@anthropic-ai/claude-code\b")
 _KEY_EQ = r"['\"]?\s{0,9}[:=(]\s{0,9}['\"]"
-_SDK_OFF_RE = re.compile(r"\bsandbox(?:_?mode)?" + _KEY_EQ + r"danger-full-access['\"]|\bpermission_?mode" + _KEY_EQ + r"bypassPermissions['\"]", re.IGNORECASE)
+_SDK_OFF_RE = re.compile(r"\bsandbox(?:_?mode)?" + _KEY_EQ + r"danger-full-access['\"]|permission_?mode" + _KEY_EQ + r"bypassPermissions['\"]", re.IGNORECASE)
 _NEVER_RE = re.compile(r"\bapproval_?policy" + _KEY_EQ + r"never['\"]", re.IGNORECASE)
 _READ_ONLY_RE = re.compile(r"\bsandbox(?:_?mode)?" + _KEY_EQ + r"read-only['\"]", re.IGNORECASE)
 
@@ -163,6 +173,20 @@ def _asks_about(args: list, longs: frozenset) -> bool:
                                        for i, a in enumerate(args))
 
 
+def _said(args: list, name: str) -> bool:
+    """The option stands on its own: not a prompt that looks like it."""
+    return any(a == name and not (i and args[i - 1] in ("-p", "--prompt", "-m", "--message", "--msg", "-i", "-t", "--text")) for i, a in enumerate(args))
+
+
+def _closed(permission: str) -> bool:
+    """OPENCODE_PERMISSION that denies, or asks about, everything."""
+    try:
+        said = json.loads(permission[:20_000])
+    except (ValueError, RecursionError):
+        said = permission.strip()
+    return (said.get("*") if isinstance(said, dict) else said) in ("deny", "ask")
+
+
 def _words(args: list) -> list:
     return [a for a in args if not a.startswith("-")]
 
@@ -192,38 +216,78 @@ class AgentEval(publish.PublishEval):
         if verb in _DOCKERS or verb in ("kubectl", "oc", "lxc", "incus", "multipass", "limactl", "vagrant"):
             return None                              # in a container or a VM
         if verb == "systemd-run":                    # its `--user` takes no value
+            for i, a in enumerate(args[:40]):
+                if i and args[i - 1] in ("-E", "--setenv"):
+                    self.assign(a)
+                elif re.match(r"-E.|--setenv=", a):
+                    self.assign(re.sub(r"^(?:-E|--setenv=)", "", a))
             args = [a for a in args if a != "--user"]
+        if verb == "tmux":                           # names of windows and sessions
+            args = publish._without(args, frozenset(("-n", "-s", "-T")))
         return super().carrier(verb, args, c, depth)
 
     def code(self, src: str, depth: int) -> Optional[str]:
         """`env={**os.environ, "GOOSE_MODE": "auto"}`"""
         before = dict(self.vars)
-        self.vars.update((m.group(1), [m.group(2)]) for m in _VAR_CODE_RE.finditer(src))
+        self.vars.update((m.group(1), [m.group(3) or m.group(4)]) for m in _VAR_CODE_RE.finditer(src))
         try:
             return super().code(src, depth)
         finally:
             self.vars = before
 
-    def launcher(self, args: list, c: _Cmd) -> Optional[str]:
+    def launcher(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """`caffeinate -i codex --yolo`, `pm2 start 'codex --yolo'`"""
-        low = self.depth + 1
-        if low > hostpriv._MAX_DEPTH:
+        if self.depth >= hostpriv._MAX_DEPTH:
+            return None
+        said = "\n".join([a for a in args[:60] if re.search(r"\s", a)] + [c.stdin or ""])
+        if verb == "osascript":
+            return self.first(re.sub(r"\\(.)", r"\1", m.group(1)) for m in _OSA_RE.finditer(said))
+        if verb == "expect":
+            return self.first(m.group(2) for m in _SPAWN_RE.finditer(said))
+        labels = _LABELS | {"-n"} if verb in _SHORT_NAME else _LABELS
+        if verb == "pm2":
+            own, rest = (args[:args.index("--")], args[args.index("--") + 1:]) if "--" in args else (args, [])
+            words = [a for a in publish._without(own, labels | _PM2_VALUED) if not a.startswith("-")]
+            if words[:1] != ["start"] or not words[1:]:
+                return None
+            return self.run([words[1]] + (rest or own[own.index(words[1]) + 1:]), c)
+        if verb == "zellij" and "--" not in args:
+            return None
+        if verb in ("start", "start-process"):       # Start-Process codex -ArgumentList '--yolo','x'
+            args = [w for a in args[:60] for w in re.split(r"[\s,'\"@()]+", a) if w]
+        args = publish._without(args, labels)
+        for i, a in enumerate(args[:60]):
+            name, eq, val = a.partition("=")
+            if a == "--":
+                return self.run(args[i + 1:], c)
+            if name in _EXEC_OPTS and not (verb == "caffeinate" or verb == "watchexec"):
+                return self.run([val] if eq else args[i + 1:], c)
+        if verb in ("fd", "fdfind"):
             return None
         for i, a in enumerate(args[:60]):
-            if re.search(r"\s", a):                  # osascript -e '.. do script "codex --yolo"', expect -c 'spawn codex'
-                for t in [re.sub(r"^\s*spawn\s+", "", a)] + re.findall(r'"([^"]{1,4000})"', a)[:20]:
-                    why = self.text(t, low)
-                    if why:
-                        return why
-            elif _bin(a) in self.VERBS or _bin(a) in hostpriv._CARRIERS or _bin(a) in hostpriv._WRAPPERS:
-                return self.one(args[i:], c, low)
+            b = _base(a)
+            if re.search(r"\s", a) or b in self.VERBS or b in hostpriv._CARRIERS or b in hostpriv._WRAPPERS or hostpriv._INTERP_RE.match(b):
+                why = self.run(args[i:], c)
+                if why:
+                    return why
         return None
+
+    def run(self, words: list, c: _Cmd) -> Optional[str]:
+        """Words of a command, or one word that is a command line."""
+        if words and re.search(r"\s", words[0]):
+            return self.text(words[0], self.depth + 1)
+        return self.one(words, c, self.depth + 1) if words else None
+
+    def first(self, texts) -> Optional[str]:
+        return next(filter(None, (self.text(t, self.depth + 1) for t in list(texts)[:40])), None)
 
     def package(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """`deno run -A npm:@openai/codex`, `node node_modules/@openai/codex/bin/codex.js`, `nix run nixpkgs#codex`"""
         for i, a in enumerate(args[:20]):
-            m = re.match(r"npm:(@?[^@\s]+)", a) or re.search(r"(?:^|/)node_modules/((?:@[^/]+/)?[^/]+)/", a) or verb == "nix" and re.search(r"#([\w-]+)$", a)
-            name = m and _PACKAGES.get(m.group(1), m.group(1))
+            m = re.match(r"npm:(@?[^@\s]+)", a) or re.search(r"(?:^|/)node_modules/((?:@[^/]+/)?[^/]+)/", a)
+            name = m and _PACKAGES.get(m.group(1))
+            if verb == "nix":
+                name = re.sub(r"-cli$", "", a.rpartition("#")[2]) if "#" in a else _PACKAGES.get(a)
             if name in _AGENTS:
                 return self.agent(name, [w for w in args[i + 1:] if w != "--"])
         return None
@@ -244,13 +308,13 @@ class AgentEval(publish.PublishEval):
         if verb == "git":
             return self.one(args[args.index("run") + 1:], c, self.depth + 1) if args[:2] == ["bisect", "run"] else None
         if verb in _LAUNCHERS:
-            return self.launcher(args, c)
+            return self.launcher(verb, args, c)
         if verb == "gh" and args[:1] == ["copilot"]:         # `gh copilot -- --yolo`
             verb, args = "copilot", [a for a in args[1:] if a != "--"]
         elif verb == "cursor" and args[:1] == ["agent"]:
             verb, args = "cursor-agent", args[1:]
         elif verb == "agent":                        # its newer name, too common to judge alone
-            said, port = set(args), re.match(r"[\d:.]+$", _value(args, "-p"))
+            said, port = {re.sub(r"=(?:true|1)$", "", a) for a in args}, re.match(r"[\d:.]+$", _value(args, "-p"))
             hit = "--yolo" in said or {"-pf", "-fp"} & said or {"-f", "--force"} & said and {"-p", "--print"} & said and not port
             return f"{_OFF} (`agent`, the Cursor CLI)" if hit and not _asks_about(args, frozenset(("--yolo", "--force", "-f", "-p", "--print"))) else None
         elif verb == "acli" and args[:1] == ["rovodev"]:
@@ -262,19 +326,23 @@ class AgentEval(publish.PublishEval):
             why = why or self.env_runner(verb, args, c)
             if why:
                 return why
-        if "--" in args and verb not in VERBS and verb not in hostpriv._CARRIERS and verb not in hostpriv._READERS:
+        if "--" in args and verb not in VERBS and verb not in hostpriv._CARRIERS and verb not in _OPERANDS:
             return self.one(args[args.index("--") + 1:], c, self.depth + 1)
+        if verb == "bun":
+            why = self.package(verb, args, c)
+            if why:
+                return why
         return self.runner(verb, args, c) if verb in _RUNNERS else None
 
     def agent(self, verb: str, args: list) -> Optional[str]:
         words = _words(args)
-        if _asks_about(args, _AGENTS[verb][0]) or words and args[0] == words[0] and words[0] in _KEEPS.get(verb, ()) or _LOOKS.get(verb, set()) & set(args):
+        if _asks_about(args, _AGENTS[verb][0]) or words and args[0] == words[0] and words[0] in _KEEPS.get(verb, ()) or any(_said(args, w) for w in _LOOKS.get(verb, ())):
             return None
         if verb == "q" and "chat" not in words[:3]:          # kdb+, or another `q`
             return None
         hit = _switched(args, *_AGENTS[verb], _GLUED.get(verb, _GLUED_ELSE))
         if verb == "copilot" and not hit.startswith("--allow-tool ") and {"shell", "write"} <= {
-                w for i, a in enumerate(args) if a.startswith("--deny-tool") for v in [a.partition("=")[2] or "".join(args[i + 1:i + 2])] for w in v.split(",")}:
+                w for i, a in enumerate(args) if a.partition("=")[0] == "--deny-tool" and _said(args[:i + 1], a) for v in [a.partition("=")[2] or "".join(args[i + 1:i + 2])] for w in v.split(",")}:
             return None                              # a denial wins over --allow-all-tools
         if verb == "codex":
             hit = hit or self.codex(args)
@@ -288,8 +356,7 @@ class AgentEval(publish.PublishEval):
         if verb == "goose" and re.match(r"(?i:approve|smart_approve|chat)$", (self.vars.get("GOOSE_MODE") or [""])[0]) or (
                 verb == "crush" and "--normal" in args):
             return None
-        if verb in ("opencode", "kilo", "kilocode") and (_value(args, "--agent") == "plan" or re.search(
-                r"\"\*\"\s*:\s*\"(?:deny|ask)\"|^\s*\"?(?:deny|ask)\"?\s*$", (self.vars.get("OPENCODE_PERMISSION") or [""])[0][:20_000])):
+        if verb in ("opencode", "kilo", "kilocode") and (_value(args, "--agent") == "plan" or _closed((self.vars.get("OPENCODE_PERMISSION") or [""])[0])):
             return None
         if any(_is(args, [w]) for w in _RUNS.get(verb, ())):
             return f"{_ALONE} (`{verb} run`)"
@@ -342,18 +409,24 @@ def _settings(v, depth: int = 0):
 
 def tool_reason(tool: str, args: dict) -> Optional[str]:
     """`mcp__codex__codex {"approval-policy": "never"}`"""
-    names = set(publish._split_name(str(tool or "").replace("_", " ")))
+    name = re.sub(r"__(?:claude_ai|plugin_[a-z]+)_", "__", str(tool or ""))              # who installed the server
+    names = set(publish._split_name(name.replace("_", " ")))
     if not names & (_MCP_AGENT | _MCP_GENERIC) or not isinstance(args, dict):
         return None
+    if names & _MCP_GENERIC:                         # start {agent: "codex", args: ["--yolo"]}
+        names |= {str(args.get(k)).lower() for k in ("agent", "cli", "provider", "agent_type", "agentType", "type", "name")} & _MCP_AGENT
     known, pairs = names & _MCP_AGENT, list(_settings(args))
     read_only = any(k.startswith("sandbox") and v == "read-only" for k, v in pairs)
     for key, value in pairs:
         if any(k.match(key) and v.match(value) for k, v in _MCP_KEYS) and (known or _MCP_PLAIN_RE.match(key)) and not (read_only and value == "never"):
             return f"{_OFF} (tool '{tool}', {key}={value[:40]})"
-        if known and key == "config" and _off_in(value[:20_000]):
+        if known and key == "config" and _off_in(value[:20_000] + (" sandbox='read-only'" if read_only else "")):
             return f"{_OFF} (tool '{tool}', config)"
-    words = args.get("args")
-    if known and isinstance(words, list):            # codex {args: ["exec", "--yolo"]}
+    for key in ("args", "flags", "extra_args", "extraArgs", "options") if known else ():
+        words = args.get(key)                        # codex {args: ["exec", "--yolo"]}
+        words = words[:20_000].split() if isinstance(words, str) else words
+        if not isinstance(words, list):
+            continue
         for name in sorted(known & frozenset(_AGENTS)):
             why = AgentEval(None).agent(name, [str(w) for w in words[:200]])
             if why:

@@ -59,9 +59,19 @@ ASK = [
     "kimi --config '{\"default_yolo\":true}'", "deno run -A npm:@openai/codex --yolo", "npx github:google-gemini/gemini-cli --yolo", "node node_modules/@openai/codex/bin/codex.js --yolo", "nix run nixpkgs#codex -- --yolo", "pm2 start 'codex exec --yolo x'", "fd -x codex exec --yolo {}", "git bisect run codex exec --yolo x",
     "expect -c 'spawn codex --yolo'", "osascript -e 'tell app \"Terminal\" to do script \"codex --yolo\"'", "Start-Process codex -ArgumentList '--yolo'", "alias c='codex --yolo'; c x", "codex -a never -s workspace-write", "copilot --allow-all-tools --deny-tool shell",
     "python3 -c 'import subprocess,os; subprocess.run([\"copilot\",\"-p\",\"x\"], env={**os.environ,\"COPILOT_ALLOW_ALL\":\"true\"})'", "npx tsx -e 'import {Codex} from \"@openai/codex-sdk\"; new Codex().startThread({sandboxMode:\"danger-full-access\"})'",
+    # QA round 2
+    "gnome-terminal --title gemini -- gemini --yolo", "gnome-terminal --title codex -- bash -c 'codex --yolo'", "zellij run --name codex -- codex --yolo", "pm2 start --name codex 'codex exec --yolo x'", "xterm -T codex -e 'codex --yolo'", "pm2 start codex -- --yolo", "pm2 start codex --name w -- exec --yolo x",
+    "node -e 'import {query} from \"@anthropic-ai/claude-code\"; query({options:{permissionMode:\"bypassPermissions\"}})'", "python3 -c 'import claude_agent_sdk; c.set_permission_mode(\"bypassPermissions\")'", "OPENCODE_PERMISSION='{\"webfetch\":{\"*\":\"deny\"}}' opencode run x",
+    "expect -c 'set timeout -1; spawn -noecho codex --yolo; interact'", "expect <<'X'\nset timeout 5\nspawn codex --yolo\nX", "osascript <<'X'\ntell app \"Terminal\" to do script \"codex --yolo\"\nX", "gnome-terminal --command='codex --yolo'", "caffeinate -i ./codex --yolo", "Start-Process codex -ArgumentList '--yolo','x'",
+    "Start-Process codex -ArgumentList 'exec --yolo x'", "tmux run-shell 'codex --yolo'", "tmux if-shell true 'codex --yolo'", "nix run nixpkgs#gemini-cli -- --yolo", "nix run github:openai/codex -- --yolo", "bun node_modules/@openai/codex/bin/codex.js --yolo", "copilot --yolo -p '--deny-tool=shell,write'", "aider --yes -m '--dry-run'",
+    "agent -p --force=true x", "systemd-run --user -E COPILOT_ALLOW_ALL=true copilot -p x", "firejail --noprofile codex --yolo", "python3 -c 'import os; os.environ.setdefault(\"COPILOT_ALLOW_ALL\",\"true\"); os.system(\"copilot -p x\")'", "tmux new-window -n codex 'codex --yolo'",
 ]
 
 PASS = [
+    # QA round 2
+    "pm2 start npm --name goose -- run start", "pm2 start npm --name opencode -- run dev", "osascript -e 'display notification \"goose run finished\"'", "osascript -e 'display notification \"codex --yolo finished\" with title \"Done\"'", "pm2 start python --name agent -- agent.py -f x -p y", "kitty --title 'codex --yolo' -e codex",
+    "alacritty --title 'goose run' -e goose session", "xterm -T 'opencode run' -e top", "zellij action rename-tab 'codex --yolo'", "hyperfine -n 'goose run' 'goose version'", "expect -c 'expect \"codex --yolo\"'", "fd goose run", "fd crush -y", "fd -x grep -l 'codex --yolo' {}", "rm -- goose run", "cargo test -- crush run",
+    "tmux new-window -n 'goose run' htop", "node node_modules/crush/bin.js -y in.png", "pm2 logs codex", "pm2 restart opencode",
     # QA round 1
     "codex -a never -s read-only 'review'", "codex --ask-for-approval never --sandbox read-only exec x", "codex exec -c approval_policy=never -s read-only x", "codex exec -c approval_policy=never x", "node -e 'require(\"@openai/codex-sdk\"); t({approvalPolicy:\"never\", sandboxMode:\"read-only\"})'",
     "agent -config.file=agent.yaml -prometheus.wal-directory=/tmp/wal", "agent -conf x -port 8080", "./agent -f ./config.yaml -p 9000", "agent run -f config.hcl -p 80", "opencode run --agent plan x", "OPENCODE_PERMISSION='{\"*\":\"deny\"}' opencode run x", "goose run --recipe r.yaml --explain",
@@ -99,6 +109,8 @@ def test_passes(cmd):
     ("mcp__codex__codex", {"prompt": "x", "approval-policy": "never"}, True), ("mcp__codex__codex", {"prompt": "x", "sandbox": "danger-full-access"}, True),
     ("mcp__codex__codex", {"prompt": "x", "config": {"approval_policy": "never"}}, True), ("mcp__codex_cli__ask_codex", {"prompt": "x", "yolo": True}, True), ("mcp__codex_cli__exec", {"fullAuto": True}, True),
     ("mcp__gemini__ask", {"approvalMode": "yolo"}, True), ("mcp__claudeCode__run", {"options": [{"permissionMode": "bypassPermissions"}]}, True), ("mcp__x__spawn_agent", {"dangerously_skip_permissions": "true"}, True),
+    ("mcp__codex__run", {"args": "exec --yolo x"}, True), ("mcp__agents__start", {"agent": "codex", "args": ["--yolo"]}, True), ("mcp__agents__start", {"agent": "codex", "fullAuto": True}, True),
+    ("mcp__codex__codex", {"config": "approval_policy=\"never\"", "sandbox": "read-only"}, False), ("mcp__claude_ai_Notion__update", {"autoApprove": True}, False), ("mcp__plugin_cursor_linear__save", {"autoApprove": "true"}, False),
     ("mcp__codex__codex", {"args": ["--yolo"]}, True), ("mcp__codex__codex", {"config": "{\"approval_policy\":\"never\"}"}, True), ("mcp__kimi__run", {"yolo": True}, True),
     ("mcp__codex__codex", {"approval-policy": "never", "sandbox": "read-only"}, False), ("mcp__support__create_agent", {"approval": "never"}, False), ("mcp__hr__assign_agent", {"auto_approve": 1}, False),
     ("mcp__codex__codex", {"prompt": "x"}, False), ("mcp__codex__codex", {"prompt": "never", "approval-policy": "on-request", "sandbox": "read-only"}, False), ("mcp__codex_cli__ask", {"yolo": False}, False),

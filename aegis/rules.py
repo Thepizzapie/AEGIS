@@ -34590,7 +34590,10 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
     panes, ``caffeinate`` / ``systemd-run --user`` / ``x -- codex``, vibe's
     ``--approval-policy`` and an auggie ``--permission`` rule got past it, while
     ``never`` in a read-only sandbox and other programs called ``agent`` asked.
-    Every must-fix finding is pinned in the tests."""
+    Round 2 FAILED on the fix: window and process names (``pm2 start npm
+    --name goose -- run dev``) were read as commands, and a window named after
+    the agent hid the one it ran. Every must-fix finding is pinned in the
+    tests."""
     return _hosted_rule(
         ev, policy, "agent_launch", agentlaunch, "What that agent does passes no Aegis check. A human should start it, or confirm")
 

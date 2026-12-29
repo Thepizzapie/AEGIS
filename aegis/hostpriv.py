@@ -646,7 +646,8 @@ _CARRIERS = _SHELLS | frozenset((
     "invoke-command", "icm", "invoke-expression", "iex",
 ))
 _CONTAINER = frozenset(("docker", "docker-compose", "podman", "nerdctl", "kubectl", "oc", "tmux"))
-_RUNS_RE = re.compile(r"(?:^|\s)(?:exec|run|new|neww|new-session|new-window|send-keys|send|split-window|splitw|respawn-pane|respawnp|respawn-window|respawnw|display-popup|popup|debug|create)(?:\s|$)")
+_RUNS_RE = re.compile(r"(?:^|\s)(?:exec|run|new|neww|new-session|new-window|send-keys|debug|create)(?:\s|$)")
+_TMUX_RUNS_RE = re.compile(r"(?:^|\s)(?:send|split-window|splitw|respawn-pane|respawnp|respawn-window|respawnw|display-popup|popup|run-shell|if-shell|if|pipe-pane|pipep)(?:\s|$)")
 _DECLARES = frozenset(("export", "local", "readonly", "declare", "typeset"))
 _INTERP_RE = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|perl|ruby|node|nodejs|deno|bun|php|lua)$")
 _AWKS = frozenset(("awk", "gawk", "mawk", "nawk"))
@@ -995,7 +996,7 @@ class _Eval:
                     return why
             return self.FLOOD if len(groups) > _MAX_VERBS and self.relevant(" ".join(args)) else None
         seen, inner, script = 0, False, False
-        if verb in _CONTAINER and not _RUNS_RE.search(" ".join(args[:64])):
+        if verb in _CONTAINER and not _RUNS_RE.search(" ".join(args[:64])) and not (verb == "tmux" and _TMUX_RUNS_RE.search(" ".join(args[:64]))):
             groups = []                          # `docker logs passwd`
         for g in groups:
             for i, w in enumerate(g):
