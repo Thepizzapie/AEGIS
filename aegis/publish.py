@@ -303,6 +303,7 @@ def http_reason(url: str, method: str, body: str) -> Optional[str]:
 
 class PublishEval(accessgrant.AccessEval):
     VERBS = VERBS
+    PACKAGES = _PACKAGES
     FLOOD = "runs too many nested commands to analyse and names publishing tools"
 
     def relevant(self, text: str) -> bool:
@@ -397,7 +398,7 @@ class PublishEval(accessgrant.AccessEval):
                 args = args[:i] + ["-m"] + ([m.group(1)] if m.group(1) else []) + args[i + 1:]
             if args[i] == "-m":
                 name = "".join(args[i + 1:i + 2]).replace("semantic_release", "semantic-release")
-                return self.one([name] + args[i + 2:], c, self.depth + 1) if _base(name) in VERBS else None
+                return self.one([name] + args[i + 2:], c, self.depth + 1) if _base(name) in self.VERBS else None
             i += 1 + (args[i] in ("-W", "-X", "-r", "--require", "--env-file", "--import", "--loader"))
         rest = args[i:]
         if rest and re.search(r"(?:^|/)node_modules/\.bin/", rest[0]):
@@ -563,7 +564,7 @@ class PublishEval(accessgrant.AccessEval):
         if verb in ("mise", "asdf") and args[:1] and args[0] in ("ls", "list", "install", "i", "use", "where", "which", "plugin", "plugins", "current", "latest", "ls-remote", "uninstall"):
             return None
         args = _lead(args)
-        return super().runner(verb, [next((v for k, v in _PACKAGES.items() if re.match(re.escape(k) + r"(?:@|$)", a)), a) for a in args], c)
+        return super().runner(verb, [next((v for k, v in self.PACKAGES.items() if re.match(re.escape(k) + r"(?:@|$)", a)), a) for a in args], c)
 
     def package_script(self, verb: str, args: list) -> Optional[str]:
         """`npm run release`: read what package.json makes of it."""

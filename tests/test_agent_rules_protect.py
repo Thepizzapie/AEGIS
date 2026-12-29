@@ -644,7 +644,9 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; secret managers / keychains / tokens.
                       "rule_secret_read_protect",
                       # ASK by default; package / image / release publishing.
-                      "rule_publish_protect"}
+                      "rule_publish_protect",
+                      # ASK by default; other coding agents with approval off.
+                      "rule_agent_launch_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 
