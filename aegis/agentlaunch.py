@@ -360,9 +360,9 @@ class AgentEval(publish.PublishEval):
             return self.package(verb, args, c) or self.module(args, c)
         if verb in ("tsx", "ts-node") and self.depth < hostpriv._MAX_DEPTH:
             return self.code("\n".join([a for a in args if re.search(r"[\s(]", a)] + [c.stdin or ""]), self.depth + 1)
-        env = re.match(r"\W?env:(\w+)$", verb)
-        if env and args[:1] == ["="]:                # PowerShell: `$env:GOOSE_MODE = 'auto'`
-            self.assign(env.group(1).upper() + "=" + "".join(args[1:2]))
+        env = re.match(r"\W?env:(\w+)(=.*)?$", verb, re.DOTALL)
+        if env and (env.group(2) or args[:1] == ["="]):              # PowerShell: `$env:GOOSE_MODE = 'auto'`
+            self.assign(env.group(1).upper() + "=" + ((env.group(2) or "=")[1:] or "".join(args[not env.group(2):][:1])))
             return None
         if verb in ("=", "+=") or args[:1] in (["="], ["+="]):         # `$r = codex exec --yolo x`
             return self.one(args[verb not in ("=", "+="):], c, self.depth + 1)

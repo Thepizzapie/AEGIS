@@ -74,13 +74,14 @@ ASK = [
     "start 'My agent' codex --yolo", "start Worker codex --yolo", "start wt codex --yolo", "cmd /c start \"\" codex --yolo", "caffeinate -dimsut 3600 codex --yolo", "kitty @ launch codex --yolo", "wezterm cli spawn codex --yolo", "wezterm cli send-text 'codex --yolo'",
     # QA round 6
     "tmux rename-window codex\\; send-keys 'codex --yolo' Enter", "tmux set -g mouse on\\; split-window 'codex --yolo'", "$r=codex exec --yolo x", "$r= codex exec --yolo x", "$r += codex exec --yolo x", "$env:GOOSE_MODE = 'auto'; goose session", "$env:COPILOT_ALLOW_ALL = \"true\"; copilot -p x",
+    "$env:GOOSE_MODE='auto'; goose session", "$env:COPILOT_ALLOW_ALL=\"true\"; copilot -p x", "$env:OPENCODE_PERMISSION='{\"*\":\"allow\"}'; opencode",
     # QA round 5
     "tmux rename-window codex \\; send-keys 'codex --yolo' Enter", "tmux set -g mouse on \\; split-window 'codex --yolo'", "tmux display 'x' \\; run-shell 'codex --yolo'", "$r = codex exec --yolo x", "$p = Start-Process codex -ArgumentList '--yolo' -PassThru", "start /b \"\" codex --yolo", "wt -w 0 nt codex --yolo",
     "kitty @ send-text 'codex --yolo\\n'", "wezterm cli split-pane codex --yolo",
 ]
 
 PASS = [
-    "tmux split-window htop \\; rename-window 'goose run'", "$r = codex exec x", "$r=codex exec x", "$x = 'codex --yolo'", "$env:GOOSE_MODE = 'approve'; goose session",
+    "tmux split-window htop \\; rename-window 'goose run'", "$r = codex exec x", "$r=codex exec x", "$env:GOOSE_MODE='approve'; goose run -t x", "$x = 'codex --yolo'", "$env:GOOSE_MODE = 'approve'; goose session",
     # QA round 4
     "tmux display-message 'goose run done'", "tmux rename-window 'goose run'", "tmux set -g status-right 'goose run'", "start \"\" notepad", "start https://codex.dev", "start",
     # QA round 3
