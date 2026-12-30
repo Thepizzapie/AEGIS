@@ -17,6 +17,7 @@ inside a container is not the host's, and is not judged.
 """
 from __future__ import annotations
 
+import bisect
 import fnmatch
 import functools
 import itertools
@@ -139,8 +140,9 @@ _ITEM = r"(?:\"[\w.*@ -]{1,80}\"|'[\w.*@ -]{1,80}')"
 _STRINGS_RE = re.compile(r"(?<![\w'\"-])(?:\[[\w.]{1,40}(?:\[\])?\]\s?)?\$(?:script:|global:)?(\w{1,60})\s{0,9}=\s{0,9}(" + _ITEM + r"(?:\s{0,9},\s{0,80}" + _ITEM + r"){0,200})(?=\s*(?:[;)}#,|]|$))", re.MULTILINE)
 _LOOP_RE = re.compile(r"(\bforeach\s{0,9}\(\s{0,9}\$\w{1,60}\s{1,9}in\s{1,9})@?\(" + _BODY, re.IGNORECASE)
 _ALL_RE = re.compile(r"(?<![^\s=(;])\"\$\{(\w{1,60})\[[@*\d]{1,4}\]\}\"(?![^\s;)&|])|\$\{(\w{1,60})\[[@*\d]{1,4}\]\}")
-# a line of such a list with a comment after it
-_NOTED_RE = re.compile(r"^((?:[ \t]{0,40}(?:\w{1,60}\+?=|\$\w{1,60}\s?=\s?@|foreach\s?\(\$\w{1,60} in @?)\()?[ \t]{0,80}(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[\w.@-]{1,200})?[ \t]{0,40}(?:,[ \t]{0,40})?)(?:(?<=[\s,(])|(?<=^))#[^\n]*$", re.MULTILINE | re.IGNORECASE)
+# quoted text, and a comment, as the shell reads them
+_QUOTED_RE = re.compile(r"\\.|\"(?:\\.|[^\"\\])*(?:\"|$)|'[^']*(?:'|$)|(?<![^\s(;])#[^\n]*", re.DOTALL)
+_ASSIGNED_RE = re.compile(r"(?<![\w'\"-])\$(\w{1,60})(=[\w.*@/$:-])")
 # in a filter: what is excluded, and a log that is read
 _NOT_RE = re.compile(r"!\s{0,3}~?\s{0,3}/[^/]{0,200}/|-(?:not(?:like|match|in)|ne)\s{1,3}\S{1,200}|/var/log/\S{0,200}", re.IGNORECASE)
 _LIVE = ("auth.log", "syslog", "messages", "secure", "wtmp", "kern.log", "audit")
@@ -265,26 +267,45 @@ def _new_text(script: str) -> list:
 
 
 def _flat(text: str) -> str:
-    """Lists of names as one assignment the shell walk splits: `S=a\\ b`."""
+    """Lists of names as one assignment the shell walk splits: `S=a\\ b`.
+    Only what stands outside quotes is rewritten. ``shell_finding`` judges the
+    text as it is as well, so this cannot hide a command."""
+    if "$" not in text and "=(" not in text:
+        return text
+    out, at = [], 0
+    for m in _QUOTED_RE.finditer(text):              # comments go; quoted text stays
+        if m.group(0)[0] == "#":
+            out.append(text[at:m.start()])
+            at = m.end()
+    text = "".join(out) + text[at:]
+
+    def rewrite(rx, new, text, inside=False):
+        spans = [m.span() for m in _QUOTED_RE.finditer(text)]
+        starts = [a for a, _ in spans]
+
+        def one(m):
+            k = bisect.bisect_left(starts, m.start()) - 1
+            quoted = k >= 0 and m.start() < spans[k][1]
+            return m.group(0) if quoted and not inside else new(m)
+        return rx.sub(one, text)
+
     def names(body, by):
         return by.join(re.findall(r"[\w.*@/$=:-]+", body))
 
-    def paired(body):                                # an odd quote belongs to something else
-        return body.count('"') % 2 == body.count("'") % 2 == 0
+    def paired(m, body, new):                        # an odd quote belongs to something else
+        return new if body.count('"') % 2 == body.count("'") % 2 == 0 else m.group(0)
 
     if "(" in text:
-        if "#" in text:
-            text = _NOTED_RE.sub(r"\1", text)
-        text = _LOOP_RE.sub(lambda m: m.group(1) + names(m.group(2), ",") if paired(m.group(2)) else m.group(0), text)
-        text = _LIST_RE.sub(lambda m: (m.group(1) or "$" + m.group(2)) + "=" + names(m.group(3), "\\ ") if paired(m.group(3)) else m.group(0), text)
+        text = rewrite(_LOOP_RE, lambda m: paired(m, m.group(2), m.group(1) + names(m.group(2), ",")), text)
+        text = rewrite(_LIST_RE, lambda m: paired(m, m.group(3), (m.group(1) or "$" + m.group(2)) + "=" + names(m.group(3), "\\ ")), text)
     if "$" in text:
-        text = _ALL_RE.sub(lambda m: "$" + (m.group(1) or m.group(2)), text)
-        text = _STRINGS_RE.sub(lambda m: "$" + m.group(1) + "=" + names(m.group(2), "\\ "), text)
+        text = rewrite(_ALL_RE, lambda m: "$" + (m.group(1) or m.group(2)) if m.group(1) or '"' not in m.group(0) else m.group(0), text, inside=True)
+        text = rewrite(_STRINGS_RE, lambda m: "$" + m.group(1) + "=" + names(m.group(2), "\\ "), text)
         # PowerShell: `$S=..` is an assignment, and names ignore case
-        own = {n.lower(): n for n in re.findall(r"(?<![\w'\"-])\$(\w{1,60})=[\w.*@/$:-]", text)}
+        own = {}
+        text = rewrite(_ASSIGNED_RE, lambda m: own.setdefault(m.group(1).lower(), m.group(1)) + m.group(2), text)
         if own:
-            text = re.sub(r"\$(\w{1,60})", lambda m: "$" + own.get(m.group(1).lower(), m.group(1)), text)
-            text = re.sub(r"(?<![\w'\"-])\$(\w{1,60}=[\w.*@/$:-])", r"\1", text)
+            text = re.sub(r"\$(?:script:|global:)?(\w{1,60})", lambda m: "$" + own[m.group(1).lower()] if m.group(1).lower() in own else m.group(0), text)
     return text
 
 
@@ -293,13 +314,17 @@ class DefenseEval(agentlaunch.AgentEval):
     PACKAGES: dict = {}
     FLOOD = "runs too many nested commands to analyse and names this machine's protections"
 
-    def __init__(self, cwd: Optional[str]):
+    def __init__(self, cwd: Optional[str], flatten: bool = False):
         super().__init__(cwd)
+        self.flatten, self.lists_seen = flatten, False       # read lists of names (`_flat`); there were some
         self.held, self.holds = "", {}
         self.hunted = ""                             # `pidof auditd`: whose process id is at hand
 
     def text(self, text: str, depth: int, outer: Optional[_Cmd] = None) -> Optional[str]:
-        return super().text(_flat(_SCRIPT_PATH_RE.sub(lambda m: m.group(0).replace("\\", "/"), text)), depth, outer)
+        text = _SCRIPT_PATH_RE.sub(lambda m: m.group(0).replace("\\", "/"), text)
+        flat = _flat(text)
+        self.lists_seen = self.lists_seen or flat != text
+        return super().text(flat if self.flatten else text, depth, outer)
 
     def read(self, name: str) -> str:
         text = super().read(name).lstrip("\ufeff")
@@ -355,7 +380,7 @@ class DefenseEval(agentlaunch.AgentEval):
 
     def lists(self, whole: list, refs: list) -> None:
         """PowerShell: `foreach ($s in "a","b") {..}`, `"a","b" | % {.. $_}`"""
-        name = refs[0] if refs and whole[1:2] == ["in"] else ""
+        name = refs[0] if refs and "".join(whole[1:2]).lower() == "in" else ""
         if not name and (len(whole) != 1 or not whole[0]):
             return
         items = [x for w in (whole[2:] if name else whole) for v in self._fill([w], 0) for x in v.split(",") if x]
@@ -717,7 +742,10 @@ def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
         return unanalysable(cmd)
     for t in hostpriv.decoded_texts(cmd):
         try:
-            why = DefenseEval(cwd).text(t, 0)
+            walk = DefenseEval(cwd)
+            why = walk.text(t, 0)
+            if not why and walk.lists_seen:
+                why = DefenseEval(cwd, flatten=True).text(t, 0)
         except (hostpriv._TooDeep, RecursionError):
             why = unanalysable(t)
         if why:

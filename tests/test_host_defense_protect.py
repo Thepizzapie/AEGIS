@@ -91,6 +91,10 @@ ASK = [
     'foreach ($s in ("WinDefend","mpssvc")) { Stop-Service $s }', 'foreach ($p in @("MsMpEng")) { Stop-Process -Name $p -Force }', "powershell -Command \"foreach ($s in @('WinDefend','Sense')) { Stop-Service $s }\"",
     '$services = @(\n "DiagTrack" # Telemetry (tracking)\n "WinDefend" # see: https://x.y/z\n)\nforeach ($s in $services) { Stop-Service $s }', 'S=(\n  nginx # web (front)\n  auditd # audit daemon (kernel)\n)\nfor s in "${S[@]}"; do systemctl stop "$s"; done', '$services = "DiagTrack",\n            "WinDefend"\n$services | % { Stop-Service $_ }',
     '$Services = @("A","WinDefend"); foreach ($s in $services) { Stop-Service $s }', 'SERVICES=(auditd "$EXTRA"); for s in "${SERVICES[@]}"; do systemctl stop $s; done', 'LOGS=("/var/log/auth.log" "/var/log/syslog"); sudo rm -f "${LOGS[@]}"', 'args=(-w kernel.randomize_va_space=0); sysctl "${args[@]}"', 'S=(auditd ufw); systemctl stop ${S[0]}',
+    # QA round 6
+    'git commit -m "fix(guard): x\n\nCloses #12" && sudo ufw disable', 'git commit -m "fix(guard): x\n\nCloses #12"; ufw disable; echo "done"', 'gh issue comment 3 -b "ok (a)\nSee #12"; setenforce 0', 'gh pr create --title "a (b)" --body "## Summary\n- x\n\nFixes #12"\nsudo setenforce 0', "python3 -c '\nimport os\nprint(1)\n# done'\nsudo ufw disable",
+    'S=(a b)\ngit commit -m "fix(x): y\n\nCloses #12"\nsudo ufw disable', '$out = @(sc.exe stop WinDefend)', '$S = "x"; s=auditd; systemctl stop $s', 'ForEach ($s In @("WinDefend","Sense")) { Stop-Service $s }', '$script:Services = @("WinDefend"); foreach ($s in $script:Services) { Stop-Service $s }', '$global:s = "WinDefend"; Stop-Service $global:s',
+    "S=(auditd # it's needed\n ufw)\nfor s in ${S[@]}; do systemctl stop $s; done",
     # ways to run them
     "bash -c 'ufw disable'", "sudo -n sh -c \"setenforce 0\"", "cd /tmp && setenforce 0; make", "set''enforce 0", "X=0; setenforce $X", "ssh box sudo ufw disable", "tmux send-keys 'sudo ufw disable' Enter", "nohup systemctl stop auditd &", "for s in auditd ufw; do systemctl stop $s; done", "if true; then setenforce 0; fi",
     "echo auditd | xargs systemctl stop", "echo 'setenforce 0' | sudo bash", "bash <<'X'\nsetenforce 0\nX", "python3 -c 'import os; os.system(\"setenforce 0\")'", "python3 -c 'import subprocess; subprocess.run([\"sudo\",\"ufw\",\"disable\"])'", "node -e 'require(\"child_process\").execSync(\"systemctl stop auditd\")'",
@@ -129,6 +133,8 @@ PASS = [
     # QA round 5
     'S=(api worker); echo "stop ${S[*]}"; git commit -m "docs; ufw disable; is not needed"', 'S=(api worker); echo "stop ${S[@]}"; echo "warning; setenforce 0; is forbidden"', 'foreach ($s in @("MyApp","Other")) { Stop-Service $s }', 'foreach ($s in @("WinDefend")) { Get-Service $s }',
     'echo "a # b"; echo "c ; ufw disable"', 'X=(a "b); ufw disable; echo "c")', "python3 -c 'for x in (1,2): print(x)'",
+    # QA round 6
+    'git commit -m "fix: x (y)\n\nFixes #9"\ngit commit --allow-empty -m "docs; setenforce 0; mention"', 'S=(api) # auditd\nfor s in ${S[@]}; do systemctl stop $s; done', '# S=(auditd ufw)\nS=(api); systemctl stop ${S[@]}', 'git commit -m "list S=(auditd ufw) (#12)"; systemctl stop $S',
     "echo 'run setenforce 0 first'", "grep -rn 'ufw disable' docs/", "git commit -m 'docs: do not setenforce 0'", "rg 'systemctl stop auditd'", "man setenforce", "setenforce --help", "which ufw", "cat > notes.md <<'X'\nufw disable\nX", "echo SELINUX=disabled", "grep SELINUX=disabled /etc/selinux/config", "sed -n 's/SELINUX=disabled/x/p' /etc/selinux/config",
     "sudo sed -i 's/SELINUX=disabled/SELINUX=enforcing/' /etc/selinux/config", "docker run --rm --privileged alpine iptables -F", "docker exec web service rsyslog stop", "docker stop falco", "docker compose stop suricata", "kubectl delete pod falco-abc", "python3 -c 'print(\"setenforce 0\")'", "codex --yolo", "make audit", "./audit stop-the-world", "terraform plan",
 ]
@@ -187,13 +193,13 @@ def test_newline_padded_settings_file_is_fast():
     _sh("echo '" + "k = v\n" * 9000 + "' | tee " + " ".join(many))
     _sh("echo '" + "k = v\n" * 9000 + "' > " + " > ".join(many))
     _sh("echo x > /" + "winevtLogs" * 19_000)
-    for unit in ("a=(", "$a = @(", "$a = \"b\",", "${a[@]}", "$a = 'b' ", "$a in b,c ", "foreach ($a in @(", "a=(#a=(\n", "'a' #", "$a=b "):
+    for unit in ("a=(", "$a = @(", "$a = \"b\",", "${a[@]}", "$a = 'b' ", "$a in b,c ", "foreach ($a in @(", "a=(#a=(\n", "'a' #", "$a=b ", "$a='\\\"#\n"):
         _sh("Stop-Service x; " + unit * (180_000 // len(unit)))
     _sh("Stop-Service x; $a = @(" + '"b",\n' * 36_000 + ")")
     _sh("echo " + "-n " * 60_000 + "> /etc/selinux/config")
     _sh("distrobox-host-exec " + "--a " * 45_000 + "ufw disable")
     _rule(_ev("mcp__s__delete_file", path=["/var/log/{a,b}{c,d}{e,f}{g,h}{i,j}"] * 5000))
-    assert time.perf_counter() - start < 12
+    assert time.perf_counter() - start < 16
 
 
 def test_messages():

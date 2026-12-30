@@ -34656,8 +34656,9 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     called erasing it. Round 3 passed one reviewer and FAILED the other on
     ``$(pgrep x || true)`` and slow inputs, round 4 on names held in
     PowerShell variables and shell arrays, round 5 on how that was read
-    (a quote dropped from ``"x ${S[@]}"``, ``foreach ($s in @(..))``). All are
-    pinned in the tests."""
+    (a quote dropped from ``"x ${S[@]}"``, ``foreach ($s in @(..))``), round 6
+    on the same (a commit message ending in ``#12"`` hid what followed), so the
+    text is now judged both as it is and with its lists read. All are pinned in the tests."""
     return _hosted_rule(
         ev, policy, "host_defense", hostdefense, hostdefense.tail)
 
