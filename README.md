@@ -321,11 +321,11 @@ The host-defence guard (`host-defense-protect`, default `ask`) takes the same kn
 ```yaml
 host_defense:
   mode: ask            # deny | ask | monitor | off
-  allow:               # regexes on the WHOLE command (shell), the absolute file path (file changes) or the tool name (other MCP calls); anchor them with ^ and $
+  allow:               # regexes on the WHOLE command (shell), the absolute file path (file changes) or the tool name (other MCP calls, batch writes); anchor them with ^ and $
     - "^sudo systemctl stop fail2ban$"
 ```
 
-Escapes: `AEGIS_ALLOW_HOST_DEFENSE=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. Not covered: security products not listed, a protection weakened by its own rules (one wide firewall rule, an edited audit rule or SELinux module), cloud-side security services, Dockerfiles, Ansible or Terraform files and Makefiles that do it, Python/JS files run by name and inline code that edits these files itself, `history -c`, PowerShell method calls (`(Get-Service X).Stop()`) and `wmic`, `iptables-restore`, `xattr -c` on anything but an app, installer or disk image, killing a process whose name ordinary projects share (`falcon`, `audit`, `pkill -f falco`), and names computed at run time. The real control is that the agent's account has no root or administrator rights, and that the sensor has tamper protection. A policy rule of your own that denies one of these commands is reached only when this guard passes, so set `mode: deny` (or `off`) to keep it a denial.
+Escapes: `AEGIS_ALLOW_HOST_DEFENSE=1` at launch, or `# aegis-allow` on the shell command (human only). Consider `mode: deny` for unattended agents. Not covered: security products not listed, a protection weakened by its own rules (one wide firewall rule, an edited audit rule or SELinux module), cloud-side security services, Dockerfiles, Ansible or Terraform files and Makefiles that do it, Python/JS files run by name and inline code that edits these files itself, `history -c`, PowerShell method calls (`(Get-Service X).Stop()`) and `wmic`, `iptables-restore`, `xattr -c` on anything but an app, installer or disk image, moving a shell history away, killing a process whose name ordinary projects share (`falcon`, `audit`, `pkill -f falco`), and names computed at run time. The real control is that the agent's account has no root or administrator rights, and that the sensor has tamper protection. A policy rule of your own that denies one of these commands is reached only when this guard passes, so set `mode: deny` (or `off`) to keep it a denial.
 
 The GitHub/GitLab CLI config guard (`gh-cli-config-protect`, default `ask`) takes the same knobs:
 

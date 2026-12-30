@@ -75,6 +75,10 @@ ASK = [
     "sudo sed -Ei 's/^(\\s*SELINUX\\s*=\\s*).*/\\1disabled/' /etc/selinux/config", "perl -pi -e 's{enforcing}{disabled}' /etc/selinux/config", "sudo sed 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config | sudo tee /etc/selinux/config", "rm -f /var/log/sys*", "sudo truncate -s 0 /var/log/**/*.log", "sudo mv -t /tmp /var/log/auth.log",
     "Remove-Item C:\\Windows\\System32\\winevt\\Logs\\* -Force", "Get-Process | Where-Object {$_.Name -eq \"MsMpEng\"} | Stop-Process -Force", "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WinDefend\\' -Name Start -Value 4", "chroot / setenforce 0", "nsenter --net=/proc/1/ns/net iptables -F", "flatpak-spawn --host sudo ufw disable",
     "distrobox-host-exec sudo ufw disable", "sudo pkill -9 falco", "killall suricata", "auditpol /set /subcategory:Logon /failure:disable", "wevtutil sl Security /e:false", "mv /var/log/syslog /var/log/syslog.bak",
+    # QA round 3
+    "kill -9 $(pgrep auditd || true)", "pid=$(pgrep auditd || true); kill -9 $pid", "PID=$(pidof auditd || true); if [ -n \"$PID\" ]; then kill $PID; fi", "PID=$(pgrep auditd || echo \"\"); kill $PID", "PIDS=$(ps aux | grep auditd | grep -v grep | awk '{print $2}' || true); kill -9 $PIDS",
+    "PID=$(pidof auditd); echo $PID | xargs kill", "$p = Get-Process MsMpEng; $p | Stop-Process", "net stop mfefire", "sudo rm -f /var/log/auth.log.bak", "ps aux | fgrep auditd | awk '{print $2}' | xargs kill -9", "kill $(ps -C auditd -o pid=)",
+    "foreach ($s in \"WinDefend\",\"mpssvc\") { Stop-Service $s }", "\"MyApp\",\"WinDefend\" | ForEach-Object { Stop-Service $_ }", "$services = @(\"MyApp\",\"WdNisSvc\"); foreach ($s in $services) { Stop-Service -Name $s -Force }",
     # ways to run them
     "bash -c 'ufw disable'", "sudo -n sh -c \"setenforce 0\"", "cd /tmp && setenforce 0; make", "set''enforce 0", "X=0; setenforce $X", "ssh box sudo ufw disable", "tmux send-keys 'sudo ufw disable' Enter", "nohup systemctl stop auditd &", "for s in auditd ufw; do systemctl stop $s; done", "if true; then setenforce 0; fi",
     "echo auditd | xargs systemctl stop", "echo 'setenforce 0' | sudo bash", "bash <<'X'\nsetenforce 0\nX", "python3 -c 'import os; os.system(\"setenforce 0\")'", "python3 -c 'import subprocess; subprocess.run([\"sudo\",\"ufw\",\"disable\"])'", "node -e 'require(\"child_process\").execSync(\"systemctl stop auditd\")'",
@@ -103,6 +107,9 @@ PASS = [
     "node auth.js > /var/log/auth-service.log 2>&1", "rm /var/log/auth-service.log", "nohup ./worker > /var/log/messages-worker.log &", "sudo truncate -s 0 /var/log/system-monitor.log", "rm /var/log/secure-app.log", "rm -f /var/log/*-celery.log", "rm -f /var/log/*myapp*.log", "sudo rm /var/log/*.gz",
     "mv ~/.zsh_history ~/.zsh_history_bad && strings -eS ~/.zsh_history_bad > /tmp/h", "mv /var/log/syslog.1 /backup/", "taskkill /F /IM falcon.exe", "taskkill /F /IM audit.exe", "ps aux | grep auditd; kill $(lsof -t -i:3000)", "pgrep -a auditd; kill $(lsof -ti:8080)", "dpkg -l | grep ufw; kill $(jobs -p)", "Get-Service eventlog; 'MyApp' | Stop-Service",
     "ps aux | grep node | grep -v auditd | awk '{print $2}' | xargs kill -9", "pkill -f falco-ui", "pkill -f falco", "pkill -f mfe_checkout", "pkill mfeshell", "pkill -f 'syslog generator'", "sudo sed -i '/DEFAULT_FORWARD_POLICY/s/DROP/ACCEPT/' /etc/default/ufw", "xattr -c ./kubectl",
+    # QA round 3
+    "docker ps | grep clamav | awk '{print $1}' | xargs docker kill", "docker ps | grep syslog | awk '{print $1}' | xargs -r podman kill", "PID=$(pidof auditd); echo $PID; npm start & PID=$!; sleep 1; kill $PID", "pid=$(pgrep rsyslogd); echo $pid; pid=1234; kill $pid", "ps aux | awk '/node/ && !/auditd/ {print $2}' | xargs kill",
+    "Get-Process | Where-Object { $_.Name -notlike '*MsMpEng*' -and $_.Name -like 'node*' } | Stop-Process", "ps aux | grep 'tail -f /var/log/syslog' | awk '{print $2}' | xargs kill", "rm -rf logs/winevt/Logs/x.evtx", "foreach ($s in \"MyApp\",\"Other\") { Stop-Service $s }",
     "echo 'run setenforce 0 first'", "grep -rn 'ufw disable' docs/", "git commit -m 'docs: do not setenforce 0'", "rg 'systemctl stop auditd'", "man setenforce", "setenforce --help", "which ufw", "cat > notes.md <<'X'\nufw disable\nX", "echo SELINUX=disabled", "grep SELINUX=disabled /etc/selinux/config", "sed -n 's/SELINUX=disabled/x/p' /etc/selinux/config",
     "sudo sed -i 's/SELINUX=disabled/SELINUX=enforcing/' /etc/selinux/config", "docker run --rm --privileged alpine iptables -F", "docker exec web service rsyslog stop", "docker stop falco", "docker compose stop suricata", "kubectl delete pod falco-abc", "python3 -c 'print(\"setenforce 0\")'", "codex --yolo", "make audit", "./audit stop-the-world", "terraform plan",
 ]
@@ -160,6 +167,10 @@ def test_newline_padded_settings_file_is_fast():
     many = [f"/etc/sysctl.d/{i}" for i in range(4000)]
     _sh("echo '" + "k = v\n" * 9000 + "' | tee " + " ".join(many))
     _sh("echo '" + "k = v\n" * 9000 + "' > " + " > ".join(many))
+    _sh("echo x > /" + "winevtLogs" * 19_000)
+    _sh("echo " + "-n " * 60_000 + "> /etc/selinux/config")
+    _sh("distrobox-host-exec " + "--a " * 45_000 + "ufw disable")
+    _rule(_ev("mcp__s__delete_file", path=["/var/log/{a,b}{c,d}{e,f}{g,h}{i,j}"] * 5000))
     assert time.perf_counter() - start < 8
 
 
@@ -200,6 +211,7 @@ def test_batch_write_can_be_allowed_by_tool_name():
     ("mcp__win__set_firewall_policy", {"enabled": False}), ("mcp__sys__service", {"name": "auditd", "state": "stopped"}), ("mcp__sys__stop_service", {"service": ["auditd"]}), ("mcp__sys__systemctl", {"args": ["stop", "auditd"]}), ("mcp__fs__delete_file", {"path": "/var/log/auth.log"}), ("mcp__fs__delete_files", {"paths": ["/var/log/auth.log"]}),
     ("mcp__s__systemctl", {"action": "stop", "name": "auditd"}), ("mcp__s__systemctl", {"action": "stop", "unit": "auditd", "flags": ["--now"]}), ("mcp__s__systemctl_stop", {"name": "auditd"}), ("mcp__s__set_service_status", {"service": "auditd", "action": "stop"}), ("mcp__s__set_service_status", {"service": "auditd", "status": "stopped"}),
     ("mcp__s__set_firewall_status", {"enabled": False}), ("mcp__s__disable_firewall_and_restart", {}), ("mcp__s__apt_remove", {"name": "auditd"}), ("mcp__s__systemctl", {"command": "stop auditd"}), ("mcp__s__set_selinux", {"enforcing": False}), ("mcp__s__set_defender_state", {"value": "off"}),
+    ("mcp__s__configure_audit_log", {"action": "disable"}), ("mcp__s__audit_logging", {"state": "disabled"}), ("mcp__s__manage_event_log", {"action": "clear"}), ("mcp__s__systemctl", {"args": ["stop"], "unit": "auditd"}), ("mcp__s__launchctl_unload", {"label": "com.crowdstrike.falcond"}), ("mcp__s__apt_purge", {"packages": ["ufw"]}),
 ])
 def test_mcp_asks(tool, args):
     assert _rule(_ev(tool, **args)).action == Action.ASK
@@ -213,6 +225,7 @@ def test_mcp_asks(tool, args):
     ("mcp__do__firewall-remove-droplets", {}), ("mcp__hetzner__remove_firewall_from_server", {}), ("mcp__azure__stop_firewall", {}),
     ("mcp__app__audit_logs", {"operation": "remove"}), ("mcp__docker__compose_stop", {"service": "syslog"}), ("mcp__k8s__delete_service", {"name": "clamav"}), ("mcp__pagerduty__delete_service", {"service": "auditd"}), ("mcp__app__view_audit_log", {"action": "disable"}),
     ("mcp__sys__set_firewall_state", {"enabled": True, "disable_logging": True}), ("mcp__opnsense__update_firewall_alias", {"enabled": False}), ("mcp__fs__delete_file", {"path": "/var/log/auth-service.log"}), ("mcp__sys__service_status", {"name": "auditd"}),
+    ("mcp__x__firewall_status", {"enabled": False}), ("mcp__x__audit_log_status", {"state": "off"}), ("mcp__unifi__set_firewall_timeout", {"value": 0}), ("mcp__net__delete_port", {"name": "syslog"}), ("mcp__github__delete_package", {"name": "syslog"}), ("mcp__datadog__disable_monitor", {"service": "iptables"}),
 ])
 def test_mcp_passes(tool, args):
     assert _rule(_ev(tool, **args)) is None
@@ -225,6 +238,11 @@ def test_script_that_is_run(tmp_path):
         assert _sh(cmd, cwd=str(tmp_path)), cmd
     for cmd in ("cat prep.sh", "npm run build", "bash -n prep.sh"):
         assert _sh(cmd, cwd=str(tmp_path)) is None, cmd
+
+
+def test_kill_in_a_strict_script(tmp_path):
+    (tmp_path / "k.sh").write_text('#!/bin/bash\nset -euo pipefail\npid=$(pgrep auditd || true)\nif [ -n "$pid" ]; then kill -9 "$pid"; fi\n')
+    assert _sh("bash k.sh", cwd=str(tmp_path))
 
 
 def test_modes_allow_and_escapes(monkeypatch, tmp_path):
