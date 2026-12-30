@@ -34623,8 +34623,10 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     protection off (``SELINUX=disabled``). MCP tools named for it.
 
     Passes: status queries, enabling, ``restart`` / ``reload``, adding or
-    deleting single firewall rules, vacuuming old journal entries, commands
-    inside a container, ``--help``, and text that only mentions these.
+    deleting single firewall rules, vacuuming journal entries older than a day,
+    commands inside a container or chroot, a root filesystem kept in a project
+    (``rootfs/etc/selinux/config``), ``--help``, and text that only mentions
+    these.
 
     Config (``policy.host_defense``): ``mode`` (deny|ask|monitor|off, default
     ask), ``allow`` (regexes on the whole command / path / tool name). Human
@@ -34633,14 +34635,27 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     Not covered: products not listed; a protection weakened by its own rules
     (one wide firewall rule, an edited audit rule or SELinux policy module);
     cloud-side security services; Dockerfiles, Ansible / Terraform and
-    Makefiles that do it; Python/JS files run by name; ``xattr -c``; names
-    computed at run time."""
+    Makefiles that do it; Python/JS files run by name, and inline code that
+    edits these files itself; ``history -c`` / ``HISTFILE``; PowerShell method
+    calls (``(Get-Service X).Stop()``) and ``wmic``; ``iptables-restore``;
+    names ordinary projects share (``falco``, ``snort``, ``audit``) when a
+    process is killed; ``sed`` that changes a sysctl or boot value without
+    naming it; names computed at run time.
+
+    QA round 1 (two independent reviewers) FAILED the first version on both
+    sides. Missed: ``s/enforcing/disabled/``, ``rm /var/log/auth.log*``,
+    ``Get-Service X | Stop-Service``, ``ps | grep | kill``, scripts behind
+    ``-ExecutionPolicy Bypass``, registry spellings, and a quadratic regex.
+    Asked needlessly: files under a project's own ``rootfs/``, log-rotation
+    signals, removing an off setting, projects called ``audit`` or ``sense``,
+    and MCP tools with a label of that name. All are pinned in the tests."""
     return _hosted_rule(
-        ev, policy, "host_defense", hostdefense, "It stays off for everything on this machine. A human should do it, or confirm")
+        ev, policy, "host_defense", hostdefense, hostdefense.tail)
 
 
-def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[Decision]:
-    """The shared body of the guards on commands sent to hosted services."""
+def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decision]:
+    """The shared body of the guards on commands sent to hosted services.
+    ``tail``: what to add to the reason, or a function of the reason."""
     rule, escape = key.replace("_", "-") + "-protect", "AEGIS_ALLOW_" + key.upper()
     cfg = getattr(policy, key, None) or {}
     if not isinstance(cfg, dict):
@@ -34674,8 +34689,10 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
         why = why and "This call " + why + "."
     if not why and hasattr(detector, "change_reason") and ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         subject = _path(ev)
+        if subject and isinstance(cwd, str) and cwd.startswith("/"):
+            subject = posixpath.normpath(posixpath.join(cwd, subject))
         why = _added_file_finding(ev, subject, detector)
-        why = why and f"This change to '{subject}' {why}."
+        why = why and (f"This change to '{subject}' {why}." if subject else f"This change {why}.")
     if not why:
         return None
     if (os.environ.get(escape)
@@ -34683,7 +34700,7 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
             or _hg_config_allowed_by_policy(cfg, subject)):
         return None
     would = Decision(action, rule,
-                     f"{why} {tail} ({escape}=1, or '# aegis-allow' on a shell "
+                     f"{why} {tail(why) if callable(tail) else tail} ({escape}=1, or '# aegis-allow' on a shell "
                      "command); a spawned agent cannot.")
     if mode == "monitor":
         _record_monitor(ev, would, rule + "-monitor")
