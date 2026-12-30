@@ -34654,7 +34654,8 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     tools and ``.\\scripts\\a.ps1`` were missed, one slow input; application
     logs such as ``/var/log/auth-service.log`` asked, and moving a log was
     called erasing it. Round 3 passed one reviewer and FAILED the other on
-    ``$(pgrep x || true)`` and slow inputs. All are pinned in the tests."""
+    ``$(pgrep x || true)`` and slow inputs, round 4 on names held in
+    PowerShell variables and shell arrays. All are pinned in the tests."""
     return _hosted_rule(
         ev, policy, "host_defense", hostdefense, hostdefense.tail)
 
