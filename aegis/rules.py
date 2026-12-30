@@ -34641,7 +34641,11 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``xattr -c`` on anything but an app, installer or disk image; names
     ordinary projects share (``falcon``, ``audit``, ``pkill -f falco``) when a
     process is killed; ``sed`` that changes a sysctl or boot value without
-    naming it; names computed at run time.
+    naming it; what follows a double-quoted PowerShell path that ends in a
+    backslash (read as bash, the quote never closes); a list of names after a
+    heredoc with an odd number of quotes; a script that only calls another
+    script; scripts over ``infradestroy._MAX_SCRIPT``; names computed at run
+    time.
 
     QA round 1 (two independent reviewers) FAILED the first version on both
     sides. Missed: ``s/enforcing/disabled/``, ``rm /var/log/auth.log*``,
@@ -34658,7 +34662,7 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     PowerShell variables and shell arrays, round 5 on how that was read
     (a quote dropped from ``"x ${S[@]}"``, ``foreach ($s in @(..))``), round 6
     on the same (a commit message ending in ``#12"`` hid what followed), so the
-    text is now judged both as it is and with its lists read. All are pinned in the tests."""
+    text is now judged both as it is and with its lists read. Both passed round 7. All are pinned in the tests."""
     return _hosted_rule(
         ev, policy, "host_defense", hostdefense, hostdefense.tail)
 
