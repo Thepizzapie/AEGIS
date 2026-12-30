@@ -34638,7 +34638,8 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     Makefiles that do it; Python/JS files run by name, and inline code that
     edits these files itself; ``history -c`` / ``HISTFILE``; PowerShell method
     calls (``(Get-Service X).Stop()``) and ``wmic``; ``iptables-restore``;
-    names ordinary projects share (``falco``, ``snort``, ``audit``) when a
+    ``xattr -c`` on anything but an app, installer or disk image; names
+    ordinary projects share (``falcon``, ``audit``, ``pkill -f falco``) when a
     process is killed; ``sed`` that changes a sysctl or boot value without
     naming it; names computed at run time.
 
@@ -34648,7 +34649,11 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
     ``-ExecutionPolicy Bypass``, registry spellings, and a quadratic regex.
     Asked needlessly: files under a project's own ``rootfs/``, log-rotation
     signals, removing an off setting, projects called ``audit`` or ``sense``,
-    and MCP tools with a label of that name. All are pinned in the tests."""
+    and MCP tools with a label of that name. Round 2 FAILED on the fixes:
+    ``grep -v grep`` hid the kill, ``echo -e`` hid a setting, MCP service
+    tools and ``.\\scripts\\a.ps1`` were missed, one slow input; application
+    logs such as ``/var/log/auth-service.log`` asked, and moving a log was
+    called erasing it. All are pinned in the tests."""
     return _hosted_rule(
         ev, policy, "host_defense", hostdefense, hostdefense.tail)
 
@@ -34693,6 +34698,7 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decisi
             subject = posixpath.normpath(posixpath.join(cwd, subject))
         why = _added_file_finding(ev, subject, detector)
         why = why and (f"This change to '{subject}' {why}." if subject else f"This change {why}.")
+        subject = subject or str(ev.tool or "")      # a batch write
     if not why:
         return None
     if (os.environ.get(escape)

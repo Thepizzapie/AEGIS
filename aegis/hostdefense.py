@@ -17,6 +17,8 @@ inside a container is not the host's, and is not judged.
 """
 from __future__ import annotations
 
+import fnmatch
+import functools
 import posixpath
 import re
 from typing import Optional
@@ -26,7 +28,8 @@ from .hostpriv import _SUB, _Cmd, _base
 from .infradestroy import _ENVS, _RUNNERS, _value
 
 _OFF = "switches off a protection of the host"
-_LOGS = "erases or stops the audit trail of the host"
+_LOGS = "erases the audit trail of the host"
+_AWAY = "moves the audit trail of the host away"
 _HOLE = "exempts something from a protection of the host"
 
 # Firewalls, mandatory access control, antivirus / EDR and audit daemons, as
@@ -36,8 +39,8 @@ _SERVICE = (
     r"|selinux-policy[\w-]*|apparmor-(?:utils|profiles)|clamav(?!-freshclam)[\w-]*|clamd(?:@\w+)?|clamonacc|maldet|rkhunter|chkrootkit|aide|tripwire|suricata|snort|psad"
     r"|(?:r?syslog|syslog-ng|rsyslogd|syslogd|systemd-journald|auditbeat)"
     r"|falcon-sensor[\w-]*|falcond?|falconctl|csagent|csfalcon\w*|crowdstrike[\w-]*|sentinel(?:one|agent|d|ctl|_agent)[\w-]*|mdatp|wdavdaemon|microsoft-defender[\w-]*"
-    r"|osquery(?:d|i)?|wazuh-(?:agent|manager)|wazuhsvc|ossec[\w-]*|falco(?:-[\w-]+|ctl)?|tetragon|elastic-(?:agent|endpoint)|elasticendpoint|cbagentd|cbdaemon|cbdefense|carbonblack|cb-psc-sensor|cylance(?:svc)?"
-    r"|sophos[\w-]*|sav-protect|savd|savservice|sep(?:masterservice|mobile)|symantec[\w-]*|eset[\w-]*|ekrn|kaspersky[\w-]*|avp|kesl|mcafee[\w-]*|masvc|mfe\w+|trellix[\w-]*|ds_agent|tmlisten|ntrtscan|bdsec\w*|bitdefender[\w-]*"
+    r"|osquery(?:d|i)?|wazuh-(?:agent|manager)|wazuhsvc|ossec[\w-]*|falco(?:-(?:bpf|modern-bpf|kmod|custom|probe|driver[\w-]*)|ctl)?|tetragon|elastic-(?:agent|endpoint)|elasticendpoint|cbagentd|cbdaemon|cbdefense|carbonblack|cb-psc-sensor|cylance(?:svc)?"
+    r"|sophos[\w-]*|sav-protect|savd|savservice|sep(?:masterservice|mobile)|symantec[\w-]*|eset[\w-]*|ekrn|kaspersky[\w-]*|avp|kesl|mcafee[\w-]*|masvc|mfe(?:espd?|tpd?|firetp|mms|vtps?|ann|apfd|hcs)|trellix[\w-]*|ds_agent|tmlisten|ntrtscan|bdsec\w*|bitdefender[\w-]*"
     r"|traps_pmd|cyserver|cortex-agent|malwarebytes[\w.-]*|mbamservice|santad?|santactl|blockblock|lulu|little ?snitch|kolide[\w-]*"
     # Windows
     r"|windefend|wdnissvc|wdfilter|wdboot|sense|mssecflt|mpssvc|bfe|wscsvc|securityhealthservice|eventlog|sysmon(?:64|drv)?|msmpeng|mssense|nissrv|(?:microsoft|windows) defender[\w ]*|windows event ?log"
@@ -49,6 +52,8 @@ _SERVICE_RE = re.compile(r"(?:%s|%s)(?:\*|\.(?:service|socket|timer|plist|sys|de
 # also the names of ordinary projects: a protection only to a service manager
 # or a package manager
 _GENERIC = frozenset(("audit", "sense", "aide", "falcon", "falco", "santa", "snort", "lulu", "avp", "bfe", "kesl", "suricata", "tripwire", "tetragon"))
+# of these, the names of daemons: counted when a process is killed by its exact name
+_DAEMONS = frozenset(("falco", "snort", "suricata", "tripwire", "tetragon"))
 _SERVICE_IN_RE = re.compile(r"(?<![\w-])(?:%s|%s)(?![\w-])" % (_SERVICE, _LAUNCHD), re.IGNORECASE)
 
 # verb -> regexes on the joined arguments, and why
@@ -71,6 +76,7 @@ _TABLE = {
     "mpcmdrun": ((r"(?:.*\s)?-RemoveDefinitions\b", _AV),), "dism": ((r"(?=.*/Disable-Feature).*Defender", _AV),),
     "spctl": ((r"(?:.*\s)?(?:--(?:master|global)-disable|kext-consent\s+disable)\b", _SIGN),),
     "systemextensionsctl": ((r"(?:uninstall|reset|developer\s+on)\b", _OS),),
+    "wevtutil": ((r"(?:sl|set-log)\b.*[/-]e(?:nabled)?:false", _AUDIT),), "auditpol": ((r"[/-]set\b.*:disable\b", _AUDIT),),
     "fdesetup": ((r"disable\b", "disk encryption"),),
     "mokutil": ((r"(?:.*\s)?--disable-validation\b", _SIGN),),
     "falconctl": ((r"(?:unload|uninstall)\b", _AV),), "osqueryctl": ((r"stop\b", _AUDIT),),
@@ -92,8 +98,8 @@ _TABLE["ip6tables"] = _TABLE["iptables-legacy"] = _TABLE["iptables-nft"] = _TABL
 _TABLE = {k: tuple((re.compile(rx, re.IGNORECASE if k not in ("iptables", "ip6tables", "iptables-legacy", "iptables-nft", "apparmor_parser", "auditctl", "pfctl") else 0), why) for rx, why in v) for k, v in _TABLE.items()}
 # the same for the audit trail
 _ERASE = {
-    "wevtutil": r"(?:cl|clear-log)\b|(?:sl|set-log)\b.*[/-]e(?:nabled)?:false", "clear-eventlog": r"", "remove-eventlog": r"", "log": r"erase\b",
-    "auditpol": r"[/-](?:clear|remove)\b|[/-]set\b.*:disable\b",
+    "wevtutil": r"(?:cl|clear-log)\b", "clear-eventlog": r"", "remove-eventlog": r"", "log": r"erase\b",
+    "auditpol": r"[/-](?:clear|remove)\b",
     # freeing disk space keeps a day, or tens of megabytes
     "journalctl": r"(?:.*\s)?--vacuum-(?:time[ =](?:0|\d{1,4} ?(?:s|sec|seconds?)|\d{1,3} ?(?:m|min|minutes?)|(?:1?\d|2[0-3]) ?(?:h|hr|hours?))|size[ =](?:\d+K?|\dM)|files[ =][01])(?:\s|$)",
 }
@@ -123,12 +129,14 @@ _CONFIGS = tuple((re.compile(p), re.compile(s, re.MULTILINE), b and re.compile(b
     (r"^/etc/audit/(?:audit\.rules|rules\.d/[^/]+)$", r"^[ \t]*-e[ \t]+0\b", None, _AUDIT),
 ))
 _LOG_RE = re.compile(
-    r"^(?:/private)?/var/log/(?:audit(?:/.*)?|(?:auth|secure|syslog|messages|[wb]tmp|lastlog|faillog|sudo|kern|system)(?:\.log)?(?:[-.*?][^/]*)?|\*[^/]*|journal(?:/.*)?|sudo-io(?:/.*)?)?$|^(?:/var)?/run/utmp$|^/var/log/utmp$|^/var/audit(?:/[^/]*)?$"
-    r"|^(?:~|\$\{?HOME\}?|/root|/home/[^/]+|/Users/[^/]+)/\.(?:bash|zsh|sh|python|fish)_history$|winevt.{0,9}Logs.*\.evtx$", re.DOTALL)
+    r"^(?:/private)?/var/log/(?:audit(?:/.*)?|(?:auth|secure|syslog|messages|[wb]tmp|lastlog|faillog|sudo|kern|system)(?:[-.\d*?]|log|old|gz|xz|bz2|zst)*|journal(?:/.*)?|sudo-io(?:/.*)?)?$|^(?:/var)?/run/utmp$|^/var/log/utmp$|^/var/audit(?:/[^/]*)?$"
+    r"|^(?:~|\$\{?HOME\}?|/root|/home/[^/]+|/Users/[^/]+)/\.(?:bash|zsh|sh|python|fish)_history$|winevt.{0,9}Logs.*(?:\.evtx|\*)$", re.DOTALL)
+_LIVE = ("auth.log", "syslog", "messages", "secure", "wtmp", "kern.log", "audit")
 _UNIT_RE = re.compile(r"^/(?:etc|run|usr/lib|lib)/systemd/system/([^/]+)$")
 # `s/old/new/`, and the text of sed's a / i / c
-_SUBST_RE = re.compile(r"(?:^|[;{}\s\d$!/|])s([/|#,@:!%~])((?:\\.|(?!\1)[^\\\n]){0,400})\1((?:\\.|(?!\1)[^\\\n]){0,400})\1")
-_INSERT_RE = re.compile(r"(?:^|[/\d$;{])[ \t]{0,9}[aic](?:\\\s{0,9}|[ \t]{1,9})([^\n]{1,400})")
+_SCRIPT_PATH_RE = re.compile(r"(?<![\w\\.-])[\w.:-]{0,60}(?:\\[\w.-]{1,60}){1,9}(?<=\.)(?:ps1|bat|cmd)\b", re.IGNORECASE)
+_SUBST_RE = re.compile(r"(?:^|[;{}\s\d$!/|])s([/|#,@:!%~\x01])((?:\\.|(?!\1)[^\\\n]){0,400})\1((?:\\.|(?!\1)[^\\\n]){0,400})\1")
+_INSERT_RE = re.compile(r"(?:^|[/\d$;{])[ \t]{0,9}[aic](?:\\\s{0,9}|[ \t]{1,9}|(?=[A-Z]))([^\n]{1,400})")
 _REMOVERS = frozenset(("rm", "unlink", "shred", "srm", "truncate", "wipe", "mv", "move", "move-item", "remove-item", "ri", "del", "erase", "clear-content"))
 _OVER = frozenset(("cp", "mv", "ln", "install", "move"))
 
@@ -142,14 +150,15 @@ _MANAGERS = {  # package manager -> words that remove
 }
 _MANAGERS = {k: frozenset(v.split()) for k, v in _MANAGERS.items()}
 _KILLERS = frozenset(("pkill", "killall", "killall5", "kill", "skill", "taskkill", "stop-process", "spps"))
+_FILTERS = frozenset(("grep", "egrep", "awk", "gawk", "mawk", "nawk", "where-object", "where", "?"))
 _PIDS = frozenset(("pidof", "pgrep", "get-process", "gps", "get-service", "gsv"))
 _SC = frozenset(("sc", "net", "net1"))
 _PS_SERVICE = frozenset(("stop-service", "spsv", "set-service", "remove-service", "suspend-service"))
 _LAUNCHCTL = frozenset(("unload", "bootout", "remove", "disable", "stop", "kill"))
 _SERVICES = frozenset(("systemctl", "service", "rc-service", "invoke-rc.d", "rc-update", "update-rc.d", "chkconfig", "initctl", "sv", "launchctl"))
 
-_OWN = (frozenset(_TABLE) | frozenset(_ERASE) | _REG_VERBS | _REMOVERS | _OVER | frozenset(_MANAGERS) | _KILLERS | _PIDS | _SC | _PS_SERVICE | _SERVICES
-        | frozenset(("set-mppreference", "add-mppreference", "rpm", "dpkg", "pacman", "sysctl", "grubby", "xattr", "unblock-file", "defaults", "fltmc", "grep", "egrep", "sed", "gsed", "perl", "dd", "tee", "kernelstub")))
+_OWN = (frozenset(_TABLE) | _FILTERS | frozenset(_ERASE) | _REG_VERBS | _REMOVERS | _OVER | frozenset(_MANAGERS) | _KILLERS | _PIDS | _SC | _PS_SERVICE | _SERVICES
+        | frozenset(("set-mppreference", "add-mppreference", "rpm", "dpkg", "pacman", "sysctl", "grubby", "xattr", "unblock-file", "defaults", "fltmc", "flatpak-spawn", "distrobox-host-exec", "sed", "gsed", "perl", "dd", "tee", "kernelstub")))
 # what runs there is not the host
 _ELSEWHERE = frozenset(("buildah", "distrobox", "distrobox-enter", "toolbox", "bwrap", "systemd-nspawn"))
 VERBS = _OWN | _RUNNERS | _ENVS | agentlaunch._LAUNCHERS | frozenset(("cross-env", "cross-env-shell"))
@@ -164,15 +173,18 @@ _BLUNT_RE = re.compile(
     r"|\b(?:systemctl|service|launchctl|pkill|killall|taskkill|sc|net|stop-service)\s[^\n;|&]{0,80}(?<![\w-])(?:auditd|apparmor|firewalld|falcon-sensor|windefend|mdatp|crowdstrike|sentinelone|fail2ban)\b", re.IGNORECASE)
 
 
-def _service(word: str, generic: bool = False) -> str:
+def _service(word: str, generic=False) -> str:
     """The protection a unit, process, package or path names, or ''. A name
     ordinary projects have too counts only where the caller says so."""
     name = posixpath.basename(word.replace("\\", "/").rstrip("/")).strip("^$'\"")
     name = re.sub(r"(?<=\w)[:=].*$", "", name) if not name.startswith("-") else name
-    return name if _SERVICE_RE.match(name) and (generic or name.lower() not in _GENERIC) else ""
+    if not _SERVICE_RE.match(name):
+        return ""
+    shared = _GENERIC - _DAEMONS if generic == "daemon" else () if generic else _GENERIC
+    return name if re.sub(r"\.exe$", "", name.lower()) not in shared else ""
 
 
-def _named(words, generic: bool = False) -> str:
+def _named(words, generic=False) -> str:
     for w in words:
         for one in patterns._brace_expand(w)[:40] if "{" in w and len(w) < 400 else (w,):
             hit = _service(one, generic)
@@ -187,21 +199,34 @@ def _off(what: str, how: str) -> str:
 
 def _erases(path: str) -> bool:
     paths = patterns._brace_expand(path)[:40] if "{" in path and len(path) < 400 and "${" not in path else (path,)
-    return any(_LOG_RE.search(re.sub(r"/{2,}", "/", p)) and p.strip("/") != "var/log" for p in paths)
+    for p in paths:
+        p = re.sub(r"/{2,}", "/", p)
+        if _LOG_RE.search(p) and p.strip("/") != "var/log":
+            return True
+        folder, _, name = p.rpartition("/")          # `/var/log/*.log`, but not `*.gz` or `*-celery.log`
+        if re.match(r"(?:/private)?/var/log(?:/\*\*)?$", folder) and len(name) < 80 and re.search(r"[*?\[]", name):
+            if any(fnmatch.fnmatchcase(live, re.sub(r"\*+", "*", name)) for live in _LIVE):
+                return True
+    return False
 
 
 def _uncommented(text: str) -> str:
     return "\n".join(re.sub(r"\s#.*", "", ln) for ln in text[:hostpriv.MAX_SCAN].splitlines() if ln.lstrip()[:1] not in ("#", ";"))
 
 
+@functools.lru_cache(maxsize=16)                     # one text, thousands of targets
+def _keeps_off(which: int, text: str) -> bool:
+    return bool(_CONFIGS[which][1].search(_uncommented(text)))
+
+
 def config_reason(path: str, text: str, pieces: tuple = ()) -> Optional[str]:
     """Why a settings file with this content keeps a protection off.
     ``pieces``: what an in-place substitution puts there instead."""
     path = posixpath.normpath(re.sub(r"/{2,}", "/", str(path or "").replace("\\", "/")))
-    if _SYSCTL_FILE_RE.search(path) and text.strip()[-1:] == "0" and re.search(r"(?:^|\s)0$", text[-40:].strip()):
+    if _SYSCTL_FILE_RE.search(path) and re.search(r"(?:^|\s)0$", text[-40:].strip()):
         return _off(_MAC if "selinux" in path else _OS, path)
-    for where, setting, bare, what in _CONFIGS:
-        if where.search(path) and (setting.search(_uncommented(text)) or bare and any(map(bare.search, pieces))):
+    for i, (where, _, bare, what) in enumerate(_CONFIGS):
+        if where.search(path) and (_keeps_off(i, text) or bare and any(map(bare.search, pieces))):
             return _off(what, path)
     return None
 
@@ -210,15 +235,16 @@ def _new_text(script: str) -> list:
     """What `s/old/new/` and `/x/c\\new` put into a file. The old text, and
     what `d` deletes, is what goes away."""
     out = []
+    script = re.sub(r"\bs\{([^{}]{0,400})\}\s?\{([^{}]{0,400})\}", "s\x01\\1\x01\\2\x01", script[:20_000])         # perl
 
     def take(m):
         old, new = m.group(2), m.group(3)
-        groups = [re.sub(r"[\\^$]", "", g) for g in re.findall(r"\\?\(([^()\\]*(?:\\.[^()\\]*)*?)\\?\)", old)]
+        groups = [re.sub(r"\\s[*+?]?|[\\^$]", "", g) for g in re.findall(r"\\?\(([^()\\]*(?:\\.[^()\\]*)*?)\\?\)", old)]
         new = re.sub(r"\\([1-9])|\$\{?([1-9])\}?", lambda r: "".join(groups[int(r.group(1) or r.group(2)) - 1:][:1]), new)
-        out.append(re.sub(r"(?<!\\)&", lambda _: re.sub(r"[\\^$]", "", old), new))
+        out.append(re.sub(r"(?<!\\)&", lambda _: re.sub(r"[\\^$]", "", old), new).replace("\\n", "\n"))
         return ";"
 
-    rest = _SUBST_RE.sub(take, script[:20_000])
+    rest = _SUBST_RE.sub(take, script)
     return out + _INSERT_RE.findall(rest)
 
 
@@ -229,7 +255,42 @@ class DefenseEval(agentlaunch.AgentEval):
 
     def __init__(self, cwd: Optional[str]):
         super().__init__(cwd)
+        self.held, self.holds = "", {}
         self.hunted = ""                             # `pidof auditd`: whose process id is at hand
+
+    def text(self, text: str, depth: int, outer: Optional[_Cmd] = None) -> Optional[str]:
+        return super().text(_SCRIPT_PATH_RE.sub(lambda m: m.group(0).replace("\\", "/"), text), depth, outer)
+
+    def read(self, name: str) -> str:
+        text = super().read(name).lstrip("\ufeff")
+        if not name.lower().endswith(".ps1"):
+            return text
+        parts, at = [], 0
+        while "<#" in text[at:]:                     # a block comment
+            i = text.index("<#", at)
+            j = text.find("#>", i)
+            parts.append(text[at:i])
+            at = j + 2 if j > 0 else len(text)
+        return "".join(parts) + text[at:]
+
+    def command(self, c: _Cmd, depth: int) -> Optional[str]:
+        """Keep track of whose process ids are at hand: within a pipeline or a
+        substitution, and in the variables that hold one."""
+        whole = c.words[:200]
+        if not c.piped and not any(_SUB in w for w in whole):
+            self.hunted = ""
+        held, self.held = self.held, next((self.holds[n] for w in whole for m in hostpriv._VAR_REF_RE.finditer(w) for n in [m.group(1) or m.group(2)] if n in self.holds), "")
+        for i, w in enumerate(whole):
+            m = re.match(r"(\w+)=.*" + _SUB, w, re.DOTALL)
+            name = m.group(1) if m else whole[1] if w == "for" and i == 0 and len(whole) > 1 and _SUB in " ".join(whole) else w if c.piped and i and "read" in whole[:i] and re.fullmatch(r"\w+", w) else ""
+            if name and self.hunted:
+                self.holds[name] = self.hunted
+            elif name:
+                self.holds.pop(name, None)
+        try:
+            return super().command(c, depth)
+        finally:
+            self.held = held
 
     def relevant(self, text: str) -> bool:
         return _relevant(text)
@@ -256,7 +317,10 @@ class DefenseEval(agentlaunch.AgentEval):
             if _erases(path) and not c.appends:
                 return f"{_LOGS} (`> {o[:80]}`)"
             if path.startswith("/"):
-                said = self.said([" ".join(c.words[1:]).replace("\\n", "\n")], c) if said is None else said
+                words = c.words[1:]
+                while words and re.fullmatch(r"-[neE]+", words[0]) and _base(c.words[0]) == "echo":
+                    words = words[1:]
+                said = self.said([" ".join(words).replace("\\n", "\n")], c) if said is None else said
                 why = config_reason(path, said)
                 if why:
                     return why
@@ -273,6 +337,8 @@ class DefenseEval(agentlaunch.AgentEval):
         self.work += 100
         if _AMSI_RE.search(verb) or verb.startswith("[") and _AMSI_RE.search(" ".join(args[:20])):
             return _off(_AV, "AMSI")
+        if verb == "distrobox-host-exec" or verb == "flatpak-spawn" and "--host" in args:
+            return self.one([a for i, a in enumerate(args) if not (a.startswith("--") and all(b.startswith("--") for b in args[:i]))], c, self.depth + 1)
         if verb in _ELSEWHERE:
             return None
         if verb in _OWN:
@@ -306,9 +372,10 @@ class DefenseEval(agentlaunch.AgentEval):
             return f"{_HOLE}: {_AV} (`mdatp exclusion`)" if args[:1] == ["exclusion"] and "add" in args else None
         if verb in _REG_VERBS:
             return _off(_OS, f"{verb} {said}") if self.registry(verb, args) else None
-        if verb in ("grep", "egrep"):                # `ps aux | grep auditd | ..`
-            if c.piped:
-                self.hunted = _named(re.sub(r"[\[\]]", "", a) for a in args)
+        if verb in _FILTERS:                         # `ps aux | grep auditd | grep -v grep | ..`
+            if c.piped and not any(re.match(r"-\w*v|--invert", a) for a in args if verb in ("grep", "egrep")):
+                m = next((m for a in args for m in _SERVICE_IN_RE.finditer(re.sub(r"[\[\]]", "", a[:400])) if m.group(0).lower() not in _GENERIC), None)
+                self.hunted = m.group(0) if m else self.hunted
             return None
         if verb in _SERVICES | _SC | _PS_SERVICE:
             return self.service(verb, args, c)
@@ -352,7 +419,7 @@ class DefenseEval(agentlaunch.AgentEval):
             elif not args[i].startswith("-") and not re.match(r"/\w+$", args[i]):
                 words.append(args[i])
             i += 1
-        key = opts.get("path") or opts.get("literalpath") or "".join(words[:1])
+        key = (opts.get("path") or opts.get("literalpath") or "".join(words[:1])).rstrip("\\/")
         words = words[not (opts.get("path") or opts.get("literalpath")):]
         name = opts.get("v") or opts.get("name") or "".join(words[:1])
         data = opts.get("d") or opts.get("value") or "".join(words[-1:])
@@ -397,9 +464,10 @@ class DefenseEval(agentlaunch.AgentEval):
             return None
         words = [p for a in args for p in a.split(",")]
         if verb == "kill":
-            hit = self.hunted if c.piped or any(_SUB in a for a in args) else ""
+            hit = (self.hunted if c.piped or any(_SUB in a for a in args) else "") or self.held
         else:
-            hit = _named(w.split()[0] for w in words if w.strip()) or (self.hunted if verb in ("stop-process", "spps") and c.piped else "")
+            exact = not any(re.match(r"-\w*f", a) for a in args) or verb in ("taskkill", "stop-process", "spps")
+            hit = _named((w for w in words if not re.search(r"\s", w) or w.startswith(("/", "^/"))), "daemon" if exact else False) or (self.hunted if verb in ("stop-process", "spps") and c.piped else "")
         return _off(hit, f"{verb} {' '.join(args)}".replace(_SUB, "..")) if hit else None
 
     def removes(self, verb: str, args: list) -> Optional[str]:
@@ -420,15 +488,21 @@ class DefenseEval(agentlaunch.AgentEval):
     def writes(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """The logs, and the settings files, named as operands."""
         names = [a for a in args if not a.startswith("-") and len(a) < 4096]
-        if verb in ("mv", "move", "move-item") and len(names) > 1 and not names[0].startswith("/dev/"):
-            names = names[:-1]                       # what is moved away
+        moves = verb in ("mv", "move", "move-item") and names[:1] != ["/dev/null"]
+        if moves and "-t" in args:
+            names = [a for a in names if a != "".join(args[args.index("-t") + 1:][:1])]
+        elif moves and len(names) > 1:
+            names = names[:-1]
         paths = [self.path(a[3:] if verb == "dd" and a.startswith("of=") else a) for a in names]
         in_place = verb in ("sed", "gsed", "perl") and any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args)
         if verb in _OVER and names[:1] == ["/dev/null"]:       # `ln -s /dev/null /etc/systemd/system/auditd.service`
             unit = _UNIT_RE.match(paths[-1])
             if unit and _service(unit.group(1), True):
                 return _off(unit.group(1), f"{verb} {' '.join(args)}")
-        if verb in _REMOVERS and not (verb == "mv" and names[:1] == ["/dev/null"]):
+        if moves:                                    # not a rotated log, nor the repair of a history file
+            hit = next((n for n, p in zip(names, paths) if _erases(p) and not re.search(r"_history$|[.-]\d[\d.-]*(?:\.\w+)?$|\.(?:old|gz|xz|bz2|zst)$", p)), None)
+            return f"{_AWAY} (`{verb} {hit[:80]}`)" if hit else None
+        if verb in _REMOVERS and verb != "mv":
             hit = next((n for n, p in zip(names, paths) if _erases(p)), None)
         elif verb in _OVER:
             into = paths[-1:] if len(paths) > 1 else []
@@ -442,9 +516,11 @@ class DefenseEval(agentlaunch.AgentEval):
         if hit:
             return f"{_LOGS} (`{verb} {hit[:80]}`)"
         if in_place or verb == "tee":
-            pieces = tuple(p for a in args for p in _new_text(a)) if in_place else ()
+            pieces = tuple(p for a in args if not re.search(r"FORWARD|OUTPUT", a) or "INPUT" in a for p in _new_text(a)) if in_place else ()
             said = "\n".join(pieces) if in_place else self.said([], c)
             return next(filter(None, (config_reason(p, said, pieces) for p in dict.fromkeys(paths) if p.startswith("/"))), None)
+        if verb in ("sed", "gsed"):                  # `sed s/../../ f | tee f`
+            self.outputs = self.outputs[-7:] + ["\n".join(p for a in args for p in _new_text(a))]
         return None
 
     def launcher(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
@@ -454,23 +530,26 @@ class DefenseEval(agentlaunch.AgentEval):
         return why
 
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
-        if verb == "arch-chroot" or verb == "chroot" and not any(re.match(r"/(?:host|hostfs|rootfs|mnt/host|proc/1/root)/?$", a) for a in args[:6]):
+        if verb == "arch-chroot" or verb == "chroot" and not any(re.match(r"/(?:|host|hostfs|rootfs|mnt/host|proc/1/root)/?$", a) for a in args[:6]):
             return None                              # an image being built
-        if verb == "nsenter" and any(re.match(r"(?:--net=|-n)/", a) for a in args) or verb == "unshare" and any(re.match(r"-\w*n|--net", a) for a in args[:6]):
+        if verb == "nsenter" and any(re.match(r"(?:--net=|-n)/(?!proc/1/)", a) for a in args) or verb == "unshare" and any(re.match(r"-\w*n|--net", a) for a in args[:6]):
             return None                              # another network namespace
         return super().carrier(verb, args, c, depth)
 
     @staticmethod
     def script_name(words: list) -> tuple:
         """Also `powershell -ExecutionPolicy Bypass -File a.ps1`, `./a.ps1`, `cmd /c a.bat`"""
+        whole = words
+        if words[0] in (".", "source", "call", "&") and words[1:]:
+            words = words[1:]
         verb = _base(words[0])
         if verb in ("powershell", "pwsh", "cmd"):
             name = next((a for a in words[1:20] if re.search(r"\.(?:ps1|bat|cmd)$", a, re.IGNORECASE) and not re.search(r"\s", a)), "")
         else:
             name = words[0] if re.search(r"\.(?:ps1|bat|cmd)$", words[0], re.IGNORECASE) else ""
         if name:
-            return re.sub(r"^\.(?=\w)", "", name.replace("\\", "/")), True
-        return agentlaunch.AgentEval.script_name(words)
+            return name.replace("\\", "/"), True
+        return agentlaunch.AgentEval.script_name(whole)
 
 
 def code_reason(src: str) -> Optional[str]:
@@ -486,7 +565,8 @@ _MCP_STATES = _MCP_STOP | {"disabled", "stopped", "turn_off", "permissive", "rem
 _MCP_LOOKS = frozenset(("list", "get", "describe", "read", "search", "show", "check", "status", "query", "fetch", "find", "export", "filter", "create", "add", "write", "insert", "enable", "start", "restart"))
 _MCP_WHAT_RE = re.compile(r"firewall|(?<![a-z])ufw(?![a-z])|defender|antivirus|anti_virus|selinux|apparmor|gatekeeper|auditd|audit_?log(?:ging|s)?|event_?logs?|real_?time_?protection|filevault|bitlocker|smart_?screen|(?<![a-z])(?:edr|uac)(?![a-z])", re.IGNORECASE)
 _MCP_CLOUD_RE = re.compile(r"(?<![a-z])(?:do|digital_?ocean|hetzner|hcloud|azure|aws|gcp|gcloud|google_?cloud|cloudflare|cf|linode|akamai|vultr|ovh|scaleway|vercel|oci)(?![a-z])", re.IGNORECASE)
-_MCP_HOST_WORDS = frozenset(("service", "services", "daemon", "process", "unit", "package", "program", "software", "systemd", "launchd"))
+_MCP_OTHER_RE = re.compile(r"docker|compose|swarm|podman|k8s|kube|helm|nomad|pagerduty|(?<![a-z])(?:npm|pip|pypi|ecs)(?![a-z])", re.IGNORECASE)
+_MCP_HOST_WORDS = _SERVICES | frozenset(_MANAGERS) | frozenset(("service", "services", "daemon", "process", "unit", "package", "program", "software", "systemd", "launchd"))
 _MCP_HOST_KEYS = ("service", "service_name", "servicename", "unit", "process", "process_name", "processname", "package")
 
 
@@ -495,24 +575,28 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
     op = str(tool or "").split("__")[-1][:300]
     snake = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", op).lower().replace("-", "_")
     words = snake.split("_")
-    if words[0] in _MCP_LOOKS or words[-1] in _MCP_LOOKS - {"filter"}:
+    if words[0] in _MCP_LOOKS or words[-1] in ("search", "query", "list", "export"):
         return None
     plain = {str(k).lower(): v for k, v in args.items() if isinstance(v, (str, bool, int))}
     listed = [x for v in args.values() if isinstance(v, list) for x in v[:40] if isinstance(x, str)]
-    if op in _SERVICES | {"ufw", "setenforce", "auditctl"} and (listed or isinstance(args.get("args"), str)):
-        return DefenseEval(None).judge(op, listed or args["args"].split(), _Cmd())
-    if {"delete", "remove", "unlink", "truncate"} & set(words) and any(_erases(str(plain.get(k, ""))) for k in ("path", "file_path", "filename", "file")):
+    if op in _SERVICES | {"ufw", "setenforce", "auditctl"}:
+        for said in [listed] + [args[k].split() for k in ("args", "command") if isinstance(args.get(k), str)]:
+            why = DefenseEval(None).judge(op, said, _Cmd()) if said else None
+            if why:
+                return why
+    if {"delete", "remove", "unlink", "truncate"} & set(words) and any(map(_erases, [str(plain.get(k, "")) for k in ("path", "file_path", "filename", "file")] + listed)):
         return f"{_LOGS} (tool '{tool}')"
     what = _MCP_WHAT_RE.search(snake) if not _MCP_CLOUD_RE.search(str(tool)) else None
-    stops = bool(_MCP_STOP & set(words)) or any(str(plain.get(k, "")).lower() in _MCP_STATES for k in ("action", "operation", "state", "mode", "command", "verb", "op", "status"))
-    if what and not {"rule", "rules"} & set(words):
-        said_off = any(str(plain.get(k, "")).lower() in ("false", "0", "off") for k in ("enabled", "enable", "active", "on", "state")) or any(
-            re.match(r"disable", k) and str(v).lower() in ("true", "1") for k, v in plain.items())
+    logs = bool(what) and "log" in what.group(0).lower()
+    stops = bool(_MCP_STOP & set(words)) or not logs and any(str(plain.get(k, "")).lower() in _MCP_STATES for k in ("action", "operation", "state", "mode", "command", "verb", "op", "status"))
+    if what and not {"rule", "rules", "alias", "aliases"} & set(words):
+        said_off = any(str(plain.get(k, "")).lower() in ("false", "0", "off") for k in ("enabled", "enable", "enforcing", "active", "on", "state", "value")) or str(plain.get("enabled", "")).lower() != "true" and any(
+            re.match(r"disabled?$|disable.*(?:real|protect|monitor|firewall|defender)", k) and str(v).lower() in ("true", "1") for k, v in plain.items())
         if said_off or stops and words[-1] not in ("policy", "exception", "group"):
             return f"{_OFF} (tool '{tool}')"
-        if {"clear", "erase", "wipe", "purge", "delete"} & set(words) and "log" in what.group(0).lower():
+        if {"clear", "erase", "wipe", "purge", "delete"} & set(words) and logs:
             return f"{_LOGS} (tool '{tool}')"
-    if stops or {"remove", "delete"} & set(words):
+    if (stops or {"remove", "delete"} & set(words)) and not _MCP_OTHER_RE.search(str(tool)):
         keys = _MCP_HOST_KEYS + (("name", "target", "label", "names") if _MCP_HOST_WORDS & set(words) else ())
         hit = _named(x for k in keys for v in [args.get(k)] for x in (v[:40] if isinstance(v, list) else [v]) if isinstance(x, str))
         if hit:
@@ -521,7 +605,7 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
 
 
 def tail(why: str) -> str:
-    said = ("What is erased cannot be brought back." if _LOGS in why else "What is exempted is no longer checked." if _HOLE in why
+    said = ("What is erased cannot be brought back." if _LOGS in why else "Whoever reads it later will not find it." if _AWAY in why else "What is exempted is no longer checked." if _HOLE in why
             else "It stays off until someone turns it back on.")
     return said + " A human should do it, or confirm"
 
