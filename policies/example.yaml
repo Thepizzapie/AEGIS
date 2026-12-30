@@ -381,6 +381,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^codex exec -s workspace-write "[\w ,.]+"$']
 
+# Switching off the host's own protections (optional tuning). Built in and ON
+# by default (mode: ask): firewalls, SELinux/AppArmor, antivirus/EDR,
+# code-signing checks and auditing (`ufw disable`, `setenforce 0`,
+# `systemctl stop auditd`), and erasing logs (`wevtutil cl Security`).
+# Status queries, restarts and commands inside a container pass.
+# Human escapes: AEGIS_ALLOW_HOST_DEFENSE=1 or a trailing '# aegis-allow'.
+#   host_defense:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^sudo systemctl stop fail2ban$']
+
 default_action: allow
 on_error: allow
 

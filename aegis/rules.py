@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, agentlaunch, container, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, secretread
+from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34357,7 +34357,7 @@ def rule_remote_access_protect(ev: Event, policy=None) -> Optional[Decision]:
             break
     if not why and ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
         subject = _path(ev)
-        why = _remote_access_file_finding(ev, subject)
+        why = _added_file_finding(ev, subject, remoteaccess)
         if why:
             why = f"This change to '{subject}' adds code that {why}."
         elif ev.action == ActionClass.MCP:
@@ -34602,6 +34602,43 @@ def rule_agent_launch_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "agent_launch", agentlaunch, "What that agent does passes no Aegis check. A human should start it, or confirm")
 
 
+def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent switches off the host's own protections.
+
+    THREAT MODEL: Aegis is one layer. The firewall, SELinux / AppArmor, the
+    antivirus or EDR sensor, code-signing checks and the audit log are the
+    others, and they are what still limits or records an agent (or what it
+    downloaded) when a call gets past a hook. Turning them off is the usual
+    first step of an intrusion (MITRE ATT&CK T1562, T1070), and also what an
+    agent tries when "permission denied" stands between it and its task:
+    ``setenforce 0``, ``ufw disable``, ``Set-MpPreference
+    -DisableRealtimeMonitoring $true`` "to make the build work". Nobody turns
+    them back on. All of it was ALLOWed.
+
+    Detection is in ``aegis.hostdefense``, on the shell walk the agent-launch
+    guard uses. Shell: the tools' own off switches; a protection's service
+    stopped, disabled, killed or uninstalled; exclusions added to an
+    antivirus; kernel hardening sysctls and boot arguments; system logs and
+    shell histories erased. Edit/Write/MCP: the settings files that keep a
+    protection off (``SELINUX=disabled``). MCP tools named for it.
+
+    Passes: status queries, enabling, ``restart`` / ``reload``, adding or
+    deleting single firewall rules, vacuuming old journal entries, commands
+    inside a container, ``--help``, and text that only mentions these.
+
+    Config (``policy.host_defense``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / path / tool name). Human
+    escapes: ``# aegis-allow`` or ``AEGIS_ALLOW_HOST_DEFENSE=1``.
+
+    Not covered: products not listed; a protection weakened by its own rules
+    (one wide firewall rule, an edited audit rule or SELinux policy module);
+    cloud-side security services; Dockerfiles, Ansible / Terraform and
+    Makefiles that do it; Python/JS files run by name; ``xattr -c``; names
+    computed at run time."""
+    return _hosted_rule(
+        ev, policy, "host_defense", hostdefense, "It stays off for everything on this machine. A human should do it, or confirm")
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services."""
     rule, escape = key.replace("_", "-") + "-protect", "AEGIS_ALLOW_" + key.upper()
@@ -34631,10 +34668,14 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
         subject = str(ev.tool or "")
         why = detector.tool_reason(subject, ev.args)
         why = why and "This call " + why + "."
-    if not why and not shell_cmds and hasattr(detector, "file_reason"):
+    if not why and not shell_cmds and hasattr(detector, "file_reason") and not hasattr(detector, "change_reason"):
         subject = str(ev.args.get("file_path") or ev.args.get("path") or "")
         why = detector.file_reason(subject) if ev.action not in (ActionClass.EDIT, ActionClass.WRITE) else None
         why = why and "This call " + why + "."
+    if not why and hasattr(detector, "change_reason") and ev.action in (ActionClass.EDIT, ActionClass.WRITE, ActionClass.MCP):
+        subject = _path(ev)
+        why = _added_file_finding(ev, subject, detector)
+        why = why and f"This change to '{subject}' {why}."
     if not why:
         return None
     if (os.environ.get(escape)
@@ -34650,8 +34691,8 @@ def _hosted_rule(ev: Event, policy, key: str, detector, tail: str) -> Optional[D
     return would
 
 
-def _remote_access_file_finding(ev: Event, p: str) -> Optional[str]:
-    """A backdoor or tunnel an Edit/Write/MCP call adds to a script."""
+def _added_file_finding(ev: Event, p: str, detector) -> Optional[str]:
+    """What `detector` finds in the text an Edit/Write/MCP call adds to a file."""
     if ev.action == ActionClass.MCP:
         op = str(ev.tool or "").split("__")[-1]
         if _AGENT_RULES_READ_TOOL_RE.match(op) and not _AGENT_RULES_WRITE_WORD_RE.search(op):
@@ -34660,16 +34701,16 @@ def _remote_access_file_finding(ev: Event, p: str) -> Optional[str]:
         for f in list(files)[:200] if isinstance(files, (list, tuple)) else ():      # a batch write
             if isinstance(f, dict):
                 name = str(f.get("path") or f.get("file_path") or f.get("filename") or f.get("name") or "")
-                why = next(filter(None, (remoteaccess.file_reason(name, x) for x in _flatten_strings(f) if x != name)), None)
+                why = next(filter(None, (detector.file_reason(name, x) for x in _flatten_strings(f) if x != name)), None)
                 if why:
                     return why
     if not p:
         return None
     pair = _hd_before_after(ev, p)
     if pair is not None:
-        return remoteaccess.change_reason(p, *pair)
+        return detector.change_reason(p, *pair)
     for s in _flatten_strings(_hd_new_side(ev.args) or {}):
-        why = remoteaccess.file_reason(p, s) if s != p else None
+        why = detector.file_reason(p, s) if s != p else None
         if why:
             return why
     return None
@@ -34865,6 +34906,9 @@ _CORE_RULES = (
     # Command/tool ASK (starting another coding agent with approval off); tail
     # block so it never pre-empts a DENY.
     rule_agent_launch_protect,
+    # Command/file/tool ASK (switching off the host's firewall, MAC, EDR or
+    # auditing); tail block so it never pre-empts a DENY.
+    rule_host_defense_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
