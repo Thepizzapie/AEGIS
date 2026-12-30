@@ -532,6 +532,12 @@ class Policy:
     # coding agents' CLIs, SDKs and MCP tools started with approval off. See
     # rules.rule_agent_launch_protect.
     agent_launch: dict = field(default_factory=dict)
+    # Host-defence protection: {mode: deny|ask|monitor|off, allow: [regex on
+    # whole command / path / tool name]}. Empty -> defaults (mode=ask). Covers
+    # switching off firewalls, SELinux/AppArmor, antivirus/EDR, code-signing
+    # checks and auditing, and erasing the audit trail. See
+    # rules.rule_host_defense_protect.
+    host_defense: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs
