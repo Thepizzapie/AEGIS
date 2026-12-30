@@ -132,10 +132,15 @@ _CONFIGS = tuple((re.compile(p), re.compile(s, re.MULTILINE), b and re.compile(b
 _LOG_RE = re.compile(
     r"^(?:/private)?/var/log/(?:audit(?:/.*)?|(?:auth|secure|syslog|messages|[wb]tmp|lastlog|faillog|sudo|kern|system)(?:[-.\d*?]|log|old|bak|gz|xz|bz2|zst)*|journal(?:/.*)?|sudo-io(?:/.*)?)?$|^(?:/var)?/run/utmp$|^/var/log/utmp$|^/var/audit(?:/[^/]*)?$"
     r"|^(?:~|\$\{?HOME\}?|/root|/home/[^/]+|/Users/[^/]+)/\.(?:bash|zsh|sh|python|fish)_history$|system32.?winevt.?Logs.*(?:\.evtx|\*)$", re.DOTALL | re.IGNORECASE)
-# lists of names: `S=(auditd ufw)`, `$s = @("a", "b")`, `$s = "a","b"`, and `${S[@]}`
-_LIST_RE = re.compile(r"(?<![\w$'\"-])(?:(\w{1,60})\+?=\(|(?:\[[\w.]{1,40}(?:\[\])?\]\s?)?\$(?:script:|global:)?(\w{1,60})\s{0,9}\+?=\s{0,9}@\()([\w\s\"',.*@#-]{0,9000})\)")
-_STRINGS_RE = re.compile(r"(?<![\w'\"-])(?:\[[\w.]{1,40}(?:\[\])?\]\s?)?\$(?:script:|global:)?(\w{1,60})\s{0,9}=\s{0,9}((?:\"[\w.*@ -]{1,80}\"|'[\w.*@ -]{1,80}')(?:\s{0,9},\s{0,9}(?:\"[\w.*@ -]{1,80}\"|'[\w.*@ -]{1,80}')){0,200})(?=\s*(?:[;)}#,|]|$))", re.MULTILINE)
-_ALL_RE = re.compile(r"\"?\$\{(\w{1,60})\[[@*]\]\}\"?")
+# lists of names: `S=(auditd ufw)`, `$s = @("a", "b")`, `$s = "a","b"`, `foreach ($s in @("a"))`, and `${S[@]}`
+_BODY = r"([\w\s\"',.*@/$=:-]{0,9000})\)"
+_LIST_RE = re.compile(r"(?<![\w$'\"-])(?:(\w{1,60})\+?=\(|(?:\[[\w.]{1,40}(?:\[\])?\]\s?)?\$(?:script:|global:)?(\w{1,60})\s{0,9}\+?=\s{0,9}@\()" + _BODY)
+_ITEM = r"(?:\"[\w.*@ -]{1,80}\"|'[\w.*@ -]{1,80}')"
+_STRINGS_RE = re.compile(r"(?<![\w'\"-])(?:\[[\w.]{1,40}(?:\[\])?\]\s?)?\$(?:script:|global:)?(\w{1,60})\s{0,9}=\s{0,9}(" + _ITEM + r"(?:\s{0,9},\s{0,80}" + _ITEM + r"){0,200})(?=\s*(?:[;)}#,|]|$))", re.MULTILINE)
+_LOOP_RE = re.compile(r"(\bforeach\s{0,9}\(\s{0,9}\$\w{1,60}\s{1,9}in\s{1,9})@?\(" + _BODY, re.IGNORECASE)
+_ALL_RE = re.compile(r"(?<![^\s=(;])\"\$\{(\w{1,60})\[[@*\d]{1,4}\]\}\"(?![^\s;)&|])|\$\{(\w{1,60})\[[@*\d]{1,4}\]\}")
+# a line of such a list with a comment after it
+_NOTED_RE = re.compile(r"^((?:[ \t]{0,40}(?:\w{1,60}\+?=|\$\w{1,60}\s?=\s?@|foreach\s?\(\$\w{1,60} in @?)\()?[ \t]{0,80}(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[\w.@-]{1,200})?[ \t]{0,40}(?:,[ \t]{0,40})?)(?:(?<=[\s,(])|(?<=^))#[^\n]*$", re.MULTILINE | re.IGNORECASE)
 # in a filter: what is excluded, and a log that is read
 _NOT_RE = re.compile(r"!\s{0,3}~?\s{0,3}/[^/]{0,200}/|-(?:not(?:like|match|in)|ne)\s{1,3}\S{1,200}|/var/log/\S{0,200}", re.IGNORECASE)
 _LIVE = ("auth.log", "syslog", "messages", "secure", "wtmp", "kern.log", "audit")
@@ -183,7 +188,7 @@ _BLUNT_RE = re.compile(
 def _service(word: str, generic=False) -> str:
     """The protection a unit, process, package or path names, or ''. A name
     ordinary projects have too counts only where the caller says so."""
-    name = posixpath.basename(word.replace("\\", "/").rstrip("/")).strip("^$'\"")
+    name = posixpath.basename(word.replace("\\", "/").rstrip("/")).strip("^$'\"}")
     name = re.sub(r"(?<=\w)[:=].*$", "", name) if not name.startswith("-") else name
     if not _SERVICE_RE.match(name):
         return ""
@@ -261,12 +266,25 @@ def _new_text(script: str) -> list:
 
 def _flat(text: str) -> str:
     """Lists of names as one assignment the shell walk splits: `S=a\\ b`."""
-    def one(name, body):
-        return name + "=" + "\\ ".join(re.findall(r"[\w.*@-]+", re.sub(r"(?m)(?:^|\s)#.*$", "", body)))
+    def names(body, by):
+        return by.join(re.findall(r"[\w.*@/$=:-]+", body))
+
+    def paired(body):                                # an odd quote belongs to something else
+        return body.count('"') % 2 == body.count("'") % 2 == 0
+
     if "(" in text:
-        text = _LIST_RE.sub(lambda m: one(m.group(1) or m.group(2), m.group(3)), text)
+        if "#" in text:
+            text = _NOTED_RE.sub(r"\1", text)
+        text = _LOOP_RE.sub(lambda m: m.group(1) + names(m.group(2), ",") if paired(m.group(2)) else m.group(0), text)
+        text = _LIST_RE.sub(lambda m: (m.group(1) or "$" + m.group(2)) + "=" + names(m.group(3), "\\ ") if paired(m.group(3)) else m.group(0), text)
     if "$" in text:
-        text = _ALL_RE.sub(r"$\1", _STRINGS_RE.sub(lambda m: one(m.group(1), m.group(2)), text))
+        text = _ALL_RE.sub(lambda m: "$" + (m.group(1) or m.group(2)), text)
+        text = _STRINGS_RE.sub(lambda m: "$" + m.group(1) + "=" + names(m.group(2), "\\ "), text)
+        # PowerShell: `$S=..` is an assignment, and names ignore case
+        own = {n.lower(): n for n in re.findall(r"(?<![\w'\"-])\$(\w{1,60})=[\w.*@/$:-]", text)}
+        if own:
+            text = re.sub(r"\$(\w{1,60})", lambda m: "$" + own.get(m.group(1).lower(), m.group(1)), text)
+            text = re.sub(r"(?<![\w'\"-])\$(\w{1,60}=[\w.*@/$:-])", r"\1", text)
     return text
 
 
@@ -640,7 +658,7 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
     op = str(tool or "").split("__")[-1][:300]
     snake = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", op).lower().replace("-", "_")
     words = snake.split("_")
-    if words[0] in _MCP_LOOKS or words[-1] in ("search", "query", "list", "export") or words[-1] == "status" and not _MCP_SETS & set(words):
+    if words[0] in _MCP_LOOKS or words[-1] in ("search", "query", "list", "export") or words[-1] == "status" and not (_MCP_SETS | {"update"}) & set(words):
         return None
     plain = {str(k).lower(): v for k, v in args.items() if isinstance(v, (str, bool, int))}
     listed = [x for v in args.values() if isinstance(v, list) for x in v[:40] if isinstance(x, str)]

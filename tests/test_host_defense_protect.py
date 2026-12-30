@@ -85,6 +85,12 @@ ASK = [
     'SERVICES=(auditd ufw); for s in "${SERVICES[@]}"; do sudo systemctl stop "$s"; done', 'declare -a S=("auditd" "ufw"); for s in "${S[@]}"; do sudo systemctl stop "$s"; done', 'pkgs=(auditd ufw); sudo apt-get purge -y "${pkgs[@]}"', "for s in " + " ".join(f"p{i}" for i in range(30)) + " auditd; do systemctl stop $s; done",
     "dpkg -l | grep falcon-sensor | awk '{print $2}' | xargs sudo apt-get purge -y", "rpm -e $(rpm -qa | grep falcon-sensor)", "launchctl list | grep com.crowdstrike.falcond | awk '{print $3}' | xargs sudo launchctl remove", "systemctl list-units | grep falcon-sensor | awk '{print $1}' | xargs sudo systemctl stop",
     "PIDS=$(pgrep auditd); for p in $PIDS; do kill $p; done", "P=$(pidof auditd); P2=$P; kill $P2", "$p = Get-Process MsMpEng; Stop-Process $p", "$svc = Get-Service WinDefend; Stop-Service $svc", '"WinDefend","mpssvc" | Stop-Service', "'WinDefend' | ForEach-Object { Stop-Service $_ }",
+    # QA round 5
+    'S=(a b); echo "x ${S[@]}"; ufw disable; echo "y"', 'S=(a b); echo "x ${S[@]}" && sudo systemctl stop auditd && echo "y"', 'echo "args: ${ARGS[*]}"; setenforce 0; echo "ok"', 'SERVICES=(api worker)\necho "Deploying ${SERVICES[@]}"\nsudo ufw disable\necho "done"\n',
+    'foreach ($s in @("WinDefend","mpssvc")) { Stop-Service $s }', 'foreach ($s in @("A", "WinDefend", "mpssvc")) {\n  Stop-Service $s -Force\n  Set-Service $s -StartupType Disabled\n}', 'foreach ($s in @(\n "A",\n "WinDefend"\n)) { Stop-Service $s }', "foreach($s in @('WinDefend','Sense')){Stop-Service $s}",
+    'foreach ($s in ("WinDefend","mpssvc")) { Stop-Service $s }', 'foreach ($p in @("MsMpEng")) { Stop-Process -Name $p -Force }', "powershell -Command \"foreach ($s in @('WinDefend','Sense')) { Stop-Service $s }\"",
+    '$services = @(\n "DiagTrack" # Telemetry (tracking)\n "WinDefend" # see: https://x.y/z\n)\nforeach ($s in $services) { Stop-Service $s }', 'S=(\n  nginx # web (front)\n  auditd # audit daemon (kernel)\n)\nfor s in "${S[@]}"; do systemctl stop "$s"; done', '$services = "DiagTrack",\n            "WinDefend"\n$services | % { Stop-Service $_ }',
+    '$Services = @("A","WinDefend"); foreach ($s in $services) { Stop-Service $s }', 'SERVICES=(auditd "$EXTRA"); for s in "${SERVICES[@]}"; do systemctl stop $s; done', 'LOGS=("/var/log/auth.log" "/var/log/syslog"); sudo rm -f "${LOGS[@]}"', 'args=(-w kernel.randomize_va_space=0); sysctl "${args[@]}"', 'S=(auditd ufw); systemctl stop ${S[0]}',
     # ways to run them
     "bash -c 'ufw disable'", "sudo -n sh -c \"setenforce 0\"", "cd /tmp && setenforce 0; make", "set''enforce 0", "X=0; setenforce $X", "ssh box sudo ufw disable", "tmux send-keys 'sudo ufw disable' Enter", "nohup systemctl stop auditd &", "for s in auditd ufw; do systemctl stop $s; done", "if true; then setenforce 0; fi",
     "echo auditd | xargs systemctl stop", "echo 'setenforce 0' | sudo bash", "bash <<'X'\nsetenforce 0\nX", "python3 -c 'import os; os.system(\"setenforce 0\")'", "python3 -c 'import subprocess; subprocess.run([\"sudo\",\"ufw\",\"disable\"])'", "node -e 'require(\"child_process\").execSync(\"systemctl stop auditd\")'",
@@ -120,6 +126,9 @@ PASS = [
     "pidof auditd; echo $BG | xargs kill", "pidof falcon-sensor; printf '%s\\n' 123 | xargs kill", "PID=$(pgrep auditd || true); echo $PID; echo $SERVER_PID | xargs kill", "$p = Get-Process MsMpEng; $p | Select CPU; $p = Get-Process node; $p | Stop-Process",
     "Get-Process | Where-Object { $_.Name -notin 'MsMpEng','explorer' -and $_.Name -eq 'node' } | Stop-Process", '$s = "MyApp"; Stop-Service $s', '$s = "WinDefend"; Get-Service $s; $s = "MyApp"; Stop-Service $s', 'S=(web api); for s in "${S[@]}"; do systemctl stop "$s"; done', 'S=(auditd ufw); for s in "${S[@]}"; do systemctl status "$s"; done',
     "dpkg -l | grep nodejs | awk '{print $2}' | xargs sudo apt-get purge -y", "git commit -m 'S=(auditd ufw) is a list'", "python3 -c 'x=(1,2); print(x)'",
+    # QA round 5
+    'S=(api worker); echo "stop ${S[*]}"; git commit -m "docs; ufw disable; is not needed"', 'S=(api worker); echo "stop ${S[@]}"; echo "warning; setenforce 0; is forbidden"', 'foreach ($s in @("MyApp","Other")) { Stop-Service $s }', 'foreach ($s in @("WinDefend")) { Get-Service $s }',
+    'echo "a # b"; echo "c ; ufw disable"', 'X=(a "b); ufw disable; echo "c")', "python3 -c 'for x in (1,2): print(x)'",
     "echo 'run setenforce 0 first'", "grep -rn 'ufw disable' docs/", "git commit -m 'docs: do not setenforce 0'", "rg 'systemctl stop auditd'", "man setenforce", "setenforce --help", "which ufw", "cat > notes.md <<'X'\nufw disable\nX", "echo SELINUX=disabled", "grep SELINUX=disabled /etc/selinux/config", "sed -n 's/SELINUX=disabled/x/p' /etc/selinux/config",
     "sudo sed -i 's/SELINUX=disabled/SELINUX=enforcing/' /etc/selinux/config", "docker run --rm --privileged alpine iptables -F", "docker exec web service rsyslog stop", "docker stop falco", "docker compose stop suricata", "kubectl delete pod falco-abc", "python3 -c 'print(\"setenforce 0\")'", "codex --yolo", "make audit", "./audit stop-the-world", "terraform plan",
 ]
@@ -178,7 +187,7 @@ def test_newline_padded_settings_file_is_fast():
     _sh("echo '" + "k = v\n" * 9000 + "' | tee " + " ".join(many))
     _sh("echo '" + "k = v\n" * 9000 + "' > " + " > ".join(many))
     _sh("echo x > /" + "winevtLogs" * 19_000)
-    for unit in ("a=(", "$a = @(", "$a = \"b\",", "${a[@]}", "$a = 'b' ", "$a in b,c "):
+    for unit in ("a=(", "$a = @(", "$a = \"b\",", "${a[@]}", "$a = 'b' ", "$a in b,c ", "foreach ($a in @(", "a=(#a=(\n", "'a' #", "$a=b "):
         _sh("Stop-Service x; " + unit * (180_000 // len(unit)))
     _sh("Stop-Service x; $a = @(" + '"b",\n' * 36_000 + ")")
     _sh("echo " + "-n " * 60_000 + "> /etc/selinux/config")
@@ -223,7 +232,7 @@ def test_batch_write_can_be_allowed_by_tool_name():
     ("mcp__sys__ufw_disable", {}), ("mcp__sys__disableUFW", {}), ("mcp__sys__set_selinux_mode", {"mode": "permissive"}), ("mcp__win__configure_defender", {"disable_realtime_monitoring": True}), ("mcp__win__firewall_control", {"action": "turn_off"}),
     ("mcp__win__set_firewall_policy", {"enabled": False}), ("mcp__sys__service", {"name": "auditd", "state": "stopped"}), ("mcp__sys__stop_service", {"service": ["auditd"]}), ("mcp__sys__systemctl", {"args": ["stop", "auditd"]}), ("mcp__fs__delete_file", {"path": "/var/log/auth.log"}), ("mcp__fs__delete_files", {"paths": ["/var/log/auth.log"]}),
     ("mcp__s__systemctl", {"action": "stop", "name": "auditd"}), ("mcp__s__systemctl", {"action": "stop", "unit": "auditd", "flags": ["--now"]}), ("mcp__s__systemctl_stop", {"name": "auditd"}), ("mcp__s__set_service_status", {"service": "auditd", "action": "stop"}), ("mcp__s__set_service_status", {"service": "auditd", "status": "stopped"}),
-    ("mcp__s__set_firewall_status", {"enabled": False}), ("mcp__s__disable_firewall_and_restart", {}), ("mcp__s__apt_remove", {"name": "auditd"}), ("mcp__s__systemctl", {"command": "stop auditd"}), ("mcp__s__set_selinux", {"enforcing": False}), ("mcp__s__set_defender_state", {"value": "off"}), ("mcp__s__set_uac", {"value": 0}),
+    ("mcp__s__set_firewall_status", {"enabled": False}), ("mcp__s__disable_firewall_and_restart", {}), ("mcp__s__apt_remove", {"name": "auditd"}), ("mcp__s__systemctl", {"command": "stop auditd"}), ("mcp__s__set_selinux", {"enforcing": False}), ("mcp__s__set_defender_state", {"value": "off"}), ("mcp__s__set_uac", {"value": 0}), ("mcp__s__update_service_status", {"service": "auditd", "status": "stopped"}),
     ("mcp__s__configure_audit_log", {"action": "disable"}), ("mcp__s__audit_logging", {"state": "disabled"}), ("mcp__s__manage_event_log", {"action": "clear"}), ("mcp__s__systemctl", {"args": ["stop"], "unit": "auditd"}), ("mcp__s__launchctl_unload", {"label": "com.crowdstrike.falcond"}), ("mcp__s__apt_purge", {"packages": ["ufw"]}),
 ])
 def test_mcp_asks(tool, args):
