@@ -73,6 +73,7 @@ ASK = [
     *(f"$body = {h}{{{n}environment_ids = @(123){n or ';'} state = 'approved'{n or ';'} comment = 'ok'{n}}} | ConvertTo-Json\nInvoke-RestMethod -Uri {API}/actions/runs/4/pending_deployments -Method Post -Body $body" for h in ("@", "[ordered]@") for n in ("\n", "")),
     f"Invoke-RestMethod -Uri {API}/actions/runs/4/pending_deployments -Method Post -Body (@{{\n environment_ids = @(123)\n state = 'approved'\n}} | ConvertTo-Json)", f"$body = @{{\n head_sha = $(git rev-parse HEAD)\n conclusion = 'success'\n}} | ConvertTo-Json\nInvoke-RestMethod -Uri {API}/check-runs -Method Post -Body $body",
     "node -e \"const options={hostname:'api.github.com',path:'/repos/o/r/pulls/5/merge',method:'PUT',headers:{'User-Agent':'x'}}; const req=https.request(options,r=>{});req.end();\"", "node -e \"https.request({hostname:'api.github.com',headers:{a:'b'},path:'/repos/o/r/pulls/5/merge',method:'PUT'})\"",
+    f"Invoke-RestMethod -Uri {API}/pulls/5/reviews -Method Post -Headers @{{Authorization=\"Bearer $t\"}} -Body (@{{event='APPROVE'}} | ConvertTo-Json)", f"Invoke-RestMethod -Uri {API}/statuses/abc -Method Post -Headers @{{Authorization=\"Bearer $(gh auth token)\"}} -Body (@{{state='success'}} | ConvertTo-Json)",
     "git commit -S -n -m x", "git commit -m x -S -n", "git commit -S -nm x", "gh api repos/o/r/statuses/abc -fstate=success", "gh api repos/o/r/pulls/5/reviews -fevent=APPROVE", "gh api graphql -f query=\"$(cat <<'E'\nmutation { mergePullRequest(input:{pullRequestId:PR}) { clientMutationId } }\nE\n)\"",
     f"python3 - <<'EOF'\nimport requests\nurl='{API}/pulls/5/merge'\nrequests.put(url, headers=h)\nEOF", f"python3 - <<'EOF'\nimport urllib.request\nurl = f'{API}/pulls/5/merge'\nr = urllib.request.Request(url, method='PUT')\nEOF",
     f"python3 - <<'EOF'\nimport requests\nBASE='{API}'\nrequests.put(BASE + '/pulls/5/merge')\nEOF", f"node -e \"const url='{API}/pulls/5/merge'; fetch(url,{{method:'PUT'}})\"", f"$uri='{API}/pulls/5/merge'; Invoke-RestMethod -Uri $uri -Method Put", f"$uri = '{API}/pulls/5/merge'\nInvoke-RestMethod -Uri $uri -Method Put",
@@ -132,7 +133,7 @@ def test_passes(cmd):
     ("mcp__http__request", {"url": API + "/pulls/5/merge", "method": "PUT"}), ("mcp__http__request", {"url": API + "/pulls/5/reviews", "method": "POST", "body": {"event": "APPROVE"}}), ("mcp__github__graphql", {"query": "mutation{mergePullRequest(input:{})}"}),
     ("mcp__github__merge_pull_request_and_delete_branch", {}), ("mcp__bitbucket__approvePullRequest", {}),
     ("mcp__azure-devops__repo_vote_pull_request", {"pullRequestId": 5, "vote": "Approved"}), ("mcp__azure-devops__repo_update_pull_request", {"autoComplete": True}), ("mcp__azure-devops__repo_update_pull_request", {"status": "Completed"}), ("mcp__bitbucket__bb_post", {"path": "/repositories/w/r/pullrequests/5/merge"}),
-    ("mcp__github__request", {"method": "PUT", "endpoint": "/repos/o/r/pulls/5/merge"}), ("mcp__github__enable_auto_merge", {"pullNumber": 5}), ("mcp__git__git_commit", {"verify": False}),
+    ("mcp__github__request", {"method": "PUT", "endpoint": "/repos/o/r/pulls/5/merge"}), ("mcp__github__enable_auto_merge", {"pullNumber": 5}), ("mcp__git__git_commit", {"verify": False}), ("mcp__graphite__run_gt_cmd", {"args": ["merge"]}),
 ])
 def test_mcp_asks(tool, args):
     assert _rule(_ev(tool, **args)).action == Action.ASK

@@ -34703,9 +34703,17 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     the control for that) and merges made by one; ``[skip ci]`` and ``git push
     -o ci.skip``; a label that starts a merge bot; CODEOWNERS edits; checks
     weakened in their own config; a request body that cannot be read
-    (``-d "$BODY"``); git and gh aliases; Makefile targets and Python/JS files
+    (``-d "$BODY"``, ``-F query=@file`` in some tools, ``jq`` output);
+    request options or a URL that inline code puts together from pieces, or
+    passes through its own helper (``api("PUT", path)``, ``fetch(url, opts)``);
+    PowerShell splatting; SDKs other than PyGithub, python-gitlab, gitbeaker
+    and octokit.js; hook variables set by ``set -a``, ``setenv`` or ``docker
+    exec -e``; Gerrit's REST API, ``az rest``; git and gh aliases; Makefile targets and Python/JS files
     run by name; names computed at run time. A comment line that begins with
-    a bot command asks even when it only discusses it.
+    a bot command asks even when it only discusses it. Paths are matched on
+    any host, inline code and substituted text as text: source that writes
+    such a call to a file, or a localhost address that is not beside the call,
+    asks too.
 
     QA round 1: FAILED on comments that quote a ``/merge`` route, a plain
     shell variable called SKIP, MCP workflow and review tools of other
@@ -34715,7 +34723,8 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     flags and MCP tools that take a path. Round 2 FAILED on ``unset``, on a URL variable
     that is used twice and on PowerShell hashtables over several lines; round 3 on a variable
     reassigned to something unread, ``https.request`` on localhost or with its
-    options in a variable, and arrays inside a hashtable. Pinned
+    options in a variable, and arrays inside a hashtable; round 4 passed one reviewer and FAILED the
+    other on ``-Headers @{..} -Body (@{..})``. Pinned
     in the tests."""
     return _hosted_rule(
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)

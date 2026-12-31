@@ -234,7 +234,7 @@ class ReviewEval(agentlaunch.AgentEval):
             found += at is not None
             if at is not None:                       # `$body = @{` newline `event = 'APPROVE'` newline `}`
                 c.words += self.gathered(cmds, i + 1, sum(w.count("{") - w.count("}") for w in c.words[at:]))
-            elif c.words[-1].lower() == "-body" and cmds[i + 1:i + 2] == [hostpriv._PUSH]:
+            if c.words[-1].lower() == "-body" and cmds[i + 1:i + 2] == [hostpriv._PUSH]:
                 c.words.append(" ".join(self.gathered(cmds, i + 2, None)))
         super().prepare(cmds)
 
@@ -515,8 +515,9 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
     words, server = publish._split_name(parts[-1]), set(publish._split_name(" ".join(parts[1:-1])))
     listed = args["args"][:200] if isinstance(args.get("args"), list) else []
     listed = [w for k in ("command", "args") if isinstance(args.get(k), str) for w in args[k][:20_000].split()] + [str(a) for a in listed]
-    if words and words[0] in ("gh", "glab", "git") and listed:           # gh {args: ["pr", "merge"]}
-        why = shell_finding(" ".join(map(shlex.quote, words[:1] + listed)))
+    cli = next((w for w in words if w in ("gh", "glab", "git", "gt")), "")
+    if cli and listed:           # gh {args: ["pr", "merge"]}
+        why = shell_finding(" ".join(map(shlex.quote, [cli] + listed)))
         if why:
             return why
     why = None
