@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, secretread
+from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, reviewbypass, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34667,6 +34667,75 @@ def rule_host_defense_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "host_defense", hostdefense, hostdefense.tail)
 
 
+def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent takes its own change past review.
+
+    THREAT MODEL: what an agent writes is held back by two things: a person
+    who reads the pull request, and the checks that run on it. The guards on
+    files that run code later rely on them too. An agent that was talked into
+    something by an issue, a web page or a dependency, or that only wants its
+    task to be done, holds the user's token and can be both author and
+    reviewer: ``gh pr review --approve``, ``gh pr merge``, a commit status
+    ``success`` written by hand, a waiting production deployment approved,
+    ``git commit --no-verify`` when the hook (often the secret scanner) says
+    no. The record then shows the user's name. All of it was ALLOWed;
+    access-grant-protect covers only changes to the branch rules themselves
+    and ``gh pr merge --admin``.
+
+    Detection is in ``aegis.reviewbypass``, on the shell walk the agent-launch
+    guard uses: the gh, glab, tea, az, gt and gerrit CLIs, REST and GraphQL
+    calls (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps; any host but
+    localhost), SDK
+    calls in inline code, comments that tell a bot to merge (``/lgtm``,
+    ``bors r+``), hooks skipped by option or variable, or uninstalled, and MCP
+    tools by name and arguments.
+
+    Passes: opening, updating, commenting on and closing requests; ``gh pr
+    review --comment`` / ``--request-changes``; ``--disable-auto``; failing or
+    pending statuses; ``git push``; local ``git merge``; ``--dry-run``;
+    ``HUSKY=0 npm ci``; and text that only mentions these.
+
+    Config (``policy.review_bypass``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / tool name). Human escapes:
+    ``# aegis-allow`` or ``AEGIS_ALLOW_REVIEW_BYPASS=1``.
+
+    Not covered: a push straight to the default branch (branch protection is
+    the control for that) and merges made by one; ``[skip ci]`` and ``git push
+    -o ci.skip``; a label that starts a merge bot; CODEOWNERS edits; checks
+    weakened in their own config; a request body that cannot be read
+    (``-d "$BODY"``, ``-F query=@file`` in some tools, ``jq`` output);
+    request options or a URL that inline code puts together from pieces, or
+    passes through its own helper (``api("PUT", path)``, ``fetch(url, opts)``);
+    a pull request object in inline code that is taken out of a list or passed
+    through other code; PowerShell splatting, JSON with backtick-escaped
+    quotes and ``ConvertTo-Json @{..}``; SDKs other than PyGithub, python-gitlab, gitbeaker
+    and octokit.js; hook variables set by ``set -a``, ``setenv``, cmd's ``set`` or
+    ``docker exec -e``; Gerrit's REST API and ``push -o submit``, ``az rest``; git and gh aliases; Makefile targets and Python/JS files
+    run by name; names computed at run time. A comment line that begins with
+    a bot command asks even when it only discusses it. Paths are matched on
+    any host, inline code and substituted text as text: source that writes
+    such a call to a file, or a localhost address that is not beside the call,
+    asks too.
+
+    QA round 1: FAILED on comments that quote a ``/merge`` route, a plain
+    shell variable called SKIP, MCP workflow and review tools of other
+    products, and the spellings of Azure DevOps, Gitea and Bitbucket; the
+    other reviewer FAILED it on ``commit -S -n``, ``-fstate=success``, heredoc
+    GraphQL, URLs held in a variable, PowerShell bodies, Graphite and Azure
+    flags and MCP tools that take a path. Round 2 FAILED on ``unset``, on a URL variable
+    that is used twice and on PowerShell hashtables over several lines; round 3 on a variable
+    reassigned to something unread, ``https.request`` on localhost or with its
+    options in a variable, and arrays inside a hashtable; round 4 passed one reviewer and FAILED the
+    other on ``-Headers @{..} -Body (@{..})``; round 5 on quoted
+    text in an MCP tool's command string and on two headers in
+    that PowerShell call; round 6 on pandas' ``merge`` of a table of
+    pull requests; round 7 on a hashtable key called ``body``; round 8 on options that follow
+    ``-Headers @{..}``. Both passed round 9. All are pinned
+    in the tests."""
+    return _hosted_rule(
+        ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services.
     ``tail``: what to add to the reason, or a function of the reason."""
@@ -34941,6 +35010,9 @@ _CORE_RULES = (
     # Command/file/tool ASK (switching off the host's firewall, MAC, EDR or
     # auditing); tail block so it never pre-empts a DENY.
     rule_host_defense_protect,
+    # Command/tool ASK (approving or merging pull requests, skipping hooks and
+    # checks); tail block so it never pre-empts a DENY.
+    rule_review_bypass_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,

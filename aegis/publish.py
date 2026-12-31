@@ -397,7 +397,7 @@ class PublishEval(accessgrant.AccessEval):
             if m:
                 args = args[:i] + ["-m"] + ([m.group(1)] if m.group(1) else []) + args[i + 1:]
             if args[i] == "-m":
-                name = "".join(args[i + 1:i + 2]).replace("semantic_release", "semantic-release")
+                name = "".join(args[i + 1:i + 2]).replace("semantic_release", "semantic-release").replace("pre_commit", "pre-commit")
                 return self.one([name] + args[i + 2:], c, self.depth + 1) if _base(name) in self.VERBS else None
             i += 1 + (args[i] in ("-W", "-X", "-r", "--require", "--env-file", "--import", "--loader"))
         rest = args[i:]
@@ -634,17 +634,23 @@ class PublishEval(accessgrant.AccessEval):
                 continue
             url = url or a
             i += 1
-        body = self.document(args, c)
+        method = _value(args, "-X", "--method") or ("POST" if fields else "GET")
+        return self.call_reason(url, method, self.document(args, c))
+
+    def call_reason(self, url: str, method: str, body: str) -> Optional[str]:
+        """What a call to a hosting API does; the path alone, or a whole URL."""
         if url.strip("/") == "graphql":
             return None
-        method = _value(args, "-X", "--method") or ("POST" if fields else "GET")
         return http_reason(url, method, body) if re.match(r"https?://", url) else rest_reason(url, method, body)
+
+    def judged_url(self, url: str) -> bool:
+        return accessgrant._API_HOST_RE.match(url) is not None or any(rx.match(url[:2000]) for rx, _, _ in _API)
 
     def fetch(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
         """curl / wget / httpie / Invoke-RestMethod"""
         urls = [a[6:] if a.startswith("--url=") else a for a in args]
         urls = [u for i, u in enumerate(urls) if not (i and verb not in ("http", "https", "xh", "xhs") and (args[i - 1] in _CURL_VALUED or args[i - 1].lower() in ("-headers", "-body", "-outfile")))
-                and (accessgrant._API_HOST_RE.match(u) or any(rx.match(u[:2000]) for rx, _, _ in _API))]
+                and self.judged_url(u)]
         if not urls:
             return None
         low = [a.lower() for a in args]
@@ -662,7 +668,10 @@ class PublishEval(accessgrant.AccessEval):
         if verb == "curl" and any(re.match(r"-[sSfkLvigNnj]*G|--get$", a) for a in args) and not _value(args, "-X", "--request"):
             method = "GET"
         body = self.document(args, c)
-        return next(filter(None, (http_reason(u, method, body) for u in urls[:50])), None)
+        return next(filter(None, (self.fetch_reason(u, method, body) for u in urls[:50])), None)
+
+    def fetch_reason(self, url: str, method: str, body: str) -> Optional[str]:
+        return http_reason(url, method, body)
 
 
 def code_reason(src: str) -> Optional[str]:
