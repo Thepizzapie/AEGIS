@@ -397,7 +397,7 @@ class PublishEval(accessgrant.AccessEval):
             if m:
                 args = args[:i] + ["-m"] + ([m.group(1)] if m.group(1) else []) + args[i + 1:]
             if args[i] == "-m":
-                name = "".join(args[i + 1:i + 2]).replace("semantic_release", "semantic-release")
+                name = "".join(args[i + 1:i + 2]).replace("semantic_release", "semantic-release").replace("pre_commit", "pre-commit")
                 return self.one([name] + args[i + 2:], c, self.depth + 1) if _base(name) in self.VERBS else None
             i += 1 + (args[i] in ("-W", "-X", "-r", "--require", "--env-file", "--import", "--loader"))
         rest = args[i:]

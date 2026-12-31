@@ -34709,8 +34709,10 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     QA round 1: FAILED on comments that quote a ``/merge`` route, a plain
     shell variable called SKIP, MCP workflow and review tools of other
-    products, and the spellings of Azure DevOps, Gitea and Bitbucket. Pinned
-    in the tests."""
+    products, and the spellings of Azure DevOps, Gitea and Bitbucket; the
+    other reviewer FAILED it on ``commit -S -n``, ``-fstate=success``, heredoc
+    GraphQL, URLs held in a variable, PowerShell bodies, Graphite and Azure
+    flags and MCP tools that take a path. Pinned in the tests."""
     return _hosted_rule(
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
 
