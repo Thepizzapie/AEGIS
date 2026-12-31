@@ -34706,7 +34706,8 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``-d "$BODY"``, ``-F query=@file`` in some tools, ``jq`` output);
     request options or a URL that inline code puts together from pieces, or
     passes through its own helper (``api("PUT", path)``, ``fetch(url, opts)``);
-    PowerShell splatting; SDKs other than PyGithub, python-gitlab, gitbeaker
+    a pull request object in inline code that is neither assigned nor looped
+    over directly; PowerShell splatting; SDKs other than PyGithub, python-gitlab, gitbeaker
     and octokit.js; hook variables set by ``set -a``, ``setenv``, cmd's ``set`` or
     ``docker exec -e``; Gerrit's REST API and ``push -o submit``, ``az rest``; git and gh aliases; Makefile targets and Python/JS files
     run by name; names computed at run time. A comment line that begins with
@@ -34726,7 +34727,8 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     options in a variable, and arrays inside a hashtable; round 4 passed one reviewer and FAILED the
     other on ``-Headers @{..} -Body (@{..})``; round 5 on quoted
     text in an MCP tool's command string and on two headers in
-    that PowerShell call. Pinned
+    that PowerShell call; round 6 on pandas' ``merge`` of a table of
+    pull requests. Pinned
     in the tests."""
     return _hosted_rule(
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
