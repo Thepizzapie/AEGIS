@@ -232,21 +232,40 @@ class ReviewEval(agentlaunch.AgentEval):
         for i, c in enumerate(cmds):
             if not isinstance(c, _Cmd) or not c.words or found >= 200:
                 continue
-            at = next((k for k, w in enumerate(c.words[:40]) if _HASH_RE.match(w)), None)
-            found += at is not None
-            if at is not None:                       # `$body = @{` newline `event = 'APPROVE'` newline `}`
-                more, end = self.gathered(cmds, i + 1, sum(w.count("{") - w.count("}") for w in c.words[at:]))
-                whole = c.words[at:] + more          # one word: `body=x` in it is no assignment
-                shut = next((k for k in range(len(whole) - 1, -1, -1) if whole[k].endswith("}")), len(whole) - 1) + 1
-                c.words[at:] = [" ".join(whole[:shut])] + whole[shut:]
-                for inner in cmds[i + 1:end]:        # `; body='LGTM'}` is a key, and sets no $body
-                    if isinstance(inner, _Cmd) and inner.words and all(re.match(r"\w+=|\}$", w) for w in inner.words):
-                        inner.words = ["}"]
-            else:
-                end = i + 1
-            if (c.words[-1].lower() == "-body" or re.match(r"\$\w+(?:=$|$)", c.words[0]) and c.words[-1].endswith("=")
-                    and isinstance(cmds[min(end + 1, len(cmds) - 1)], _Cmd) and _HASH_RE.match("".join(cmds[min(end + 1, len(cmds) - 1)].words[:1]))) and cmds[end:end + 1] == [hostpriv._PUSH]:
-                c.words.append(" ".join(self.gathered(cmds, end + 1, None)[0]))
+            end, seen = i + 1, 0                     # the next command to take in; the words that are done
+            for _ in range(6):
+                at = next((k for k, w in enumerate(c.words[seen:seen + 40], seen) if _HASH_RE.match(w)), None)
+                if at is not None:                   # `$body = @{` newline `event = 'APPROVE'` newline `}`
+                    found += 1
+                    more, stop = self.gathered(cmds, end, sum(w.count("{") - w.count("}") for w in c.words[at:]))
+                    whole = c.words[at:] + more      # made one word: `body=x` in it is no assignment
+                    shut = level = 0
+                    for shut, w in enumerate(whole, 1):
+                        level += w.count("{") - w.count("}")
+                        if level <= 0:
+                            break
+                    c.words[at:] = [" ".join(whole[:shut])] + whole[shut:]
+                    for inner in cmds[end:stop]:     # `; body='LGTM'}` is a key, and sets no $body
+                        if isinstance(inner, _Cmd) and inner.words and all(re.match(r"\w+=|\}$", w) for w in inner.words):
+                            inner.words = ["}"]
+                    end, seen = stop, at + 1
+                    continue
+                opens = cmds[end:end + 1] == [hostpriv._PUSH] and c.words[-1:] and (
+                    c.words[-1].lower() == "-body" or re.match(r"\$\w+(?:=$|$)", c.words[0]) and c.words[-1].endswith("=")
+                    and isinstance(cmds[min(end + 1, len(cmds) - 1)], _Cmd) and _HASH_RE.match("".join(cmds[min(end + 1, len(cmds) - 1)].words[:1])))
+                if not opens:
+                    break
+                found += 1
+                said, end = self.gathered(cmds, end + 1, None)
+                c.words.append(" ".join(said))
+                seen, end = len(c.words), end + 1
+                for _skip in range(6):               # what a `$(..)` further on in the call runs
+                    if cmds[end:end + 1] == [hostpriv._PUSH]:
+                        end = self.gathered(cmds, end + 1, None)[1] + 1
+                rest = cmds[end] if end < len(cmds) else None
+                if isinstance(rest, _Cmd) and rest.words and re.match(r"-[A-Za-z]", rest.words[0]):          # `-Body (..) -Uri ..`
+                    c.words += rest.words
+                    end += 1
         super().prepare(cmds)
 
     @staticmethod

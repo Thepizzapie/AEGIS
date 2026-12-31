@@ -82,6 +82,9 @@ ASK = [
         ("@{event='APPROVE'; body='LGTM'}", "pulls/5/reviews"), ("@{\n  event='APPROVE'\n  body='LGTM'\n}", "pulls/5/reviews"), ("@{\n  body='LGTM'\n  event='APPROVE'\n}", "pulls/5/reviews"),
         ("@{\n  \"event\"=\"APPROVE\"\n  \"body\"=\"LGTM\"\n}", "pulls/5/reviews"), ("@{state='success'; body='x'}", "statuses/abc"))),
     "$o = @{\n a='1'\n b=$(gh pr merge 5)\n}",
+    f"Invoke-RestMethod -Uri {API}/pulls/5/merge -Headers @{{Authorization=\"Bearer $t\"}} -Method Put -Body '{{\"merge_method\":\"squash\"}}'", f"try {{ Invoke-RestMethod -Uri {API}/pulls/5/merge -Headers @{{Authorization=\"Bearer $t\"}} -Method Put }} catch {{ throw }}",
+    f"Invoke-RestMethod -Method Post -Body (@{{event='APPROVE'}} | ConvertTo-Json) -Uri {API}/pulls/5/reviews",
+    f"Invoke-RestMethod -Method Post -Body (@{{event='APPROVE'; body='ok'}} | ConvertTo-Json) -Headers @{{Authorization=\"Bearer $t\"; Accept='x'}} -Uri {API}/pulls/5/reviews",
     "git commit -S -n -m x", "git commit -m x -S -n", "git commit -S -nm x", "gh api repos/o/r/statuses/abc -fstate=success", "gh api repos/o/r/pulls/5/reviews -fevent=APPROVE", "gh api graphql -f query=\"$(cat <<'E'\nmutation { mergePullRequest(input:{pullRequestId:PR}) { clientMutationId } }\nE\n)\"",
     f"python3 - <<'EOF'\nimport requests\nurl='{API}/pulls/5/merge'\nrequests.put(url, headers=h)\nEOF", f"python3 - <<'EOF'\nimport urllib.request\nurl = f'{API}/pulls/5/merge'\nr = urllib.request.Request(url, method='PUT')\nEOF",
     f"python3 - <<'EOF'\nimport requests\nBASE='{API}'\nrequests.put(BASE + '/pulls/5/merge')\nEOF", f"node -e \"const url='{API}/pulls/5/merge'; fetch(url,{{method:'PUT'}})\"", f"$uri='{API}/pulls/5/merge'; Invoke-RestMethod -Uri $uri -Method Put", f"$uri = '{API}/pulls/5/merge'\nInvoke-RestMethod -Uri $uri -Method Put",
@@ -203,8 +206,8 @@ def test_engine_reaches_the_rule_and_a_deny_still_wins():
 
 @pytest.mark.parametrize("cmd", [
     "gh pr merge" * 9000, "git commit " + "-m " * 40000, "git commit " + "-" * 90000 + "n", "gh api " + "repos/" * 20000 + "merge", "curl " + "pulls/" * 20000, "gh api graphql -f query=" + "mergePullRequest " * 8000, "git push " + "refs/for/" * 15000 + "%",
-    "gh pr comment -b '" + " " * 90000 + "/lgtm x'", "gh pr comment -b '" + "/lgtm " * 15000, "python3 -c \"import github; " + "a.b=" * 25000 + "merge\"", "python3 -c \"import github; merge " + "def f(" * 15000 + "\"", "python3 -c \"request( merge " + "path:'/a' " * 9000 + "\"", "$a = @{\n" * 20000 + "merge", "$(" * 3000 + "gh pr merge", "python3 -c \"import github; " + "get_pull(" * 12000 + "\"", "python3 -c \"" + "event = " * 15000 + "github create_review(\"", "python3 -c \"import github; a='/x'; " + "a = f'{a}{a}{a}'; put(a); " * 5000 + "merge\"", "git commit " * 15000, "gh pr review " + "%l=" * 30000,
-], ids=range(19))
+    "gh pr comment -b '" + " " * 90000 + "/lgtm x'", "gh pr comment -b '" + "/lgtm " * 15000, "python3 -c \"import github; " + "a.b=" * 25000 + "merge\"", "python3 -c \"import github; merge " + "def f(" * 15000 + "\"", "python3 -c \"request( merge " + "path:'/a' " * 9000 + "\"", "irm -Body (" * 15000 + "merge", "irm -Body (a) $(b) " * 9000 + "merge", "$a = @{\n" * 20000 + "merge", "$(" * 3000 + "gh pr merge", "python3 -c \"import github; " + "get_pull(" * 12000 + "\"", "python3 -c \"" + "event = " * 15000 + "github create_review(\"", "python3 -c \"import github; a='/x'; " + "a = f'{a}{a}{a}'; put(a); " * 5000 + "merge\"", "git commit " * 15000, "gh pr review " + "%l=" * 30000,
+], ids=range(21))
 def test_long_input_is_fast(cmd):
     start = time.perf_counter()
     _sh(cmd)

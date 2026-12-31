@@ -34728,7 +34728,8 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     other on ``-Headers @{..} -Body (@{..})``; round 5 on quoted
     text in an MCP tool's command string and on two headers in
     that PowerShell call; round 6 on pandas' ``merge`` of a table of
-    pull requests; round 7 on a hashtable key called ``body``. Pinned
+    pull requests; round 7 on a hashtable key called ``body``; round 8 on options that follow
+    ``-Headers @{..}``. Pinned
     in the tests."""
     return _hosted_rule(
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
