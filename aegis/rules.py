@@ -34707,8 +34707,8 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     request options or a URL that inline code puts together from pieces, or
     passes through its own helper (``api("PUT", path)``, ``fetch(url, opts)``);
     PowerShell splatting; SDKs other than PyGithub, python-gitlab, gitbeaker
-    and octokit.js; hook variables set by ``set -a``, ``setenv`` or ``docker
-    exec -e``; Gerrit's REST API, ``az rest``; git and gh aliases; Makefile targets and Python/JS files
+    and octokit.js; hook variables set by ``set -a``, ``setenv``, cmd's ``set`` or
+    ``docker exec -e``; Gerrit's REST API and ``push -o submit``, ``az rest``; git and gh aliases; Makefile targets and Python/JS files
     run by name; names computed at run time. A comment line that begins with
     a bot command asks even when it only discusses it. Paths are matched on
     any host, inline code and substituted text as text: source that writes
@@ -34724,7 +34724,9 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     that is used twice and on PowerShell hashtables over several lines; round 3 on a variable
     reassigned to something unread, ``https.request`` on localhost or with its
     options in a variable, and arrays inside a hashtable; round 4 passed one reviewer and FAILED the
-    other on ``-Headers @{..} -Body (@{..})``. Pinned
+    other on ``-Headers @{..} -Body (@{..})``; round 5 on quoted
+    text in an MCP tool's command string and on two headers in
+    that PowerShell call. Pinned
     in the tests."""
     return _hosted_rule(
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
