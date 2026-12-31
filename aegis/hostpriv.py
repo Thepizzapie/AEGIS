@@ -16,6 +16,7 @@ and ``/etc/group`` are read by everything (``awk -F:``, ``docker run -v
 from __future__ import annotations
 
 import fnmatch
+import functools
 import posixpath
 import re
 from typing import Optional
@@ -336,6 +337,11 @@ class _Cmd:
     def __init__(self, words=None, outs=None, stdin=None, piped=False):
         self.words, self.outs, self.ins, self.errs = words or [], outs or [], [], []
         self.stdin, self.piped, self.appends = stdin, piped, False
+
+    def copy(self) -> "_Cmd":
+        c = _Cmd(self.words[:], self.outs[:], self.stdin, self.piped)
+        c.ins, c.appends, c.errs = self.ins[:], self.appends, self.errs[:]
+        return c
 
 
 # In a lexed word, `_VAR` / `_QVAR` is a `$` the shell would expand outside /
@@ -701,6 +707,15 @@ def _bin(word: str) -> str:
     return _base(word) if "/" not in word or re.search(r"/s?bin/[^/]+$", word) else ""
 
 
+@functools.lru_cache(maxsize=16)
+def _lexed(text: str) -> tuple:
+    """The commands of a shell text. Every guard on this walk reads the same
+    one in turn, so it is parsed once."""
+    lx = _Lexer(text)
+    lx.run(False)
+    return tuple(lx.cmds)
+
+
 class _Eval:
     """Walks lexed shell commands. ``container.ContainerEval`` reuses the walk
     with its own ``VERBS`` / ``grant`` / ``file_write`` / ``redirect`` /
@@ -777,11 +792,10 @@ class _Eval:
         self.work += len(text)
         if depth > _MAX_DEPTH or self.work > _MAX_WORK:
             return self.FLOOD if self.relevant(text) else None
-        lx = _Lexer(text)
-        lx.run(False)
-        self.prepare(lx.cmds)
+        cmds = [c.copy() if isinstance(c, _Cmd) else c for c in _lexed(text)]        # a walk changes them
+        self.prepare(cmds)
         saved = []
-        for c in lx.cmds:
+        for c in cmds:
             if c is _PUSH:
                 saved.append(self.cwd)
             elif c is _POP:
