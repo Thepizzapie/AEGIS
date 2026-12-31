@@ -391,6 +391,16 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^sudo systemctl stop fail2ban$']
 
+# Changes taken past review (optional tuning). Built in and ON by default
+# (mode: ask): approving or merging pull requests (`gh pr merge`), writing a
+# passing check result, letting a held deployment through, and skipping the
+# repository's hooks (`git commit --no-verify`). Opening, updating and
+# commenting on pull requests, requesting changes, and pushing pass.
+# Human escapes: AEGIS_ALLOW_REVIEW_BYPASS=1 or a trailing '# aegis-allow'.
+#   review_bypass:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^gh pr merge \d+ --auto --squash$']
+
 default_action: allow
 on_error: allow
 

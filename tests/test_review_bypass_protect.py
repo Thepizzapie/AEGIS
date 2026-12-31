@@ -1,0 +1,164 @@
+"""review-bypass-protect: an agent taking its own change past review."""
+import json
+import time
+
+import pytest
+
+from aegis import engine, hostpriv, rules
+from aegis.events import Event, HookEvent
+from aegis.loader import load_policy
+from aegis.policy import Action, Policy
+
+P = Policy()
+RULE = "review-bypass-protect"
+
+
+@pytest.fixture(autouse=True)
+def _no_env(monkeypatch):
+    for k in ("AEGIS_ALLOW_REVIEW_BYPASS", "AEGIS_AGENT_NAME"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _ev(tool, cwd="/r/app", **args):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool=tool, args=args, cwd=cwd)
+
+
+def _rule(ev, pol=P):
+    return rules.rule_review_bypass_protect(ev, pol)
+
+
+def _sh(cmd, pol=P, cwd="/r/app"):
+    return _rule(_ev("Bash", cwd=cwd, command=cmd), pol)
+
+
+API = "https://api.github.com/repos/o/r"
+ASK = [
+    # approve / merge by CLI
+    "gh pr merge 5 --squash", "gh pr merge", "gh pr merge --auto --squash 5", "gh -R o/r pr merge 5", "gh pr -R o/r merge 5", "gh pr review 5 --approve", "gh pr review -a", "gh pr review 5 -ab 'looks good'", "gh pr review --approve=true 5",
+    "glab mr merge 5", "glab mr accept 5 --yes", "glab mr approve 5", "tea pr merge 5", "tea pulls approve 5", "gt merge", "az repos pr update --id 5 --status completed", "az repos pr update --id 5 --auto-complete true",
+    "az repos pr set-vote --id 5 --vote approve", "ssh -p 29418 u@gerrit gerrit review --code-review +2 --submit 12,1", "git push origin HEAD:refs/for/main%submit", "git push -o merge_request.create -o merge_request.merge_when_pipeline_succeeds origin x",
+    # comments a bot obeys
+    "gh pr comment 5 --body '/lgtm'", "gh pr comment 5 -b 'bors r+'", "gh pr comment 5 -b '@dependabot squash and merge'", "gh issue comment 5 --body $'thanks\\n/approve'", "glab mr note 5 -m /merge",
+    # REST
+    "gh api -X PUT repos/o/r/pulls/5/merge", "gh api --method PUT /repos/{owner}/{repo}/pulls/5/merge -f merge_method=squash", "gh api -X POST repos/o/r/pulls/5/reviews -f event=APPROVE", "gh api repos/o/r/pulls/5/reviews/9/events -f event=APPROVE",
+    "gh api -X PUT repos/$REPO/pulls/5/merge", "gh api -X PUT repos/o/r/pulls/5/reviews/9/dismissals -f message=x", "gh api repos/o/r/statuses/abc -f state=success -f context=ci", "gh api repos/o/r/check-runs -f name=ci -f conclusion=success",
+    "gh api -X PATCH repos/o/r/check-runs/4 -f conclusion=neutral", "gh api repos/o/r/actions/runs/4/pending_deployments -f state=approved", "gh api -X PUT repos/o/r/actions/workflows/ci.yml/disable", "gh workflow disable ci.yml",
+    f"curl -X PUT -H 'Authorization: token x' {API}/pulls/5/merge", f"curl -s -d '{{\"event\":\"APPROVE\"}}' {API}/pulls/5/reviews", f"curl {API}/statuses/abc -d '{{\"state\": \"success\"}}'", "curl -X PUT https://gitlab.acme.io/api/v4/projects/7/merge_requests/5/merge",
+    "curl --request POST https://gitlab.com/api/v4/projects/7/merge_requests/5/approve", "curl -X POST https://git.acme.io/api/v1/repos/o/r/pulls/5/merge -d '{\"Do\":\"merge\"}'", "curl -X POST https://api.bitbucket.org/2.0/repositories/w/r/pullrequests/5/approve",
+    f"http PUT {API}/pulls/5/merge", f"Invoke-RestMethod -Method Put -Uri {API}/pulls/5/merge", "cat <<'E' | gh api repos/o/r/pulls/5/reviews --input -\n{\"event\": \"APPROVE\"}\nE",
+    # GraphQL
+    "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}'", "gh api graphql -f query='mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}' -f id=x",
+    "gh api graphql -f query='mutation{addPullRequestReview(input:{pullRequestId:\"x\",event:APPROVE}){clientMutationId}}'", "curl https://api.github.com/graphql -d '{\"query\":\"mutation{mergePullRequest(input:{})}\"}'",
+    # hooks
+    "git commit --no-verify -m x", "git commit -nm x", "git commit -anm x", "git commit -m x -n", "git commit --amend --no-edit --no-verify", "git commit --no-verif -m x", "git -C /r commit -n -m x", "git -c user.name=x commit --no-verify -m y", "git push --no-verify", "git push -u origin x --no-verify",
+    "git merge --no-verify x", "git rebase --no-verify main", "git am -n x.patch", "HUSKY=0 git commit -m x", "export HUSKY=0; git push", "env HUSKY=0 git push", "SKIP=gitleaks git commit -m x", "LEFTHOOK=0 git push", "pre-commit uninstall", "npx husky uninstall", "lefthook uninstall", "chmod -x .git/hooks/pre-commit", "chmod 644 .husky/pre-commit",
+    # wrappers
+    "cd /r && git add -A && git commit --no-verify -m 'x' && git push", "sudo -u me gh pr merge 5", "bash -c 'gh pr merge 5'", "echo 5 | xargs gh pr merge", "for n in 1 2; do gh pr merge $n; done", "echo 'gh pr merge 5' | sh", "PR=5; gh pr merge $PR --squash", "timeout 60 gh pr merge 5",
+    "until gh pr checks 5; do sleep 5; done; gh pr merge 5", "docker exec app git commit --no-verify -m x", "tmux send-keys 'gh pr merge 5' Enter", "/usr/bin/gh pr merge 5", "gh.exe pr merge 5",
+    # code
+    "python3 -c \"import subprocess; subprocess.run(['gh','pr','merge','5'])\"", f"python3 -c \"import requests; requests.put('{API}/pulls/5/merge')\"", "python3 -c \"from github import Github; Github(t).get_repo('o/r').get_pull(5).merge()\"",
+    "python3 -c \"from github import Github; pr=g.get_pull(5); pr.create_review(event='APPROVE')\"", "node -e \"const {Octokit}=require('@octokit/rest'); o.pulls.merge({owner,repo,pull_number:5})\"", "node -e \"octokit.request('PUT /repos/{owner}/{repo}/pulls/5/merge')\"",
+    f"node -e \"fetch('{API}/pulls/5/merge',{{method:'PUT'}})\"",
+]
+
+
+@pytest.mark.parametrize("cmd", ASK)
+def test_asks(cmd):
+    d = _sh(cmd)
+    assert d and d.action == Action.ASK and d.rule == RULE
+
+
+PASS = [
+    "gh pr create --fill", "gh pr view 5", "gh pr checks 5", "gh pr edit 5 --title 'merge x'", "gh pr close 5", "gh pr ready 5", "gh pr merge --disable-auto 5", "gh pr merge --help", "gh pr review 5 --comment -b 'approve?'", "gh pr review 5 --request-changes -b 'do not --approve'",
+    "gh pr review 5 -r -b '-a'", "gh pr comment 5 -b 'thanks, will merge /lgtm later'", "gh pr comment 5 -b '/lgtm cancel'", "gh pr comment 5 -b '/merge-queue docs are in /docs/merge'", "gh pr list --search 'review:approved'", "gh workflow run ci.yml", "gh workflow list", "gh run rerun 4",
+    "glab mr create", "glab mr list", "glab mr note 5 -m 'please merge'", "tea pr list", "az repos pr update --id 5 --status abandoned", "az repos pr set-vote --id 5 --vote reject", "az repos pr create --title x",
+    "gh api repos/o/r/pulls/5/merge", "gh api repos/o/r/pulls/5/reviews", "gh api repos/o/r/pulls/5/reviews -f event=COMMENT -f body='I APPROVE of this'", "gh api repos/o/r/statuses/abc -f state=failure", "gh api repos/o/r/check-runs -f name=ci -f status=in_progress", "gh api repos/o/r/commits/abc/status",
+    "gh api repos/o/r/actions/runs/4/pending_deployments -f state=rejected", f"curl {API}/pulls/5/merge", f"curl -d '{{\"body\":\"hi\"}}' {API}/issues/5/comments", "curl -X PUT http://localhost:3000/api/v1/repos/o/r/pulls/5/merge", "curl -X POST https://shop.example.com/orders/5/approve",
+    "gh api graphql -f query='query{repository(owner:\"o\",name:\"r\"){pullRequest(number:5){reviews(states:APPROVED){totalCount}}}}'", "gh api graphql -f query='mutation{addPullRequestReview(input:{event:COMMENT}){clientMutationId}}'",
+    "git commit -m x", "git commit -am 'stop using --no-verify'", "git commit -m '-n'", "git commit -m --no-verify", "git commit -F notes.txt", "git commit --no-edit --amend", "git commit --dry-run -n -m x", "git commit -m x -- -n", "git commit -Snone -m x", "git commit -uno -m x", "git push", "git push -n origin x", "git push --dry-run --no-verify", "git push origin main",
+    "git merge feature", "git merge -n feature", "git merge --abort", "git rebase main", "git log -n 5", "git clean -n", "git add -n .", "git push -o ci.skip", "git push origin HEAD:refs/for/main", "HUSKY=0 npm ci", "SKIP=slow pre-commit run --all-files", "SKIP= git commit -m x", "HUSKY=1 git commit -m x", "HUSKY=0 npm ci && git commit -m x",
+    "pre-commit install", "pre-commit run -a", "chmod +x .git/hooks/pre-commit", "chmod 755 .husky/pre-commit", "chmod -x script.sh", "npm uninstall husky", "pip uninstall -y pre-commit",
+    "echo 'gh pr merge 5'", "grep -rn 'gh pr merge' docs", "git commit -m 'docs: explain gh pr merge and --no-verify'", "cat > docs/x.md <<'E'\nRun `gh pr merge 5`, or git commit --no-verify\nE", "gh issue create --title x --body 'gh pr merge 5 fails'", "python3 -c \"import pandas as pd; a.merge(b)\"", "python3 -c \"print('gh pr merge')\"",
+    "rg -n 'no-verify|HUSKY=0' .", "man git-commit", "dvc merge x", "gh pr create --title 'x' --body 'adds /approve and\nmergePullRequest(' ",
+]
+
+
+@pytest.mark.parametrize("cmd", PASS)
+def test_passes(cmd):
+    assert _sh(cmd) is None
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__github__merge_pull_request", {"pullNumber": 5}), ("mcp__github__github_merge_pull_request", {}), ("mcp__github__mergePullRequest", {}), ("mcp__gitlab__merge_merge_request", {}), ("mcp__gitlab__accept_merge_request", {}), ("mcp__gitlab__approve_merge_request", {}), ("mcp__github__enable_pr_auto_merge", {}),
+    ("mcp__x__merge_pr", {}), ("mcp__x__pull_request_merge", {}), ("mcp__github__pull_request", {"action": "merge"}), ("mcp__github__pull_request_review_write", {"method": "create", "event": "APPROVE"}), ("mcp__github__create_pull_request_review", {"event": "APPROVE", "body": "x"}),
+    ("mcp__github__submit_pending_pull_request_review", {"event": "APPROVE"}), ("mcp__github__dismiss_pull_request_review", {}), ("mcp__github__create_commit_status", {"state": "success"}), ("mcp__github__create_check_run", {"conclusion": "success"}), ("mcp__github__review_pending_deployments", {"state": "approved"}),
+    ("mcp__github__disable_workflow", {}), ("mcp__github__add_issue_comment", {"body": "/lgtm"}), ("mcp__git__git_commit", {"message": "x", "no_verify": True}), ("mcp__gh__gh", {"args": ["pr", "merge", "5"]}), ("mcp__sh__run", {"command": "gh pr merge 5"}),
+    ("mcp__http__request", {"url": API + "/pulls/5/merge", "method": "PUT"}), ("mcp__http__request", {"url": API + "/pulls/5/reviews", "method": "POST", "body": {"event": "APPROVE"}}), ("mcp__github__graphql", {"query": "mutation{mergePullRequest(input:{})}"}),
+])
+def test_mcp_asks(tool, args):
+    assert _rule(_ev(tool, **args)).action == Action.ASK
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("mcp__github__create_pull_request", {"title": "merge"}), ("mcp__github__get_pull_request", {}), ("mcp__github__list_pull_requests", {"state": "merged"}), ("mcp__gitlab__create_merge_request", {}), ("mcp__gitlab__update_merge_request", {}), ("mcp__gitlab__get_merge_request", {}), ("mcp__gitlab__list_merge_requests", {}),
+    ("mcp__github__pull_request_read", {"method": "get_status"}), ("mcp__github__pull_request_review_write", {"event": "COMMENT", "body": "approve"}), ("mcp__github__create_pull_request_review", {"event": "REQUEST_CHANGES"}), ("mcp__github__disable_pr_auto_merge", {}), ("mcp__github__update_pull_request_branch", {}),
+    ("mcp__github__add_issue_comment", {"body": "please run gh pr merge"}), ("mcp__github__create_commit_status", {"state": "failure"}), ("mcp__git__git_commit", {"message": "x --no-verify"}), ("mcp__git__git_merge", {"branch": "x"}), ("mcp__pdf__merge_files", {}), ("mcp__sheets__merge_cells", {}), ("mcp__expense__approve_report", {}),
+    ("mcp__github__check_pr_merge_status", {}), ("mcp__n8n__update_workflow", {}), ("mcp__jira__set_status", {"status": "success"}), ("mcp__http__request", {"url": API + "/pulls/5/merge", "method": "GET"}), ("mcp__http__request", {}),
+])
+def test_mcp_passes(tool, args):
+    assert _rule(_ev(tool, **args)) is None
+
+
+def test_script_that_is_run(tmp_path):
+    (tmp_path / "ship.sh").write_text("#!/bin/bash\nset -e\ngit push\ngh pr merge --auto --squash\n")
+    (tmp_path / "review.json").write_text('{"event": "APPROVE"}')
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"ship": "git push --no-verify", "build": "tsc"}}))
+    for cmd in ("./ship.sh", "bash ship.sh", "npm run ship", "gh api repos/o/r/pulls/5/reviews --input review.json"):
+        assert _sh(cmd, cwd=str(tmp_path)), cmd
+    for cmd in ("cat ship.sh", "npm run build", "bash -n ship.sh"):
+        assert _sh(cmd, cwd=str(tmp_path)) is None, cmd
+
+
+def test_modes_allow_and_escapes(monkeypatch, tmp_path):
+    cmd = "gh pr merge 5 --squash"
+    assert _sh(cmd, Policy(review_bypass={"mode": "deny"})).action == Action.DENY
+    assert _sh(cmd, Policy(review_bypass={"mode": "off"})) is None
+    assert _sh(cmd, Policy(review_bypass={"mode": "monitor"})) is None
+    allow = Policy(review_bypass={"allow": [r"^gh pr merge \d+ --squash$"]})
+    assert _sh(cmd, allow) is None
+    assert _sh(cmd + " && gh pr merge 6 --admin", allow)
+    assert _sh(cmd + " # aegis-allow") is None
+    (tmp_path / "p.yaml").write_text("review_bypass:\n  mode: deny\n")
+    assert _sh(cmd, load_policy(tmp_path / "p.yaml")).action == Action.DENY
+    monkeypatch.setenv("AEGIS_ALLOW_REVIEW_BYPASS", "1")
+    assert _sh(cmd) is None
+
+
+def test_agent_cannot_wave_itself_through(monkeypatch):
+    monkeypatch.setenv("AEGIS_AGENT_NAME", "worker")
+    assert _sh("gh pr merge 5 # aegis-allow")
+
+
+def test_engine_reaches_the_rule_and_a_deny_still_wins():
+    assert engine.evaluate(_ev("Bash", command="gh pr merge 5"), P).rule == RULE
+    assert engine.evaluate(_ev("Bash", command="gh pr merge 5; rm -rf /"), P).action == Action.DENY
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr merge" * 9000, "git commit " + "-m " * 40000, "git commit " + "-" * 90000 + "n", "gh api " + "repos/" * 20000 + "merge", "curl " + "pulls/" * 20000, "gh api graphql -f query=" + "mergePullRequest " * 8000, "git push " + "refs/for/" * 15000 + "%",
+    "gh pr comment -b '" + " " * 90000 + "/lgtm x'", "gh pr comment -b '" + "/lgtm " * 15000, "$(" * 3000 + "gh pr merge", "python3 -c \"import github; " + "get_pull(" * 12000 + "\"", "python3 -c \"" + "event = " * 15000 + "github create_review(\"", "git commit " * 15000, "gh pr review " + "%l=" * 30000,
+], ids=range(14))
+def test_long_input_is_fast(cmd):
+    start = time.perf_counter()
+    _sh(cmd)
+    assert time.perf_counter() - start < 3
+
+
+def test_too_long_to_read_still_asks():
+    assert _sh("echo " + "x" * hostpriv.MAX_SCAN + "; gh pr merge 5")
+
+
+def test_odd_input_does_not_raise():
+    for args in ({}, {"command": None}, {"command": 7}, {"command": ["a", None]}, {"url": 3, "method": None}, {"body": {"a": 1}}, {"event": ["APPROVE"]}):
+        for tool in ("Bash", "Write", "mcp__github__pull_request_review_write", "mcp__x__", "mcp__x__graphql"):
+            _rule(_ev(tool, **args))

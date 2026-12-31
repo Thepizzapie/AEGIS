@@ -1,0 +1,388 @@
+"""Detection for ``rules.rule_review_bypass_protect``: does this take a human,
+or a check, out of the way of a code change?
+
+Plan (threat model in the rule's docstring). One question: after this command,
+has a change passed a gate that a person or a check was supposed to hold?
+
+* a pull / merge request approved, merged or set to merge by itself, or an
+  objection to it dismissed;
+* a check's result written by hand (commit status, check run);
+* a deployment that waits for a person let through;
+* the repository's hooks skipped (``git commit --no-verify``, ``HUSKY=0``) or
+  uninstalled, a workflow switched off.
+
+Each in its CLI, REST, GraphQL, SDK and MCP form. The shell walk is
+``agentlaunch.AgentEval``; only the judgement is here. Opening, updating,
+commenting on or closing a request, requesting changes, and pushing pass.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from typing import Optional
+
+from . import accessgrant, agentlaunch, hostpriv, publish
+from .accessgrant import _helps, _is
+from .hostpriv import _Cmd
+from .infradestroy import _DOCKERS, _FETCH, _LOCAL_RE, _value
+from .publish import _each, _on
+
+_APPROVE = "approves a pull request in the user's name"
+_MERGE = "merges a pull request, or sets it to merge by itself"
+_DISMISS = "dismisses a reviewer's objection to a pull request"
+_RESULT = "writes a passing check result by hand"
+_DEPLOY = "lets through a deployment that waits for a person"
+_HOOKS = "skips the checks this repository runs on a commit or push"
+_UNHOOK = "removes the checks this repository runs on a commit or push"
+_WORKFLOW = "switches off a CI workflow"
+
+# -- request bodies. JSON, `-f k=v`, httpie's `k=v`, YAML-ish code literals
+_EQ = r"\\?['\"]?\s{0,9}(?::=|=>|[:=])\s{0,9}\\?['\"]?"
+_APPROVES_RE = re.compile(r"\bevent" + _EQ + r"APPROVE\b", re.IGNORECASE)
+_PASSES_RE = re.compile(r"\b(?:state|status|conclusion)" + _EQ + r"(?:success|neutral|skipped)\b", re.IGNORECASE)
+_APPROVED_RE = re.compile(r"\b(?:state|status)" + _EQ + r"approved\b", re.IGNORECASE)
+_COMPLETES_RE = re.compile(r"\bstatus" + _EQ + r"completed\b|\bautoCompleteSetBy\b|\bbypassPolicy" + _EQ + r"true\b", re.IGNORECASE)
+_VOTES_RE = re.compile(r"\bvote" + _EQ + r"(?:10|5)\b", re.IGNORECASE)
+# a comment that a merge bot obeys, on a line of its own
+_BOT_RE = re.compile(
+    r"(?:^|\\n|\\r|[\n'\"=])[ \t]{0,9}(?:/(?:lgtm|approve|merge|automerge)(?![\w/.-])(?![ \t]{1,9}(?:cancel|no-issue-cancel)\b)|(?:@?bors(?:\[bot\])?:?[ \t]{1,9})(?:r\+|merge\b|r=)"
+    r"|@(?:dependabot|mergify(?:io)?|mergifyio|renovate(?:bot)?|kodiakhq|graphite-app)[ \t]{1,9}(?:squash and merge|merge|queue)\b(?!-))", re.IGNORECASE)
+
+# -- the path of a hosting API call: (path, methods, what the body must say, why)
+_REST = tuple((re.compile(r"(?:^|/)" + p + "$"), frozenset(m.split()), body, why) for p, m, body, why in (
+    (r"pulls/[^/]+/merge", "PUT POST", None, _MERGE),
+    (r"pulls/[^/]+/reviews(?:/[^/]+(?:/events)?)?", "POST", _APPROVES_RE, _APPROVE),
+    (r"pulls/[^/]+/reviews/[^/]+/dismissals", "PUT POST", None, _DISMISS),
+    (r"repos/.+/statuses/[^/]+", "POST", _PASSES_RE, _RESULT), (r"repos/.+/check-runs(?:/[^/]+)?", "POST PATCH", _PASSES_RE, _RESULT),
+    (r"actions/runs/[^/]+/(?:pending_deployments|deployment_protection_rule)", "POST", _APPROVED_RE, _DEPLOY),
+    (r"actions/runs/[^/]+/approve", "POST", None, "lets an outside contributor's workflow run"),
+    (r"actions/workflows/[^/]+/disable", "PUT", None, _WORKFLOW),
+    (r"issues/[^/]+/comments", "POST", _BOT_RE, _MERGE),
+    # GitLab
+    (r"merge_requests/[^/]+/merge", "PUT", None, _MERGE), (r"merge_requests/[^/]+/approve", "POST", None, _APPROVE),
+    (r"merge_requests/[^/]+/(?:notes|discussions)", "POST", _BOT_RE, _MERGE),
+    (r"projects/.+/statuses/[^/]+", "POST", _PASSES_RE, _RESULT), (r"projects/.+/deployments/[^/]+/approval", "POST", _APPROVED_RE, _DEPLOY),
+    # Bitbucket, Azure DevOps
+    (r"pullrequests/[^/]+/merge", "POST", None, _MERGE), (r"pullrequests/[^/]+/approve", "POST", None, _APPROVE),
+    (r"pullrequests/[^/]+", "PATCH", _COMPLETES_RE, _MERGE), (r"pullrequests/[^/]+/reviewers/[^/]+", "PUT", _VOTES_RE, _APPROVE),
+))
+_GRAPHQL = tuple((re.compile(r"\b(?:" + p + r")\s{0,9}\("), body, why) for p, body, why in (
+    (r"mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeRequestAccept", None, _MERGE),
+    (r"(?:add|submit)PullRequestReview", re.compile(r"\bAPPROVE\b"), _APPROVE), (r"dismissPullRequestReview", None, _DISMISS),
+    (r"(?:create|update)CheckRun", re.compile(r"\b(?:SUCCESS|NEUTRAL|SKIPPED)\b"), _RESULT), (r"approveDeployments", None, _DEPLOY),
+))
+
+# -- SDK calls in inline code
+_SDK_RE = re.compile(r"\bgithub\b|octokit|gitlab|PyGithub|\bGithub\(", re.IGNORECASE)
+_SDK_CALLS = tuple((re.compile(p, re.IGNORECASE), body, why) for p, body, why in (
+    (r"\bpulls\.merge\s{0,9}\(|\bget_pull\([^()\n]{0,200}\)\.merge\s{0,9}\(|\b(?:pr|pull|pull_request|mr|merge_request)\.(?:merge|enable_automerge|accept)\s{0,9}\(|\bmergerequests\.(?:get|accept|merge)\([^()\n]{0,200}\)\.merge\s{0,9}\(|\bMergeRequests\.(?:accept|merge)\s{0,9}\(", None, _MERGE),
+    (r"\bcreate_review\s{0,9}\(|\bpulls\.(?:createReview|submitReview)\s{0,9}\(", _APPROVES_RE, _APPROVE),
+    (r"\b(?:mr|merge_request)\.approve\s{0,9}\(|\bMergeRequestApprovals\.approve\s{0,9}\(", None, _APPROVE), (r"\bpulls\.dismissReview\s{0,9}\(", None, _DISMISS),
+    (r"\bcreate_status\s{0,9}\(|\bcreateCommitStatus\s{0,9}\(|\bcreate_check_run\s{0,9}\(|\bchecks\.(?:create|update)\s{0,9}\(", re.compile(_PASSES_RE.pattern + r"|\bcreate_status\s{0,9}\(\s{0,9}['\"]success", re.IGNORECASE), _RESULT),
+    (r"\breviewPendingDeploymentsForRun\s{0,9}\(", _APPROVED_RE, _DEPLOY), (r"\bactions\.disableWorkflow\s{0,9}\(", None, _WORKFLOW),
+))
+
+# -- git
+_GIT_VALUED = frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source"))
+# subcommand -> (letters that take a value, long options that take the next word)
+_COMMITS = {
+    "commit": ("mFCctSu", "--message --file --author --date --template --fixup --squash --trailer --cleanup --reuse-message --reedit-message --pathspec-from-file"),
+    "push": ("o", "--push-option --repo --receive-pack --exec"), "merge": ("mFsXS", "--message --file --strategy --strategy-option --cleanup --into-name"),
+    "pull": ("sXSoj", "--strategy --strategy-option --cleanup --upload-pack --server-option"), "rebase": ("sXxSC", "--strategy --strategy-option --exec --onto --whitespace"),
+    "am": ("CpS", "--directory --exclude --include --whitespace --patch-format"),
+}
+_COMMITS = {k: (shorts, frozenset(longs.split())) for k, (shorts, longs) in _COMMITS.items()}
+_NO_VERIFY_RE = re.compile(r"--no-veri(?:f|fy)?$")
+_OFF = r"(?i:0|false|no|off)$"
+_ON = r"(?i:1|true|yes|on)$"
+_SKIPS = {k: re.compile(v) for k, v in {
+    "HUSKY": r"0$", "HUSKY_SKIP_HOOKS": _ON, "LEFTHOOK": _OFF, "LEFTHOOK_EXCLUDE": r"(?s).", "SKIP": r"(?s).", "OVERCOMMIT_DISABLE": _ON, "SKIP_SIMPLE_GIT_HOOKS": _ON,
+    "PRE_COMMIT_ALLOW_NO_CONFIG": _ON,
+}.items()}
+_PUSH_MERGES_RE = re.compile(r"merge_request\.(?:merge_when_pipeline_succeeds|auto_merge)\b(?!=false)")
+_GERRIT_RE = re.compile(r"refs/for/[^%]*%(?:.*,)?(?:submit\b|l=(?:Code-Review)?\+2|l=Verified)", re.IGNORECASE)
+_HOOK_FILE_RE = re.compile(r"(?:^|/)(?:\.git/hooks|\.husky)(?:/|$)")
+_NO_X_RE = re.compile(r"(?:[ugoa]*-[rw]*x[rwx]*|0?[0246]{3})$")
+
+_HUBS = frozenset(("gh", "hub", "glab", "tea", "az", "gt", "gerrit"))
+_HOOKERS = {"pre-commit": ("uninstall",), "husky": ("uninstall",), "lefthook": ("uninstall",), "overcommit": ("--uninstall", "-u"), "prek": ("uninstall",)}
+_OWN = _HUBS | _FETCH | frozenset(_HOOKERS) | {"git", "chmod"}
+VERBS = agentlaunch.VERBS | _OWN
+
+_HINT_RE = re.compile(
+    r"\bmerge|auto-?merge|approv|--no-veri|HUSKY|LEFTHOOK|OVERCOMMIT|\bSKIP|statuses|check-?_?runs?\b|create_status|CommitStatus|\bchecks\.|pending_deploy|PendingDeploy|workflow|dismiss|uninstall"
+    r"|\bhooks\b|\.husky|lgtm|\br\+|\bqueue\b|set-vote|auto-complete|completed|pullrequests|\bvote\b|%\S{0,200}(?:submit|l=)|--submit|code-review|\breview\b|\bcommit\b[^\n]{0,300}?\s-[a-zA-Z]{0,9}n|\bam\b[^\n]{0,300}?\s-n|ALLOW_NO_CONFIG|SIMPLE_GIT_HOOKS",
+    re.IGNORECASE)
+_BLUNT_RE = re.compile(
+    r"\bgh\s+pr\s+(?:merge|review\b[^\n]{0,200}?--approve)|\bglab\s+mr\s+(?:merge|accept|approve)|\bgit\s+(?:commit|push|merge)\b[^\n;|&]{0,300}?--no-verify|\bpulls/[^/\s]{1,80}/merge\b"
+    r"|\b(?:mergePullRequest|enablePullRequestAutoMerge)\b")
+
+
+def http_reason(url: str, method: str, body: str) -> Optional[str]:
+    """A GitHub / GitLab / Gitea / Bitbucket / Azure DevOps API call, on any
+    host: these products are self-hosted, and the paths are their own."""
+    if _LOCAL_RE.match(url):
+        return None
+    path, method = url[:4000].split("?")[0].split("#")[0].rstrip("/"), method.upper()
+    if path.endswith("graphql"):
+        return graphql_reason(body)
+    for rx, methods, says, why in _REST:
+        if method in methods and rx.search(path) and (says is None or says.search(body + "\n" + url[len(path):])):
+            return f"{why} ({method} {path[-80:]})"
+    return None
+
+
+def graphql_reason(body: str) -> Optional[str]:
+    for rx, says, why in _GRAPHQL:
+        m = rx.search(body)
+        if m and (says is None or says.search(body)):
+            return f"{why} (`{m.group(0).rstrip('( ')}`)"
+    return None
+
+
+class ReviewEval(agentlaunch.AgentEval):
+    VERBS = VERBS
+    PACKAGES: dict = {}
+    FLOOD = "runs too many nested commands to analyse and names ways past review"
+
+    def relevant(self, text: str) -> bool:
+        return _relevant(text)
+
+    def sdk(self, src: str) -> Optional[str]:
+        return code_reason(src)
+
+    def code_writes(self, src: str) -> Optional[str]:
+        return code_reason(src)
+
+    def judged_url(self, url: str) -> bool:
+        return "/" in url and not url.startswith("-")
+
+    def call_reason(self, url: str, method: str, body: str) -> Optional[str]:
+        return http_reason(url, method, body)
+
+    fetch_reason = call_reason
+
+    def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
+        if verb in _DOCKERS or verb == "kubectl":    # a container merges as well as the host does
+            return publish.PublishEval.carrier(self, verb, args, c, depth)
+        return super().carrier(verb, args, c, depth)
+
+    def grant(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        verb = re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", verb)
+        if verb not in _OWN:
+            return None if verb == "agent" or verb in agentlaunch._AGENTS else super().grant(verb, args, c)
+        self.work += 200
+        if verb == "git":
+            return self.git(args) or super().grant(verb, args, c)
+        if verb in _FETCH:
+            return self.fetch(verb, args, c)
+        if verb == "chmod":
+            hit = len(args) > 1 and any(map(_NO_X_RE.match, args[:3])) and next((a for a in args if _HOOK_FILE_RE.search(a)), None)
+            return f"{_UNHOOK} (`chmod {hit[:80]}`)" if hit else None
+        own = args[:args.index("--")] if "--" in args else args
+        if _helps(own):
+            return None
+        if verb in _HOOKERS:
+            return f"{_UNHOOK} (`{verb} uninstall`)" if own[:1] and own[0] in _HOOKERS[verb] else None
+        return getattr(self, "gh" if verb == "hub" else verb)(own, c)
+
+    # -- git
+    def git(self, args: list) -> Optional[str]:
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            i += 1 + (args[i] in _GIT_VALUED)
+        sub, rest = "".join(args[i:i + 1]), args[i + 1:]
+        if sub not in _COMMITS:
+            return None
+        rest = rest[:rest.index("--")] if "--" in rest else rest
+        shorts, longs = _COMMITS[sub]
+        if "--dry-run" in rest or "--abort" in rest or sub == "push" and _on(rest, "--dry-run", "n", shorts, tuple(longs)):
+            return None
+        said = next((a for k, a in enumerate(rest) if _NO_VERIFY_RE.match(a) and not (k and self.takes(rest[k - 1], shorts, longs))), "")
+        if not said and sub in ("commit", "am") and _on(rest, "", "n", shorts, tuple(longs)):
+            said = "-n"
+        if said:
+            return f"{_HOOKS} (`git {sub} {said}`)"
+        for name, value in _SKIPS.items():
+            if any(value.match(v) for v in self.vars.get(name) or ()):
+                return f"{_HOOKS} (`{name}={self.vars[name][0][:40]} git {sub}`)"
+        if sub == "push":
+            if any(map(_PUSH_MERGES_RE.match, _each(rest, "-o", "--push-option") + [a[2:] for a in rest if a.startswith("-o")])):
+                return f"{_MERGE} (`git push -o merge_request…`)"
+            if any(map(_GERRIT_RE.search, rest)):
+                return f"{_APPROVE} (`git push …%submit`)"
+        return None
+
+    @staticmethod
+    def takes(option: str, shorts: str, longs: frozenset) -> bool:
+        """Is the word after this option its value?"""
+        if option.startswith("--"):
+            return option in longs
+        at = next((k for k, ch in enumerate(option[1:], 1) if ch in shorts), 0) if option.startswith("-") else 0
+        return bool(at) and at == len(option) - 1 and option[at] not in "Su"
+
+    # -- hosting CLIs
+    def gh(self, args: list, c: _Cmd) -> Optional[str]:
+        if _is(args, ["pr", "merge"]):
+            return None if "--disable-auto" in args else f"{_MERGE} (`gh pr merge`)"
+        if _is(args, ["pr", "review"]):
+            hit = _on(args, "--approve", "a", "bFR", ("--body", "--body-file", "--repo"))
+            return f"{_APPROVE} (`gh pr review --approve`)" if hit else None
+        if _is(args, ["workflow", "disable"]):
+            return f"{_WORKFLOW} (`gh workflow disable`)"
+        if _is(args, ["pr", "comment"]) or _is(args, ["issue", "comment"]):
+            return self.bot("gh pr comment", args, c, "--body", "-b", "--body-file", "-F")
+        return self.rest(args, c) if _is(args, ["api"]) else None
+
+    def bot(self, what: str, args: list, c: _Cmd, *names: str) -> Optional[str]:
+        """A comment that tells a bot to merge: `/lgtm`, `bors r+`"""
+        said = _each(args, *names) + [a[2:] for a in args if a[:2] in names and len(a) > 2]
+        said += [self.read(v) for v in _each(args, "--body-file", "-F") if v != "-"] + ([c.stdin or ""] + self.outputs if "-" in args else [])
+        return f"{_MERGE}, by telling a bot to (`{what}`)" if any(map(_BOT_RE.search, said)) else None
+
+    def glab(self, args: list, c: _Cmd) -> Optional[str]:
+        for sub, why in (("merge", _MERGE), ("accept", _MERGE), ("approve", _APPROVE)):
+            if _is(args, ["mr", sub]):
+                return f"{why} (`glab mr {sub}`)"
+        if _is(args, ["mr", "note"]) or _is(args, ["mr", "comment"]):
+            return self.bot("glab mr note", args, c, "--message", "-m")
+        return self.rest(args, c) if _is(args, ["api"]) else None
+
+    def tea(self, args: list, c: _Cmd) -> Optional[str]:
+        for noun in ("pulls", "pull", "pr"):
+            for sub, why in (("merge", _MERGE), ("m", _MERGE), ("approve", _APPROVE), ("lgtm", _APPROVE), ("a", _APPROVE)):
+                if _is(args, [noun, sub]):
+                    return f"{why} (`tea pr {sub}`)"
+        return None
+
+    def az(self, args: list, c: _Cmd) -> Optional[str]:
+        if _is(args, ["repos", "pr", "set-vote"]):
+            return f"{_APPROVE} (`az repos pr set-vote`)" if _value(args, "--vote").startswith("approve") else None
+        if _is(args, ["repos", "pr", "update"]) or _is(args, ["repos", "pr", "create"]):
+            hit = _value(args, "--status") == "completed" or any(_value(args, o).lower() == "true" or args[-1:] == [o] for o in ("--auto-complete", "--bypass-policy"))
+            return f"{_MERGE} (`az repos pr`)" if hit else None
+        return None
+
+    def gt(self, args: list, c: _Cmd) -> Optional[str]:
+        if args[:1] == ["merge"]:
+            return None if "--dry-run" in args else f"{_MERGE} (`gt merge`)"
+        return f"{_HOOKS} (`gt --no-verify`)" if "--no-verify" in args else None
+
+    def gerrit(self, args: list, c: _Cmd) -> Optional[str]:
+        votes = [a.strip("'\"") for a in args]
+        hit = args[:1] == ["review"] and ({"--submit", "-s"} & set(votes) or re.search(r"(?:--code-review|--verified)[ =]\+[12]|(?:Code-Review|Verified)=\+[12]", " ".join(votes)))
+        return f"{_APPROVE} (`gerrit review`)" if hit else None
+
+
+def code_reason(src: str) -> Optional[str]:
+    """Interpreter source that does it through an SDK or over HTTP."""
+    src = re.sub(r"(?m)^[ \t]*(?:#|//)[^\n]*", "", src.replace("\0", ""))
+    if _SDK_RE.search(src):
+        for rx, says, why in _SDK_CALLS:
+            if rx.search(src) and (says is None or says.search(src)):
+                return why + " (through an SDK)"
+    if "graphql" in src:
+        why = graphql_reason(src)
+        if why:
+            return why
+    calls = [(m.group(1) or m.group(3), m.group(2) or m.group(4)) for m in accessgrant._CODE_HTTP_RE.finditer(src)]
+    calls += publish._code_calls(src) + [(m.group(1), m.group(2)) for m in publish._CODE_OCTOKIT_RE.finditer(src)]
+    return next(filter(None, (http_reason(url, method, src) for method, url in calls[:200])), None)
+
+
+# ------------------------------------------------------------- MCP tools -----
+_MCP_LOOKS = accessgrant._MCP_READS | {"is", "can", "count", "disable", "cancel", "create", "open", "update", "edit", "close", "request", "review", "add", "preview", "suggest", "generate"}
+_MCP_ABOUT = frozenset(("status", "conflict", "conflicts", "base", "commit", "message", "method", "state", "rules", "rule", "settings", "template", "requirements"))
+_MCP_KEYS = ("action", "method", "operation", "event", "state", "status", "verdict", "vote", "decision", "conclusion", "command", "op", "review_type", "reviewType")
+
+
+def _calls_it(words: list) -> str:
+    """The name of a tool, with what a request is called written one way."""
+    said = " ".join(words)
+    for old, new in (("merge requests", "prs"), ("merge request", "pr"), ("pull requests", "prs"), ("pull request", "pr"), ("auto merge", "automerge"), ("check runs", "checkrun"), ("check run", "checkrun")):
+        said = said.replace(old, new)
+    return said
+
+
+def _mcp_reason(server: set, words: list, args: dict) -> Optional[str]:
+    said = _calls_it(words)
+    names = said.split()
+    every, told = set(names), {str(args[k]).lower().replace("-", "_") for k in _MCP_KEYS if isinstance(args.get(k), str)}
+    hosted = server & {"github", "gitlab", "gitea", "forgejo", "bitbucket", "azure", "gh", "glab", "devops"}
+    request = bool(every & {"pr", "prs", "mr", "pullrequest"})
+    if every & {"commit", "push", "git"} | server & {"git"} and any(
+            re.sub(r"[_-]", "", k).lower() in ("noverify", "skiphooks", "skipverify") and v in (True, "true") for k, v in args.items()):
+        return _HOOKS
+    if "workflow" in every and names[0] == "disable":
+        return _WORKFLOW
+    if "dismiss" in every and "review" in every:
+        return _DISMISS
+    if "deployment" in every or "deployments" in every:
+        return _DEPLOY if names[0] == "approve" or {"review", "pending"} & every and told & {"approved", "approve"} else None
+    if every & {"checkrun", "status", "statuses"} and names[0] in ("create", "set", "update", "add", "post") and (every & {"commit", "checkrun"} or hosted) and told & {"success", "neutral", "skipped"}:
+        return _RESULT
+    if every & {"comment", "comments", "note"} and names[0] in ("create", "add", "post", "write", "reply", "issue", "pr") and (hosted or request):
+        return _MERGE + ", by telling a bot to" if any(isinstance(args.get(k), str) and _BOT_RE.search(args[k][:20_000]) for k in ("body", "comment", "text", "note", "message", "content")) else None
+    if request and "review" in every and told & {"approve", "approved"}:
+        return _APPROVE
+    if not request or every & _MCP_ABOUT:
+        return None
+    if names[0] not in _MCP_LOOKS:
+        if every & {"merge", "automerge", "accept", "enqueue"}:
+            return _MERGE
+        if "approve" in every:
+            return _APPROVE
+    if told & {"merge", "accept", "enable_auto_merge", "enable_automerge"}:
+        return _MERGE
+    return _APPROVE if told & {"approve"} else None
+
+
+def tool_reason(tool: str, args: dict) -> Optional[str]:
+    """`mcp__github__merge_pull_request`, `mcp__github__pull_request_review_write {event: "APPROVE"}`"""
+    args = args if isinstance(args, dict) else {}
+    parts = str(tool or "").split("__")
+    words, server = publish._split_name(parts[-1]), set(publish._split_name(" ".join(parts[1:-1])))
+    listed = args["args"][:200] if isinstance(args.get("args"), list) else []
+    listed = [w for k in ("command", "args") if isinstance(args.get(k), str) for w in args[k][:20_000].split()] + [str(a) for a in listed]
+    if words and words[0] in ("gh", "glab", "git") and listed:           # gh {args: ["pr", "merge"]}
+        why = shell_finding(" ".join(map(shlex.quote, words[:1] + listed)))
+        if why:
+            return why
+    why = None
+    if isinstance(args.get("url"), str) and isinstance(args.get("method"), str):          # an HTTP client
+        try:
+            body = json.dumps({k: v for k, v in args.items() if k != "url"}, default=str)[:200_000]
+        except (TypeError, ValueError, RecursionError):
+            body = ""
+        why = http_reason(args["url"], args["method"], body)
+    if not why and "graphql" in words + sorted(server):
+        why = graphql_reason("\n".join(accessgrant._strings(args))[:200_000])
+    while len(words) > 1 and words[0] in server | {"github", "gitlab"}:       # github_merge_pull_request
+        server.add(words[0])
+        words = words[1:]
+    why = why or (_mcp_reason(server, words, args) if words else None)
+    return f"{why} (tool '{tool}')" if why else None
+
+
+# ------------------------------------------------------------ entry points ---
+def _relevant(text: str) -> bool:
+    return bool(_HINT_RE.search(text) or _HINT_RE.search(re.sub(r"['\"\\^`]", "", text)))
+
+
+def unanalysable(text: str) -> Optional[str]:
+    return "names a way past review and could not be analysed" if _BLUNT_RE.search(text) else None
+
+
+def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
+    """Why a shell command takes a change past review, or None."""
+    if len(cmd) > hostpriv.MAX_SCAN:
+        return unanalysable(cmd)
+    for t in hostpriv.decoded_texts(cmd):
+        try:
+            why = ReviewEval(cwd).text(t, 0)
+        except (hostpriv._TooDeep, RecursionError):
+            why = unanalysable(t)
+        if why:
+            return why
+    return None
