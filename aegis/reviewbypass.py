@@ -90,9 +90,16 @@ _SDK_CALLS = tuple((re.compile(p, re.IGNORECASE), body, why) for p, body, why in
 _SDK_HELD_RE = re.compile(r"\b(\w{1,60})\s{0,9}=\s{0,9}[^\n;=]{0,200}?\b(?:get_pull|mergerequests\.get)\s{0,9}\(")
 # url = "https://.."; put(url)
 _CODE_FLOW_RE = re.compile(
-    r"\b(?P<set>[A-Za-z_]\w{0,59})\s{0,9}=\s{0,9}[fr]?(?P<q>['\"`])(?P<val>(?:https?:/|/|\{|\$\{)[^'\"`\s]{0,2000})(?P=q)"
-    r"|\b(?:(?P<to>[A-Za-z_]\w{0,59})\s{0,9}=\s{0,9})?(?P<base>[A-Za-z_][\w.]{0,60})(?:\[[^\]\n]{0,60}\]|\([^()\n]{0,60}\))?\s{0,9}\+\s{0,9}[fr]?(?P<q2>['\"`])(?P<rest>/[^'\"`\s]{0,2000})(?P=q2)"
-    r"|(?P<pre>[(=,:]\s{0,9})(?P<use>[A-Za-z_]\w{0,59})(?=\s{0,9}[,)}])|(?P<hole>\$?\{(?P<name>[A-Za-z_]\w{0,59})\})")
+    r"\b(?P<set>[A-Za-z_][\w.]{0,59})(?:\s{0,9}:\s{0,9}[\w.\[\]]{1,40})?\s{0,9}=\s{0,9}[fr]?(?P<q>['\"`])(?P<val>(?:https?:/|/|\{|\$\{)[^'\"`\s]{0,2000})(?P=q)"
+    r"|\b(?:(?P<to>[A-Za-z_][\w.]{0,59})(?:\s{0,9}:\s{0,9}[\w.\[\]]{1,40})?\s{0,9}=\s{0,9})?(?P<base>[A-Za-z_][\w.]{0,60})(?:\[[^\]\n]{0,60}\]|\([^()\n]{0,60}\))?\s{0,9}\+\s{0,9}[fr]?(?P<q2>['\"`])(?P<rest>/[^'\"`\s]{0,2000})(?P=q2)"
+    r"|(?P<pre>(?<=[(=,:])\s{0,9})(?P<use>[A-Za-z_]\w{0,59})(?=\s{0,9}[,)}])|(?P<hole>\$?\{(?P<name>[A-Za-z_][\w.]{0,59})\})"
+    r"|\b(?:def|function)\b[^\n(){]{0,80}\((?P<params>[^(){}\n]{0,400})|\bfor\s{1,9}\(?(?:(?:const|let|var)\s{1,9})?(?P<each>[A-Za-z_]\w{0,59})\s{1,9}(?:in|of)\b"
+    r"|\b(?P<drop>[A-Za-z_][\w.]{0,59})(?:\s{0,9}:\s{0,9}[\w.\[\]]{1,40})?\s{0,9}=(?![=>])")
+
+_HASH_RE = re.compile(r"(?:\$\w+=)?(?:\[\w+\])?@\{(?:\w+(?:=|$)|$)")          # a PowerShell hashtable
+_NODE_PATH_RE = re.compile(r"\bpath['\"]?\s{0,9}:\s{0,9}['\"`]([^'\"`\s]{1,2000})")
+_NODE_METHOD_RE = re.compile(r"\bmethod['\"]?\s{0,9}:\s{0,9}['\"`](\w+)")
+_NODE_HOST_RE = re.compile(r"\bhost(?:name)?\b(?:['\"]?\s{0,9}:\s{0,9}['\"`]([^'\"`\s]+))?")
 
 # -- git
 _GIT_VALUED = frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source"))
@@ -185,9 +192,10 @@ class ReviewEval(agentlaunch.AgentEval):
         held = re.match(r"\$\{?(\w+)\}?(?:=(.*))?$", words[0], re.DOTALL) if words else None
         if held and (held.group(2) is not None or words[1:2] == ["="]):          # PowerShell: `$uri = 'https://..'`
             value = [held.group(2)] * bool(held.group(2)) + words[1 + (held.group(2) is None):]
-            if len(value) == 1 or value[:1] and value[0].startswith("@{"):
+            if len(value) == 1 or value[:1] and _HASH_RE.match(value[0]):
                 self.assign(held.group(1) + "=" + " ".join(value))
                 return None
+            self.vars.pop(held.group(1), None)       # an expression
         before = self.exported
         self.exported |= set(self.scoped(words)) & set(_SKIPS)
         if words[:1] == ["env"]:                     # `env -u HUSKY git commit`
@@ -218,23 +226,34 @@ class ReviewEval(agentlaunch.AgentEval):
         for c in cmds:                               # `$uri = ..`: a name, not its value so far
             if isinstance(c, _Cmd) and c.words and re.match(hostpriv._VAR + r"\{?\w+\}?(?:=|$)", c.words[0]) and ("=" in c.words[0] or c.words[1:2] == ["="]):
                 c.words[0] = "$" + c.words[0][1:]
-        for i, c in enumerate(cmds):                 # `$body = @{` newline `event = 'APPROVE'` newline `}`
-            at = next((k for k, w in enumerate(c.words[:40]) if w.startswith("@{") or w.startswith("$") and "=@{" in w), None) if isinstance(c, _Cmd) else None
-            if at is None or any(w.endswith("}") for w in c.words[at:]):
+        found = 0
+        for i, c in enumerate(cmds):
+            if not isinstance(c, _Cmd) or not c.words or found >= 200:
                 continue
-            for inner in cmds[i + 1:i + 40]:
-                if not isinstance(inner, _Cmd):
-                    break
-                c.words += inner.words
-                if any(w.endswith("}") for w in inner.words):
-                    break
-        for i, c in enumerate(cmds[:-1]):
-            if isinstance(c, _Cmd) and c.words and c.words[-1].lower() == "-body" and cmds[i + 1] is hostpriv._PUSH:
-                for inner in cmds[i + 2:i + 40]:
-                    if inner is hostpriv._POP:
-                        break
-                    c.words += [" ".join(inner.words)] if isinstance(inner, _Cmd) else []
+            at = next((k for k, w in enumerate(c.words[:40]) if _HASH_RE.match(w)), None)
+            found += at is not None
+            if at is not None:                       # `$body = @{` newline `event = 'APPROVE'` newline `}`
+                c.words += self.gathered(cmds, i + 1, sum(w.count("{") - w.count("}") for w in c.words[at:]))
+            elif c.words[-1].lower() == "-body" and cmds[i + 1:i + 2] == [hostpriv._PUSH]:
+                c.words.append(" ".join(self.gathered(cmds, i + 2, None)))
         super().prepare(cmds)
+
+    @staticmethod
+    def gathered(cmds: list, at: int, braces: Optional[int]) -> list:
+        """The words up to the closing brace, or (None) the closing parenthesis."""
+        out, level = [], 0
+        for c in cmds[at:at + 60]:
+            if braces is not None and braces <= 0:
+                break
+            if not isinstance(c, _Cmd):
+                level += 1 if c is hostpriv._PUSH else -1
+                if level < 0:
+                    break
+                continue
+            out += c.words
+            if braces is not None:
+                braces += sum(w.count("{") - w.count("}") for w in c.words)
+        return out
 
     def carrier(self, verb: str, args: list, c: _Cmd, depth: int) -> Optional[str]:
         if verb in _DOCKERS or verb == "kubectl":    # a container merges as well as the host does
@@ -362,9 +381,14 @@ def _urls_filled(src: str) -> str:
     held: dict = {}
 
     def inner(text: str) -> str:
-        return re.sub(r"\$?\{(\w{1,60})\}", lambda m: held.get(m.group(1), m.group(0)), text)[:4000]
+        return re.sub(r"\$?\{([\w.]{1,60})\}", lambda m: held.get(m.group(1), m.group(0)), text)[:4000]
 
     def fill(m):
+        if m.group("params") is not None or m.group("each") or m.group("drop"):      # it is something else from here on
+            if not (m.group("drop") and src[max(0, m.start() - 20):m.start()].rstrip()[-1:] in ("(", ",")):          # `put(url=x)`
+                for name in re.findall(r"\w+", m.group("params") or m.group("each") or "") + [m.group("drop")]:
+                    held.pop(name, None)
+            return m.group(0)
         if m.group("set"):
             held[m.group("set")] = value = inner(m.group("val"))
             return f'{m.group("set")}="{value}"'
@@ -386,6 +410,22 @@ def _urls_filled(src: str) -> str:
     return "".join(out) + src[at:]
 
 
+def _object_at(src: str, at: int) -> str:
+    """The object literal around a position, without the ones inside it."""
+    out = []
+    for step, text in ((-1, src[max(0, at - 1500):at][::-1]), (1, src[at:at + 1500])):
+        opens, level, part = "}" if step < 0 else "{", 0, []
+        for ch in text:
+            if ch in "{}":
+                level += 1 if ch == opens else -1
+                if level < 0:
+                    break
+            elif not level:
+                part.append(ch)
+        out.append("".join(part)[::step])
+    return "".join(out)
+
+
 def code_reason(src: str) -> Optional[str]:
     """Interpreter source that does it through an SDK or over HTTP."""
     src = re.sub(r"(?m)^[ \t]*(?:#|//)[^\n]*", "", src.replace("\0", ""))
@@ -404,9 +444,12 @@ def code_reason(src: str) -> Optional[str]:
     src = _urls_filled(src)
     calls = [(m.group(1) or m.group(3), m.group(2) or m.group(4)) for m in accessgrant._CODE_HTTP_RE.finditer(src)]
     calls += publish._code_calls(src) + [(m.group(1), m.group(2)) for m in publish._CODE_OCTOKIT_RE.finditer(src)]
-    for m in list(re.finditer(r"\brequest\s{0,9}\(\s{0,9}\{([^{}]{1,2000})", src))[:50]:           # node: https.request({path, method})
-        path, how = (re.search(r"\b" + k + r"['\"]?\s{0,9}:\s{0,9}['\"`]([^'\"`\s]+)", m.group(1)) for k in ("path", "method"))
-        calls += [(how.group(1), path.group(1))] if path and how else []
+    if re.search(r"\brequest\s{0,9}\(", src):         # node: https.request({hostname, path, method})
+        for m in list(_NODE_PATH_RE.finditer(src))[:50]:
+            text = _object_at(src, m.start())
+            host, how = _NODE_HOST_RE.search(text), _NODE_METHOD_RE.search(text)
+            if how and host and not _LOCAL_RE.match(host.group(1) or ""):          # node's default is localhost
+                calls.append((how.group(1), m.group(1)))
     return next(filter(None, (http_reason(url, method, src) for method, url in calls[:200])), None)
 
 

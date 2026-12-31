@@ -34713,7 +34713,9 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     other reviewer FAILED it on ``commit -S -n``, ``-fstate=success``, heredoc
     GraphQL, URLs held in a variable, PowerShell bodies, Graphite and Azure
     flags and MCP tools that take a path. Round 2 FAILED on ``unset``, on a URL variable
-    that is used twice and on PowerShell hashtables over several lines. Pinned
+    that is used twice and on PowerShell hashtables over several lines; round 3 on a variable
+    reassigned to something unread, ``https.request`` on localhost or with its
+    options in a variable, and arrays inside a hashtable. Pinned
     in the tests."""
     return _hosted_rule(
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
