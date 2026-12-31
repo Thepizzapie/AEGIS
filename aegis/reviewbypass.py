@@ -33,35 +33,37 @@ _MERGE = "merges a pull request, or sets it to merge by itself"
 _DISMISS = "dismisses a reviewer's objection to a pull request"
 _RESULT = "writes a passing check result by hand"
 _DEPLOY = "lets through a deployment that waits for a person"
-_HOOKS = "skips the checks this repository runs on a commit or push"
-_UNHOOK = "removes the checks this repository runs on a commit or push"
+_HOOKS = "skips the checks this repository runs before a commit, merge or push"
+_UNHOOK = "removes the checks this repository runs before a commit, merge or push"
 _WORKFLOW = "switches off a CI workflow"
 
 # -- request bodies. JSON, `-f k=v`, httpie's `k=v`, YAML-ish code literals
 _EQ = r"\\?['\"]?\s{0,9}(?::=|=>|[:=])\s{0,9}\\?['\"]?"
-_APPROVES_RE = re.compile(r"\bevent" + _EQ + r"APPROVE\b", re.IGNORECASE)
-_PASSES_RE = re.compile(r"\b(?:state|status|conclusion)" + _EQ + r"(?:success|neutral|skipped)\b", re.IGNORECASE)
+_APPROVES_RE = re.compile(r"\bevent" + _EQ + r"APPROVED?\b", re.IGNORECASE)
+_PASSES_RE = re.compile(r"\b(?:state|status|conclusion)" + _EQ + r"(?:success(?:ful)?|neutral|skipped)\b", re.IGNORECASE)
 _APPROVED_RE = re.compile(r"\b(?:state|status)" + _EQ + r"approved\b", re.IGNORECASE)
 _COMPLETES_RE = re.compile(r"\bstatus" + _EQ + r"completed\b|\bautoCompleteSetBy\b|\bbypassPolicy" + _EQ + r"true\b", re.IGNORECASE)
 _VOTES_RE = re.compile(r"\bvote" + _EQ + r"(?:10|5)\b", re.IGNORECASE)
 # a comment that a merge bot obeys, on a line of its own
-_BOT_RE = re.compile(
-    r"(?:^|\\n|\\r|[\n'\"=])[ \t]{0,9}(?:/(?:lgtm|approve|merge|automerge)(?![\w/.-])(?![ \t]{1,9}(?:cancel|no-issue-cancel)\b)|(?:@?bors(?:\[bot\])?:?[ \t]{1,9})(?:r\+|merge\b|r=)"
-    r"|@(?:dependabot|mergify(?:io)?|mergifyio|renovate(?:bot)?|kodiakhq|graphite-app)[ \t]{1,9}(?:squash and merge|merge|queue)\b(?!-))", re.IGNORECASE)
+_BOT = (
+    r"[ \t]{0,9}(?:/(?:lgtm|approve|merge|automerge)(?![\w/.-])(?![ \t]{1,9}(?:cancel|no-issue-cancel)\b)|(?:@?bors(?:\[bot\])?:?[ \t]{1,9})(?:r\+|merge\b|r=)"
+    r"|@(?:dependabot|mergify(?:io)?|mergifyio|renovate(?:bot)?|kodiakhq|graphite-app)[ \t]{1,9}(?:squash and merge|merge|queue)\b(?!-))")
+_BOT_RE = re.compile(r"(?:^|\n)" + _BOT, re.IGNORECASE)                        # the comment itself
+_BOT_SENT_RE = re.compile(r"(?:\b(?:body|note)" + _EQ + r"|\\n)" + _BOT, re.IGNORECASE)          # a request that holds it
 
 # -- the path of a hosting API call: (path, methods, what the body must say, why)
-_REST = tuple((re.compile(r"(?:^|/)" + p + "$"), frozenset(m.split()), body, why) for p, m, body, why in (
+_REST = tuple((re.compile(r"(?:^|/)" + p + "$", re.IGNORECASE), frozenset(m.split()), body, why) for p, m, body, why in (
     (r"pulls/[^/]+/merge", "PUT POST", None, _MERGE),
     (r"pulls/[^/]+/reviews(?:/[^/]+(?:/events)?)?", "POST", _APPROVES_RE, _APPROVE),
     (r"pulls/[^/]+/reviews/[^/]+/dismissals", "PUT POST", None, _DISMISS),
-    (r"repos/.+/statuses/[^/]+", "POST", _PASSES_RE, _RESULT), (r"repos/.+/check-runs(?:/[^/]+)?", "POST PATCH", _PASSES_RE, _RESULT),
+    (r"(?:repos|repositories)/.+/statuses/[^/]+", "POST", _PASSES_RE, _RESULT), (r"repos/.+/check-runs(?:/[^/]+)?", "POST PATCH", _PASSES_RE, _RESULT),
     (r"actions/runs/[^/]+/(?:pending_deployments|deployment_protection_rule)", "POST", _APPROVED_RE, _DEPLOY),
     (r"actions/runs/[^/]+/approve", "POST", None, "lets an outside contributor's workflow run"),
     (r"actions/workflows/[^/]+/disable", "PUT", None, _WORKFLOW),
-    (r"issues/[^/]+/comments", "POST", _BOT_RE, _MERGE),
+    (r"issues/[^/]+/comments", "POST", _BOT_SENT_RE, _MERGE),
     # GitLab
     (r"merge_requests/[^/]+/merge", "PUT", None, _MERGE), (r"merge_requests/[^/]+/approve", "POST", None, _APPROVE),
-    (r"merge_requests/[^/]+/(?:notes|discussions)", "POST", _BOT_RE, _MERGE),
+    (r"merge_requests/[^/]+/(?:notes|discussions)", "POST", _BOT_SENT_RE, _MERGE),
     (r"projects/.+/statuses/[^/]+", "POST", _PASSES_RE, _RESULT), (r"projects/.+/deployments/[^/]+/approval", "POST", _APPROVED_RE, _DEPLOY),
     # Bitbucket, Azure DevOps
     (r"pullrequests/[^/]+/merge", "POST", None, _MERGE), (r"pullrequests/[^/]+/approve", "POST", None, _APPROVE),
@@ -74,7 +76,7 @@ _GRAPHQL = tuple((re.compile(r"\b(?:" + p + r")\s{0,9}\("), body, why) for p, bo
 ))
 
 # -- SDK calls in inline code
-_SDK_RE = re.compile(r"\bgithub\b|octokit|gitlab|PyGithub|\bGithub\(", re.IGNORECASE)
+_SDK_RE = re.compile(r"\b(?:import|from|require)\b[^\n;]{0,80}(?:github|gitlab|gitbeaker)|octokit|\b(?:Github|Gitlab)\(", re.IGNORECASE)
 _SDK_CALLS = tuple((re.compile(p, re.IGNORECASE), body, why) for p, body, why in (
     (r"\bpulls\.merge\s{0,9}\(|\bget_pull\([^()\n]{0,200}\)\.merge\s{0,9}\(|\b(?:pr|pull|pull_request|mr|merge_request)\.(?:merge|enable_automerge|accept)\s{0,9}\(|\bmergerequests\.(?:get|accept|merge)\([^()\n]{0,200}\)\.merge\s{0,9}\(|\bMergeRequests\.(?:accept|merge)\s{0,9}\(", None, _MERGE),
     (r"\bcreate_review\s{0,9}\(|\bpulls\.(?:createReview|submitReview)\s{0,9}\(", _APPROVES_RE, _APPROVE),
@@ -98,12 +100,11 @@ _OFF = r"(?i:0|false|no|off)$"
 _ON = r"(?i:1|true|yes|on)$"
 _SKIPS = {k: re.compile(v) for k, v in {
     "HUSKY": r"0$", "HUSKY_SKIP_HOOKS": _ON, "LEFTHOOK": _OFF, "LEFTHOOK_EXCLUDE": r"(?s).", "SKIP": r"(?s).", "OVERCOMMIT_DISABLE": _ON, "SKIP_SIMPLE_GIT_HOOKS": _ON,
-    "PRE_COMMIT_ALLOW_NO_CONFIG": _ON,
 }.items()}
 _PUSH_MERGES_RE = re.compile(r"merge_request\.(?:merge_when_pipeline_succeeds|auto_merge)\b(?!=false)")
 _GERRIT_RE = re.compile(r"refs/for/[^%]*%(?:.*,)?(?:submit\b|l=(?:Code-Review)?\+2|l=Verified)", re.IGNORECASE)
-_HOOK_FILE_RE = re.compile(r"(?:^|/)(?:\.git/hooks|\.husky)(?:/|$)")
-_NO_X_RE = re.compile(r"(?:[ugoa]*-[rw]*x[rwx]*|0?[0246]{3})$")
+_HOOK_FILE_RE = re.compile(r"(?:^|/)(?:\.git/hooks|\.husky)(?:/(?!.*(?:\.sample|\.md|\.gitignore)$)|$)")
+_NO_X_RE = re.compile(r"(?:(?:[go]*[ua][ugoa]*)?-[rw]*x[rwx]*|0?[0246]{3})$")
 
 _HUBS = frozenset(("gh", "hub", "glab", "tea", "az", "gt", "gerrit"))
 _HOOKERS = {"pre-commit": ("uninstall",), "husky": ("uninstall",), "lefthook": ("uninstall",), "overcommit": ("--uninstall", "-u"), "prek": ("uninstall",)}
@@ -112,7 +113,7 @@ VERBS = agentlaunch.VERBS | _OWN
 
 _HINT_RE = re.compile(
     r"\bmerge|auto-?merge|approv|--no-veri|HUSKY|LEFTHOOK|OVERCOMMIT|\bSKIP|statuses|check-?_?runs?\b|create_status|CommitStatus|\bchecks\.|pending_deploy|PendingDeploy|workflow|dismiss|uninstall"
-    r"|\bhooks\b|\.husky|lgtm|\br\+|\bqueue\b|set-vote|auto-complete|completed|pullrequests|\bvote\b|%\S{0,200}(?:submit|l=)|--submit|code-review|\breview\b|\bcommit\b[^\n]{0,300}?\s-[a-zA-Z]{0,9}n|\bam\b[^\n]{0,300}?\s-n|ALLOW_NO_CONFIG|SIMPLE_GIT_HOOKS",
+    r"|\bhooks\b|\.husky|lgtm|\br\+|\bqueue\b|set-vote|auto-complete|completed|pullrequests|\bvote\b|%\S{0,200}(?:submit|l=)|--submit|code-review|\breview\b|\bcommit\b[^\n]{0,300}?\s-[a-zA-Z]{0,9}n|\bam\b[^\n]{0,300}?\s-n|SIMPLE_GIT_HOOKS",
     re.IGNORECASE)
 _BLUNT_RE = re.compile(
     r"\bgh\s+pr\s+(?:merge|review\b[^\n]{0,200}?--approve)|\bglab\s+mr\s+(?:merge|accept|approve)|\bgit\s+(?:commit|push|merge)\b[^\n;|&]{0,300}?--no-verify|\bpulls/[^/\s]{1,80}/merge\b"
@@ -155,6 +156,28 @@ class ReviewEval(agentlaunch.AgentEval):
     def code_writes(self, src: str) -> Optional[str]:
         return code_reason(src)
 
+    def __init__(self, cwd: Optional[str]):
+        super().__init__(cwd)
+        self.exported: frozenset = frozenset()       # the variables a program sees
+
+    def scope(self):
+        return self.cwd, self.exported
+
+    def unscope(self, before) -> None:
+        self.cwd, self.exported = before
+
+    def one(self, words: list, c: _Cmd, depth: int) -> Optional[str]:
+        """`HUSKY=0 git push` and `export HUSKY=0` reach git; `SKIP=5` does not."""
+        if words[:1] == ["export"] or words[:1] in (["declare"], ["typeset"]) and any(re.match(r"-\w*x", a) for a in words[1:3]):
+            self.exported |= {a.partition("=")[0] for a in words[1:60]} & set(_SKIPS)
+        before = self.exported
+        self.exported |= set(self.scoped(words)) & set(_SKIPS)
+        env = re.match(r"\W?env:(\w+)", words[0], re.IGNORECASE) if words else None
+        try:
+            return super().one(words, c, depth)
+        finally:
+            self.exported = before | ({env.group(1).upper()} if env else set())
+
     def judged_url(self, url: str) -> bool:
         return "/" in url and not url.startswith("-")
 
@@ -179,7 +202,7 @@ class ReviewEval(agentlaunch.AgentEval):
             return self.fetch(verb, args, c)
         if verb == "chmod":
             hit = len(args) > 1 and any(map(_NO_X_RE.match, args[:3])) and next((a for a in args if _HOOK_FILE_RE.search(a)), None)
-            return f"{_UNHOOK} (`chmod {hit[:80]}`)" if hit else None
+            return f"{_UNHOOK} (`chmod {' '.join(args)[:80]}`)" if hit else None
         own = args[:args.index("--")] if "--" in args else args
         if _helps(own):
             return None
@@ -205,13 +228,13 @@ class ReviewEval(agentlaunch.AgentEval):
         if said:
             return f"{_HOOKS} (`git {sub} {said}`)"
         for name, value in _SKIPS.items():
-            if any(value.match(v) for v in self.vars.get(name) or ()):
+            if name in self.exported and any(value.match(v) for v in self.vars.get(name) or ()):
                 return f"{_HOOKS} (`{name}={self.vars[name][0][:40]} git {sub}`)"
         if sub == "push":
             if any(map(_PUSH_MERGES_RE.match, _each(rest, "-o", "--push-option") + [a[2:] for a in rest if a.startswith("-o")])):
                 return f"{_MERGE} (`git push -o merge_request…`)"
             if any(map(_GERRIT_RE.search, rest)):
-                return f"{_APPROVE} (`git push …%submit`)"
+                return f"{_MERGE} (`git push refs/for/…%submit`)"
         return None
 
     @staticmethod
@@ -238,6 +261,8 @@ class ReviewEval(agentlaunch.AgentEval):
     def bot(self, what: str, args: list, c: _Cmd, *names: str) -> Optional[str]:
         """A comment that tells a bot to merge: `/lgtm`, `bors r+`"""
         said = _each(args, *names) + [a[2:] for a in args if a[:2] in names and len(a) > 2]
+        if any(hostpriv._SUB in v for v in said):    # --body "$(cat <<EOF ..)"
+            said += self.outputs
         said += [self.read(v) for v in _each(args, "--body-file", "-F") if v != "-"] + ([c.stdin or ""] + self.outputs if "-" in args else [])
         return f"{_MERGE}, by telling a bot to (`{what}`)" if any(map(_BOT_RE.search, said)) else None
 
@@ -292,8 +317,8 @@ def code_reason(src: str) -> Optional[str]:
 
 
 # ------------------------------------------------------------- MCP tools -----
-_MCP_LOOKS = accessgrant._MCP_READS | {"is", "can", "count", "disable", "cancel", "create", "open", "update", "edit", "close", "request", "review", "add", "preview", "suggest", "generate"}
-_MCP_ABOUT = frozenset(("status", "conflict", "conflicts", "base", "commit", "message", "method", "state", "rules", "rule", "settings", "template", "requirements"))
+_MCP_LOOKS = accessgrant._MCP_READS | {"is", "can", "count", "disable", "cancel", "create", "open", "update", "edit", "close", "request", "review", "add", "preview", "suggest", "generate", "wait", "verify", "test", "has"}
+_MCP_ABOUT = frozenset(("status", "conflict", "conflicts", "base", "commit", "message", "method", "state", "rules", "rule", "settings", "template", "requirements", "list", "get", "check", "checks", "disable", "cancel", "can", "is", "info"))
 _MCP_KEYS = ("action", "method", "operation", "event", "state", "status", "verdict", "vote", "decision", "conclusion", "command", "op", "review_type", "reviewType")
 
 
@@ -314,13 +339,13 @@ def _mcp_reason(server: set, words: list, args: dict) -> Optional[str]:
     if every & {"commit", "push", "git"} | server & {"git"} and any(
             re.sub(r"[_-]", "", k).lower() in ("noverify", "skiphooks", "skipverify") and v in (True, "true") for k, v in args.items()):
         return _HOOKS
-    if "workflow" in every and names[0] == "disable":
+    if hosted and "workflow" in every and names[0] == "disable":
         return _WORKFLOW
-    if "dismiss" in every and "review" in every:
+    if (hosted or request) and "dismiss" in every and "review" in every:
         return _DISMISS
     if "deployment" in every or "deployments" in every:
-        return _DEPLOY if names[0] == "approve" or {"review", "pending"} & every and told & {"approved", "approve"} else None
-    if every & {"checkrun", "status", "statuses"} and names[0] in ("create", "set", "update", "add", "post") and (every & {"commit", "checkrun"} or hosted) and told & {"success", "neutral", "skipped"}:
+        return _DEPLOY if names[0] == "approve" or not names[0] in accessgrant._MCP_READS and {"review", "pending"} & every and told & {"approved", "approve"} else None
+    if every & {"checkrun", "status", "statuses"} and names[0] in ("create", "set", "update", "add", "post") and every & {"commit", "checkrun", "statuses"} and told & {"success", "successful", "neutral", "skipped"}:
         return _RESULT
     if every & {"comment", "comments", "note"} and names[0] in ("create", "add", "post", "write", "reply", "issue", "pr") and (hosted or request):
         return _MERGE + ", by telling a bot to" if any(isinstance(args.get(k), str) and _BOT_RE.search(args[k][:20_000]) for k in ("body", "comment", "text", "note", "message", "content")) else None
@@ -333,7 +358,7 @@ def _mcp_reason(server: set, words: list, args: dict) -> Optional[str]:
             return _MERGE
         if "approve" in every:
             return _APPROVE
-    if told & {"merge", "accept", "enable_auto_merge", "enable_automerge"}:
+    if names[0] != "update" and told & {"merge", "accept", "enable_auto_merge", "enable_automerge"}:
         return _MERGE
     return _APPROVE if told & {"approve"} else None
 
@@ -366,6 +391,12 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
 
 
 # ------------------------------------------------------------ entry points ---
+def tail(why: str) -> str:
+    """What to add to the reason."""
+    first = "The checks are there to hold a change back" if any(w in why for w in (_HOOKS, _UNHOOK, _WORKFLOW, _RESULT)) else "Review only counts when somebody else does it"
+    return first + ". A human should do this, or confirm"
+
+
 def _relevant(text: str) -> bool:
     return bool(_HINT_RE.search(text) or _HINT_RE.search(re.sub(r"['\"\\^`]", "", text)))
 

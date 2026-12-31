@@ -34684,7 +34684,8 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
 
     Detection is in ``aegis.reviewbypass``, on the shell walk the agent-launch
     guard uses: the gh, glab, tea, az, gt and gerrit CLIs, REST and GraphQL
-    calls (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps; any host), SDK
+    calls (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps; any host but
+    localhost), SDK
     calls in inline code, comments that tell a bot to merge (``/lgtm``,
     ``bors r+``), hooks skipped by option or variable, or uninstalled, and MCP
     tools by name and arguments.
@@ -34702,10 +34703,16 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
     the control for that) and merges made by one; ``[skip ci]`` and ``git push
     -o ci.skip``; a label that starts a merge bot; CODEOWNERS edits; checks
     weakened in their own config; a request body that cannot be read
-    (``-d "$BODY"``); git and gh aliases; Python/JS files run by name; names
-    computed at run time."""
+    (``-d "$BODY"``); git and gh aliases; Makefile targets and Python/JS files
+    run by name; names computed at run time. A comment line that begins with
+    a bot command asks even when it only discusses it.
+
+    QA round 1: FAILED on comments that quote a ``/merge`` route, a plain
+    shell variable called SKIP, MCP workflow and review tools of other
+    products, and the spellings of Azure DevOps, Gitea and Bitbucket. Pinned
+    in the tests."""
     return _hosted_rule(
-        ev, policy, "review_bypass", reviewbypass, "Review only counts when somebody else does it. A human should do this, or confirm")
+        ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
 
 
 def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decision]:

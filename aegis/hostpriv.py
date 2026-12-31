@@ -749,6 +749,13 @@ class _Eval:
     def prepare(self, cmds: list) -> None:
         """Look over a text's commands before they are evaluated."""
 
+    def scope(self):
+        """What a subshell cannot change for the commands after it."""
+        return self.cwd
+
+    def unscope(self, before) -> None:
+        self.cwd = before
+
     # -- helpers
     def kind(self, word: str) -> str:
         return word_kind(word, self.cwd)
@@ -797,9 +804,10 @@ class _Eval:
         saved = []
         for c in cmds:
             if c is _PUSH:
-                saved.append(self.cwd)
+                saved.append(self.scope())
             elif c is _POP:
-                self.cwd = saved.pop() if saved else self.cwd
+                if saved:
+                    self.unscope(saved.pop())
             else:
                 if outer is not None:
                     c.stdin = outer.stdin if c.stdin is None else c.stdin

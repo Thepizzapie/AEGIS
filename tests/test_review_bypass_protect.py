@@ -59,6 +59,10 @@ ASK = [
     "python3 -c \"import subprocess; subprocess.run(['gh','pr','merge','5'])\"", f"python3 -c \"import requests; requests.put('{API}/pulls/5/merge')\"", "python3 -c \"from github import Github; Github(t).get_repo('o/r').get_pull(5).merge()\"",
     "python3 -c \"from github import Github; pr=g.get_pull(5); pr.create_review(event='APPROVE')\"", "node -e \"const {Octokit}=require('@octokit/rest'); o.pulls.merge({owner,repo,pull_number:5})\"", "node -e \"octokit.request('PUT /repos/{owner}/{repo}/pulls/5/merge')\"",
     f"node -e \"fetch('{API}/pulls/5/merge',{{method:'PUT'}})\"",
+    # QA round 1
+    "curl -X PATCH 'https://dev.azure.com/o/p/_apis/git/repositories/r/pullRequests/5?api-version=7.0' -d '{\"status\":\"completed\"}'", "curl -X PUT 'https://dev.azure.com/o/p/_apis/git/repositories/r/pullRequests/5/reviewers/a?api-version=7.0' -d '{\"vote\":10}'", "curl -X POST https://git.x.io/api/v1/repos/o/r/pulls/5/reviews -d '{\"event\":\"APPROVED\"}'",
+    "curl -X POST https://api.bitbucket.org/2.0/repositories/w/r/commit/abc/statuses/build -d '{\"state\":\"SUCCESSFUL\",\"key\":\"ci\"}'", "gh pr comment 5 --body \"$(cat <<'EOF'\n/lgtm\nEOF\n)\"", "gh api repos/o/r/issues/5/comments -f body=/lgtm",
+    f"curl {API}/issues/5/comments -d '{{\"body\":\"thanks\\n/lgtm\"}}'", "HUSKY=0; export HUSKY; git push", "declare -x HUSKY=0; git push", "HUSKY=0 bash -c 'git push'", "$env:HUSKY = '0'; git push", "(export HUSKY=0; git push)",
 ]
 
 
@@ -80,6 +84,10 @@ PASS = [
     "pre-commit install", "pre-commit run -a", "chmod +x .git/hooks/pre-commit", "chmod 755 .husky/pre-commit", "chmod -x script.sh", "npm uninstall husky", "pip uninstall -y pre-commit",
     "echo 'gh pr merge 5'", "grep -rn 'gh pr merge' docs", "git commit -m 'docs: explain gh pr merge and --no-verify'", "cat > docs/x.md <<'E'\nRun `gh pr merge 5`, or git commit --no-verify\nE", "gh issue create --title x --body 'gh pr merge 5 fails'", "python3 -c \"import pandas as pd; a.merge(b)\"", "python3 -c \"print('gh pr merge')\"",
     "rg -n 'no-verify|HUSKY=0' .", "man git-commit", "dvc merge x", "gh pr create --title 'x' --body 'adds /approve and\nmergePullRequest(' ",
+    # QA round 1
+    "gh pr comment 5 --body \"The endpoint '/approve' returns 500\"", "gh pr comment 5 --body 'Fixed: href=\"/merge\" pointed at x'", "gh pr comment 5 --body 'Set path=/approve in the config'", "gh issue comment 5 --body 'comment \"@dependabot merge\" here'", "gh api repos/o/r/issues/5/comments -f body='the \"/merge\" route is fixed'",
+    f"curl {API}/issues/5/comments -d '{{\"body\":\"the \\\"/merge\\\" route\"}}'", "SKIP=5; head -n $SKIP f; git commit -m x", "SKIP=true\nif [ \"$SKIP\" = true ]; then echo x; fi\ngit add . && git commit -m x", "(export HUSKY=0; npm ci); git commit -m x", "(SKIP=x; make); git push", "SKIP=$((PAGE*10)); echo $SKIP; git push",
+    "chmod go-x .git/hooks/pre-commit", "chmod 644 .husky/README.md", "chmod 644 .git/hooks/pre-commit.sample", "python3 -c \"import pandas as pd; pr=pd.read_json('github/prs.json'); pr.merge(users,on='author')\"",
 ]
 
 
@@ -94,6 +102,7 @@ def test_passes(cmd):
     ("mcp__github__submit_pending_pull_request_review", {"event": "APPROVE"}), ("mcp__github__dismiss_pull_request_review", {}), ("mcp__github__create_commit_status", {"state": "success"}), ("mcp__github__create_check_run", {"conclusion": "success"}), ("mcp__github__review_pending_deployments", {"state": "approved"}),
     ("mcp__github__disable_workflow", {}), ("mcp__github__add_issue_comment", {"body": "/lgtm"}), ("mcp__git__git_commit", {"message": "x", "no_verify": True}), ("mcp__gh__gh", {"args": ["pr", "merge", "5"]}), ("mcp__sh__run", {"command": "gh pr merge 5"}),
     ("mcp__http__request", {"url": API + "/pulls/5/merge", "method": "PUT"}), ("mcp__http__request", {"url": API + "/pulls/5/reviews", "method": "POST", "body": {"event": "APPROVE"}}), ("mcp__github__graphql", {"query": "mutation{mergePullRequest(input:{})}"}),
+    ("mcp__github__merge_pull_request_and_delete_branch", {}), ("mcp__bitbucket__approvePullRequest", {}),
 ])
 def test_mcp_asks(tool, args):
     assert _rule(_ev(tool, **args)).action == Action.ASK
@@ -104,6 +113,8 @@ def test_mcp_asks(tool, args):
     ("mcp__github__pull_request_read", {"method": "get_status"}), ("mcp__github__pull_request_review_write", {"event": "COMMENT", "body": "approve"}), ("mcp__github__create_pull_request_review", {"event": "REQUEST_CHANGES"}), ("mcp__github__disable_pr_auto_merge", {}), ("mcp__github__update_pull_request_branch", {}),
     ("mcp__github__add_issue_comment", {"body": "please run gh pr merge"}), ("mcp__github__create_commit_status", {"state": "failure"}), ("mcp__git__git_commit", {"message": "x --no-verify"}), ("mcp__git__git_merge", {"branch": "x"}), ("mcp__pdf__merge_files", {}), ("mcp__sheets__merge_cells", {}), ("mcp__expense__approve_report", {}),
     ("mcp__github__check_pr_merge_status", {}), ("mcp__n8n__update_workflow", {}), ("mcp__jira__set_status", {"status": "success"}), ("mcp__http__request", {"url": API + "/pulls/5/merge", "method": "GET"}), ("mcp__http__request", {}),
+    ("mcp__n8n__disable_workflow", {}), ("mcp__shop__dismiss_product_review", {}), ("mcp__github__pull_request_disable_auto_merge", {}), ("mcp__github__pull_request_merge_queue_list", {}), ("mcp__github__wait_for_pr_merge", {}), ("mcp__github__verify_pr_can_merge", {}), ("mcp__github__pr_merge_check", {}),
+    ("mcp__github__list_pending_deployments", {"status": "approved"}), ("mcp__github__update_pull_request_branch", {"method": "merge"}), ("mcp__github__add_issue_comment", {"body": "The route \"/approve\" is broken"}), ("mcp__azure__update_status", {"status": "success"}),
 ])
 def test_mcp_passes(tool, args):
     assert _rule(_ev(tool, **args)) is None
