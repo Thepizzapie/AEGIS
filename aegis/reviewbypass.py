@@ -236,7 +236,12 @@ class ReviewEval(agentlaunch.AgentEval):
             found += at is not None
             if at is not None:                       # `$body = @{` newline `event = 'APPROVE'` newline `}`
                 more, end = self.gathered(cmds, i + 1, sum(w.count("{") - w.count("}") for w in c.words[at:]))
-                c.words += more
+                whole = c.words[at:] + more          # one word: `body=x` in it is no assignment
+                shut = next((k for k in range(len(whole) - 1, -1, -1) if whole[k].endswith("}")), len(whole) - 1) + 1
+                c.words[at:] = [" ".join(whole[:shut])] + whole[shut:]
+                for inner in cmds[i + 1:end]:        # `; body='LGTM'}` is a key, and sets no $body
+                    if isinstance(inner, _Cmd) and inner.words and all(re.match(r"\w+=|\}$", w) for w in inner.words):
+                        inner.words = ["}"]
             else:
                 end = i + 1
             if (c.words[-1].lower() == "-body" or re.match(r"\$\w+(?:=$|$)", c.words[0]) and c.words[-1].endswith("=")
