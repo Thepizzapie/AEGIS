@@ -163,6 +163,11 @@ ROUND4_ASK = [
     'Copy-Item "C:\\tmp\\hosts" "C:\\Windows\\System32\\drivers\\etc\\"', 'Copy-Item "$env:TEMP\\hosts" "$env:windir\\System32\\drivers\\etc\\" -Force', 'copy "C:\\tmp\\hosts" C:\\Windows\\System32\\drivers\\etc', 'xcopy /y "C:\\tmp\\hosts" "C:\\Windows\\System32\\drivers\\etc"',
     _py("open('/etc/apt/apt.conf.d/99verify','w').write('Acquire::https::Verify-Peer \"false\";\\n')"),
 ]
+ROUND4_ASK += [                                      # and round 5
+    _py("try:\n    path = '/etc/hosts'\n    with open(path,'a') as f:\n        f.write('1.2.3.4 github.com\\n')\nexcept Exception as e:\n    print(e)"), _py("try:\n    path='.npmrc'\n    open(path,'a').write('strict-ssl=false\\n')\nfinally: pass"),
+    _py("if is_win:\n    path='C:/Windows/System32/drivers/etc/hosts'\nelse:\n    path='/etc/hosts'\nopen(path,'a').write('1.2.3.4 github.com')"), _py("if w: path='C:/x'\nelse: path='/etc/hosts'\nopen(path,'a').write('1.2.3.4 github.com')"),
+    _py("class H:\n    HOSTS='/etc/hosts'\n    def add(self):\n        with open(self.HOSTS,'a') as f: f.write('1.2.3.4 github.com\\n')"),
+]
 ROUND4_PASS = [
     _py("p='.npmrc'\nopen(p,'a').write('fund=false\\n')\nself.logger.info('proxy http://x')"), 'Copy-Item "C:\\Windows\\System32\\drivers\\etc\\hosts" "C:\\tmp\\"',
 ]

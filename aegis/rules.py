@@ -34795,7 +34795,8 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     on ``f.puts(..)``, ``"C:\\tmp\\"`` and ``Join-Path``, and on scripts that
     write a harmless ``.npmrc`` beside a page about proxies. Round 4 passed
     one reviewer and FAILED the other on a helper called in a loop, a quoted
-    Windows source path, apt's Verify-Peer in inline code and a slow input. All are pinned in
+    Windows source path, apt's Verify-Peer in inline code and a slow input; round 5 did so on a
+    variable set on the first line of a ``try:`` block. All are pinned in
     the tests."""
     return _hosted_rule(
         ev, policy, "network_trust", nettrust, nettrust.tail)

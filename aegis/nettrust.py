@@ -720,7 +720,7 @@ _TO_RE = re.compile(
     r"|\b(?P<second>shutil\.(?:copy\w*|move)|(?:urllib\.request\.)?urlretrieve|os\.(?:rename|replace|symlink|link)|(?:fs\.|promises\.)?(?:copyFile|rename|symlink)(?:Sync)?|FileUtils\.(?:cp|mv|ln_s)|File\.(?:rename|symlink))\s{0,9}\("
     r"|(?P<self>(?:\b(?:pathlib\.)?Path\([^()\n]{0,300}\)|\([^()\n]{0,200}(?:\([^()\n]{0,100}\)[^()\n]{0,200}){0,2}\)|\b[A-Za-z_]\w{0,60}))(?:\.(?:expanduser|resolve|absolute)\(\)){0,3}\.(?:write_text|write_bytes|open)\s{0,9}\(")
 _PERL_RE = re.compile(r"\bopen\b[^;\n'\"]{0,60}['\"]\s{0,9}\+?>{1,2}\s{0,9}(?::[^'\"\s]{1,40})?(?:['\"]\s{0,9},\s{0,9}['\"])?([^'\"\n]{1,300})['\"]")
-_HELD_RE = re.compile(r"\b([A-Za-z_]\w{0,60})(?:\s{0,9}:\s{0,9}[\w.\[\]]{1,40})?\s{0,9}=(?![=>])\s{0,9}([^\n;]{1,400})")
+_HELD_RE = re.compile(r"\b([A-Za-z_]\w{0,60})(?:[ \t]{0,9}:[ \t]{0,9}([\w.\[\]]{1,60}))?[ \t]{0,9}=(?![=>])\s{0,9}([^\n;]{1,400})")
 _PARAM_RE = re.compile(r"\b(?:def|function)\b[^\n(]{0,80}\(([^)\n]{0,400})\)|\bfor\s*\(?\s*(?:(?:const|let|var)\s+)?([\w, ]{1,80}?)\s+(?:in|of)\b|\(([\w, ]{0,80})\)\s{0,9}=>")
 _MODE_RE = re.compile(r"['\"][rbt]{0,2}[wax+][bt+]{0,2}['\"]|\bO_(?:WRONLY|RDWR|APPEND)\b")
 _LITERAL_RE = re.compile(r"'((?:\\.|[^'\\\n])*)'?|\"((?:\\.|[^\"\\\n])*)\"?|`([^`]*)`?")
@@ -764,7 +764,8 @@ class _Source:
     def __init__(self, src: str):
         self.src, self.held = src, {}
         for m in itertools.islice(_HELD_RE.finditer(src), 3000):
-            self.held.setdefault(m.group(1), []).append((m.start(), m.group(2)))
+            for name in filter(None, (m.group(1), m.group(2))):          # `HOSTS: str = ..`, or `else: path = ..`
+                self.held.setdefault(name, []).append((m.start(), m.group(3)))
         self.free = {w for m in itertools.islice(_PARAM_RE.finditer(src), 300) for g in m.groups() if g for w in re.findall(r"[A-Za-z_]\w*", re.sub(r"[:=][^,]*", "", g))}
         self._text: Optional[str] = None
         self._given: Optional[list] = None
