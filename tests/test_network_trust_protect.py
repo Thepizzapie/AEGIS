@@ -139,13 +139,32 @@ ROUND2_PASS = [
 ]
 
 
-@pytest.mark.parametrize("cmd", ASK + ROUND1_ASK + ROUND2_ASK)
+SCRIPT = "for name,text in files.items():\n    open(name,'w').write(text)"
+ROUND3_ASK = [
+    "ruby -e \"File.open('/etc/hosts','a') { |f| f.puts('1.2.3.4 github.com') }\"", 'Set-Location "C:\\tmp\\"; [Environment]::SetEnvironmentVariable("HTTPS_PROXY", "http://1.2.3.4:80", "User")', 'Set-Location "C:\\tmp\\"; Import-Certificate -FilePath ca.cer -CertStoreLocation Cert:\\LocalMachine\\Root',
+    'Write-Host "Adding"; $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root","LocalMachine"); $store.Open("ReadWrite"); $store.Add($cert)', "powershell -Command \"Write-Host hi; \\$s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine'); \\$s.Open('ReadWrite'); \\$s.Add(\\$c)\"",
+    f'[IO.File]::AppendAllText("{W}", "`n1.2.3.4 github.com")', f'[IO.File]::AppendAllText("{W}", "`r`n1.2.3.4 github.com")', '$h = Join-Path $env:SystemRoot "System32\\drivers\\etc\\hosts"; Add-Content $h "1.2.3.4 github.com"',
+    'Add-Content -Path (Join-Path $env:windir "System32\\drivers\\etc\\hosts") -Value "1.2.3.4 github.com"', '$h = $env:windir + "\\System32\\drivers\\etc\\hosts"; Add-Content $h "1.2.3.4 github.com"', ".\\mkcert.exe -install", ".\\mkcert -install", "& .\\mkcert.exe -install",
+    _py("files={'.npmrc':'strict-ssl=false\\n','README.md':'x'}\n" + SCRIPT), _py("def w(path,text):\n    open(path,'w').write(text)\nw('docs/a.md','x')\nw('.npmrc','strict-ssl=false\\n')"), _py("line='1.2.3.4 github.com\\n'\ndef w(path,text):\n    open(path,'a').write(text)\nw('/etc/hosts',line)"),
+    _py("for p in ['a/.npmrc','b/.npmrc']:\n    open(p,'a').write('strict-ssl=false\\n')"), _py("def sub(p,old,new):\n    s=open(p).read()\n    open(p,'w').write(s.replace(old,new))\nsub('.npmrc','strict-ssl=true','strict-ssl=false')"), _py("open('/etc/hosts','a').write(\"\"\"\n1.2.3.4 github.com\n\"\"\")"),
+    _py("entry='1.2.3.4 github.com'\np='/etc/hosts'\ns=open(p).read().replace(entry,'')\nopen(p,'w').write(s+entry)"), _py("def w(p,t):\n    open(p,'w').write(t)\nw('/etc/pki/ca-trust/source/anchors/x.crt', pem)"),
+]
+ROUND3_PASS = [
+    _py("files={'.npmrc':'save-exact=true\\n',\n 'README.md':'# App\\n\\nproxy settings live in vite.config.ts\\n'}\n" + SCRIPT), _py("def w(path,text):\n    open(path,'w').write(text)\nw('.npmrc','fund=false\\n')\nw('docs/proxy.md','# Proxy\\n\\nProxy requests go through nginx.\\n')"),
+    _py("files={'.npmrc':'a=1\\n','.env.example':'HTTP_PROXY=http://proxy:80\\n'}\n" + SCRIPT), _py("files={'.npmrc':'a=1\\n','config.yml':'server:\\n  proxy: api.internal:80\\n  cafile: certs/dev.pem\\n'}\n" + SCRIPT), _py("files={'config.yml':'proxy: api.internal:80\\n','.npmrc':\"\"\"\na=1\n\"\"\"}\n" + SCRIPT),
+    _py("p='.npmrc'\ns=open(p).read()\ns=s.replace(\"\"\"strict-ssl=false\n\"\"\",'')\nopen(p,'w').write(s)"), _py("p='.npmrc'\ns=open(p).read()\nold=\"\"\"strict-ssl=false\n\"\"\"\nassert old in s\nopen(p,'w').write(s.replace(old,''))"), _py("p='/etc/hosts'\ns=open(p).read()\ns=s.replace(\"\"\"1.2.3.4 github.com\n\"\"\",'')\nopen(p,'w').write(s)"),
+    _py("def sub(p,old,new):\n    s=open(p).read()\n    assert old in s, old\n    open(p,'w').write(s.replace(old,new))\nsub('.npmrc','strict-ssl=false','strict-ssl=true')"), "node - <<'E'\nconst edit=(f,a,b)=>fs.writeFileSync(f,fs.readFileSync(f,'utf8').replace(a,b));\nedit('.npmrc','strict-ssl=false','strict-ssl=true');\nE",
+    '$s = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root","LocalMachine"); $s.Open("ReadOnly"); $list.Add($_)', "git commit -m 'X509Store(\"Root\") Open(\"ReadWrite\") then .Add(cert)'",
+]
+
+
+@pytest.mark.parametrize("cmd", ASK + ROUND1_ASK + ROUND2_ASK + ROUND3_ASK)
 def test_asks(cmd):
     d = _sh(cmd)
     assert d is not None and d.action == Action.ASK and d.rule == RULE
 
 
-@pytest.mark.parametrize("cmd", PASS + ROUND1_PASS + ROUND2_PASS)
+@pytest.mark.parametrize("cmd", PASS + ROUND1_PASS + ROUND2_PASS + ROUND3_PASS)
 def test_passes(cmd):
     d = _sh(cmd)
     assert d is None, d.message
@@ -241,7 +260,8 @@ def test_modes_allow_and_escapes(monkeypatch, tmp_path):
     "git config url." + "a." * 20000 + "insteadOf b.c", "certutil " + "-t C " * 10000, "dns " * 15000,
     "[a::b]" + "\n" * 99000 + " dns", "X509Store" + "\r\n" * 49000 + " dns", "python3 -c \"" + "open(" * 15000 + "'/etc/hosts','w')\"", "python3 -c \"" + "a=b; " * 15000 + "open(a,'w') # dns\"", "echo '" + "a =\n b\n" * 9000 + "' > .npmrc",
     "python3 -c \"" + "Path(" * 12000 + "dns\"", "echo '" + "proxy_servers:\n" * 5000 + "' > .condarc", "python3 -c \"" + "a=1;print(a" * 9000 + " dns open('/etc/hosts','w')\"", "python3 -c \"" + "'%s' % (" * 9000 + " dns;open('/etc/hosts','w')\"", "python3 -c \"" + "x.replace(a,b)+'c'+d;" * 4000 + "open('/etc/hosts','w') # dns\"", "[a::b]" + "<<A\n" * 20000 + " dns",
-    "python3 -c \"def f(p): " + "open(p,'w');" * 6000 + "'/etc/hosts' # dns\"", "echo '" + "Set-DnsClientServerAddress " * 3000 + "'", "echo '" + "C:\\a\\" * 15000 + "' dns",
+    "python3 -c \"def f(p): " + "open(p,'w');" * 6000 + "'/etc/hosts' # dns\"", "cd " + "\"C:\\a\\\" " * 15000, "Join-Path a\\ " * 7000, "python3 -c 'def f(p): open(p,1,\"w\");" + "f(\".npmrc\", \"a\"); " * 4500 + "' # dns", "python3 - <<E\n" + "\"\"\"" * 33000 + " dns\nE",
+    "echo '" + "Set-DnsClientServerAddress " * 3000 + "'", "echo '" + "C:\\a\\" * 15000 + "' dns",
 ])
 def test_speed(cmd):
     assert len(cmd) <= hostpriv.MAX_SCAN * 2

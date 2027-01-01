@@ -34789,7 +34789,9 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     variable, a helper's parameter, Perl and PHP opens, joined paths and
     ``ip + ' host'`` hid a write, PowerShell values in variables and MCP name
     lists were missed; PowerShell quoted in a commit message or a heredoc,
-    ``$null``, ``if 'x' in s`` and ``print`` messages asked. All are pinned in
+    ``$null``, ``if 'x' in s`` and ``print`` messages asked. Round 3 FAILED
+    on ``f.puts(..)``, ``"C:\\tmp\\"`` and ``Join-Path``, and on scripts that
+    write a harmless ``.npmrc`` beside a page about proxies. All are pinned in
     the tests."""
     return _hosted_rule(
         ev, policy, "network_trust", nettrust, nettrust.tail)
