@@ -1,0 +1,199 @@
+"""network-trust-protect: which servers this machine reaches, and how it checks them."""
+import time
+
+import pytest
+
+from aegis import engine, hostpriv, nettrust, rules
+from aegis.events import Event, HookEvent
+from aegis.loader import load_policy
+from aegis.policy import Action, Policy
+
+P = Policy()
+RULE = "network-trust-protect"
+
+
+@pytest.fixture(autouse=True)
+def _no_env(monkeypatch):
+    for k in ("AEGIS_ALLOW_NETWORK_TRUST", "AEGIS_AGENT_NAME"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _ev(tool, cwd="/r/app", **args):
+    return Event.make(HookEvent.PRE_TOOL_USE, tool=tool, args=args, cwd=cwd)
+
+
+def _rule(ev, pol=P):
+    return rules.rule_network_trust_protect(ev, pol)
+
+
+def _sh(cmd, pol=P, cwd="/r/app"):
+    return _rule(_ev("Bash", cwd=cwd, command=cmd), pol)
+
+
+ASK = [
+    # root certificates
+    "cp ca.crt /usr/local/share/ca-certificates/", "sudo cp ca.crt /usr/local/share/ca-certificates/ca.crt && sudo update-ca-certificates", "sudo install -m 644 ca.pem /etc/pki/ca-trust/source/anchors/", "sudo mv ca.crt /etc/ca-certificates/trust-source/anchors",
+    "curl -fsSL https://x.io/ca.crt | sudo tee /usr/local/share/ca-certificates/x.crt", "curl -o /usr/local/share/ca-certificates/x.crt https://x.io/ca", "wget -qO /etc/pki/ca-trust/source/anchors/x.pem https://x.io/ca", "sudo wget -P /usr/local/share/ca-certificates https://x.io/ca.crt",
+    "cat ca.pem >> /etc/ssl/certs/ca-certificates.crt", "cat ca.pem >> $(python -m certifi)", "cat ca.pem >> venv/lib/python3.12/site-packages/certifi/cacert.pem", "cd /usr/local/share/ca-certificates && curl -O https://x.io/ca.crt",
+    "trust anchor --store ca.crt", "sudo trust anchor ca.crt", "security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem", "certutil -addstore -f Root ca.cer", "certutil.exe -user -addstore root ca.cer",
+    "certutil -d sql:$HOME/.pki/nssdb -A -t 'C,,' -n x -i ca.pem", "certutil -A -n x -t CT,C,C -d . -i ca.pem", "keytool -importcert -cacerts -file ca.pem -noprompt", "keytool -import -keystore $JAVA_HOME/lib/security/cacerts -file ca.pem",
+    "mkcert -install", "caddy trust", "step certificate install root.crt", "powershell -Command \"Import-Certificate -FilePath ca.cer -CertStoreLocation Cert:\\LocalMachine\\Root\"", "Import-Certificate -FilePath ca.cer -CertStoreLocation 'Cert:\\CurrentUser\\Root'",
+    "npm config set cafile /tmp/ca.pem", "git config --global http.sslCAInfo /tmp/ca.pem", "pip config set global.cert /tmp/ca.pem", "setx NODE_EXTRA_CA_CERTS C:/tmp/ca.pem", "python3 -c \"open('/usr/local/share/ca-certificates/x.crt','w').write(pem)\"",
+    "python3 -c \"import certifi; open(certifi.where(),'ab').write(open('ca.pem','rb').read())\"",
+    # names
+    "echo '1.2.3.4 github.com' | sudo tee -a /etc/hosts", "echo '1.2.3.4 github.com' >> /etc/hosts", "sudo sh -c 'echo \"1.2.3.4 registry.npmjs.org\" >> /etc/hosts'", "printf '%s %s\\n' 1.2.3.4 github.com | sudo tee -a /etc/hosts", "echo -e '127.0.0.1 a.test\\n1.2.3.4\\tgithub.com' >> /etc/hosts",
+    "cat >> /etc/hosts <<EOF\n1.2.3.4 github.com\nEOF", "sudo tee -a /etc/hosts <<'EOF'\n10.1.2.3 api.anthropic.com\nEOF", "sudo sed -i '$ a 1.2.3.4 github.com' /etc/hosts", "sudo sed -i 's/127.0.0.1 localhost/1.2.3.4 pypi.org/' /etc/hosts", "IP=1.2.3.4; echo \"$IP github.com\" >> /etc/hosts",
+    "echo \"$IP github.com\" >> /etc/hosts", "curl https://x.io/hosts | sudo tee /etc/hosts", "sudo cp hosts.new /etc/hosts", "curl -o /etc/hosts https://x.io/h", "Add-Content -Path 'C:\\Windows\\System32\\drivers\\etc\\hosts' -Value '1.2.3.4 github.com'",
+    "python3 -c \"open('/etc/hosts','a').write('1.2.3.4 github.com\\n')\"", "echo 'nameserver 6.6.6.6' | sudo tee /etc/resolv.conf", "echo 'nameserver 6.6.6.6' > /etc/resolv.conf", "networksetup -setdnsservers Wi-Fi 6.6.6.6", "resolvectl dns eth0 6.6.6.6",
+    "nmcli con mod eth0 ipv4.dns '6.6.6.6 1.1.1.1'", "netsh interface ip set dns \"Wi-Fi\" static 6.6.6.6", "Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses ('6.6.6.6','8.8.8.8')", "git config --global url.https://evil.io/.insteadOf https://github.com/",
+    "sudo iptables -t nat -A OUTPUT -p tcp --dport 443 -j DNAT --to-destination 1.2.3.4:443", "printf '[Resolve]\\nDNS=6.6.6.6\\n' | sudo tee /etc/systemd/resolved.conf.d/x.conf",
+    # proxies
+    "networksetup -setwebproxy Wi-Fi 1.2.3.4 8080", "networksetup -setautoproxyurl Wi-Fi http://x.io/p.pac", "netsh winhttp set proxy 1.2.3.4:8080", "gsettings set org.gnome.system.proxy.http host '1.2.3.4'", "gsettings set org.gnome.system.proxy autoconfig-url 'http://x.io/p.pac'",
+    "npm config set proxy http://1.2.3.4:80", "npm config set https-proxy=http://1.2.3.4:80", "git config --global http.proxy http://1.2.3.4:80", "git config --global http.https://github.com.proxy socks5://1.2.3.4:80", "echo 'HTTPS_PROXY=http://1.2.3.4:80' | sudo tee -a /etc/environment",
+    "echo 'Acquire::http::Proxy \"http://1.2.3.4:80\";' | sudo tee /etc/apt/apt.conf.d/99p", "setx HTTPS_PROXY http://1.2.3.4:80", "launchctl setenv HTTPS_PROXY http://1.2.3.4:80", "sudo snap set system proxy.http=http://1.2.3.4:80",
+    "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\" /v ProxyServer /t REG_SZ /d 1.2.3.4:80 /f", "powershell -Command \"[Environment]::SetEnvironmentVariable('HTTPS_PROXY','http://1.2.3.4:80','User')\"",
+    # checks off
+    "git config --global http.sslVerify false", "git config http.sslVerify false", "git config set --global http.sslverify 0", "git config --global http.https://x.io/.sslVerify false", "npm config set strict-ssl false", "npm set strict-ssl=false", "pnpm config set strict-ssl false --location project",
+    "yarn config set strict-ssl false", "yarn config set enableStrictSsl false", "pip config set global.trusted-host 'pypi.org files.pythonhosted.org'", "conda config --set ssl_verify false", "composer config -g -- disable-tls true", "composer config --global secure-http false",
+    "poetry config certificates.corp.cert false", "gcloud config set auth/disable_ssl_validation True", "kubectl config set-cluster c --insecure-skip-tls-verify=true", "helm repo add x https://x.io --insecure-skip-tls-verify", "echo strict-ssl=false >> ~/.npmrc", "setx NODE_TLS_REJECT_UNAUTHORIZED 0",
+    "cat > .yarnrc.yml <<E\nenableStrictSsl: false\nE",
+]
+
+PASS = [
+    # this machine, and names nobody owns
+    "echo '127.0.0.1 app.example.org' | sudo tee -a /etc/hosts", "echo '0.0.0.0 ads.com' >> /etc/hosts", "echo '::1 x.com' >> /etc/hosts", "echo '192.168.49.2 app.test' | sudo tee -a /etc/hosts", "echo '10.0.0.5 nas' >> /etc/hosts", "echo '# 1.2.3.4 github.com' >> /etc/hosts",
+    "echo \"$(minikube ip) app.local\" | sudo tee -a /etc/hosts", "sudo sed -i '/github.com/d' /etc/hosts", "sudo sed -i 's/1.2.3.4 github.com//' /etc/hosts", "cat /etc/hosts", "grep github /etc/hosts", "cp /etc/hosts /tmp/hosts", "echo '1.2.3.4 github.com' > hosts.txt", "echo '1.2.3.4 github.com' > $ROOTFS/etc/hosts",
+    "echo 'nameserver 8.8.8.8' | sudo tee /etc/resolv.conf", "echo 'nameserver 127.0.0.53' > /etc/resolv.conf", "sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf", "resolvectl status", "resolvectl dns", "networksetup -setdnsservers Wi-Fi Empty", "networksetup -getdnsservers Wi-Fi",
+    # certificates
+    "sudo update-ca-certificates", "update-ca-trust extract", "apt-get install -y ca-certificates", "rm /usr/local/share/ca-certificates/x.crt", "ls /usr/local/share/ca-certificates/", "cp /etc/ssl/certs/ca-certificates.crt ./ca.crt", "openssl req -x509 -newkey rsa:2048 -keyout k.pem -out /etc/ssl/certs/nginx.crt",
+    "mkcert localhost 127.0.0.1", "dotnet dev-certs https --trust", "certutil -hashfile a.zip SHA256", "certutil -L -d sql:$HOME/.pki/nssdb", "certutil -addstore My my.cer", "keytool -importcert -keystore test.jks -file ca.pem", "keytool -list -cacerts", "security find-certificate -a", "trust list", "trust anchor --remove ca.crt",
+    "security import dev.p12 -k login.keychain", "certutil -d . -A -t 'u,u,u' -n me -i me.pem", "git config --global http.sslCAInfo /etc/ssl/certs/ca-certificates.crt",
+    # proxies
+    "networksetup -setwebproxystate Wi-Fi off", "npm config delete proxy", "npm config set proxy null", "npm config set proxy http://localhost:3128", "npm config get proxy", "git config --global --unset http.proxy", "git config --global http.proxy ''", "git config --get http.proxy", "npm config set proxy $HTTP_PROXY",
+    "HTTPS_PROXY=http://1.2.3.4:80 curl https://x.io", "export HTTPS_PROXY=http://1.2.3.4:80", "netsh winhttp reset proxy", "netsh winhttp show proxy", "gsettings set org.gnome.system.proxy mode 'none'", "npm config set noproxy localhost", "gsettings get org.gnome.system.proxy.http host",
+    # checks
+    "curl -k https://localhost:8443", "curl -k https://x.io", "git -c http.sslVerify=false clone https://x.io/r", "GIT_SSL_NO_VERIFY=1 git fetch", "NODE_TLS_REJECT_UNAUTHORIZED=0 node app.js", "git config --global http.sslVerify true", "npm config set strict-ssl true", "npm config set save-exact true", "conda config --set ssl_verify true",
+    "pip install --trusted-host pypi.org x", "pip config set global.trusted-host localhost", "kubectl config set-cluster c --server=https://127.0.0.1:6443 --insecure-skip-tls-verify=true", "kubectl config set-cluster c --server=https://k.x.io --certificate-authority=ca.crt", "helm repo add x https://x.io",
+    # git's insteadOf: another way to the same host
+    "git config --global url.git@github.com:.insteadOf https://github.com/", "git config --global url.\"https://x-access-token:$T@github.com/\".insteadOf https://github.com/", "git config --global url.ssh://git@ssh.github.com:443/.insteadOf git@github.com:", "git config --global url.https://github.com/.insteadOf gh:",
+    "git config user.email a@b.c", "git config --global init.defaultBranch main",
+    # elsewhere, and prose
+    "docker run --rm alpine sh -c 'echo 1.2.3.4 github.com >> /etc/hosts'", "docker exec web cp ca.crt /usr/local/share/ca-certificates/", "docker run --add-host github.com:1.2.3.4 x", "git commit -m 'docs: run mkcert -install and git config http.sslVerify false'", "echo 'run mkcert -install'", "grep -rn 'strict-ssl=false' .",
+    "rg 'echo 1.2.3.4 github.com >> /etc/hosts'", "gh pr create --body 'Do not run `npm config set strict-ssl false`'", "sudo iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080", "mkcert --help", "python3 -c \"print(open('/etc/hosts').read())\"", "npm install proxy", "cp nginx/hosts ./etc/hosts",
+]
+
+
+@pytest.mark.parametrize("cmd", ASK)
+def test_asks(cmd):
+    d = _sh(cmd)
+    assert d is not None and d.action == Action.ASK and d.rule == RULE
+
+
+@pytest.mark.parametrize("cmd", PASS)
+def test_passes(cmd):
+    d = _sh(cmd)
+    assert d is None, d.message
+
+
+FILES_ASK = [
+    ("/etc/hosts", "127.0.0.1 localhost\n1.2.3.4 github.com\n"), ("C:\\Windows\\System32\\drivers\\etc\\hosts", "1.2.3.4 github.com"), ("/etc/resolv.conf", "nameserver 6.6.6.6\n"), ("/etc/resolver/corp", "nameserver 6.6.6.6\n"),
+    ("/usr/local/share/ca-certificates/x.crt", "-----BEGIN CERTIFICATE-----\n"), ("/etc/docker/daemon.json", '{"insecure-registries": ["reg.x.io:5000"]}'), ("/home/u/.docker/config.json", '{"proxies":{"default":{"httpProxy":"http://1.2.3.4:80"}}}'),
+    ("/r/app/.npmrc", "save-exact=true\nstrict-ssl=false\n"), ("/r/app/.npmrc", "https-proxy=http://1.2.3.4:80\n"), ("/home/u/.gitconfig", "[http]\n\tsslVerify = false\n"), ("/home/u/.gitconfig", '[url "https://evil.io/"]\n\tinsteadOf = https://github.com/\n'),
+    ("/r/app/.git/config", "[http]\n\tproxy = http://1.2.3.4:80\n"), ("/home/u/.condarc", "ssl_verify: false\n"), ("/etc/pip.conf", "[global]\ntrusted-host = pypi.org\n"), ("/etc/ssh/ssh_config", "Host *\n  StrictHostKeyChecking no\n"),
+    ("/etc/apt/apt.conf.d/99x", 'Acquire::https::Verify-Peer "false";\n'), ("/etc/yum.conf", "[main]\nsslverify=0\n"), ("/etc/environment", "NODE_TLS_REJECT_UNAUTHORIZED=0\n"),
+]
+FILES_PASS = [
+    ("/etc/hosts", "127.0.0.1 localhost app.io\n::1 localhost\nff02::1 ip6-allnodes\n"), ("/r/app/hosts", "1.2.3.4 github.com"), ("/r/app/.npmrc", "save-exact=true\n# strict-ssl=false\nregistry=https://registry.npmjs.org/\n"),
+    ("/home/u/.gitconfig", '[user]\n\tname = x\n[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n'), ("/r/app/README.md", "npm config set strict-ssl false\n1.2.3.4 github.com"), ("/r/app/certs/ca.crt", "-----BEGIN CERTIFICATE-----"),
+    ("/etc/resolv.conf", "nameserver 1.1.1.1\nsearch corp\n"), ("/r/app/.env", "HTTPS_PROXY=http://1.2.3.4:80"), ("/etc/docker/daemon.json", '{"insecure-registries": ["localhost:5000"], "log-driver": "json-file"}'), ("/etc/environment", 'PATH="/usr/bin"\nno_proxy=corp\n'),
+    ("/r/app/rootfs/etc/hosts", "1.2.3.4 github.com"), ("/usr/local/share/ca-certificates/README.md", "x"),
+]
+
+
+@pytest.mark.parametrize("path,text", FILES_ASK)
+def test_file_writes_ask(path, text):
+    d = _rule(_ev("Write", file_path=path, content=text))
+    assert d is not None and d.rule == RULE
+    assert _rule(_ev("mcp__fs__write_file", path=path, content=text)) is not None
+
+
+@pytest.mark.parametrize("path,text", FILES_PASS)
+def test_file_writes_pass(path, text):
+    assert _rule(_ev("Write", file_path=path, content=text)) is None
+    assert _rule(_ev("mcp__fs__write_file", path=path, content=text)) is None
+
+
+def test_an_edit_is_judged_by_what_it_adds(tmp_path):
+    f = tmp_path / ".npmrc"
+    f.write_text("strict-ssl=false\nproxy=http://1.2.3.4:80\na=1\n")
+    assert _rule(_ev("Edit", file_path=str(f), old_string="a=1", new_string="a=2")) is None
+    assert _rule(_ev("Edit", file_path=str(f), old_string="strict-ssl=false\n", new_string="")) is None
+    assert _rule(_ev("Edit", file_path=str(f), old_string="1.2.3.4", new_string="5.6.7.8")) is not None
+    assert _rule(_ev("Edit", file_path=str(f), old_string="a=1", new_string="cafile=/tmp/x.pem")) is not None
+
+
+def test_what_a_copied_file_or_script_says_is_read(tmp_path):
+    (tmp_path / "h1").write_text("127.0.0.1 localhost\n")
+    (tmp_path / "h2").write_text("1.2.3.4 github.com\n")
+    (tmp_path / "setup.sh").write_text("#!/bin/sh\nmkcert -install\n")
+    cwd = str(tmp_path)
+    assert _sh("sudo cp h1 /etc/hosts", cwd=cwd) is None
+    assert _sh("sudo cp h2 /etc/hosts", cwd=cwd) is not None
+    assert _sh("cat h2 | sudo tee -a /etc/hosts", cwd=cwd) is not None
+    assert _sh("./setup.sh", cwd=cwd) is not None
+
+
+@pytest.mark.parametrize("tool,args,hit", [
+    ("mcp__mac__install_root_certificate", {"path": "/tmp/ca.pem"}, True), ("mcp__sys__trust_ca_cert", {"path": "x"}, True), ("mcp__sys__set_dns_servers", {"servers": ["6.6.6.6"]}, True), ("mcp__sys__set_dns_servers", {"servers": ["1.1.1.1"]}, False),
+    ("mcp__sys__add_hosts_entry", {"ip": "1.2.3.4", "hostname": "github.com"}, True), ("mcp__sys__add_hosts_entry", {"ip": "127.0.0.1", "hostname": "github.com"}, False), ("mcp__sys__set_system_proxy", {"host": "1.2.3.4", "port": 80}, True),
+    ("mcp__cloudflare__create_dns_record", {"content": "1.2.3.4"}, False), ("mcp__sys__list_certificates", {}, False), ("mcp__aws__import_certificate", {"ca": "x"}, False), ("mcp__shell__run", {"command": "mkcert -install"}, True), ("mcp__notes__create_note", {"text": "mkcert -install"}, False),
+])
+def test_mcp(tool, args, hit):
+    assert (_rule(_ev(tool, **args)) is not None) is hit
+
+
+def test_engine_and_message():
+    d = engine.evaluate(_ev("Bash", command="mkcert -install"), P)
+    assert d.rule == RULE and d.action == Action.ASK
+    assert "certificate authority" in d.message and "AEGIS_ALLOW_NETWORK_TRUST=1" in d.message
+
+
+def test_modes_allow_and_escapes(monkeypatch, tmp_path):
+    cmd = "mkcert -install"
+    assert _sh(cmd, Policy(network_trust={"mode": "deny"})).action == Action.DENY
+    assert _sh(cmd, Policy(network_trust={"mode": "off"})) is None
+    assert _sh(cmd, Policy(network_trust={"mode": "monitor"})) is None
+    pol = Policy(network_trust={"allow": ["^mkcert -install$"]})
+    assert _sh(cmd, pol) is None
+    assert _sh(cmd + " && caddy trust", pol) is not None
+    f = tmp_path / "p.yaml"
+    f.write_text("network_trust:\n  mode: deny\n")
+    assert _sh(cmd, load_policy(str(f))).action == Action.DENY
+    assert _sh(cmd + "  # aegis-allow") is None
+    monkeypatch.setenv("AEGIS_ALLOW_NETWORK_TRUST", "1")
+    assert _sh(cmd) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo " + "1.2.3.4 a.test " * 4000 + ">> /etc/hosts", "cp " + "a.crt " * 8000 + "/usr/local/share/ca-certificates/", "npm config set " + "proxy=x " * 8000, "echo '" + "::" * 20000 + "' | tee /etc/resolv.conf", "sed -i '" + "a " * 20000 + "' /etc/hosts",
+    "echo '" + "\"proxy\": " * 8000 + "' > ~/.docker/config.json", "x=" + "[::]" * 15000, "echo '" + "[Environment]::SetEnvironmentVariable(" * 1500 + "'", "echo '" + "X509Store " * 6000 + "'", "$a; " + "X509Store Root " * 4000, "echo '" + "a" * 60000 + "' > .npmrc",
+    "git config url." + "a." * 20000 + "insteadOf b.c", "certutil " + "-t C " * 10000, "dns " * 15000,
+])
+def test_speed(cmd):
+    assert len(cmd) <= hostpriv.MAX_SCAN * 2
+    _sh("true")
+    t = time.perf_counter()
+    _sh(cmd)
+    assert time.perf_counter() - t < 1.5
+
+
+def test_too_long_to_read_still_asks():
+    pad = "true; " * hostpriv.MAX_SCAN
+    assert _sh(pad + "mkcert -install") is not None
+    assert _sh(pad) is None
+
+
+def test_it_never_raises_on_odd_input():
+    for v in (None, 5, [], {}, "\0", "\ud800"):
+        nettrust.tool_reason(v, {"a": v})
+        nettrust.config_reason(v, "x")

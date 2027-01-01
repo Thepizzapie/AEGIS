@@ -401,6 +401,17 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^gh pr merge \d+ --auto --squash$']
 
+# What this machine trusts on the network (optional tuning). Built in and ON
+# by default (mode: ask): root certificates (`mkcert -install`), the hosts
+# file and DNS resolvers, proxies that stay set, and certificate checks
+# switched off in a setting (`git config http.sslVerify false`). Entries for
+# this machine itself, well-known public resolvers and one-off flags
+# (`curl -k`) pass.
+# Human escapes: AEGIS_ALLOW_NETWORK_TRUST=1 or a trailing '# aegis-allow'.
+#   network_trust:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ['^mkcert -install$']
+
 default_action: allow
 on_error: allow
 

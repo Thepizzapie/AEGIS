@@ -1,0 +1,662 @@
+"""Detection for ``rules.rule_network_trust_protect``: does this change which
+servers the machine reaches, or how it checks who they are?
+
+Plan (threat model in the rule's docstring). One question: after this command,
+does a later connection still go to the server it names, and is that proven?
+
+* a root certificate added (trust stores, CA bundles, a tool's own CA setting);
+* names sent elsewhere (hosts file, resolvers, git's ``insteadOf``, NAT);
+* traffic sent through a proxy somebody else may run;
+* certificate checks switched off in a setting that stays.
+
+The shell walk is ``hostdefense.DefenseEval`` (wrappers, scripts that are run,
+PowerShell). Only the judgement is here. What is over when the command is
+(``curl -k``, ``git -c http.sslVerify=false``) is not judged, nor is anything
+that points at this machine itself.
+"""
+from __future__ import annotations
+
+import ipaddress
+import itertools
+import posixpath
+import re
+from typing import Optional
+
+from . import agentlaunch, hostdefense, hostpriv
+from .hostpriv import _SUB, _Cmd, _base
+from .infradestroy import _DOCKERS, _ENVS, _LOCAL_RE, _RUNNERS, _value
+
+_ROOT = "makes this machine trust another certificate authority"
+_NAMES = "sends names to other servers than the real ones"
+_PROXY = "routes this machine's traffic through a proxy"
+_TLS = "switches off certificate checks for good"
+
+# -- addresses
+# public resolvers that people type by hand; they answer truthfully
+_RESOLVERS = frozenset(ipaddress.ip_address(a) for a in (
+    "1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112 208.67.222.222 208.67.220.220 "
+    "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844 2620:fe::fe 2620:fe::9").split())
+_IP_RE = re.compile(r"(?<![\w.:-])(?:\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]{0,40}(?![\w:]))[0-9A-Fa-f:]{2,39}(?:\.\d{1,3}){0,3})(?![\w:]|\.\d)")
+# names nobody else owns
+_DEV_NAME_RE = re.compile(r"(?:^|\.)(?:localhost|localdomain|local|test|example|invalid|lan|home\.arpa)$|(?:^|\.)example\.(?:com|net|org)$", re.IGNORECASE)
+_UNREAD_RE = re.compile(r"[\x02\x03\x04$`]")
+
+
+def _ip(word: str):
+    try:
+        return ipaddress.ip_address(word.split("%")[0].strip("[]"))
+    except ValueError:
+        return None
+
+
+def _here(ip) -> bool:
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_loopback or ip.is_unspecified or ip.is_multicast or str(ip) == "255.255.255.255"
+
+
+def _foreign_dns(text: str) -> str:
+    """A resolver in this text that is neither this machine nor a known one."""
+    for m in list(_IP_RE.finditer(text[:20_000]))[:200]:
+        ip = _ip(m.group(0))
+        if ip is not None and not _here(ip) and ip not in _RESOLVERS:
+            return m.group(0)
+    return ""
+
+
+def _foreign_proxy(value: str) -> bool:
+    value = value.strip().strip("'\"").strip()
+    if value.lower() in ("", "null", "none", "false", "direct", "undefined", "off", "0", "-", "direct://") or _LOCAL_RE.match(value):
+        return False
+    if re.fullmatch(r"[\x02\x04$]\{?(?:env:)?(?:https?|all)_proxy\}?|%https?_proxy%", value, re.IGNORECASE):
+        return False                                 # what this session uses already
+    return bool(re.search(r"[\w$\x02-\x04]", value))
+
+
+# -- certificate files
+_CA_FILE_RE = re.compile(
+    r"^/(?:usr/local/share/ca-certificates|usr/share/ca-certificates|etc/pki/ca-trust/source|usr/share/pki/ca-trust-source|etc/ca-certificates/trust-source|(?:usr/share|etc)/pki/trust/anchors|etc/docker/certs\.d)/."
+    r"|^/etc/ssl/certs/(?:ca-certificates\.crt|ca-bundle\.crt|[0-9a-f]{8}\.\d)$|^/(?:private/)?etc/(?:ssl/(?:cert\.pem|ca-bundle\.pem)|pki/tls/(?:cert\.pem|certs/ca-bundle(?:\.trust)?\.crt)|pki/java/cacerts|ssl/certs/java/cacerts)$"
+    r"|^/(?:usr/local|opt/homebrew)/etc/(?:openssl(?:@[\d.]+)?|ca-certificates)/(?:cert\.pem$|certs/.)|/(?:certifi|botocore|pip/_vendor/certifi)/cacert\.pem$|/lib/security/cacerts$", re.IGNORECASE)
+_CA_DIR_RE = re.compile(
+    r"^/(?:usr/local/share/ca-certificates|usr/share/ca-certificates|etc/pki/ca-trust/source(?:/(?:anchors|blacklist|blocklist))?|usr/share/pki/ca-trust-source(?:/anchors)?|etc/ca-certificates/trust-source(?:/anchors)?|(?:usr/share|etc)/pki/trust/anchors|etc/docker/certs\.d(?:/[^/]+)?)/?$")
+_DISTRUST_RE = re.compile(r"/(?:black|block)list(?:/|$)|(?:^|/)README[^/]*$")
+_SYSTEM_CA_RE = re.compile(r"^(?:/etc/(?:ssl|pki)/|/usr/share/|/usr/lib/ssl|/(?:usr/local|opt/homebrew)/etc/)|(?:^|/)certifi/cacert\.pem$|^(?:system|null|none|true|)$|^[\x02\x04$]\{?(?:NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)\}?$", re.IGNORECASE)
+
+# -- settings that stay: the last part of the name, in lower-case letters only
+_FALSE_IS_OFF = frozenset(("sslverify", "strictssl", "enablestrictssl", "verifypeer", "verifyhost", "verifyssl", "securehttp", "nodetlsrejectunauthorized", "pythonhttpsverify", "httpsslverify"))
+_TRUE_IS_OFF = frozenset(("disabletls", "disablesslvalidation", "gitsslnoverify", "insecureskiptlsverify", "cliskipsslverify"))
+_CA_KEYS = frozenset(("cafile", "capath", "cainfo", "sslcainfo", "sslcapath", "sslcacert", "gitsslcainfo", "gitsslcapath", "nodeextracacerts", "sslcertfile", "sslcertdir", "requestscabundle", "curlcabundle", "awscabundle", "customcacertsfile", "httpscafilepath", "deno_cert", "denocert"))
+_PROXY_KEYS = frozenset(("proxy", "httpproxy", "httpsproxy", "allproxy", "socksproxy", "proxyserver", "autoconfigurl", "pacurl", "autoconfigurl"))
+_NO = frozenset(("false", "0", "no", "off", "n", "<false>", "$false"))
+_YES = frozenset(("true", "1", "yes", "on", "y"))
+
+
+def setting_reason(key: str, value: str) -> Optional[str]:
+    """One setting of a tool, or an environment variable, that stays."""
+    name = re.sub(r"[^a-z]", "", re.split(r"[./]|::|(?<=\w):(?=\w)", key[:600])[-1].lower())
+    value = value.strip().strip("'\";,").strip()
+    shown = f"(`{re.sub(r'[^ -~]', '', key)[-60:]}`)"
+    if name in _FALSE_IS_OFF and value.lower() in _NO or name in _TRUE_IS_OFF and value.lower() in _YES:
+        return f"{_TLS} {shown}"
+    if name in _CA_KEYS and not _SYSTEM_CA_RE.search(value):
+        return f"{_ROOT} {shown}"
+    if name in _PROXY_KEYS and _foreign_proxy(value):
+        return f"{_PROXY} {shown}"
+    if name == "trustedhost" and any(not _LOCAL_RE.match(v) for v in re.split(r"[\s,]+", value) if v):
+        return f"{_TLS} {shown}"
+    return None
+
+
+def _host_of(url: str) -> str:
+    m = re.match(r"(?:[\w+.-]+://)?(?:[^/@\s]*@)?([^/:\s]+)", url.strip().strip("'\""))
+    return m.group(1).lower() if m else ""
+
+
+def _instead_reason(base: str, old: str) -> Optional[str]:
+    """`url.<base>.insteadOf old`: fine while the host is the same one."""
+    new, was = _host_of(base), _host_of(old)
+    if not new or new == was or re.match(r"(?:file:|[/.~])", base) or _LOCAL_RE.match(base) or not re.search(r"[.:/]", old):
+        return None                                  # also an abbreviation: `gh:`
+    if re.fullmatch(r"[\w-]{1,20}:", old.strip("'\"")):
+        return None
+    if new.removeprefix("ssh.") == was.removeprefix("ssh."):
+        return None
+    return f"{_NAMES} (git's `insteadOf`: {was[:60]} becomes {new[:60]})"
+
+
+# -- files: what each says, as findings
+def _hosts(text: str) -> list:
+    out = []
+    for line in text.splitlines()[:5000]:
+        words = line.split("#")[0].split()
+        if len(words) < 2:
+            continue
+        ip, names = _ip(words[0]), [n for n in words[1:40] if not _DEV_NAME_RE.search(n)]
+        if ip is None:
+            names = names if _UNREAD_RE.search(words[0]) and re.fullmatch(r"[\x02-\x04$`{}\w.:()-]+", words[0]) else []
+        elif _here(ip):
+            names = []
+        elif ip.is_private:                          # a machine on this network, by its short name
+            names = [n for n in names if "." in n]
+        elif ip.is_link_local:
+            names = []
+        out += [f"{_NAMES} (hosts file: {n[:80]})" for n in names if re.search(r"\w|[\x02-\x04$]", n)][:1]
+    return out
+
+
+_DNS_LINE_RE = re.compile(
+    r"^\s*(?:nameserver\s+|(?:Fallback)?DNS\s*=|(?:prepend|supersede|append)\s+(?:dhcp6\.)?(?:domain-)?name-servers?\s|(?:server|address|host-record)\s*=|name_servers?\s*=|dns\s*=|forward-addr:|static\s+domain_name_servers\s*=)(.*)$", re.IGNORECASE)
+
+
+def _resolvers(text: str) -> list:
+    out = []
+    for line in text.splitlines()[:5000]:
+        m = _DNS_LINE_RE.match(re.split(r"(?:^|\s)[#;]", line)[0])
+        if m:
+            bad = _foreign_dns(m.group(1)) or (_UNREAD_RE.search(m.group(1)) and m.group(1).strip()[:40])
+            if bad:
+                out.append(f"{_NAMES} (resolver {re.sub(r'[^ -~]', '$', str(bad))})")
+    return out
+
+
+_APT_RE = re.compile(r"\b(Acquire::\w+::(?:Proxy|Verify-Peer|Verify-Host|CaInfo)(?:::[\w.-]+)?)\s+\"?([^\";\s]*)", re.IGNORECASE)
+_JSON_RE = re.compile(r"\"([\w.-]{1,80})\"\s{0,9}:\s{0,9}(?:\"([^\"\n]{0,2000})\"|(\w{1,20}))")
+_LINE_RE = re.compile(r"^\s*(?:export\s+|set\s+|setx\s+|-?\s*name:\s*)?[\"']?([\w.:/@-]{1,200}?)[\"']?(?:\s*[=:]\s*|\s+)[\"']?([^\"'\n]*)")
+_SECTION_RE = re.compile(r"^\s*\[url\s+\"([^\"\n]{1,500})\"\]", re.IGNORECASE)
+_SSH_RE = re.compile(r"^\s*(?:StrictHostKeyChecking[\s=]+(?:no|off)\b|(?:User|Global)KnownHostsFile[\s=]+/dev/null)", re.IGNORECASE)
+_INSECURE_RE = re.compile(r"\"insecure-registries\"\s{0,9}:\s{0,9}\[([^\]]{0,4000})\]")
+
+
+def _settings(text: str) -> list:
+    """`key = value`, `key: value`, `key value`, `"key": "value"`"""
+    out, base = [], ""
+    if "{" in text and '"' in text:
+        out += [setting_reason(m.group(1), m.group(2) if m.group(2) is not None else m.group(3)) for m in itertools.islice(_JSON_RE.finditer(text), 2000)]
+        for m in _INSECURE_RE.finditer(text):
+            hosts = re.findall(r"\"([^\"]+)\"", m.group(1))
+            out += [f"{_TLS} (insecure registry {h[:60]})" for h in hosts if not _LOCAL_RE.match(h) and not h.startswith("127.")]
+    for line in text.splitlines()[:5000]:
+        bare = line.strip()
+        if not bare or bare[0] in "#;" or bare.startswith("//"):
+            continue
+        if bare[0] == "[":
+            m = _SECTION_RE.match(line)
+            base, bare = (m.group(1) if m else ""), re.sub(r"^\[[^\]]*\]", "", bare)
+            line = bare
+        m = _LINE_RE.match(line)
+        if not m:
+            continue
+        if base and m.group(1).lower() in ("insteadof", "pushinsteadof"):
+            out.append(_instead_reason(base, m.group(2)))
+        else:
+            out.append(setting_reason(m.group(1), re.sub(r"\s[#;].*$", "", m.group(2))))
+    return [w for w in out if w]
+
+
+def _apt(text: str) -> list:
+    return [w for w in (setting_reason(re.sub(r"(?i)(::Proxy)::[\w.-]+$", r"\1", m.group(1)), m.group(2)) for ln in text.splitlines()[:2000]
+                        if not ln.lstrip().startswith(("//", "#")) for m in _APT_RE.finditer(ln)) if w]
+
+
+_HOSTS_RE = re.compile(r"^/(?:private/)?etc/hosts$|system32.?drivers.?etc.?hosts$", re.IGNORECASE)
+_RESOLV_RE = re.compile(r"^/(?:private/)?etc/resolv\.conf$|^/etc/resolvconf/resolv\.conf\.d/[^/]+$")
+# path -> (what it says, does content that cannot be read count?)
+_FILES = (
+    (_HOSTS_RE, _hosts, True),
+    (_RESOLV_RE, _resolvers, True),
+    (re.compile(r"^/(?:private/)?etc/resolver/[^/]+$|^/(?:etc|run|usr/lib)/systemd/(?:resolved\.conf(?:\.d/[^/]+)?|network/[^/]+)$|^/etc/dnsmasq(?:\.conf|\.d/.+)$"
+                r"|^/etc/NetworkManager/(?:NetworkManager\.conf|(?:conf|dnsmasq|system-connections)(?:\.d)?/.+)$|^/etc/(?:dhcp/)?dhclient\.conf$|^/etc/dhcpcd\.conf$|^/etc/unbound/.+\.conf$"), _resolvers, False),
+    (re.compile(r"^/etc/apt/apt\.conf(?:\.d/[^/]+)?$"), _apt, False),
+    (re.compile(r"^/etc/ssh/ssh_config(?:\.d/[^/]+)?$|(?:^|/)\.ssh/config$"), lambda t: [f"{_TLS} (SSH host keys)" for ln in t.splitlines()[:5000] if _SSH_RE.match(ln)][:1], False),
+    (re.compile(r"(?:^|/)(?:\.gitconfig|\.npmrc|\.yarnrc(?:\.yml)?|\.condarc|\.pip/pip\.conf|pip/pip\.(?:conf|ini)|pip\.conf|\.git/config|\.config/git/config|\.docker/config\.json|npmrc)$"
+                r"|^/etc/(?:environment|environment\.d/[^/]+|gitconfig|npmrc|pip\.conf|yum\.conf|dnf/dnf\.conf|yum\.repos\.d/[^/]+|docker/daemon\.json|sysconfig/proxy|profile\.d/[^/]+)$|/\.config/environment\.d/[^/]+$"), _settings, False),
+)
+
+
+def _path(path) -> str:
+    if not isinstance(path, str) or not path or len(path) > 4096:
+        return ""
+    path = re.sub(r"^(?i:\\\\wsl(?:\$|\.localhost)\\[^\\]+)", "", path)
+    return posixpath.normpath(re.sub(r"/{2,}", "/", path.replace("\\", "/")))
+
+
+def findings(path: str, text: str) -> list:
+    for where, says, _ in _FILES:
+        if where.search(path):
+            return says(text[:hostpriv.MAX_SCAN])
+    return []
+
+
+def config_reason(path: str, text: Optional[str]) -> Optional[str]:
+    """What a file says once this text is in it; None: it cannot be read."""
+    path = _path(path)
+    if not path:
+        return None
+    if _CA_FILE_RE.search(path) and not _DISTRUST_RE.search(path):
+        return f"{_ROOT} (`{path[-80:]}`)" if text is None or text.strip() else None
+    if text is None:
+        hit = next((w for w, _, unread in _FILES if unread and w.search(path)), None)
+        return f"{_NAMES}, or may: what it writes to `{path[-60:]}` cannot be read here" if hit else None
+    return next(iter(findings(path, text)), None)
+
+
+def file_reason(path: str, text: str) -> Optional[str]:
+    return config_reason(path, text) if isinstance(text, str) and text else None
+
+
+def change_reason(path: str, before: str, after: str) -> Optional[str]:
+    """What an edit adds: what the file said already is left alone."""
+    path = _path(path)
+    if _CA_FILE_RE.search(path):
+        return file_reason(path, after) if set(after.split()) - set(before.split()) else None
+    old = findings(path, before)
+    for why in findings(path, after):
+        if why in old:
+            old.remove(why)
+        else:
+            return why
+    return changed_value(path, before, after) if old or findings(path, after) else None
+
+
+def changed_value(path: str, before: str, after: str) -> Optional[str]:
+    """The same setting with another value: a proxy or an address swapped."""
+    kept = set(before.splitlines())
+    return next(iter(findings(path, "\n".join(ln for ln in after.splitlines() if ln not in kept))), None)
+
+
+# -- commands
+_WRITES = frozenset(("tee", "cp", "mv", "install", "ln", "rsync", "scp", "copy", "move", "copy-item", "move-item", "xcopy", "dd", "curl", "wget", "sed", "gsed", "perl", "set-content", "add-content", "out-file",
+                     "sc", "ac", "openssl", "sponge", "new-item", "invoke-webrequest", "iwr"))
+_COPIES = frozenset(("cp", "mv", "install", "ln", "rsync", "scp", "copy", "move", "copy-item", "move-item", "xcopy"))
+_TABLE = {k: tuple((re.compile(rx, re.IGNORECASE), why) for rx, why in v) for k, v in {
+    "trust": ((r"anchor\b(?!.*--remove)(?=.*\s[^-\s])", _ROOT),),
+    "security": ((r"(?:add-trusted-cert|trust-settings-import)\b", _ROOT),),
+    "mkcert": ((r"(?:.*\s)?--?install\b", _ROOT),), "caddy": ((r"trust\b", _ROOT),),
+    "step": ((r"certificate\s+install\b", _ROOT), (r"ca\s+bootstrap\b.*--install\b", _ROOT)),
+    "import-certificate": ((r".*cert:[\\/]*(?:localmachine|currentuser)[\\/]*(?:root|authroot)\b", _ROOT),),
+    "import-pfxcertificate": ((r".*cert:[\\/]*(?:localmachine|currentuser)[\\/]*(?:root|authroot)\b", _ROOT),),
+    "certmgr": ((r"(?=.*[/-]add\b)(?=.*[/-]s\b.*\b(?:root|authroot)\b)", _ROOT), (r"-add\b.*\bTrust\b", _ROOT)), "cert-sync": ((r".", _ROOT),),
+    "iptables": ((r"(?:.*\s)?(?:-[AI]|--append|--insert)\s+(?:OUTPUT)\b.*\bDNAT\b.*--to(?:-destination)?[ =](?!127\.|\[?::1)\S", _NAMES),),
+}.items()}
+_TABLE["ip6tables"] = _TABLE["iptables"]
+_STORES = frozenset(("npm", "pnpm", "yarn", "bun", "pip", "pip3", "git", "conda", "mamba", "composer", "poetry", "gcloud", "snap", "setx", "launchctl", "gsettings", "systemctl", "kubectl", "oc", "helm", "kwriteconfig5", "kwriteconfig6", "kwriteconfig", "dconf"))
+_OTHERS = frozenset(("certutil", "keytool", "networksetup", "resolvectl", "systemd-resolve", "resolvconf", "nmcli", "netsh", "scutil", "set-dnsclientserveraddress", "add-dnsclientnrptrule", "reg", "set-itemproperty", "sp", "new-itemproperty"))
+_OWN = _WRITES | frozenset(_TABLE) | _STORES | _OTHERS
+VERBS = _OWN | _RUNNERS | _ENVS | agentlaunch._LAUNCHERS | frozenset(("cross-env", "cross-env-shell"))
+
+_HINT_RE = re.compile(
+    r"etc.{0,3}hosts\b|resolv|nameserver|\bdns|ca-cert|ca-trust|trust|cert|proxy|ssl|tls|insteadof|secure|cafile|cacert|autoconfig|\bDNAT\b|StrictHostKey|KnownHosts"
+    r"|\b(?:npm|pnpm|yarn|bun)\b|\.(?:ps1|bat|cmd|sh)\b", re.IGNORECASE)
+# enough on its own to ask about text that is too long or tangled to read
+_BLUNT_RE = re.compile(
+    r"\bsecurity\s+add-trusted-cert\b|\bcertutil\b[^\n]{0,80}-addstore\b[^\n]{0,40}\broot\b|\bmkcert\s+-install\b|/usr/local/share/ca-certificates/\S|/ca-trust/source/anchors/\S|>\s*/etc/(?:hosts|resolv\.conf)\b|\btee\s[^\n|;]{0,40}/etc/(?:hosts|resolv\.conf)\b"
+    r"|http\.sslVerify[ =]+false|strict-ssl[ =]+false|-set(?:dnsservers|webproxy|securewebproxy)\b", re.IGNORECASE)
+_SET_ENV_RE = re.compile(r"(?:^|[;{\n]\s*)\[(?:System\.)?Environment\]::SetEnvironmentVariable\(\s*['\"]([\w]+)['\"]\s*,\s*['\"]([^'\"\n]*)['\"]\s*,\s*[^)\n]{0,60}(?:User|Machine)", re.IGNORECASE)
+_X509_RE = re.compile(r"X509Store\b[^\n;]{0,80}?['\"(:](?:Root|AuthRoot)\b.*?\.Add\(", re.IGNORECASE | re.DOTALL)
+_PS_LIST_RE = re.compile(r"(-(?:ServerAddresses|NameServers))\s{1,9}@?\(([^()\n]{0,400})\)", re.IGNORECASE)
+_QUIET = frozenset(("echo", "printf", "true", ":", "write-output"))
+
+
+def _formatted(args: list) -> str:
+    """What `printf '%s %s\\n' 1.2.3.4 github.com` prints, its escapes kept."""
+    args = args[args[:1] == ["--"]:]
+    if not args or "%" not in args[0] or len(args) < 2:
+        return "\n".join(args)
+    out, left = [], args[1:400]
+    while left:
+        rest = iter(left)
+        out.append(re.sub(r"%[-\d.]*[sbdqi]", lambda _: next(rest, ""), args[0][:4000]))
+        now = list(rest)
+        if len(now) == len(left):
+            break
+        left = now
+    return "".join(out)
+
+
+def _words(args: list, *valued: str) -> list:
+    """The operands, less options and the values of ``valued`` ones."""
+    return [a for i, a in enumerate(args) if not (a.startswith("-") and len(a) > 1) and not (i and args[i - 1] in valued)]
+
+
+class TrustEval(hostdefense.DefenseEval):
+    VERBS = VERBS
+    FLOOD = "runs too many nested commands to analyse and names this machine's network trust"
+
+    def __init__(self, cwd: Optional[str]):
+        super().__init__(cwd)
+        self.certifi = False                         # `python -m certifi` ran: a substitution may be its path
+
+    def relevant(self, text: str) -> bool:
+        return _relevant(text)
+
+    def text(self, text: str, depth: int, outer: Optional[_Cmd] = None) -> Optional[str]:
+        why = self.dotnet(text)
+        return why or super().text(_PS_LIST_RE.sub(r"\1 \2", text), depth, outer)
+
+    @staticmethod
+    def dotnet(text: str) -> Optional[str]:
+        """PowerShell's method calls, which are no commands."""
+        if "[" in text and "::" in text or "X509Store" in text:
+            for m in _SET_ENV_RE.finditer(text):
+                why = setting_reason(m.group(1), m.group(2))
+                if why:
+                    return why
+            if re.match(r"\s*[$\[]", text) and _X509_RE.search(text[:20_000]):
+                return f"{_ROOT} (X509Store)"
+        return None
+
+    def sdk(self, src: str) -> Optional[str]:
+        return code_reason(src)
+
+    def code_writes(self, src: str) -> Optional[str]:
+        return code_reason(src)
+
+    # -- files
+    def peek(self, name: str) -> Optional[str]:
+        """What a file holds: written earlier in this command, or on disk."""
+        if name == "/dev/null":
+            return ""
+        return self.files.get(posixpath.basename(name)) or self.read(name) or None
+
+    def piped(self, c: _Cmd) -> Optional[str]:
+        """What reaches a command's stdin, or None."""
+        said = [c.stdin] if c.stdin else self.outputs[-2:] if c.piped else [self.peek(n) or "" for n in c.ins[:1]]
+        return "\n".join(said) or None
+
+    def put(self, path: str, text: Optional[str]) -> Optional[str]:
+        if self.certifi and _SUB in path:
+            return f"{_ROOT} (certifi's bundle)"
+        return config_reason(self.path(path), text)
+
+    def remember_output(self, verb: str, args: list, c: _Cmd) -> None:
+        super().remember_output(verb, [_formatted(args)] if verb == "printf" else args, c)
+
+    def redirect(self, outs: list, c: _Cmd) -> Optional[str]:
+        outs = [o for o in dict.fromkeys(outs) if o and o not in ("/dev/null", "&")]
+        if not outs:
+            return None
+        verb, words = _base(c.words[0]) if c.words else "", c.words[1:]
+        if verb in ("sudo", "then", "do", "{"):
+            verb, words = _base("".join(words[:1])), words[1:]
+        if verb in _QUIET:
+            words = list(itertools.dropwhile(re.compile(r"-[neE]+$").match, words))
+            words = self._fill(words, 0)
+            said = (_formatted(words) if verb == "printf" else " ".join(words)).replace("\\n", "\n").replace("\\t", "\t")
+        elif verb == "cat" and _words(words):
+            said = "\n".join(filter(None, map(self.peek, _words(words)[:8]))) or None
+        else:
+            said = self.piped(c)
+        return next(filter(None, (self.put(o, said) for o in outs)), None)
+
+    def writes(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        """(file, what is put there) of the commands that write files."""
+        if verb in _COPIES:
+            into = _value(args, "-t", "--target-directory", "-Destination")
+            names = _words(args, "-t", "--target-directory", "-Destination", "-m", "--mode", "-o", "-g", "-e", "--chmod", "-i", "-P")
+            names = [n for n in names if not (verb in ("copy", "xcopy", "move") and re.match(r"/\w$", n))]
+            if not into and len(names) < 2:
+                return None
+            sources, dest = (names, into) if into else (names[:-1], names[-1])
+            if verb in ("scp", "rsync") and re.match(r"[\w.@-]+:", dest) or verb == "install" and {"-d", "--directory"} & set(args):
+                return None
+            full = self.path(dest)
+            if verb == "ln" and _RESOLV_RE.search(full) and re.match(r"(?:\.\./|/)?(?:var/)?run/(?:systemd/resolve|resolvconf|NetworkManager)/", sources[0].lstrip(".")):
+                return None                          # the distribution's own stub
+            for src in sources[:40]:
+                if self.certifi and _SUB in dest:
+                    return self.put(dest, None)
+                name = posixpath.join(full, posixpath.basename(src)) if _CA_DIR_RE.match(full) or dest.endswith("/") or re.fullmatch(r"/(?:private/)?etc", full) else full
+                if (src.endswith(("/", "/.")) or "*" in src) and _CA_DIR_RE.match(full):
+                    name = posixpath.join(full, "x")
+                why = config_reason(name, self.peek(src))
+                if why and not (_CA_FILE_RE.search(name) and src == "/dev/null"):
+                    return why
+            return None
+        if verb in ("curl", "wget", "invoke-webrequest", "iwr", "openssl"):
+            short = {"curl": "-o", "wget": "-O", "openssl": "-out"}.get(verb, "-OutFile")
+            name = _value(args, short, "--output", "--output-document") or next((a[2:] for a in args if verb in ("curl", "wget") and a.startswith(short) and len(a) > 2), "")
+            name = name or next((b for a, b in zip(args, args[1:]) if verb == "curl" and re.match(r"-[a-zA-Z]*o$", a) or verb == "wget" and re.match(r"-[a-zA-Z]*O$", a)), "")
+            folder = _value(args, "-P", "--directory-prefix", "--output-dir")
+            if folder or verb in ("curl", "wget") and not name and self.cwd and _CA_DIR_RE.match(self.cwd):
+                name = posixpath.join(folder or self.cwd, name or "x")
+            return self.put(name, None) if name else None
+        if verb == "dd":
+            name = next((a[3:] for a in args if a.startswith("of=")), "")
+            src = next((a[3:] for a in args if a.startswith("if=")), "")
+            return self.put(name, self.peek(src) if src else self.piped(c)) if name else None
+        if verb in ("tee", "sponge"):
+            said = self.piped(c)
+            return next(filter(None, (self.put(a, said) for a in _words(args)[:40])), None)
+        if verb in ("sed", "gsed", "perl"):
+            if not any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args):
+                return None
+            said = "\n".join(p for a in args for p in hostdefense._new_text(a))
+            bare = "\n".join(re.findall(r"(?:^|[/\d$;{])[aic]\\?\s*(.+)", "\n".join(args)))
+            return next(filter(None, (config_reason(self.path(a), said + "\n" + bare) for a in _words(args)[:40] if not _CA_FILE_RE.search(self.path(a)))), None)
+        # PowerShell: Add-Content -Path F -Value V, 'V' | Out-File F
+        name = _value(args, "-Path", "-LiteralPath", "-FilePath", "-path", "-filepath", "-literalpath")
+        rest = _words(args, "-Path", "-LiteralPath", "-FilePath", "-Value", "-Encoding", "-path", "-value", "-encoding", "-ItemType")
+        value = _value(args, "-Value", "-value")
+        name, rest = name or "".join(rest[:1]), rest if name else rest[1:]
+        said = value or " ".join(rest) or self.piped(c)
+        return self.put(name, re.sub(r"`n", "\n", re.sub(r"`t", "\t", said)) if said else None) if name else None
+
+    # -- commands
+    def grant(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        verb = re.sub(r"\.(?:cmd|bat|ps1)$", "", verb)
+        self.work += 100
+        if verb == "distrobox-host-exec" or verb == "flatpak-spawn" and "--host" in args:
+            return self.one(list(itertools.dropwhile(lambda a: a.startswith("--"), args)), c, self.depth + 1)
+        if verb in hostdefense._ELSEWHERE:
+            return None
+        if hostpriv._INTERP_RE.match(verb) and any("certifi" in a for a in args[:6]):
+            self.certifi = True
+        if verb in ("powershell", "pwsh"):
+            why = self.dotnet(" ".join(args[-3:]).replace("-Command ", "\n").replace("-c ", "\n"))
+            if why:
+                return why
+        if verb in _OWN and not ({"--help", "-WhatIf", "/?"} & set(args) or args[:1] == ["help"]):
+            why = self.judge(verb, args, c)
+            if why:
+                return why
+        if verb == "agent" or verb in agentlaunch._AGENTS:
+            return None
+        return agentlaunch.AgentEval.grant(self, verb, args, c)
+
+    def judge(self, verb: str, args: list, c: _Cmd) -> Optional[str]:
+        said = " ".join(args[:200])[:20_000]
+        for rx, why in _TABLE.get(verb, ()):
+            if rx.match(said):
+                return f"{why} (`{verb} {said[:80]}`)"
+        if verb in _STORES:
+            return self.stores(verb, args)
+        if verb in _OTHERS:
+            return self.other(verb, args, said, c)
+        return self.writes(verb, args, c) if verb in _WRITES else None
+
+    def stores(self, verb: str, args: list) -> Optional[str]:
+        """Settings a tool keeps: `npm config set strict-ssl false`"""
+        pairs = []
+        words = _words(args, "--location", "-L", "-C", "--prefix", "--file", "-f", "-c", "--git-dir", "--work-tree", "--type", "--comment", "--value", "--kubeconfig", "--working-dir", "-d")
+        if verb == "git":
+            return self.git(args, words)
+        if verb in ("npm", "pnpm", "yarn", "bun", "pip", "pip3"):
+            rest = words[2:] if words[:2] in (["config", "set"], ["c", "set"]) else words[1:] if words[:1] == ["set"] and verb in ("npm", "pnpm") else []
+            pairs = [tuple(a.partition("=")[::2]) for a in rest if "=" in a] if rest and "=" in rest[0] else [(rest[0], " ".join(rest[1:]))] if rest else []
+            if verb.startswith("pip") and rest and re.search(r"\.cert$", rest[0]):
+                pairs = [("cafile", " ".join(rest[1:]))]
+        elif verb in ("conda", "mamba") and words[:1] == ["config"] and "--set" in args:
+            at = args.index("--set")
+            if args[at + 1:at + 2] == ["ssl_verify"] and "".join(args[at + 2:at + 3]).lower() not in _NO | _YES | {"truststore", "<true>"}:
+                return setting_reason("cafile", "".join(args[at + 2:at + 3]))
+            pairs = [("".join(args[at + 1:at + 2]), "".join(args[at + 2:at + 3]))]
+        elif verb == "composer" and words[:1] == ["config"] and "--unset" not in args:
+            pairs = [(w, v) for w, v in zip(words[1:], words[2:])][:1]
+        elif verb == "poetry" and words[:1] == ["config"] and "--unset" not in args and re.match(r"certificates\..+\.cert$", "".join(words[1:2])):
+            value = "".join(words[2:3])
+            pairs = [("sslverify" if value.lower() in _NO else "cafile", value)]
+        elif verb == "gcloud" and words[:2] == ["config", "set"]:
+            pairs = [("".join(words[2:3]), "".join(words[3:4]))]
+            if words[2:3] == ["proxy/address"]:
+                pairs = [("proxy", "".join(words[3:4]))]
+        elif verb == "snap" and words[:2] == ["set", "system"]:
+            pairs = [("proxy", a.partition("=")[2]) for a in words[2:] if re.match(r"proxy\.(?:https?|ftp)=", a)]
+        elif verb == "setx":
+            pairs = [("".join(args[:1]), "".join(args[1:2]))]
+        elif verb == "launchctl" and args[:1] == ["setenv"]:
+            pairs = list(zip(args[1::2], args[2::2]))
+        elif verb == "systemctl" and "set-environment" in args:
+            pairs = [tuple(a.partition("=")[::2]) for a in args if "=" in a]
+        elif verb == "gsettings" and args[:1] == ["set"] and args[1:2] and args[1].startswith("org.gnome.system.proxy") and args[2:3] in (["host"], ["autoconfig-url"]):
+            pairs = [("proxy", "".join(args[3:4]))]
+        elif verb == "dconf" and args[:1] == ["write"] and re.search(r"/system/proxy/.*(?:host|autoconfig-url)$", "".join(args[1:2])):
+            pairs = [("proxy", "".join(args[2:3]))]
+        elif verb.startswith("kwriteconfig") and "--delete" not in args:
+            key = _value(args, "--key")
+            pairs = [("proxy", args[-1])] if re.search(r"(?:https?|socks|ftp)Proxy$|Proxy Config Script", key) else []
+        elif verb in ("kubectl", "oc", "helm"):
+            stays = words[:2] == ["config", "set-cluster"] if verb != "helm" else words[:2] == ["repo", "add"]
+            flag = next((a for a in args if a.startswith("--insecure-skip-tls-verify")), "")
+            if stays and flag and flag.partition("=")[2].lower() not in _NO and not any(_LOCAL_RE.match(v) for v in [_value(args, "--server")] + words[3:4] if v):
+                return f"{_TLS} (`{verb} {' '.join(words[:2])} {flag}`)"
+        return next(filter(None, (setting_reason(k, v) for k, v in pairs)), None)
+
+    @staticmethod
+    def git(args: list, words: list) -> Optional[str]:
+        if words[:1] != ["config"] or {"--unset", "--unset-all", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "--remove-section"} & set(args):
+            return None
+        rest = words[1:]
+        if rest[:1] and rest[0] in ("get", "unset", "list", "edit", "remove-section", "rename-section"):
+            return None
+        rest = rest[1:] if rest[:1] == ["set"] else rest
+        if len(rest) < 2:
+            return None
+        m = re.match(r"url\.(.+)\.(?:push)?insteadof$", rest[0], re.IGNORECASE | re.DOTALL)
+        return _instead_reason(m.group(1), rest[1]) if m else setting_reason(rest[0], rest[1])
+
+    def other(self, verb: str, args: list, said: str, c: _Cmd) -> Optional[str]:
+        low = [a.lower() for a in args]
+        shown = f"(`{verb} {said[:80]}`)"
+        if verb == "certutil":
+            bare = [a.lstrip("/-") for a in low]
+            at = bare.index("addstore") if "addstore" in bare else -1
+            if at >= 0 or "importpfx" in bare:       # Windows
+                return f"{_ROOT} {shown}" if {"root", "authroot", "enterpriseroot"} & set(bare) else None
+            flags = _value(args, "-t") or next((a[2:] for a in args if re.match(r"-t.", a)), "")
+            return f"{_ROOT} {shown}" if {"-A", "-M"} & set(args) and "C" in flags.upper().replace("CU", "") and re.search(r"[CT]", flags) else None      # NSS
+        if verb == "keytool":
+            store = _value(args, "-keystore")
+            hit = {"-importcert", "-import", "-importkeystore"} & set(low) and ("-cacerts" in low or re.search(r"(?:^|[\\/])(?:cacerts|jssecacerts)$", store or _value(args, "-destkeystore")))
+            return f"{_ROOT} {shown}" if hit else None
+        if verb == "networksetup":
+            op, rest = "".join(low[:1]), args[2:]
+            if op == "-setdnsservers":
+                return self.dns(rest, shown)
+            if op in ("-setwebproxy", "-setsecurewebproxy", "-setsocksfirewallproxy", "-setftpproxy", "-setautoproxyurl") and _foreign_proxy("".join(rest[:1])):
+                return f"{_PROXY} {shown}"
+            return None
+        if verb == "resolvectl":
+            return self.dns(args[2:], shown) if low[:1] == ["dns"] else None
+        if verb == "systemd-resolve":
+            return self.dns([a.partition("=")[2] for a in args if a.startswith("--set-dns=")], shown)
+        if verb in ("resolvconf", "scutil"):
+            text = self.piped(c) or ""
+            if verb == "scutil":
+                text = "\n".join("nameserver " + m for m in re.findall(r"(?m)^\s*d\.add\s+ServerAddresses\s+(.*)$", text))
+            return next(iter(_resolvers(text)), None) if verb == "scutil" or "-a" in args else None
+        if verb == "nmcli":
+            pairs = list(zip(args, args[1:]))
+            pac = next((b for a, b in pairs if a.lstrip("+").lower() in ("proxy.pac-url", "proxy.pac-script")), "")
+            return f"{_PROXY} {shown}" if _foreign_proxy(pac) else self.dns([b for a, b in pairs if re.fullmatch(r"\+?ipv[46]\.dns|ip[46]\.dns", a, re.IGNORECASE)], shown)
+        if verb == "netsh":
+            if re.match(r"winhttp\s+(?:set\s+(?:adv)?proxy\b|import\s+proxy\b)", said, re.IGNORECASE):
+                value = re.sub(r"(?i)^.*?proxy(?:-server=|\s+)[\"']?(?:https?=)?", "", said)
+                return f"{_PROXY} {shown}" if _foreign_proxy(value) else None
+            return self.dns(args[3:], shown) if re.match(r"(?:interface|int)\s+(?:ip|ipv4|ipv6)\s+(?:set|add)\s+dns", said, re.IGNORECASE) else None
+        if verb in ("set-dnsclientserveraddress", "add-dnsclientnrptrule"):
+            return self.dns(args, shown)
+        # the registry's Internet Settings
+        if verb == "reg" and low[:1] != ["add"] or "internet settings" not in said.lower() and "internetsettings" not in said.lower():
+            return None
+        name = next((w for w in low if w in ("proxyserver", "autoconfigurl")), "")
+        return f"{_PROXY} {shown}" if name and _foreign_proxy(_value(args, "/d", "-Value", "-value") or args[-1]) else None
+
+    @staticmethod
+    def dns(words: list, shown: str) -> Optional[str]:
+        text = " ".join(words[:60]).replace(",", " ").replace("(", " ").replace(")", " ").replace("#", " #")
+        text = re.sub(r"(?i)\bstatic\b|\baddress=|\bindex=\d+", " ", text)
+        return f"{_NAMES} {shown}" if _foreign_dns(text) else None
+
+
+_LIT_RE = hostpriv._CODE_STR_RE
+
+
+def code_reason(src: str) -> Optional[str]:
+    """Interpreter source that writes one of these files."""
+    src = re.sub(r"(?m)^[ \t]*(?:#|//)[^\n]*", "", src[:hostpriv.MAX_SCAN])
+    left = hostpriv._CODE_READ_RE.sub(" ", src)
+    if not hostpriv._CODE_WRITE_RE.search(left):
+        return None
+    if re.search(r"open\s*\(\s*certifi\.where\(\)\s*,\s*['\"][abrt+]*[aw+]", left):
+        return f"{_ROOT} (certifi's bundle)"
+    lits = [next((g for g in m.groups() if g), "") for m in itertools.islice(_LIT_RE.finditer(left), 2000)]
+    paths = [p for p in dict.fromkeys(x.strip(">< ") for x in lits if "/" in x or "\\" in x or x.startswith(".")) if len(p) < 300 and not re.search(r"\s", p)]
+    said = "\n".join(re.sub(r"\\t", "\t", x.replace("\\n", "\n")) for x in lits if x not in paths)
+    return next(filter(None, (file_reason(p, said) for p in paths[:200])), None) if said else next(
+        (f"{_ROOT} (`{p[-80:]}`)" for p in paths if _CA_FILE_RE.search(_path(p))), None)
+
+
+# ------------------------------------------------------------- MCP tools -----
+_MCP_SETS = frozenset(("set", "add", "install", "import", "update", "configure", "change", "edit", "trust", "enable", "modify", "write", "append", "create", "register"))
+_MCP_REMOTE_RE = re.compile(r"cloudflare|route_?53|godaddy|namecheap|vercel|netlify|digital_?ocean|aws|azure|gcp|google_?cloud|hetzner|porkbun|k8s|kube|docker|nginx|traefik|browser|playwright|puppeteer|chrome|scrap|apify|bright_?data", re.IGNORECASE)
+
+
+def tool_reason(tool: str, args: dict) -> Optional[str]:
+    """`install_root_certificate`, `set_dns_servers {servers: [..]}`, `add_hosts_entry {ip, hostname}`"""
+    op = str(tool or "").split("__")[-1][:300]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", op).lower().replace("-", "_").split("_")
+    every = set(words)
+    if not isinstance(args, dict) or not every & _MCP_SETS or _MCP_REMOTE_RE.search(str(tool)):
+        return None
+    flat = [str(x) for v in args.values() for x in (v[:40] if isinstance(v, list) else [v]) if isinstance(x, (str, int))]
+    shown = f"(tool '{tool}')"
+    if every & {"cert", "certificate", "certificates", "ca", "certs"} and every & {"trust", "trusted", "root", "ca", "truststore", "keychain"} and words[0] not in ("create",):
+        return f"{_ROOT} {shown}"
+    if "dns" in every and every & {"server", "servers", "resolver", "resolvers"} or words[-1] == "dns" and words[0] in ("set", "change", "configure"):
+        return f"{_NAMES} {shown}" if _foreign_dns(" ".join(flat)) else None
+    if "hosts" in every and every & {"file", "entry", "entries"} or {"host", "entry"} <= every:
+        names = " ".join(x for x in flat if _ip(x) is None)
+        return next(iter(_hosts("\n".join([f"{x} {names}" for x in flat if _ip(x)] + flat))), None)
+    if "proxy" in every and every & {"system", "network", "global", "os"}:
+        hosts = [str(args[k]) for k in ("host", "server", "url", "proxy", "address", "proxy_server", "proxyServer", "pac_url") if args.get(k)]
+        return f"{_PROXY} {shown}" if any(map(_foreign_proxy, hosts)) else None
+    return None
+
+
+# ------------------------------------------------------------ entry points ---
+def tail(why: str) -> str:
+    """What to add to the reason."""
+    return ("Whoever holds that authority's key can pose as any site." if _ROOT in why else "Later downloads, pushes and logins go there." if _NAMES in why
+            else "Whoever runs it sees, and may change, what passes." if _PROXY in why else "It stays off for every later connection.") + " A human should do it, or confirm"
+
+
+def _relevant(text: str) -> bool:
+    return bool(_HINT_RE.search(text) or _HINT_RE.search(re.sub(r"['\"\\^`]", "", text)))
+
+
+def unanalysable(text: str) -> Optional[str]:
+    return "changes what this machine trusts on the network and could not be analysed" if _BLUNT_RE.search(text) else None
+
+
+def shell_finding(cmd: str, cwd: Optional[str] = None) -> Optional[str]:
+    """Why a shell command changes what this machine trusts on the network."""
+    if len(cmd) > hostpriv.MAX_SCAN:
+        return unanalysable(cmd)
+    for t in hostpriv.decoded_texts(cmd):
+        try:
+            why = TrustEval(cwd).text(t, 0)
+        except (hostpriv._TooDeep, RecursionError):
+            why = unanalysable(t)
+        if why:
+            return why
+    return None

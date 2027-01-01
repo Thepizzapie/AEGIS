@@ -544,6 +544,12 @@ class Policy:
     # held deployments let through, and commit/push hooks skipped. See
     # rules.rule_review_bypass_protect.
     review_bypass: dict = field(default_factory=dict)
+    # Network-trust protection: {mode: deny|ask|monitor|off, allow: [regex on
+    # whole command / path / tool name]}. Empty -> defaults (mode=ask). Covers
+    # root certificates, the hosts file and resolvers, system and tool
+    # proxies, and certificate checks switched off in a setting that stays.
+    # See rules.rule_network_trust_protect.
+    network_trust: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs

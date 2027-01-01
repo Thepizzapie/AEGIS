@@ -650,7 +650,8 @@ def test_registered_after_the_hard_deny_shell_guards():
                       # ASK by default; the host's own protections.
                       "rule_host_defense_protect",
                       # ASK by default; pull requests approved or merged.
-                      "rule_review_bypass_protect"}
+                      "rule_review_bypass_protect",
+                      "rule_network_trust_protect"}
     assert set(names[me + 1:]) <= ask_only_after, names[me + 1:]
 
 

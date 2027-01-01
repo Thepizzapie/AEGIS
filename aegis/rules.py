@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, reviewbypass, secretread
+from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, nettrust, normalize, patterns, publish, remoteaccess, review, reviewbypass, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34736,6 +34736,50 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
 
 
+def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent changes what this machine trusts on the network.
+
+    THREAT MODEL: every download, push, login and API call rests on two
+    things: the name leads to the right server, and a certificate proves it.
+    One command undoes that for the whole machine and for good: a root
+    certificate (MITRE ATT&CK T1553.004), a hosts-file line or resolver, a
+    proxy, ``git config --global http.sslVerify false``. Whoever is at the
+    other end then reads tokens and swaps packages, long after the session.
+    It also walks around other guards: a hosts line for ``registry.npmjs.org``
+    or ``api.anthropic.com`` needs no registry or endpoint setting. An injected
+    README asks for it as "setup"; an agent also does it unasked, to get past a
+    certificate error. All of it was ALLOWed.
+
+    Detection is in ``aegis.nettrust``, on the shell walk the host-defence
+    guard uses. Shell: trust-store tools and folders, the hosts file, resolver
+    files and tools, system proxies, settings npm / yarn / pip / git / conda /
+    composer / poetry / gcloud / kubectl / helm keep, persistent environment
+    variables, git's ``insteadOf`` to another host. Edit/Write/MCP: the files
+    that hold these. MCP tools named for it.
+
+    Passes: what points at this machine (``127.0.0.1 app.local``); development
+    names (``.test``, ``.local``) and short names on a private network;
+    well-known public resolvers; removing an entry; reading; switches for one
+    command (``curl -k``, ``git -c``, ``NODE_TLS_REJECT_UNAUTHORIZED=0 node``);
+    ``update-ca-certificates`` by itself; a CA in a project's own trust store;
+    commands in a container.
+
+    Config (``policy.network_trust``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / path / tool name). Human
+    escapes: ``# aegis-allow`` or ``AEGIS_ALLOW_NETWORK_TRUST=1``.
+
+    Not covered: source code and ``.env`` files that switch checks off; a
+    proxy or CA for one command or one session; registry and index settings
+    (package-manifest-protect and the tools' own guards); ``apt-key`` and
+    repository signing keys; ``ssh-keyscan``; netplan, routes, VPNs and ARP;
+    hosts-file managers (``hostctl``); Firefox policies; cloud DNS records;
+    Dockerfiles, Ansible and Makefiles that do it; Python/JS files run by
+    name; names computed at run time. A whole hosts or resolver file put in
+    place asks when its text cannot be read."""
+    return _hosted_rule(
+        ev, policy, "network_trust", nettrust, nettrust.tail)
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services.
     ``tail``: what to add to the reason, or a function of the reason."""
@@ -35013,6 +35057,9 @@ _CORE_RULES = (
     # Command/tool ASK (approving or merging pull requests, skipping hooks and
     # checks); tail block so it never pre-empts a DENY.
     rule_review_bypass_protect,
+    # Command/file/tool ASK (root certificates, hosts file, resolvers, proxies,
+    # certificate checks off); tail block so it never pre-empts a DENY.
+    rule_network_trust_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
