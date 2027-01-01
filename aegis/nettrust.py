@@ -16,6 +16,7 @@ that points at this machine itself.
 """
 from __future__ import annotations
 
+import bisect
 import ipaddress
 import itertools
 import posixpath
@@ -82,6 +83,13 @@ _CA_DIR_RE = re.compile(
 _DISTRUST_RE = re.compile(r"/(?:black|block)list(?:/|$)|(?:^|/)README[^/]*$|/certs\.d/(?:localhost|127\.[\d.]+)(?::\d+)?/")
 _SYSTEM_CA_RE = re.compile(r"^(?:/etc/(?:ssl|pki|rhsm)/|/usr/share/|/usr/lib/ssl|/(?:usr/local|opt/homebrew)/etc/)|(?:^|/)certifi/cacert\.pem$|/mingw(?:64|32)/(?:etc/)?ssl/certs?/|^(?:system|null|none|true|)$|^[\x02\x04$]\{?(?:NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)\}?$", re.IGNORECASE)
 
+
+
+def _own_ca(path: str) -> bool:
+    """A bundle that came with the system or a package: copying it adds nobody."""
+    return bool(_CA_FILE_RE.search(path)) and ("/certifi/" not in path or re.search(r"/(?:site|dist)-packages/", path) is not None)
+
+
 # -- settings that stay: the last part of the name, in lower-case letters only
 _FALSE_IS_OFF = frozenset(("sslverify", "strictssl", "enablestrictssl", "verifypeer", "verifyhost", "verifyssl", "securehttp", "nodetlsrejectunauthorized", "pythonhttpsverify", "httpsslverify"))
 _TRUE_IS_OFF = frozenset(("disabletls", "disablesslvalidation", "gitsslnoverify", "insecureskiptlsverify", "cliskipsslverify"))
@@ -142,7 +150,7 @@ def _hosts(text: str) -> list:
             continue
         ip, names = _ip(words[0]), [n for n in words[1:40] if not _DEV_NAME_RE.search(n) and not n.startswith("ip6-")]
         if ip is None:
-            names = [n for n in names if "." in n] if _UNREAD_RE.search(words[0]) and re.fullmatch(r"[\x02-\x04$`{}\w.:()-]+", words[0]) else []
+            names = [n for n in names if "." in n or re.match(r"[\x02\x04$]\w", n)] if _UNREAD_RE.search(words[0]) and re.fullmatch(r"[\x02-\x04$`{}\w.:()-]+", words[0]) else []
         elif _here(ip):
             names = []
         elif ip.is_private:                          # a machine on this network, by its short name
@@ -161,7 +169,7 @@ def _resolvers(text: str) -> list:
     out = []
     for line in text.splitlines()[:5000]:
         m = _DNS_LINE_RE.match(re.split(r"(?:^|\s)[#;]", line)[0])
-        if m and not ((own := re.match(r"\s*/([^/\s]+)/", m.group(1))) and _DEV_NAME_RE.search(own.group(1))):
+        if m and not ((own := re.findall(r"/([^/\s]+)(?=/)", m.group(1))) and all(map(_DEV_NAME_RE.search, own))):
             bad = _foreign_dns(m.group(1)) or (_UNREAD_RE.search(m.group(1)) and m.group(1).strip()[:40])
             if bad:
                 out.append(f"{_NAMES} (resolver {re.sub(r'[^ -~]', '$', str(bad))})")
@@ -209,17 +217,17 @@ def _settings(text: str) -> list:
 
 
 def _apt(text: str) -> list:
-    return [w for w in (setting_reason(re.sub(r"(?i)(::Proxy)::[\w.-]+$", r"\1", m.group(1)), m.group(2)) for ln in text.splitlines()[:2000]
+    return [w for w in (setting_reason(re.sub(r"(?i)(::Proxy)::[\w.-]+$", r"\1", m.group(1)), m.group(2)) for ln in re.sub(r"/\*[^*]*\*/", "", text).splitlines()[:2000]
                         if not ln.lstrip().startswith(("//", "#")) for m in _APT_RE.finditer(ln)) if w]
 
 
 def _ssh(text: str) -> list:
-    here = False
-    for line in text.splitlines()[:5000]:
-        words = line.split()
-        if words[:1] and words[0].lower() in ("host", "match"):
-            here = bool(words[1:]) and all(_LOCAL_RE.match(w) for w in words[1:])
-        elif not here and _SSH_RE.match(line):
+    """Each `Host` block that is not about this machine."""
+    for block in re.split(r"(?im)^(?=[ \t]*(?:host|match)[ \t=])", text):
+        names = re.match(r"(?i)\s*host[ \t=]+(.*)", block)
+        real = re.search(r"(?im)^[ \t]*hostname[ \t=]+(\S+)", block)
+        here = [real.group(1)] if real else names.group(1).split() if names else []
+        if not (here and all(map(_LOCAL_RE.match, here))) and any(map(_SSH_RE.match, block.splitlines())):
             return [f"{_TLS} (SSH host keys)"]
     return []
 
@@ -319,7 +327,8 @@ _HINT_RE = re.compile(
 _BLUNT_RE = re.compile(
     r"\bsecurity\s+add-trusted-cert\b|\bcertutil\b[^\n]{0,80}-addstore\b[^\n]{0,40}\broot\b|\bmkcert\s+-install\b|/usr/local/share/ca-certificates/\S|/ca-trust/source/anchors/\S|>\s*/etc/(?:hosts|resolv\.conf)\b|\btee\s[^\n|;]{0,40}/etc/(?:hosts|resolv\.conf)\b"
     r"|http\.sslVerify[ =]+false|strict-ssl[ =]+false|-set(?:dnsservers|webproxy|securewebproxy)\b", re.IGNORECASE)
-_AT = r"(?:^|[;{\n|])[ \t]{0,40}"
+_AT = r"(?:^|[;{\n|])([ \t]{0,40})"
+_HEREDOC_RE = re.compile(r"<<-?[ \t]{0,9}['\"]?(\w{1,40})['\"]?[^\n]{0,400}\n")
 _ARG = r"\s{0,9}(?:['\"]([^'\"\n]{0,2000})['\"]|[$\x02\x04](\w{1,60}))\s{0,9}"
 _SET_ENV_RE = re.compile(_AT + r"\[(?:System\.)?Environment\]::SetEnvironmentVariable\(" + _ARG + "," + _ARG + r",[^)\n]{0,60}(?:User|Machine)", re.IGNORECASE)
 _NET_WRITE_RE = re.compile(_AT + r"\[(?:System\.)?IO\.File\]::(?:Append|Write)All(?:Text|Lines)\(" + _ARG + "," + _ARG, re.IGNORECASE)
@@ -331,6 +340,21 @@ _X509_RE = re.compile(r"X509Store\b[^\n;]{0,80}?['\"(:\s,](?:Root|AuthRoot)\b.*?
 _WIN_PATH_RE = re.compile(r"(?<![\w'\"\\/])[A-Za-z]:(?:\\[\w.()-]{1,60}){1,12}\\?")
 _PS_LIST_RE = re.compile(r"(-(?:ServerAddresses|NameServers))\s{1,9}@?\(([^()\n]{0,400})\)", re.IGNORECASE)
 _QUIET = frozenset(("echo", "printf", "true", ":", "write-output"))
+
+
+def _heredocs(text: str) -> list:
+    """Where the bodies of heredocs are."""
+    ends: dict = {}
+    for m in re.finditer(r"(?m)^[ \t]*(\w{1,40})[ \t\r]*$", text) if "<<" in text else ():
+        ends.setdefault(m.group(1), []).append(m.start())
+    out, at = [], 0
+    for m in _HEREDOC_RE.finditer(text):
+        places = ends.get(m.group(1), [])
+        k = bisect.bisect_left(places, m.end())
+        if m.start() >= at and k < len(places):
+            at = places[k]
+            out.append((m.end() - 1, at))
+    return out
 
 
 def _formatted(args: list) -> str:
@@ -374,22 +398,30 @@ class TrustEval(hostdefense.DefenseEval):
 
     def dotnet(self, text: str) -> Optional[str]:
         """PowerShell's method calls, which are no commands."""
-        for m in _PS_DNS_RE.finditer(text):
-            why = self.dns([m.group(1).partition("-ServerAddresses")[2]], "(`Set-DnsClientServerAddress`)")
+        if not (_PS_DNS_RE.search(text) or "[" in text and "::" in text or "X509Store" in text):
+            return None
+        spans = _heredocs(text) + [m.span() for m in hostdefense._QUOTED_RE.finditer(text)]          # text, not commands
+        quoted = bytearray(len(text) + 1)
+        for a, b in spans:
+            quoted[a + 1:b] = b"\1" * max(0, b - a - 1)
+
+        def live(rx):
+            return [m for m in rx.finditer(text) if not quoted[m.end(1)]]
+        for m in live(_PS_DNS_RE):
+            why = self.dns([m.group(2).partition("-ServerAddresses")[2]], "(`Set-DnsClientServerAddress`)")
             if why:
                 return why
-        if not ("[" in text and "::" in text or "X509Store" in text):
-            return None
-        held = dict(m.groups() for m in _PS_VAR_RE.finditer(text))
+        held = {"null": ""}
+        held |= dict(m.groups() for m in _PS_VAR_RE.finditer(text))
 
         def said(m, i):
             return m.group(i) if m.group(i) is not None else held.get(m.group(i + 1), "$" + m.group(i + 1))
-        for m in _SET_ENV_RE.finditer(text):
-            why = setting_reason(said(m, 1), said(m, 3))
+        for m in live(_SET_ENV_RE):
+            why = setting_reason(said(m, 2), said(m, 4))
             if why:
                 return why
-        for m in _NET_WRITE_RE.finditer(text):
-            why = config_reason(said(m, 1), said(m, 3))
+        for m in live(_NET_WRITE_RE):
+            why = config_reason(said(m, 2), said(m, 4))
             if why:
                 return why
         if re.match(r"\s*(?:[$\[\x02\x04]|New-Object|Add-Type)", text) and _X509_RE.search(text[:20_000]):
@@ -426,6 +458,8 @@ class TrustEval(hostdefense.DefenseEval):
     def put(self, path: str, text: Optional[str]) -> Optional[str]:
         if self.certifi and _SUB in path:
             return f"{_ROOT} (certifi's bundle)"
+        if text and re.fullmatch(r"[\x02\x04$]\{?\w+\}?", text.strip()):
+            text = None                              # all of it in a variable nobody set
         return config_reason(self.path(path), text and text.replace("\\n", "\n").replace("\\t", "\t"))
 
     def remember_output(self, verb: str, args: list, c: _Cmd) -> None:
@@ -470,7 +504,7 @@ class TrustEval(hostdefense.DefenseEval):
                 if (src.endswith(("/", "/.")) or "*" in src) and _CA_DIR_RE.match(full):
                     name = posixpath.join(full, "x")
                 why = config_reason(name, self.peek(src))
-                if why and not (_CA_FILE_RE.search(name) and (src == "/dev/null" or _CA_FILE_RE.search(self.path(src)))):
+                if why and not (_CA_FILE_RE.search(name) and (src == "/dev/null" or _own_ca(self.path(src)))):
                     return why
             return None
         if verb in ("curl", "wget", "invoke-webrequest", "iwr", "openssl"):
@@ -495,7 +529,7 @@ class TrustEval(hostdefense.DefenseEval):
             pieces = [p.strip() for a in args for p in hostdefense._new_text(a)]
             said = "\n".join(pieces)
             for a in _words(args)[:40]:              # only the address: s/127.0.0.1/1.2.3.4/
-                for p in pieces if _HOSTS_RE.search(self.path(a)) or _RESOLV_RE.search(self.path(a)) else ():
+                for p in pieces if any(w.search(self.path(a)) for w, _, _ in _FILES[:3]) else ():
                     ip = _ip(p)
                     if ip is not None and not ip.is_private and _foreign_dns(p):
                         return f"{_NAMES} (`{self.path(a)}`: {p[:60]})"
@@ -506,7 +540,7 @@ class TrustEval(hostdefense.DefenseEval):
         rest = _words(args, "-Path", "-LiteralPath", "-FilePath", "-Value", "-Encoding", "-path", "-value", "-encoding", "-ItemType")
         value = _value(args, "-Value", "-value")
         name, rest = name or "".join(rest[:1]), rest if name else rest[1:]
-        said = value or " ".join(rest) or self.piped(c)
+        said = " ".join(filter(None, [value, *rest])) or self.piped(c)          # `-Value $entry`: two words by now
         return self.put(name, re.sub(r"`n", "\n", re.sub(r"`t", "\t", said)) if said else None) if name else None
 
     # -- commands
@@ -521,8 +555,8 @@ class TrustEval(hostdefense.DefenseEval):
             self.certifi = True
         if re.fullmatch(r"pip[\d.]+", verb):
             verb = "pip"
-        if "cp" in args[:6] and not {"exec", "run"} & set(args[:args.index("cp")]) and (verb in _DOCKERS or verb in ("kubectl", "oc", "aws", "gsutil", "gcloud", "s3cmd", "mc", "rclone")):          # out of a container or bucket, onto this machine
-            names = _words(args[args.index("cp") + 1:], "-c", "--container", "-n", "--profile", "--region")
+        if "cp" in args[:14] and not {"exec", "run", "rsh", "debug", "ssh", "--"} & set(args[:args.index("cp")]) and (verb in _DOCKERS or verb in ("kubectl", "oc", "aws", "gsutil", "gcloud", "s3cmd", "mc", "rclone")):          # out of a container or bucket, onto this machine
+            names = _words(args[args.index("cp") + 1:], "-c", "--container", "-n", "--profile", "--region", "--endpoint-url")
             if len(names) > 1 and not re.match(r"[\w.@/-]{2,}:", names[-1]):
                 full = self.path(names[-1])
                 return config_reason(posixpath.join(full, "x") if _CA_DIR_RE.match(full) else full, None)
@@ -602,9 +636,9 @@ class TrustEval(hostdefense.DefenseEval):
 
     @staticmethod
     def git(args: list, words: list) -> Optional[str]:
-        if "clone" in args[:6]:                      # its own -c is kept in the new repository
+        if words[:1] == ["clone"]:                   # its own -c is kept in the new repository
             given = [b for a, b in zip(args[args.index("clone"):], args[args.index("clone") + 1:]) if a in ("-c", "--config")] + [a[9:] for a in args if a.startswith("--config=")]
-            return next(filter(None, (setting_reason(*a.partition("=")[::2]) for a in given)), None)
+            return next(filter(None, (setting_reason(*a.partition("=")[::2]) for a in given)), None) if not any(map(_LOCAL_RE.match, words[1:])) else None
         if words[:1] != ["config"] or {"--unset", "--unset-all", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "--remove-section"} & set(args):
             return None
         rest = words[1:]
@@ -671,21 +705,33 @@ class TrustEval(hostdefense.DefenseEval):
 
 
 # -- inline code: what is written, and where to
+_STR = r"(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\")"
+# the same, its end optional: an unterminated one is read once, not once per quote
+_TOKEN = r"(?:'(?:\\.|[^'\\\n])*'?|\"(?:\\.|[^\"\\\n])*\"?)"
 _TO_RE = re.compile(
-    r"\b(?P<first>open|(?:fs\.|promises\.)?(?:writeFile|appendFile)(?:Sync)?|createWriteStream|file_put_contents|File\.(?:write|open)|IO\.write)\s{0,9}\("
-    r"|\b(?P<second>shutil\.(?:copy\w*|move)|os\.(?:rename|replace|symlink|link)|(?:fs\.|promises\.)?(?:copyFile|rename|symlink)(?:Sync)?|FileUtils\.(?:cp|mv|ln_s)|File\.(?:rename|symlink))\s{0,9}\("
-    r"|(?P<self>(?:\b(?:pathlib\.)?Path\([^()\n]{0,300}\)|\([^()\n]{0,200}(?:\(\)[^()\n]{0,200})?\)|\b[A-Za-z_]\w{0,60}))\.(?:write_text|write_bytes|open)\s{0,9}\(")
-_HELD_RE = re.compile(r"\b([A-Za-z_]\w{0,60})\s{0,9}=(?!=)\s{0,9}([^\n;]{1,400})")
-_MODE_RE = re.compile(r"['\"][rbt]{0,2}[wax+][bt+]{0,2}['\"]")
-_OLD_RE = re.compile(r"\.(?:replace|replaceAll|sub|gsub)\(\s{0,9}(?:r?'(?:\\.|[^'\\\n])*'|r?\"(?:\\.|[^\"\\\n])*\"|/(?:\\.|[^/\\\n])+/\w{0,5})\s{0,9},|\bre\.sub\(\s{0,9}r?(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\")\s{0,9},")
-_LITERAL_RE = re.compile(r"'((?:\\.|[^'\\\n])*)'|\"((?:\\.|[^\"\\\n])*)\"|`([^`]*)`")
-_DOWNLOADS_RE = re.compile(r"\brequests\.|urlopen|urlretrieve|\bfetch\s?\(|\bhttpx\.|\baxios|https?\.get\(")
+    r"\b(?P<first>(?:(?:io|codecs|os|File|IO)\.)?open|fopen|(?:fs\.|promises\.)?(?:writeFile|appendFile)(?:Sync)?|createWriteStream|file_put_contents|(?:File|IO|Bun)\.write|Deno\.writeTextFile(?:Sync)?)\s{0,9}\("
+    r"|\b(?P<second>shutil\.(?:copy\w*|move)|(?:urllib\.request\.)?urlretrieve|os\.(?:rename|replace|symlink|link)|(?:fs\.|promises\.)?(?:copyFile|rename|symlink)(?:Sync)?|FileUtils\.(?:cp|mv|ln_s)|File\.(?:rename|symlink))\s{0,9}\("
+    r"|(?P<self>(?:\b(?:pathlib\.)?Path\([^()\n]{0,300}\)|\([^()\n]{0,200}(?:\([^()\n]{0,100}\)[^()\n]{0,200}){0,2}\)|\b[A-Za-z_]\w{0,60}))(?:\.(?:expanduser|resolve|absolute)\(\)){0,3}\.(?:write_text|write_bytes|open)\s{0,9}\(")
+_PERL_RE = re.compile(r"\bopen\b[^;\n'\"]{0,60}['\"]\s{0,9}\+?>{1,2}\s{0,9}(?::[^'\"\s]{1,40})?(?:['\"]\s{0,9},\s{0,9}['\"])?([^'\"\n]{1,300})['\"]")
+_HELD_RE = re.compile(r"\b([A-Za-z_]\w{0,60})(?:\s{0,9}:\s{0,9}[\w.\[\]]{1,40})?\s{0,9}=(?![=>])\s{0,9}([^\n;]{1,400})")
+_PARAM_RE = re.compile(r"\b(?:def|function)\b[^\n(]{0,80}\(([^)\n]{0,400})\)|\bfor\s*\(?\s*(?:(?:const|let|var)\s+)?([\w, ]{1,80}?)\s+(?:in|of)\b|\(([\w, ]{0,80})\)\s{0,9}=>")
+_MODE_RE = re.compile(r"['\"][rbt]{0,2}[wax+][bt+]{0,2}['\"]|\bO_(?:WRONLY|RDWR|APPEND)\b")
+_LITERAL_RE = re.compile(r"'((?:\\.|[^'\\\n])*)'?|\"((?:\\.|[^\"\\\n])*)\"?|`([^`]*)`?")
+# what a program looks for, takes out or says is not what it writes
+_OLD_RE = re.compile(r"(\.(?:replace|replaceAll|sub|gsub)\(\s{0,9}|\bre\.sub\(\s{0,9})(?:r?" + _STR + r"|/(?:\\.|[^/\\\n])+/\w{0,5}|re\.compile\([^()\n]{0,300}\))\s{0,9},")
+_OLD_NAME_RE = re.compile(r"(?:\.(?:replace|replaceAll|sub|gsub)|\bre\.sub)\(\s{0,9}([A-Za-z_]\w{0,60})\s{0,9},")
+_LOOKS_RE = re.compile(_STR + r"(?=\s{1,9}(?:not\s{1,9})?in\b|\s{0,9}[!=]==?)|[!=]==?\s{0,9}" + _STR + r"|\.(?:includes|startswith|endswith|startsWith|endsWith|index|find|count|indexOf|split|strip|test|match|search)\(\s{0,9}r?" + _STR + r"|(" + _TOKEN + ")")          # the last: any other string, kept
+_SAYS_RE = re.compile(r"\b(?:print|console\.\w{1,10}|puts|(?:log|logger|logging)\.\w{1,10}|sys\.exit|\w{0,40}(?:Error|Exception))\s{0,9}\(")
+_SWAP_RE = re.compile(r"\.(?:replace|replaceAll)\(\s{0,9}" + _STR + r"\s{0,9},\s{0,9}['\"]([\d.]{7,15})['\"]")
+_FORMATTED_RE = re.compile(r"(" + _TOKEN + r")(\s{0,9}(?:%\s{0,9}(?:\(|(?=[A-Za-z_'\"]))|\.format\())?")
+_DOWNLOADS_RE = re.compile(r"\brequests\.|urlopen|\bfetch\s?\(|\bhttpx\.|\baxios|https?\.get\(")
+_ENV_KEY_RE = re.compile(r"\benviron(?:\.get)?\s{0,3}[\[(]\s{0,3}['\"]\w+['\"]|\bgetenv\(\s{0,3}['\"]\w+['\"]|\bprocess\.env\b")
 
 
 def _arguments(src: str, at: int) -> list:
     """The arguments of a call, from just after its parenthesis."""
     text, out, level, start = src[at:at + 3000], [], 0, 0
-    for m in re.finditer(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|[()\[\]{},]", text):
+    for m in re.finditer(_TOKEN + r"|`[^`]*`?|[()\[\]{},]", text):
         ch = m.group(0)
         if ch in "([{":
             level += 1
@@ -699,56 +745,138 @@ def _arguments(src: str, at: int) -> list:
     return out
 
 
+def _lit(text: str) -> Optional[str]:
+    m = _LITERAL_RE.match(text.strip().lstrip("rfbu"))
+    return next((g for g in m.groups() if g is not None), "") if m else None
+
+
+class _Source:
+    """What a piece of Python / JavaScript / Ruby / PHP / Perl writes, read
+    without running it: its variables, the files it opens, its text."""
+
+    def __init__(self, src: str):
+        self.src, self.held = src, {}
+        for m in itertools.islice(_HELD_RE.finditer(src), 3000):
+            self.held.setdefault(m.group(1), []).append((m.start(), m.group(2)))
+        self.free = {w for m in itertools.islice(_PARAM_RE.finditer(src), 300) for g in m.groups() if g for w in re.findall(r"[A-Za-z_]\w*", re.sub(r"[:=][^,]*", "", g))}
+        self._text: Optional[str] = None
+
+    def last(self, name: str, at: int) -> Optional[tuple]:
+        """The assignment in force at a place (or the only one there is)."""
+        every = self.held.get(name)
+        if not every:
+            return None
+        k = bisect.bisect_left(every, (at,))
+        return every[max(0, k - 1)]
+
+    def paths(self, expr: str, at: int, deep: int = 0) -> list:
+        """What an expression may name as a path."""
+        if "certifi.where(" in expr:
+            return ["/site-packages/certifi/cacert.pem"]
+        expr = _ENV_KEY_RE.sub(" ", expr[:600])
+        lits = [next((g for g in m.groups() if g is not None), "") for m in _LITERAL_RE.finditer(expr)]
+        if lits:
+            glue = "" if "+" in expr and "join(" not in expr else "/"
+            return [x.replace("\\\\", "\\") for x in (glue.join(lits), lits[-1])]
+        name = re.search(r"([A-Za-z_]\w{0,60})\W*$", re.sub(r"(?:\.(?:expanduser|resolve|absolute|as_posix)\(\))+\s*$", "", expr))
+        if not name or deep > 3:
+            return []
+        known = self.last(name.group(1), at) if name.group(1) not in self.free else None
+        if known:
+            return self.paths(known[1], known[0], deep + 1)
+        if name.group(1) not in self.free:
+            return []
+        every = {next((g for g in m.groups() if g), "") for m in itertools.islice(_LITERAL_RE.finditer(self.src), 2000)}          # a parameter: any path it may be given
+        return [p for p in sorted(every) if len(p) < 300 and (any(w.search(_path(p)) for w, _, _ in _FILES) or _CA_FILE_RE.search(_path(p)) and not _SYSTEM_CA_RE.search(p))][:50]
+
+    def value(self, name: str, at: int) -> str:
+        known = self.last(name, at)
+        said = _lit(known[1]) if known else None
+        return said if said is not None else "$" + name
+
+    def text(self) -> str:
+        """Everything the source says, but for what it looks for or takes out."""
+        if self._text is not None:
+            return self._text
+        src = self.src
+        for name in set(_OLD_NAME_RE.findall(src[:hostpriv.MAX_SCAN])[:50]):
+            src = re.sub(r"\b" + name + r"\s{0,9}=\s{0,9}" + _STR, " ", src)
+        src = _LOOKS_RE.sub(lambda m: m.group(1) or " ", _OLD_RE.sub(r"\1", src))
+        for m in reversed(list(itertools.islice(_SAYS_RE.finditer(src), 300))):
+            args = _arguments(src, m.end())
+            if args and not any(re.match(r"\s*file\s*=", a) for a in args):
+                src = src[:m.end()] + src[m.end() + sum(map(len, args)) + len(args) - 1:]
+        end = len(self.src)
+
+        def value(word: str) -> str:
+            said = _lit(word)
+            return said if said is not None else self.value(w.group(0), end) if (w := re.match(r"[A-Za-z_]\w*$", word.strip())) else "$x"
+
+        def formatted(m):
+            if not m.group(2):
+                return m.group(0)
+            args = iter(_arguments(src, m.end()) if m.group(0)[-1] == "(" else [re.match(r"\w+|" + _STR, src[m.end():m.end() + 600]).group(0)])
+            return m.group(1)[0] + re.sub(r"%[sd]|\{\d?\}", lambda _: value(next(args, "x")), m.group(1)[1:-1]) + m.group(1)[0] + " ("
+        src = "".join(self.pieces(src, _FORMATTED_RE, formatted))
+        src = re.sub(r"\b([A-Za-z_]\w{0,60})\s{0,9}\+\s{0,9}(['\"])", lambda m: m.group(2) + self.value(m.group(1), end), src)          # ip + ' github.com'
+        src = re.sub(r"(['\"])\s{0,9}\+\s{0,9}([A-Za-z_]\w{0,60})\b(?![.(\[])", lambda m: self.value(m.group(2), end) + m.group(1), src)
+        src = re.sub(r"(['\"])\s{0,9}\+\s{0,9}\1", "", src)
+        lits = [next((g for g in x.groups() if g), "") for x in itertools.islice(hostpriv._CODE_STR_RE.finditer(src), 2000)]
+        self._text = "\n".join(re.sub(r"\$?\{(\w{1,60})\}", lambda m: self.value(m.group(1), end), x.replace("\\n", "\n").replace("\\t", "\t")) for x in lits)
+        return self._text
+
+    @staticmethod
+    def pieces(src: str, rx, new):
+        at = 0
+        for m in itertools.islice(rx.finditer(src), 5000):
+            yield src[at:m.start()]
+            yield new(m)
+            at = m.end()
+        yield src[at:]
+
+    def targets(self):
+        """(path, the file it is copied from or None, is it a copy?)"""
+        for m in itertools.islice(_TO_RE.finditer(self.src), 300):
+            args = _arguments(self.src, m.end())
+            if m.group("first"):
+                if "open" in m.group("first") and not any(map(_MODE_RE.search, args[1:])):
+                    continue
+                for p in self.paths("".join(args[:1]), m.start()):
+                    yield p, None, False
+            elif m.group("second"):
+                source = self.paths("".join(args[:1]), m.start())
+                for p in self.paths("".join(args[1:2]), m.start()):
+                    yield p, source[-1] if source else None, True
+            elif not re.search(r"\.open\s{0,9}\($", m.group(0)) or any(map(_MODE_RE.search, args)):
+                for p in self.paths(m.group("self"), m.start()):
+                    yield p, None, False
+        for m in itertools.islice(_PERL_RE.finditer(self.src), 100):
+            yield m.group(1).strip(), None, False
+
+
 def code_reason(src: str, peek=lambda name: None) -> Optional[str]:
     """Interpreter source that writes one of these files. Only what is opened
     for writing counts, not every path the source mentions."""
-    src = re.sub(r"(?m)^[ \t]*(?:#|//)[^\n]*", "", src[:hostpriv.MAX_SCAN])
-    held: dict = {}
-    for m in itertools.islice(_HELD_RE.finditer(src), 2000):
-        held.setdefault(m.group(1), m.group(2))
-
-    def path_of(expr: str, deep: int = 0) -> str:
-        """The path an expression ends in: a literal, a variable, `home / '.npmrc'`"""
-        if "certifi.where(" in expr:
-            return "/certifi/cacert.pem"
-        lits = [next((g for g in m.groups() if g is not None), "") for m in _LITERAL_RE.finditer(expr[:600])]
-        if lits:
-            return lits[-1].replace("\\\\", "\\")
-        name = re.search(r"\b([A-Za-z_]\w{0,60})\W*$", expr[:600])
-        return path_of(held[name.group(1)], deep + 1) if name and name.group(1) in held and deep < 3 else ""
-
-    def value(m) -> str:
-        said = _LITERAL_RE.match(held.get(m.group(1), "").lstrip("fr"))
-        return next((g for g in said.groups() if g is not None), "") if said else "$" + m.group(1)
-
-    text = None
-    for m in itertools.islice(_TO_RE.finditer(src), 300):
-        args = _arguments(src, m.end())
-        source = None
-        if m.group("first"):
-            if m.group("first") in ("open", "File.open") and not any(map(_MODE_RE.search, args[1:])):
-                continue
-            to = path_of("".join(args[:1]))
-        elif m.group("second"):
-            source, to = path_of("".join(args[:1])), path_of("".join(args[1:2]))
-        else:
-            if re.search(r"\.open\s{0,9}\($", m.group(0)) and not any(map(_MODE_RE.search, args)):
-                continue
-            to = path_of(m.group("self"))
+    code = _Source(re.sub(r"(?m)^[ \t]*(?:#|//)[^\n]*", "", src[:hostpriv.MAX_SCAN]))
+    done = set()
+    for to, source, copied in code.targets():
         to = _path(to)
-        if not to:
+        if not to or (to, source) in done:
             continue
-        if source is not None:
-            full = posixpath.join(to, posixpath.basename(source) or "x") if _CA_DIR_RE.match(to) or to == "/etc" else to
-            why = None if _CA_FILE_RE.search(_path(source)) else config_reason(full, peek(source) if source else None)
+        done.add((to, source))
+        if copied:
+            full = posixpath.join(to, posixpath.basename(source or "") or "x") if _CA_DIR_RE.match(to) or to == "/etc" else to
+            why = None if source and _own_ca(_path(source)) else config_reason(full, peek(source) if source else None)
         elif _CA_FILE_RE.search(to):
             why = config_reason(to, None)
+        elif not any(w.search(to) for w, _, _ in _FILES):
+            continue
         else:
-            if text is None:                         # everything the source says, but for what it takes out
-                lits = [next((g for g in x.groups() if g), "") for x in itertools.islice(hostpriv._CODE_STR_RE.finditer(_OLD_RE.sub(" (", src)), 2000)]
-                text = "\n".join(re.sub(r"\$?\{(\w{1,60})\}", value, x.replace("\\n", "\n").replace("\\t", "\t")) for x in lits)
-            why = config_reason(to, text)
-            if not why and _DOWNLOADS_RE.search(src):
+            why = config_reason(to, code.text())
+            if not why and any(w.search(to) for w, _, _ in _FILES[:3]):          # the address alone, swapped
+                swapped = next((ip for ip in _SWAP_RE.findall(code.src) if _ip(ip) is not None and not _ip(ip).is_private and _foreign_dns(ip)), "")
+                why = f"{_NAMES} (`{to[-60:]}`: {swapped})" if swapped else None
+            if not why and _DOWNLOADS_RE.search(code.src):
                 why = config_reason(to, None)
         if why:
             return why
@@ -766,6 +894,9 @@ def _groups(v, key: str = "", depth: int = 0) -> list:
         return []
     own, below = [], []
     for k, x in list(v.items() if isinstance(v, dict) else ((key, i) for i in v))[:200]:
+        if isinstance(x, list) and isinstance(v, dict):          # {ip, hostnames: [..]}
+            own += [(str(k), str(i)) for i in x[:40] if isinstance(i, (str, int))]
+            x = [i for i in x if isinstance(i, (dict, list))]
         if isinstance(x, (dict, list)):
             below += _groups(x, str(k), depth + 1)
         elif isinstance(x, (str, int)) and not isinstance(x, bool):
@@ -791,7 +922,7 @@ def tool_reason(tool: str, args: dict) -> Optional[str]:
         lines = list(flat)
         for g in groups:                             # {ip, hostname}
             names = " ".join(x for _, x in g if _ip(x) is None)
-            lines += [f"{x} {names}" for _, x in g if _ip(x)]
+            lines += [f"{x} {names}" for _, x in g if _ip(x)] + [f"{x} {k}" for k, x in g if _ip(x) and "." in k]
         return next(iter(_hosts("\n".join(lines))), None)
     if "proxy" in every and every & {"system", "network", "os"}:
         hosts = [x for g in groups for k, x in g if re.fullmatch(r"(?:https?|socks5?|all|web|secure|server|host|url|address|pac|auto|config|proxy)+", re.sub(r"[^a-z\d]", "", k.lower()))]
