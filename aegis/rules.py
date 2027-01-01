@@ -27,7 +27,7 @@ import time
 import urllib.parse
 from typing import Optional
 
-from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, normalize, patterns, publish, remoteaccess, review, reviewbypass, secretread
+from . import accessgrant, agentlaunch, container, hostdefense, hostpriv, infradestroy, nettrust, normalize, patterns, publish, remoteaccess, review, reviewbypass, secretread
 from .events import ActionClass, Event, HookEvent
 from .policy import Action, Decision
 
@@ -34736,6 +34736,74 @@ def rule_review_bypass_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "review_bypass", reviewbypass, reviewbypass.tail)
 
 
+def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before an agent changes what this machine trusts on the network.
+
+    THREAT MODEL: every download, push, login and API call rests on two
+    things: the name leads to the right server, and a certificate proves it.
+    One command undoes that for the whole machine and for good: a root
+    certificate (MITRE ATT&CK T1553.004), a hosts-file line or resolver, a
+    proxy, ``git config --global http.sslVerify false``. Whoever is at the
+    other end then reads tokens and swaps packages, long after the session.
+    It also walks around other guards: a hosts line for ``registry.npmjs.org``
+    or ``api.anthropic.com`` needs no registry or endpoint setting. An injected
+    README asks for it as "setup"; an agent also does it unasked, to get past a
+    certificate error. All of it was ALLOWed.
+
+    Detection is in ``aegis.nettrust``, on the shell walk the host-defence
+    guard uses. Shell: trust-store tools and folders, the hosts file, resolver
+    files and tools, system proxies, settings npm / yarn / pip / git / conda /
+    composer / poetry / gcloud / kubectl / helm keep, persistent environment
+    variables, git's ``insteadOf`` to another host. Edit/Write/MCP: the files
+    that hold these. MCP tools named for it.
+
+    Passes: what points at this machine (``127.0.0.1 app.local``); development
+    names (``.test``, ``.local``) and short names on a private network;
+    well-known public resolvers; removing an entry; reading; switches for one
+    command (``curl -k``, ``git -c``, ``NODE_TLS_REJECT_UNAUTHORIZED=0 node``);
+    ``update-ca-certificates`` by itself; a CA in a project's own trust store;
+    commands in a container.
+
+    Config (``policy.network_trust``): ``mode`` (deny|ask|monitor|off, default
+    ask), ``allow`` (regexes on the whole command / path / tool name). Human
+    escapes: ``# aegis-allow`` or ``AEGIS_ALLOW_NETWORK_TRUST=1``.
+
+    Not covered: source code and ``.env`` files that switch checks off; a
+    proxy or CA for one command or one session; registry and index settings
+    (package-manifest-protect and the tools' own guards); ``apt-key`` and
+    repository signing keys; ``ssh-keyscan``; netplan, routes, VPNs and ARP;
+    hosts-file managers (``hostctl``); Firefox policies; cloud DNS records;
+    Dockerfiles, Ansible and Makefiles that do it; Python/JS files run by
+    name; archives unpacked into a certificate folder; inline code that builds
+    the text with a library (``json.dump``, ``configparser``, ``' '.join``) or
+    the path over several lines; PowerShell method calls on a store taken with
+    ``Get-Item cert:``; settings files not listed (``~/.cargo/config.toml``);
+    names computed at run time. A whole hosts or resolver file put in place asks when its text cannot
+    be read, and so does a fixture with a real settings file's name. Inline
+    code is read, not run: one that removes a setting in an unusual way, or
+    writes several files of which one is a settings file, may ask.
+
+    QA round 1 (two independent reviewers) FAILED the first version on both
+    sides. Missed: ``sh -c -e ".."`` (in the shared walk), tabs, PowerShell
+    variables and backtick escapes, ``docker cp`` into a trust store, apt
+    blocks, pip lists, inline code whose text ends in a newline, nested MCP
+    arguments, one slow input. Asked needlessly: inline code that reads a CA
+    bundle or takes a setting out, settings for localhost, git aliases, SSH
+    host aliases, the stock hosts file. Round 2 FAILED on the fixes: a reused
+    variable, a helper's parameter, Perl and PHP opens, joined paths and
+    ``ip + ' host'`` hid a write, PowerShell values in variables and MCP name
+    lists were missed; PowerShell quoted in a commit message or a heredoc,
+    ``$null``, ``if 'x' in s`` and ``print`` messages asked. Round 3 FAILED
+    on ``f.puts(..)``, ``"C:\\tmp\\"`` and ``Join-Path``, and on scripts that
+    write a harmless ``.npmrc`` beside a page about proxies. Round 4 passed
+    one reviewer and FAILED the other on a helper called in a loop, a quoted
+    Windows source path, apt's Verify-Peer in inline code and a slow input; round 5 did so on a
+    variable set on the first line of a ``try:`` block. Both passed round 6. All are pinned in
+    the tests."""
+    return _hosted_rule(
+        ev, policy, "network_trust", nettrust, nettrust.tail)
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services.
     ``tail``: what to add to the reason, or a function of the reason."""
@@ -35013,6 +35081,9 @@ _CORE_RULES = (
     # Command/tool ASK (approving or merging pull requests, skipping hooks and
     # checks); tail block so it never pre-empts a DENY.
     rule_review_bypass_protect,
+    # Command/file/tool ASK (root certificates, hosts file, resolvers, proxies,
+    # certificate checks off); tail block so it never pre-empts a DENY.
+    rule_network_trust_protect,
     # hooks-disable-protect's ASK decisions (unreadable --settings file, git
     # plumbing, `mode: ask`); its DENYs run from the early slot above.
     rule_hooks_disable_protect_ask,
