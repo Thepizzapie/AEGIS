@@ -34777,7 +34777,9 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     name; archives unpacked into a certificate folder; inline code that builds
     the text with a library (``json.dump``, ``configparser``, ``' '.join``);
     names computed at run time. A whole hosts or resolver file put in place asks when its text cannot
-    be read, and so does a fixture with a real settings file's name.
+    be read, and so does a fixture with a real settings file's name. Inline
+    code is read, not run: one that removes a setting in an unusual way, or
+    writes several files of which one is a settings file, may ask.
 
     QA round 1 (two independent reviewers) FAILED the first version on both
     sides. Missed: ``sh -c -e ".."`` (in the shared walk), tabs, PowerShell
@@ -34791,7 +34793,9 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     lists were missed; PowerShell quoted in a commit message or a heredoc,
     ``$null``, ``if 'x' in s`` and ``print`` messages asked. Round 3 FAILED
     on ``f.puts(..)``, ``"C:\\tmp\\"`` and ``Join-Path``, and on scripts that
-    write a harmless ``.npmrc`` beside a page about proxies. All are pinned in
+    write a harmless ``.npmrc`` beside a page about proxies. Round 4 passed
+    one reviewer and FAILED the other on a helper called in a loop, a quoted
+    Windows source path, apt's Verify-Peer in inline code and a slow input. All are pinned in
     the tests."""
     return _hosted_rule(
         ev, policy, "network_trust", nettrust, nettrust.tail)

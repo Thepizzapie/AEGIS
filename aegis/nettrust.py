@@ -321,7 +321,7 @@ _OWN = _WRITES | frozenset(_TABLE) | _STORES | _OTHERS
 VERBS = _OWN | _RUNNERS | _ENVS | agentlaunch._LAUNCHERS | frozenset(("cross-env", "cross-env-shell"))
 
 _HINT_RE = re.compile(
-    r"etc.{0,3}hosts\b|resolv|nameserver|\bdns|ca-cert|ca-trust|trust|cert|proxy|ssl|tls|insteadof|secure|cafile|cacert|autoconfig|\bDNAT\b|StrictHostKey|KnownHosts"
+    r"etc.{0,3}hosts\b|resolv|nameserver|\bdns|ca-cert|ca-trust|trust|cert|proxy|ssl|tls|insteadof|secure|cafile|cacert|autoconfig|\bDNAT\b|StrictHostKey|KnownHosts|verify-(?:peer|host)"
     r"|\b(?:npm|pnpm|yarn|bun)\b|\.(?:ps1|bat|cmd|sh)\b", re.IGNORECASE)
 # enough on its own to ask about text that is too long or tangled to read
 _BLUNT_RE = re.compile(
@@ -498,7 +498,7 @@ class TrustEval(hostdefense.DefenseEval):
             if not into and len(names) < 2:
                 return None
             sources, dest = (names, into) if into else (names[:-1], names[-1])
-            dest = dest.replace("\\", "/")
+            dest, sources = dest.replace("\\", "/"), [n.replace("\\", "/") for n in sources]
             if verb in ("scp", "rsync") and re.match(r"[\w.@-]+:", dest) or verb == "install" and {"-d", "--directory"} & set(args):
                 return None
             full = self.path(dest)
@@ -728,7 +728,7 @@ _LITERAL_RE = re.compile(r"'((?:\\.|[^'\\\n])*)'?|\"((?:\\.|[^\"\\\n])*)\"?|`([^
 _OLD_RE = re.compile(r"(\.(?:replace|replaceAll|sub|gsub)\(\s{0,9}|\bre\.sub\(\s{0,9})(?:r?" + _STR + r"|/(?:\\.|[^/\\\n])+/\w{0,5}|re\.compile\([^()\n]{0,300}\))\s{0,9},")
 _OLD_NAME_RE = re.compile(r"(?:\.(?:replace|replaceAll|sub|gsub)|\bre\.sub)\(\s{0,9}([A-Za-z_]\w{0,60})\s{0,9},")
 _LOOKS_RE = re.compile(_STR + r"(?=\s{1,9}(?:not\s{1,9})?in\b|\s{0,9}[!=]==?)|[!=]==?\s{0,9}" + _STR + r"|\.(?:includes|startswith|endswith|startsWith|endsWith|index|find|count|indexOf|split|strip|test|match|search)\(\s{0,9}r?" + _STR + r"|(" + _TOKEN + ")")          # the last: any other string, kept
-_SAYS_RE = re.compile(r"(?<![.\w])(?:print|console\.\w{1,10}|puts|(?:log|logger|logging)\.\w{1,10}|sys\.exit|\w{0,40}(?:Error|Exception))\s{0,9}\(")
+_SAYS_RE = re.compile(r"(?<![.\w])(?:self\.)?(?:print|console\.\w{1,10}|puts|(?:log|logger|logging)\.\w{1,10}|sys\.exit|\w{0,40}(?:Error|Exception))\s{0,9}\(")
 _SWAP_RE = re.compile(r"\.(?:replace|replaceAll)\(\s{0,9}" + _STR + r"\s{0,9},\s{0,9}['\"]([\d.]{7,15})['\"]")
 _FORMATTED_RE = re.compile(r"(" + _TOKEN + r")(\s{0,9}(?:%\s{0,9}(?:\(|(?=[A-Za-z_'\"]))|\.format\())?")
 _DOWNLOADS_RE = re.compile(r"\brequests\.|urlopen|\bfetch\s?\(|\bhttpx\.|\baxios|https?\.get\(")
@@ -767,6 +767,7 @@ class _Source:
             self.held.setdefault(m.group(1), []).append((m.start(), m.group(2)))
         self.free = {w for m in itertools.islice(_PARAM_RE.finditer(src), 300) for g in m.groups() if g for w in re.findall(r"[A-Za-z_]\w*", re.sub(r"[:=][^,]*", "", g))}
         self._text: Optional[str] = None
+        self._given: Optional[list] = None
         self.takes_old = bool(self.free & set(_OLD_NAME_RE.findall(src)))      # def sub(path, old, new)
 
     def last(self, name: str, at: int) -> Optional[tuple]:
@@ -795,13 +796,20 @@ class _Source:
             return self.paths(known[1], known[0], deep + 1)
         if name.group(1) not in self.free:
             return []
-        out = []                                     # a parameter: any path it may be given
+        return self.given()
+
+    def given(self) -> list:
+        """What a parameter may be: any such path in the source."""
+        if self._given is not None:
+            return self._given
+        out = []
         for m in itertools.islice(_LITERAL_RE.finditer(self.src), 2000):
             p = next((g for g in m.groups() if g), "")
             full = _path(p) if 3 < len(p) < 300 else ""
             if full and (any(w.search(full) for w, _, _ in _FILES) or _CA_FILE_RE.search(full) and _CA_DIR_RE.match(posixpath.dirname(full))):
                 out.append((p, m.end()))
-        return out[:50]
+        self._given = out[:50]
+        return self._given
 
     def beside(self, at: int) -> str:
         """The text that goes with a path: `add('/etc/hosts', '..')`,
@@ -813,7 +821,12 @@ class _Source:
         lits = [x for a in words for x in map(_lit, [a]) if x is not None]
         if not words or lits and len(lits) == len(words) and all(re.fullmatch(r"[\w./~-]*[./][\w./-]*", x) for x in lits) or len(words) == 1 and not lits and not _LITERAL_RE.search(words[0]):
             return self.text()
-        return self.read(" , ".join(words))
+        bare = " ".join(words)
+        names = set(re.findall(r"[A-Za-z_]\w*", re.sub(_TOKEN, " ", bare)))
+        said = self.read(" , ".join(words))
+        if any(n in self.held and self.value(n, at).startswith("$") for n in names) or any(n not in bare.replace("{" + n, "") for n in re.findall(r"\$([A-Za-z_]\w*)", said)) or names & self.free:
+            return self.text()                       # `e + '\n'`: its text is somewhere else
+        return said
 
     def value(self, name: str, at: int) -> str:
         known = self.last(name, at)

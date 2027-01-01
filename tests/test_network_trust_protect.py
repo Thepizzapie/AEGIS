@@ -157,14 +157,24 @@ ROUND3_PASS = [
     '$s = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root","LocalMachine"); $s.Open("ReadOnly"); $list.Add($_)', "git commit -m 'X509Store(\"Root\") Open(\"ReadWrite\") then .Add(cert)'",
 ]
 
+HELPER = "def w(path, text):\n    with open(path,'a') as f:\n        f.write(text)\nentries=['1.2.3.4 github.com']\n"
+ROUND4_ASK = [
+    _py(HELPER + "for e in entries: w('/etc/hosts', e + '\\n')"), _py(HELPER + "for e in entries: w('/etc/hosts', f'{e}\\n')"), _py(HELPER + "w('/etc/hosts', '\\n'.join(entries))"), _py(HELPER + "for e in entries: w('/etc/hosts', e)"),
+    'Copy-Item "C:\\tmp\\hosts" "C:\\Windows\\System32\\drivers\\etc\\"', 'Copy-Item "$env:TEMP\\hosts" "$env:windir\\System32\\drivers\\etc\\" -Force', 'copy "C:\\tmp\\hosts" C:\\Windows\\System32\\drivers\\etc', 'xcopy /y "C:\\tmp\\hosts" "C:\\Windows\\System32\\drivers\\etc"',
+    _py("open('/etc/apt/apt.conf.d/99verify','w').write('Acquire::https::Verify-Peer \"false\";\\n')"),
+]
+ROUND4_PASS = [
+    _py("p='.npmrc'\nopen(p,'a').write('fund=false\\n')\nself.logger.info('proxy http://x')"), 'Copy-Item "C:\\Windows\\System32\\drivers\\etc\\hosts" "C:\\tmp\\"',
+]
 
-@pytest.mark.parametrize("cmd", ASK + ROUND1_ASK + ROUND2_ASK + ROUND3_ASK)
+
+@pytest.mark.parametrize("cmd", ASK + ROUND1_ASK + ROUND2_ASK + ROUND3_ASK + ROUND4_ASK)
 def test_asks(cmd):
     d = _sh(cmd)
     assert d is not None and d.action == Action.ASK and d.rule == RULE
 
 
-@pytest.mark.parametrize("cmd", PASS + ROUND1_PASS + ROUND2_PASS + ROUND3_PASS)
+@pytest.mark.parametrize("cmd", PASS + ROUND1_PASS + ROUND2_PASS + ROUND3_PASS + ROUND4_PASS)
 def test_passes(cmd):
     d = _sh(cmd)
     assert d is None, d.message
@@ -261,6 +271,7 @@ def test_modes_allow_and_escapes(monkeypatch, tmp_path):
     "[a::b]" + "\n" * 99000 + " dns", "X509Store" + "\r\n" * 49000 + " dns", "python3 -c \"" + "open(" * 15000 + "'/etc/hosts','w')\"", "python3 -c \"" + "a=b; " * 15000 + "open(a,'w') # dns\"", "echo '" + "a =\n b\n" * 9000 + "' > .npmrc",
     "python3 -c \"" + "Path(" * 12000 + "dns\"", "echo '" + "proxy_servers:\n" * 5000 + "' > .condarc", "python3 -c \"" + "a=1;print(a" * 9000 + " dns open('/etc/hosts','w')\"", "python3 -c \"" + "'%s' % (" * 9000 + " dns;open('/etc/hosts','w')\"", "python3 -c \"" + "x.replace(a,b)+'c'+d;" * 4000 + "open('/etc/hosts','w') # dns\"", "[a::b]" + "<<A\n" * 20000 + " dns",
     "python3 -c \"def f(p): " + "open(p,'w');" * 6000 + "'/etc/hosts' # dns\"", "cd " + "\"C:\\a\\\" " * 15000, "Join-Path a\\ " * 7000, "python3 -c 'def f(p): open(p,1,\"w\");" + "f(\".npmrc\", \"a\"); " * 4500 + "' # dns", "python3 - <<E\n" + "\"\"\"" * 33000 + " dns\nE",
+    "python3 - <<'EOF'\ndef f(p):\n pass\n" + "open(p,'w')\n" * 300 + "'/etc/hosts x';" * 6000 + "\nEOF", "python3 - <<'EOF'\ndef f(p):\n open(p,'w')\n" + "f('/a/.npmrc', x + 'ssl')\n" * 3800 + "\nEOF",
     "echo '" + "Set-DnsClientServerAddress " * 3000 + "'", "echo '" + "C:\\a\\" * 15000 + "' dns",
 ])
 def test_speed(cmd):
