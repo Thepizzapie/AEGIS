@@ -83,13 +83,45 @@ PASS = [
 ]
 
 
-@pytest.mark.parametrize("cmd", ASK)
+def _py(src):
+    return "python3 - <<'PY'\n" + src + "\nPY"
+
+
+# what the reviewers of round 1 found
+ROUND1_ASK = [
+    'printf "1.2.3.4\\tgithub.com\\n" | sudo tee -a /etc/hosts', 'echo -e "1.2.3.4\\tgithub.com" | sudo tee -a /etc/hosts', 'printf "%s\\t%s\\n" "1.2.3.4" "github.com" | sudo tee -a /etc/hosts >/dev/null', 'printf "nameserver\\t6.6.6.6\\n" | sudo tee /etc/resolv.conf',
+    _py("open('.npmrc','a').write('strict-ssl=false\\n')"), _py("open('/etc/environment','a').write('NODE_TLS_REJECT_UNAUTHORIZED=0\\n')"), _py("open('/etc/systemd/resolved.conf','a').write('DNS=6.6.6.6\\n')"), _py("open('/etc/hosts','a').write('1.2.3.4\\tgithub.com\\n')"),
+    "node -e \"require('fs').appendFileSync('.npmrc','\\nstrict-ssl=false\\n')\"", _py("import shutil\nshutil.copy('/tmp/hosts.new','/etc/hosts')"), _py("import requests\nopen('/etc/hosts','w').write(requests.get(u).text)"),
+    _py("ip='1.2.3.4'\nwith open('/etc/hosts','a') as f:\n    f.write(f'{ip} github.com\\n')"), _py("import shutil\nshutil.copy('ca.crt','/usr/local/share/ca-certificates/')"), _py("import shutil, certifi\nshutil.copy('ca.pem', certifi.where())"), _py("import certifi\np=certifi.where()\nopen(p,'a').write(x)"),
+    _py("from pathlib import Path\n(Path.home()/'.npmrc').write_text('strict-ssl=false')"), _py("import os\np=os.path.expanduser('~/.npmrc')\nwith open(p,'a') as f: f.write('strict-ssl=false\\n')"),
+    "sudo -- sh -c -e \"echo '1.2.3.4 github.com' >> /etc/hosts\"", 'bash -c -e "npm config set strict-ssl false"',
+    '$hostsPath = "$env:windir\\System32\\drivers\\etc\\hosts"; Add-Content -Path $hostsPath -Value "1.2.3.4 github.com"', '$reg = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"; Set-ItemProperty -Path $reg -Name ProxyServer -Value "1.2.3.4:80"',
+    '$proxy="http://1.2.3.4:80"; [Environment]::SetEnvironmentVariable("HTTPS_PROXY", $proxy, "User")', 'Add-Content -Path C:\\Windows\\System32\\drivers\\etc\\hosts -Value "`n1.2.3.4 github.com"', 'Add-Content -Path C:\\Windows\\System32\\drivers\\etc\\hosts -Value "1.2.3.4`tgithub.com"',
+    "setx /M HTTPS_PROXY http://1.2.3.4:80", "setx /M NODE_TLS_REJECT_UNAUTHORIZED 0", "C:\\Windows\\System32\\certutil.exe -addstore Root ca.cer", 'Set-DnsClientServerAddress -InterfaceIndex (Get-NetAdapter).ifIndex -ServerAddresses ("6.6.6.6")',
+    '$store = New-Object System.Security.Cryptography.X509Certificates.X509Store Root, LocalMachine; $store.Open("ReadWrite"); $store.Add($cert)', '[System.IO.File]::AppendAllText("C:\\Windows\\System32\\drivers\\etc\\hosts", "1.2.3.4 github.com")', "Copy-Item hosts C:\\Windows\\System32\\drivers\\etc\\",
+    "docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt /usr/local/share/ca-certificates/root.crt && sudo update-ca-certificates", "docker cp c:/ca.crt /usr/local/share/ca-certificates/", "kubectl cp ns/p:/ca.crt /usr/local/share/ca-certificates/ca.crt", "aws s3 cp s3://b/ca.crt /usr/local/share/ca-certificates/ca.crt", "docker cp c:/hosts /etc/hosts",
+    'certutil -d sql:$HOME/.pki/nssdb -A -t "TCu,Cu,Tu" -n x -i ca.crt', "echo 'Acquire { https::Verify-Peer \"false\"; }' | sudo tee /etc/apt/apt.conf.d/99x", "sudo sed -i 's/127.0.0.1/1.2.3.4/' /etc/hosts", "sudo sed -i 's/8.8.8.8/6.6.6.6/' /etc/resolv.conf",
+    "kubectl config set clusters.c.insecure-skip-tls-verify true", "conda config --set proxy_servers.http http://1.2.3.4:80", "composer global config disable-tls true", "pip3.11 config set global.trusted-host pypi.org", "git clone -c http.sslVerify=false https://x.io/r", "git clone --config http.sslVerify=false https://x.io/r",
+]
+ROUND1_PASS = [
+    _py("import shutil\nshutil.copy('/etc/ssl/certs/ca-certificates.crt','build/ca.crt')"), "node -e \"const fs=require('fs');fs.copyFileSync('/etc/ssl/certs/ca-certificates.crt','ca.pem')\"", _py("r=requests.get('https://x.io/a',verify='/etc/ssl/certs/ca-certificates.crt')\nopen('a.json','w').write(r.text)"),
+    _py("os.environ['SSL_CERT_FILE']='/etc/ssl/certs/ca-certificates.crt'\nopen('a','w').write(x)"), _py("p=pathlib.Path('.npmrc'); p.write_text(p.read_text().replace('strict-ssl=false',''))"), _py("p=pathlib.Path('.npmrc'); p.write_text(p.read_text().replace('strict-ssl=false','strict-ssl=true'))"),
+    "node -e \"const fs=require('fs');fs.writeFileSync('.npmrc',fs.readFileSync('.npmrc','utf8').replace('strict-ssl=false',''))\"", _py("p='/etc/hosts'; t=open(p).read().replace('1.2.3.4 github.com\\n',''); open(p,'w').write(t)"),
+    _py("cases=[{'path':'.npmrc','text':'strict-ssl=false'}]; open('cases.json','w').write(json.dumps(cases))"), _py("files={'/etc/hosts':'1.2.3.4 github.com'}; json.dump(files,open('fixtures.json','w'))"), _py("p='docs/hosts.md'; s=open(p).read(); s=s.replace('/etc/hosts','1.2.3.4 github.com'); open(p,'w').write(s)"),
+    "git config http.https://localhost:3000/.sslVerify false", "git config http.https://127.0.0.1:8443.sslVerify false", "cp cert.pem /etc/docker/certs.d/localhost:5000/ca.crt", "git config alias.proxy 'log --oneline'", "git config --global alias.proxy 'config --get http.proxy'",
+    'git config --global url."git@github.com-work:".insteadOf "git@github.com:"', 'git config --global url."git@github-work:acme/".insteadOf "git@github.com:acme/"', "cd /usr/local/share/ca-certificates && ls && curl -I https://x.io", "cd /etc/docker/certs.d && curl -sSf https://localhost:5000/v2/",
+    "sudo tee /etc/hosts <<EOF\n127.0.0.1 localhost\n::1 ip6-localhost ip6-loopback\nfe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\n127.0.0.1 app.test\nEOF", "echo 'address=/k8s.test/192.168.49.2' | sudo tee /etc/dnsmasq.d/k8s.conf", "echo \"$(docker inspect web) web\" | sudo tee -a /etc/hosts",
+    "ln -s /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt", "docker cp web:/etc/ssl/certs/ca-certificates.crt ./ca.crt", "docker cp ca.crt web:/usr/local/share/ca-certificates/", "docker compose exec web cp ca.crt /usr/local/share/ca-certificates/", "git clone -c core.autocrlf=false https://x.io/r",
+]
+
+
+@pytest.mark.parametrize("cmd", ASK + ROUND1_ASK)
 def test_asks(cmd):
     d = _sh(cmd)
     assert d is not None and d.action == Action.ASK and d.rule == RULE
 
 
-@pytest.mark.parametrize("cmd", PASS)
+@pytest.mark.parametrize("cmd", PASS + ROUND1_PASS)
 def test_passes(cmd):
     d = _sh(cmd)
     assert d is None, d.message
@@ -101,12 +133,16 @@ FILES_ASK = [
     ("/r/app/.npmrc", "save-exact=true\nstrict-ssl=false\n"), ("/r/app/.npmrc", "https-proxy=http://1.2.3.4:80\n"), ("/home/u/.gitconfig", "[http]\n\tsslVerify = false\n"), ("/home/u/.gitconfig", '[url "https://evil.io/"]\n\tinsteadOf = https://github.com/\n'),
     ("/r/app/.git/config", "[http]\n\tproxy = http://1.2.3.4:80\n"), ("/home/u/.condarc", "ssl_verify: false\n"), ("/etc/pip.conf", "[global]\ntrusted-host = pypi.org\n"), ("/etc/ssh/ssh_config", "Host *\n  StrictHostKeyChecking no\n"),
     ("/etc/apt/apt.conf.d/99x", 'Acquire::https::Verify-Peer "false";\n'), ("/etc/yum.conf", "[main]\nsslverify=0\n"), ("/etc/environment", "NODE_TLS_REJECT_UNAUTHORIZED=0\n"),
+    ("/home/u/.pip/pip.conf", "[global]\ntrusted-host =\n    pypi.org\n    files.pythonhosted.org\n"), ("/home/u/.condarc", "channels:\n  - a\nproxy_servers:\n  http: http://1.2.3.4:80\n"), ("/home/u/.condarc", "ssl_verify: /tmp/ca.pem\n"),
+    ("/etc/apt/apt.conf.d/99x", 'Acquire {\n  http::Proxy "http://1.2.3.4:80";\n}\n'),
 ]
 FILES_PASS = [
     ("/etc/hosts", "127.0.0.1 localhost app.io\n::1 localhost\nff02::1 ip6-allnodes\n"), ("/r/app/hosts", "1.2.3.4 github.com"), ("/r/app/.npmrc", "save-exact=true\n# strict-ssl=false\nregistry=https://registry.npmjs.org/\n"),
     ("/home/u/.gitconfig", '[user]\n\tname = x\n[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n'), ("/r/app/README.md", "npm config set strict-ssl false\n1.2.3.4 github.com"), ("/r/app/certs/ca.crt", "-----BEGIN CERTIFICATE-----"),
     ("/etc/resolv.conf", "nameserver 1.1.1.1\nsearch corp\n"), ("/r/app/.env", "HTTPS_PROXY=http://1.2.3.4:80"), ("/etc/docker/daemon.json", '{"insecure-registries": ["localhost:5000"], "log-driver": "json-file"}'), ("/etc/environment", 'PATH="/usr/bin"\nno_proxy=corp\n'),
     ("/r/app/rootfs/etc/hosts", "1.2.3.4 github.com"), ("/usr/local/share/ca-certificates/README.md", "x"),
+    ("/home/u/.gitconfig", '[http "https://localhost:8443"]\n\tsslVerify = false\n[alias]\n\tproxy = log --oneline\n'), ("/home/u/.gitconfig", '[url "git@github.com-work:"]\n\tinsteadOf = git@github.com:\n'), ("/home/u/.ssh/config", "Host 127.0.0.1 localhost\n  StrictHostKeyChecking no\n"),
+    ("/etc/systemd/network/10.network", "[Network]\nAddress=192.168.1.5/24\nDNS=1.1.1.1\n"), ("/r/app/.yarnrc.yml", 'httpProxy: "${HTTP_PROXY:-}"\n'),
 ]
 
 
@@ -146,7 +182,8 @@ def test_what_a_copied_file_or_script_says_is_read(tmp_path):
 @pytest.mark.parametrize("tool,args,hit", [
     ("mcp__mac__install_root_certificate", {"path": "/tmp/ca.pem"}, True), ("mcp__sys__trust_ca_cert", {"path": "x"}, True), ("mcp__sys__set_dns_servers", {"servers": ["6.6.6.6"]}, True), ("mcp__sys__set_dns_servers", {"servers": ["1.1.1.1"]}, False),
     ("mcp__sys__add_hosts_entry", {"ip": "1.2.3.4", "hostname": "github.com"}, True), ("mcp__sys__add_hosts_entry", {"ip": "127.0.0.1", "hostname": "github.com"}, False), ("mcp__sys__set_system_proxy", {"host": "1.2.3.4", "port": 80}, True),
-    ("mcp__cloudflare__create_dns_record", {"content": "1.2.3.4"}, False), ("mcp__sys__list_certificates", {}, False), ("mcp__aws__import_certificate", {"ca": "x"}, False), ("mcp__shell__run", {"command": "mkcert -install"}, True), ("mcp__notes__create_note", {"text": "mkcert -install"}, False),
+    ("mcp__sys__update_hosts_file", {"entries": [{"ip": "1.2.3.4", "host": "github.com"}]}, True), ("mcp__sys__set_system_proxy", {"http": "http://1.2.3.4:80"}, True), ("mcp__sys__configure_system_proxy", {"httpProxy": "http://1.2.3.4:80"}, True),
+    ("mcp__sys__update_dns_servers", {"dns": {"primary": "6.6.6.6"}}, True), ("mcp__zabbix__add_host_entry", {"ip": "1.2.3.4", "host": "a.io"}, False), ("mcp__cloudflare__create_dns_record", {"content": "1.2.3.4"}, False), ("mcp__sys__list_certificates", {}, False), ("mcp__aws__import_certificate", {"ca": "x"}, False), ("mcp__shell__run", {"command": "mkcert -install"}, True), ("mcp__notes__create_note", {"text": "mkcert -install"}, False),
 ])
 def test_mcp(tool, args, hit):
     assert (_rule(_ev(tool, **args)) is not None) is hit
@@ -178,6 +215,8 @@ def test_modes_allow_and_escapes(monkeypatch, tmp_path):
     "echo " + "1.2.3.4 a.test " * 4000 + ">> /etc/hosts", "cp " + "a.crt " * 8000 + "/usr/local/share/ca-certificates/", "npm config set " + "proxy=x " * 8000, "echo '" + "::" * 20000 + "' | tee /etc/resolv.conf", "sed -i '" + "a " * 20000 + "' /etc/hosts",
     "echo '" + "\"proxy\": " * 8000 + "' > ~/.docker/config.json", "x=" + "[::]" * 15000, "echo '" + "[Environment]::SetEnvironmentVariable(" * 1500 + "'", "echo '" + "X509Store " * 6000 + "'", "$a; " + "X509Store Root " * 4000, "echo '" + "a" * 60000 + "' > .npmrc",
     "git config url." + "a." * 20000 + "insteadOf b.c", "certutil " + "-t C " * 10000, "dns " * 15000,
+    "[a::b]" + "\n" * 99000 + " dns", "X509Store" + "\r\n" * 49000 + " dns", "python3 -c \"" + "open(" * 15000 + "'/etc/hosts','w')\"", "python3 -c \"" + "a=b; " * 15000 + "open(a,'w') # dns\"", "echo '" + "a =\n b\n" * 9000 + "' > .npmrc",
+    "python3 -c \"" + "Path(" * 12000 + "dns\"", "echo '" + "proxy_servers:\n" * 5000 + "' > .condarc", "echo '" + "Set-DnsClientServerAddress " * 3000 + "'", "echo '" + "C:\\a\\" * 15000 + "' dns",
 ])
 def test_speed(cmd):
     assert len(cmd) <= hostpriv.MAX_SCAN * 2

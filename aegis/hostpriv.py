@@ -1024,7 +1024,7 @@ class _Eval:
             for i, w in enumerate(g):
                 prev = g[i - 1] if i else ""
                 if re.search(r"[\s;]", w):
-                    if prev in ("-e", "--env", "-l", "--label"):
+                    if prev in ("-e", "--env", "-l", "--label") and verb not in _SHELLS:          # `sh -c -e ".."`
                         continue
                     script = True
                     why = self.text(w, depth + 1, c)

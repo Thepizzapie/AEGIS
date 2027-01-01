@@ -34774,8 +34774,17 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     repository signing keys; ``ssh-keyscan``; netplan, routes, VPNs and ARP;
     hosts-file managers (``hostctl``); Firefox policies; cloud DNS records;
     Dockerfiles, Ansible and Makefiles that do it; Python/JS files run by
-    name; names computed at run time. A whole hosts or resolver file put in
-    place asks when its text cannot be read."""
+    name; archives unpacked into a certificate folder; names computed at run
+    time. A whole hosts or resolver file put in place asks when its text cannot
+    be read, and so does a fixture with a real settings file's name.
+
+    QA round 1 (two independent reviewers) FAILED the first version on both
+    sides. Missed: ``sh -c -e ".."`` (in the shared walk), tabs, PowerShell
+    variables and backtick escapes, ``docker cp`` into a trust store, apt
+    blocks, pip lists, inline code whose text ends in a newline, nested MCP
+    arguments, one slow input. Asked needlessly: inline code that reads a CA
+    bundle or takes a setting out, settings for localhost, git aliases, SSH
+    host aliases, the stock hosts file. All are pinned in the tests."""
     return _hosted_rule(
         ev, policy, "network_trust", nettrust, nettrust.tail)
 
