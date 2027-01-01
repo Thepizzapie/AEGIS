@@ -763,7 +763,7 @@ class _Eval:
     def variants(self, words: list) -> list:
         """``words`` with variables assigned earlier in the same command filled
         in (and split, when unquoted): one word list per `for` value."""
-        names = [m.group(1) or m.group(2) for w in words for m in _VAR_REF_RE.finditer(w)]
+        names = [m.group(1) or m.group(2) for w in words if _VAR in w or _QVAR in w for m in _VAR_REF_RE.finditer(w)]
         count = max([len(self.vars.get(n) or ()) for n in names[:200]] or [1])
         return [self._fill(words, k) for k in range(max(1, min(count, 16)))]
 
@@ -775,6 +775,12 @@ class _Eval:
             return m.group(3) if m.group(3) is not None else m.group(0)
         out = []
         for w in words:
+            if _VAR not in w and _QVAR not in w and len(w) <= MAX_SCAN:          # most words: nothing to fill in
+                self.work += len(w)
+                if self.work > _MAX_WORK:
+                    raise _TooDeep
+                out.append(w)
+                continue
             new = w
             for _ in range(4):
                 nxt = _VAR_REF_RE.sub(value, new)[:MAX_SCAN]
