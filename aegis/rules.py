@@ -34775,7 +34775,9 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     hosts-file managers (``hostctl``); Firefox policies; cloud DNS records;
     Dockerfiles, Ansible and Makefiles that do it; Python/JS files run by
     name; archives unpacked into a certificate folder; inline code that builds
-    the text with a library (``json.dump``, ``configparser``, ``' '.join``);
+    the text with a library (``json.dump``, ``configparser``, ``' '.join``) or
+    the path over several lines; PowerShell method calls on a store taken with
+    ``Get-Item cert:``; settings files not listed (``~/.cargo/config.toml``);
     names computed at run time. A whole hosts or resolver file put in place asks when its text cannot
     be read, and so does a fixture with a real settings file's name. Inline
     code is read, not run: one that removes a setting in an unusual way, or
@@ -34796,7 +34798,7 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
     write a harmless ``.npmrc`` beside a page about proxies. Round 4 passed
     one reviewer and FAILED the other on a helper called in a loop, a quoted
     Windows source path, apt's Verify-Peer in inline code and a slow input; round 5 did so on a
-    variable set on the first line of a ``try:`` block. All are pinned in
+    variable set on the first line of a ``try:`` block. Both passed round 6. All are pinned in
     the tests."""
     return _hosted_rule(
         ev, policy, "network_trust", nettrust, nettrust.tail)
