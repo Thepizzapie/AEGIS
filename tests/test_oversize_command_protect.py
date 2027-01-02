@@ -276,3 +276,10 @@ def test_a_long_number_is_quick():
     t = time.perf_counter()
     assert rules.rule_py_build_exec_protect(_ev("echo " + DIGITS), P) is None
     assert time.perf_counter() - t < 3
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat pyproject.toml 2>&1>/dev/null", "test -f ~/.curlrc 2>&1>/dev/null", "cat ansible.cfg 1>&2>/dev/null", "cat setup.cfg 2>&1>>/dev/null",
+])
+def test_joined_redirects_are_still_reads(cmd):
+    assert _run(cmd)[0] == Action.ALLOW

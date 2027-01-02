@@ -34967,7 +34967,9 @@ def rule_oversize_command_protect(ev: Event, policy=None) -> Optional[Decision]:
     or ``default_action: deny`` when none allows it, is honoured first.
 
     Not covered: with the escape, a command whose halves stand more than
-    ``_OVERSIZE_OVERLAP`` characters apart; exec tools of MCP servers, which
+    ``_OVERSIZE_OVERLAP`` characters apart, or base64 that is partly binary or
+    made of several padded chunks; the middle of a command of more than
+    ``_OVERSIZE_RAW_MAX`` characters (it asks); exec tools of MCP servers, which
     the guards on ``scan_surface`` do not read at any length; a long script
     written to a file and then run. A plugin rule that denies is reached only
     when this guard passes. A guard may misread a piece that stands without its
@@ -34978,7 +34980,8 @@ def rule_oversize_command_protect(ev: Event, policy=None) -> Optional[Decision]:
     (``default_action: deny``, failure-loop, text too long to read, a slow
     tail). Round 2 passed one reviewer and FAILED the other: guards that read
     all of a command no longer got it, the start was cut short, and the base64
-    of pictures was denied."""
+    of pictures was denied. Round 3 passed that one; the other FAILED a change
+    to a shared pattern that made ``2>&1>/dev/null`` ask."""
     if not _is_shell(ev) or ev.event not in BLOCKABLE or not isinstance(ev.args, dict):
         return None
     cmd = _cmd(ev)
