@@ -34812,12 +34812,13 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
 # -- oversize-command-protect: commands longer than the guards read ------------
 _OVERSIZE_PIECE = 15_000          # several guards ask about any command over 16,384
 _OVERSIZE_OVERLAP = 3000
-_OVERSIZE_RAW_MAX = 1_000_000     # longer is not read at all; Linux starts no argument over 131,072 bytes
+_OVERSIZE_RAW_MAX = 1_000_000     # of a longer one the start and the end are read; Linux starts no argument over 131,072 bytes
 _OVERSIZE_SCAN_MAX = 160_000      # the same, without the padding
 _OVERSIZE_BUDGET = 10.0           # seconds for the pieces; a hook that times out lets the call through
 _OVERSIZE_BLANK_RE = re.compile(r"(?:[ \t]|\\\r?\n)+")
 _OVERSIZE_GAP_RE = re.compile(r"(?:[ \t]|\\\r?\n){200}")
 _OVERSIZE_REPEAT_RE = re.compile(r"(.{1,64}?)\1{31,}", re.DOTALL)
+_OVERSIZE_B64_RE = re.compile(r"[A-Za-z0-9+/=\r\n]{%d,}" % _OVERSIZE_OVERLAP)
 _OVERSIZE_MARK = " # aegis-allow"
 
 
@@ -34834,7 +34835,7 @@ def _oversize_end(text: str, end: int) -> int:
     ``| shasum``, would be denied for the cut."""
     if end >= len(text):
         return len(text)
-    return next((i + len(sep) for sep in (";\n", "\n\n", "\n", "; ", " ")
+    return next((i + len(sep) for sep in (";\n", "\n\n", "\n", "; ", ";", " ")
                  for i in [text.rfind(sep, end - 2000, end)] if i >= 0), end)
 
 
@@ -34851,58 +34852,89 @@ def _oversize_cut(text: str) -> list:
         start = next((i + 1 for sep in "\n " for i in [text.rfind(sep, start - 1000, start)] if i >= 0), start)
 
 
+def _oversize_decoded(cmd: str) -> list:
+    """The text in long base64 words (also over several lines) of a command
+    that decodes them; not pictures or archives."""
+    wide = normalize._PS_ENC_RE.search(cmd)
+    if not wide and not normalize._B64_DECODE_HINT.search(cmd):
+        return []
+    out = []
+    for token in _OVERSIZE_B64_RE.findall(cmd):
+        lines = token.split()
+        if len(lines) > 2 and len(lines[0]) < len(lines[1]):     # the end word of `<<E`
+            del lines[0]
+        token = "".join(lines).partition("=")[0]
+        token = token[:len(token) - (len(token) % 4 == 1)]
+        for text in [normalize._b64(token)] + [normalize._b64(token, utf16=True)] * bool(wide):
+            if sum(ch.isprintable() or ch in "\t\r\n" for ch in text) > 0.95 * len(text):
+                out.append(text)
+    return out
+
+
 def _oversize_pieces(cmd: str) -> tuple:
-    """(texts for the guards to read, is that all of it). The first is the
-    start of the command, as much as the guards read without this rule: what
-    was denied then still is. Never the whole: a guard can take minutes on one
-    word of 100,000 characters. The rest are pieces of all of it. Padding goes
-    first, so that ``rm <20,000 spaces> -rf ~`` is one piece: text that only
-    repeats itself is shortened, and with a long mixed gap left in it it is
-    also read without the blanks. A long base64 text is also read decoded."""
-    if len(cmd) <= _OVERSIZE_RAW_MAX:
-        cmd = _OVERSIZE_REPEAT_RE.sub(_oversize_shorter, cmd)
-    start = cmd[:_oversize_end(cmd, normalize._MAX - len(_OVERSIZE_MARK))]
+    """(pieces for the guards to read, is that all of it). Each is short enough
+    for every guard. With a long mixed gap in it the command is also read
+    without the blanks, and a long base64 text is also read decoded."""
     if len(cmd) > _OVERSIZE_SCAN_MAX:
-        return [start, cmd[len(_OVERSIZE_MARK) - _OVERSIZE_PIECE:]], False
-    views = [cmd]
+        return [cmd[len(_OVERSIZE_MARK) - _OVERSIZE_PIECE:]], False
+    views = [cmd] + _oversize_decoded(cmd)
     if _OVERSIZE_GAP_RE.search(cmd):
         views.append(_OVERSIZE_BLANK_RE.sub(" ", cmd))
-    if normalize._B64_DECODE_HINT.search(cmd) or re.search(r"-e(?:c|nc|ncodedcommand)?\s", cmd, re.IGNORECASE):
-        for token in normalize._B64_TOKEN_RE.findall(cmd):
-            if len(token) > _OVERSIZE_OVERLAP:
-                views += [normalize._b64(token), normalize._b64(token, utf16=True)]
-    return [start] + [p for v in views for p in _oversize_cut(v)], True
+    return [p for v in views for p in _oversize_cut(v)], True
 
 
 def _oversize_scan(ev: Event, policy) -> tuple:
     """(what the other guards find, was all of it read). A DENY ends the
-    search and is the last finding."""
+    search and is the last finding.
+
+    What was denied without this rule still is: the quick guards that read all
+    of a command get all of it, and every guard gets its first 20,000
+    characters. The others never get the whole: one of them can take minutes
+    on a word of 100,000 characters. Padding goes first, so that
+    ``rm <20,000 spaces> -rf ~`` is one piece."""
     d = rule_failure_loop(ev, policy)              # compares whole calls
     if d is not None and d.action == Action.DENY:
         return [d], True
     skip = (rule_oversize_command_protect, rule_attest_session, rule_failure_loop)
     guards = [r for r in _CORE_RULES if r not in skip]
+    quick = (rule_containment, rule_self_protect, rule_aegis_env_protect, rule_hooks_disable_protect, rule_evasion)
     mark = _OVERSIZE_MARK if _override_allowed(ev) else ""       # it stands in one piece only
-    found, recorded, until = [], set(), None
-    texts, whole = _oversize_pieces(_cmd(ev))
-    for text in texts:
+    cmd, recorded = _cmd(ev), set()
+
+    def read(text, some, until=None):
         part = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd, identity=ev.identity,
                           roles=ev.roles, session_id=ev.session_id, agent=ev.agent,
                           args={**ev.args, "command": text + mark})
         part.monitored = recorded
-        for guard in guards:
-            if until and time.monotonic() > until:
-                return found, False
+        for guard in some:
+            if until is not None and time.monotonic() > until:
+                raise TimeoutError
             try:
                 d = guard(part, policy)
             except Exception:
                 continue
-            if d is not None and d.action == Action.DENY:
-                return found + [d], True
-            if d is not None and d.action == Action.ASK and until:      # some ask about any long text
+            if d is not None and d.action in (Action.DENY, Action.ASK):
+                yield d
+
+    all_read = len(cmd) <= _OVERSIZE_RAW_MAX
+    if not all_read:
+        cmd = cmd[:_OVERSIZE_RAW_MAX] + "\n" + cmd[-_OVERSIZE_PIECE:]
+    cmd = _OVERSIZE_REPEAT_RE.sub(_oversize_shorter, cmd)
+    for text, some in ((cmd, quick), (cmd[:normalize._MAX - len(mark)], guards)):
+        for d in read(text, some):                 # an ASK here may only be about the length
+            if d.action == Action.DENY:
+                return [d], True
+    found, until = [], time.monotonic() + _OVERSIZE_BUDGET
+    pieces, whole = _oversize_pieces(cmd)
+    try:
+        for text in pieces:
+            for d in read(text, guards, until):
                 found.append(d)
-        until = until or time.monotonic() + _OVERSIZE_BUDGET     # the first text is always read
-    return found, whole
+                if d.action == Action.DENY:
+                    return found, True
+    except TimeoutError:
+        whole = False
+    return found, whole and all_read
 
 
 def rule_oversize_command_protect(ev: Event, policy=None) -> Optional[Decision]:
@@ -34944,7 +34976,9 @@ def rule_oversize_command_protect(ev: Event, policy=None) -> Optional[Decision]:
     QA round 1 (two independent reviewers) FAILED the first version: a piece
     cut inside ``DELETE .. WHERE`` was denied, and some DENYs became an ASK
     (``default_action: deny``, failure-loop, text too long to read, a slow
-    tail)."""
+    tail). Round 2 passed one reviewer and FAILED the other: guards that read
+    all of a command no longer got it, the start was cut short, and the base64
+    of pictures was denied."""
     if not _is_shell(ev) or ev.event not in BLOCKABLE or not isinstance(ev.args, dict):
         return None
     cmd = _cmd(ev)
@@ -34973,7 +35007,7 @@ def rule_oversize_command_protect(ev: Event, policy=None) -> Optional[Decision]:
     if found and (lifted or found[-1].action == Action.DENY):
         would = found[-1] if found[-1].action == Action.DENY else found[0]
         would = Decision(would.action, would.rule, f"{would.message} (Found in a part of a command of {len(cmd):,} "
-                         "characters. Write long text to a file with the Write tool.)")
+                         f"characters{'' if whole else ', which was not read to the end'}. Write long text to a file with the Write tool.)")
     elif lifted and whole:
         return None
     else:

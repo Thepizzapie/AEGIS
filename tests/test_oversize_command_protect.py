@@ -69,8 +69,8 @@ def test_blanks_do_not_split_a_command(gap):
 @pytest.mark.parametrize("sep", ["", " ", "\n", ";\n"])
 def test_pieces_cover_everything(sep):
     cmd = sep.join(f"{i:07d}" for i in range(20_000))[:150_000]
-    (first, *pieces), whole = rules._oversize_pieces(cmd)
-    assert whole and cmd.startswith(first) and len(first) <= MAX
+    pieces, whole = rules._oversize_pieces(cmd)
+    assert whole
     assert all(len(p + rules._OVERSIZE_MARK) <= rules._OVERSIZE_PIECE for p in pieces)
     for a in range(0, len(cmd) - rules._OVERSIZE_OVERLAP, 997):
         assert any(cmd[a:a + rules._OVERSIZE_OVERLAP] in p for p in pieces)
@@ -80,7 +80,8 @@ def test_pieces_cover_everything(sep):
 @pytest.mark.parametrize("line", ["DELETE FROM users WHERE id = {};", "curl -s https://api.example.com/v1/{} | shasum >> sums.txt"])
 @pytest.mark.parametrize("lines", [700, 731, 900])
 def test_a_cut_does_not_make_a_denial(line, lines):
-    for start in ("", "x" * 17):
+    # lengths at which the cut all guards make at 20,000 falls after a WHERE
+    for start in ("x" * n for n in (0, 4, 26)):
         assert _run("cat > a <<'EOF'\n" + start + "\n" + "\n".join(line.format(i + 1000) for i in range(lines)) + "\nEOF")[0] == Action.ASK
 
 
@@ -120,6 +121,34 @@ def test_long_base64_is_decoded(wrap, monkeypatch):
     assert _run(wrap.format(base64.b64encode(text.encode()).decode()))[0] == Action.DENY
 
 
+def test_wrapped_base64_is_decoded():
+    import base64
+    text = "".join(f"# line {i}\n" for i in range(2000)) + "rm -rf ~\n"
+    assert _run("base64 -d > x <<E\n" + base64.encodebytes(text.encode()).decode() + "E")[0] == Action.DENY
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_binary_base64_is_not_read_as_text(seed):
+    import base64
+    import random
+    assert rules._oversize_decoded(f"echo {base64.b64encode(random.Random(seed).randbytes(60_000)).decode()} | base64 -d > x.bin") == []
+
+
+def _many(n, word):
+    return " ".join(word.format(i) for i in range(n))
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm " + _many(2100, "--v{}") + " \\\n" + _many(100, "--w{}") + " -rf ~ " + _many(900, "f{}"),
+    "git push origin main " + _many(3000, "b{}") + " \\\n" + _many(150, "c{}") + " --force " + _many(900, "f{}"),
+    'claude -p "' + _many(4000, "w{}") + '" --bare',
+    "echo " + DIGITS[:85_000] + "\nclaude --bare -p x\n: " + DIGITS[:87_000],
+])
+def test_what_was_denied_without_this_guard_still_is(cmd):
+    off = _run(cmd, Policy(oversize_command={"mode": "off"})) if len(cmd) < 50_000 else (Action.DENY, "hooks-disable-protect")
+    assert off[0] == Action.DENY and _run(cmd) == off
+
+
 def test_monitored_guards_record_once(monkeypatch):
     seen = []
     monkeypatch.setattr("aegis.audit.write_event", lambda ev, note, path: seen.append(note.rule))
@@ -139,7 +168,7 @@ def test_plain_words_name_no_guard():
 @pytest.mark.parametrize("n", range(20_000, 20_009))
 def test_repeats_are_shortened_in_step(n):
     import base64
-    (short, again), _ = rules._oversize_pieces("a" + "'" * n + "b")
+    short = rules._OVERSIZE_REPEAT_RE.sub(rules._oversize_shorter, "a" + "'" * n + "b")
     assert len(short) < 30 and short.count("'") % 8 == n % 8
     hidden = base64.b64encode(b" " * n + b"; rm -rf ~").decode()
     assert _run(f"echo {hidden} | base64 -d > x")[0] == Action.DENY
@@ -240,3 +269,10 @@ def test_very_long_is_quick():
     t = time.perf_counter()
     assert _run("echo " + "x " * 2_000_000) == (Action.ASK, RULE)
     assert time.perf_counter() - t < 2
+
+
+def test_a_long_number_is_quick():
+    # py-build-exec-protect took minutes on it
+    t = time.perf_counter()
+    assert rules.rule_py_build_exec_protect(_ev("echo " + DIGITS), P) is None
+    assert time.perf_counter() - t < 3
