@@ -550,6 +550,11 @@ class Policy:
     # proxies, and certificate checks switched off in a setting that stays.
     # See rules.rule_network_trust_protect.
     network_trust: dict = field(default_factory=dict)
+    # Oversize commands: {mode: deny|ask|monitor|off, allow: [regex on whole
+    # command]}. Empty -> defaults (mode=ask). Covers shell commands longer
+    # than the 20,000 characters the other guards read. See
+    # rules.rule_oversize_command_protect.
+    oversize_command: dict = field(default_factory=dict)
     # Editor startup/init hijack protection: {mode: deny|ask|monitor|off,
     # allow: [regex on path/command]}. Empty -> defaults (mode=ask). Covers
     # Vim/Neovim/Emacs/Kakoune/micro/Helix init files and runtime dirs

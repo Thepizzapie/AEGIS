@@ -7536,7 +7536,8 @@ _HTTP_RC_SEG_SPLIT_RE = re.compile(
     r"&&|\|\||[;&|\n(){}`]|\$\(|(?<!\S)(?:do|then|else|elif)(?!\S)")
 _HTTP_RC_ASSIGN_RE = re.compile(r"^\w+=")
 _HTTP_RC_HARMLESS_REDIR_RE = re.compile(
-    r"\d*>{1,2}\s*(?:/dev/null|&\d|&-)|&>\s*/dev/null|\d*<&?\d?")
+    # at most 9 digits: on a word of 160,000 it took minutes, and a hook that times out allows
+    r"\d{0,9}>{1,2}\s*(?:/dev/null|&\d|&-)|&>\s*/dev/null|\d{0,9}<&?\d?")
 
 
 def _path_qualified_verb(word: str) -> bool:
