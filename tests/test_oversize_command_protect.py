@@ -279,7 +279,7 @@ def test_a_long_number_is_quick():
 
 
 @pytest.mark.parametrize("cmd", [
-    "cat pyproject.toml 2>&1>/dev/null", "test -f ~/.curlrc 2>&1>/dev/null", "cat ansible.cfg 1>&2>/dev/null", "cat setup.cfg 2>&1>>/dev/null",
+    "cat pyproject.toml 2>&1>/dev/null", "test -f ~/.curlrc 2>&1>/dev/null", "cat ansible.cfg 1>&2>/dev/null", "grep -q version setup.cfg 2>&1>/dev/null && echo yes",
 ])
 def test_joined_redirects_are_still_reads(cmd):
     assert _run(cmd)[0] == Action.ALLOW
