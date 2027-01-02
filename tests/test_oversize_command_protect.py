@@ -66,19 +66,80 @@ def test_blanks_do_not_split_a_command(gap):
     assert _run("rm " + gap + "-rf ~") == (Action.DENY, "destructive-delete")
 
 
-def test_pieces_cover_everything():
-    cmd = "".join(f"{i:07d}" for i in range(20_000))[:150_000]
-    pieces = rules._oversize_pieces(cmd)
-    assert all(len(p + rules._OVERSIZE_MARK) <= rules._OVERSIZE_PIECE for p in pieces[:-1])
+@pytest.mark.parametrize("sep", ["", " ", "\n", ";\n"])
+def test_pieces_cover_everything(sep):
+    cmd = sep.join(f"{i:07d}" for i in range(20_000))[:150_000]
+    (first, *pieces), whole = rules._oversize_pieces(cmd)
+    assert whole and cmd.startswith(first) and len(first) <= MAX
+    assert all(len(p + rules._OVERSIZE_MARK) <= rules._OVERSIZE_PIECE for p in pieces)
     for a in range(0, len(cmd) - rules._OVERSIZE_OVERLAP, 997):
         assert any(cmd[a:a + rules._OVERSIZE_OVERLAP] in p for p in pieces)
-    assert pieces.pop() == cmd and cmd.endswith(pieces[-1])
+    assert cmd[-3000:] in pieces[-1]
+
+
+@pytest.mark.parametrize("line", ["DELETE FROM users WHERE id = {};", "curl -s https://api.example.com/v1/{} | shasum >> sums.txt"])
+@pytest.mark.parametrize("lines", [700, 731, 900])
+def test_a_cut_does_not_make_a_denial(line, lines):
+    for start in ("", "x" * 17):
+        assert _run("cat > a <<'EOF'\n" + start + "\n" + "\n".join(line.format(i + 1000) for i in range(lines)) + "\nEOF")[0] == Action.ASK
+
+
+DIGITS = "".join(f"{i:07d}" for i in range(24_300))
+
+
+@pytest.mark.parametrize("cmd", BAD[:4])
+@pytest.mark.parametrize("tail", [DIGITS, DIGITS * 7])
+def test_too_long_to_read_keeps_the_denials(cmd, tail):
+    assert _run(cmd + "; echo " + tail) == _run(cmd)
+    assert _run("echo " + tail + "; " + cmd) == _run(cmd)
+
+
+def test_the_first_text_is_read_whatever_the_time(monkeypatch):
+    monkeypatch.setattr(rules, "_OVERSIZE_BUDGET", -1.0)
+    assert _run("rm " + " ".join(f"--v{i}" for i in range(2400)) + " -rf ~\n" + DIGITS[:90_000])[0] == Action.DENY
+
+
+def test_default_deny_is_kept():
+    long = "echo " + "x" * MAX
+    assert _run(long, Policy(default_action=Action.DENY)) == (Action.DENY, None)
+    ok = Rule(name="ok", action=Action.ALLOW, tools=["Bash"])
+    assert _run(long, Policy(default_action=Action.DENY, rules=[ok])) == (Action.ASK, RULE)
+
+
+def test_failure_loop_is_kept(monkeypatch):
+    stop = rules.Decision(Action.DENY, "failure-loop", "again")
+    monkeypatch.setattr(rules, "rule_failure_loop", lambda ev, policy=None: stop if len(ev.args["command"]) > MAX else None)
+    assert _run("false " + "x" * MAX) == (Action.DENY, "failure-loop")
+
+
+@pytest.mark.parametrize("wrap", ["echo {} | base64 -d > x", "base64 -d > x <<< {}"])
+def test_long_base64_is_decoded(wrap, monkeypatch):
+    import base64
+    monkeypatch.setenv("AEGIS_ALLOW_OVERSIZE_COMMAND", "1")
+    text = "rm -rf ~\n" + "".join(f"# line {i}\n" for i in range(2000))
+    assert _run(wrap.format(base64.b64encode(text.encode()).decode()))[0] == Action.DENY
+
+
+def test_monitored_guards_record_once(monkeypatch):
+    seen = []
+    monkeypatch.setattr("aegis.audit.write_event", lambda ev, note, path: seen.append(note.rule))
+    _run("npm publish\n" + PADS["varied"] + "npm publish", Policy(publish={"mode": "monitor"}))
+    assert seen == ["publish-protect-monitor"]
+
+
+def test_only_where_a_denial_counts():
+    ev = Event.make(HookEvent.POST_TOOL_USE, tool="Bash", args={"command": "x" * 30_000})
+    assert rules.rule_oversize_command_protect(ev, P) is None
+
+
+def test_plain_words_name_no_guard():
+    assert "these guards" not in evaluate(_ev(PADS["varied"]), P).message
 
 
 @pytest.mark.parametrize("n", range(20_000, 20_009))
 def test_repeats_are_shortened_in_step(n):
     import base64
-    (short,) = rules._oversize_pieces("a" + "'" * n + "b")
+    (short, again), _ = rules._oversize_pieces("a" + "'" * n + "b")
     assert len(short) < 30 and short.count("'") % 8 == n % 8
     hidden = base64.b64encode(b" " * n + b"; rm -rf ~").decode()
     assert _run(f"echo {hidden} | base64 -d > x")[0] == Action.DENY
@@ -117,6 +178,13 @@ def test_allow_lifts_only_the_length():
     assert _run("echo " + "x" * MAX, pol)[0] == Action.ALLOW
     assert _run("echo " + "x" * MAX + "; rm -rf ~", pol)[0] == Action.DENY
     assert _run("true " + "x" * MAX, pol) == (Action.ASK, RULE)
+
+
+def test_the_documented_allow_entry():
+    pol = Policy(oversize_command={"allow": [r"^git add [\w./ -]+$"]})
+    files = "git add " + " ".join(f"src/f{i}.c" for i in range(2000))
+    assert _run(files) == (Action.ASK, RULE) and _run(files, pol)[0] == Action.ALLOW
+    assert _run(files + "; rm -rf ~", pol)[0] == Action.DENY
 
 
 def test_comment_escape(monkeypatch):

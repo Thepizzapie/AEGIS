@@ -419,7 +419,7 @@
 # Human escape: AEGIS_ALLOW_OVERSIZE_COMMAND=1 (the pieces are still read).
 #   oversize_command:
 #     mode: ask            # deny | ask (default) | monitor | off
-#     allow: ["^cat > fixtures/[a-z]+\\.sql <<'EOF'\\n"]
+#     allow: ['^git add [\w./ -]+$']
 
 default_action: allow
 on_error: allow
