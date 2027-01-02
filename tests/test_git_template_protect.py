@@ -15,6 +15,8 @@ from aegis.events import ActionClass, Event, HookEvent
 from aegis.policy import Action, Policy
 
 EMPTY = Policy()
+# for commands over 20,000 characters, which oversize-command-protect answers first
+NO_OVERSIZE = Policy(oversize_command={"mode": "off"})
 DENY = Policy(git_template={"mode": "deny"})
 RULE = "git-template-protect"
 
@@ -548,7 +550,7 @@ def test_qa3_payload_past_normalize_cut():
     pad = "echo " + "a" * 19990 + "; "
     for c in ("git clone --template=/t u", "git config --global init.templateDir /t",
               "GIT_TEMPLATE_DIR=/t git clone u"):
-        assert _hit(_shell(pad + c)), c
+        assert _hit(_shell(pad + c), NO_OVERSIZE), c
 
 
 def test_qa3_spaced_or_many_global_options():
@@ -662,7 +664,7 @@ def test_qa7_ansi_c_and_substitution_quoting():
 def test_qa7_long_prefix_with_quoted_separator():
     for c in ("; git -c 'a.b=x;y' config --global init.templateDir /t",
               '; git -c "a.b=x\ny" config --global init.templateDir /t'):
-        assert _hit(_shell("x" * 20100 + c)), c
+        assert _hit(_shell("x" * 20100 + c), NO_OVERSIZE), c
 
 
 def test_qa7_masker_unit():

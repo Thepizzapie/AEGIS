@@ -15,6 +15,8 @@ from aegis.events import ActionClass, Event, HookEvent
 from aegis.policy import Action, Policy
 
 EMPTY = Policy()
+# for commands over 20,000 characters, which oversize-command-protect answers first
+NO_OVERSIZE = Policy(oversize_command={"mode": "off"})
 DENY = Policy(claude_api_redirect={"mode": "deny"})
 RULE = "claude-api-redirect-protect"
 LOCAL = ".claude/settings.local.json"
@@ -529,7 +531,7 @@ def test_mcp_readonly_search_not_gated():
     "HTTPS_PROXY+=http://e claude -p x",
 ])
 def test_round2_launch_shapes_gated(cmd):
-    assert _rule(evaluate(_shell(cmd), EMPTY)) == RULE, cmd[:80]
+    assert _rule(evaluate(_shell(cmd), NO_OVERSIZE)) == RULE, cmd[:80]
 
 
 def test_word_cap_overflow_asks():

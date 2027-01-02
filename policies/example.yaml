@@ -412,6 +412,15 @@
 #     mode: ask            # deny | ask (default) | monitor | off
 #     allow: ['^mkcert -install$']
 
+# Shell commands longer than the 20,000 characters the guards read (optional
+# tuning). Built in and ON by default (mode: ask): every guard reads such a
+# command in pieces, and it asks even when they are clean. Use the Write tool
+# for long file text.
+# Human escape: AEGIS_ALLOW_OVERSIZE_COMMAND=1 (the pieces are still read).
+#   oversize_command:
+#     mode: ask            # deny | ask (default) | monitor | off
+#     allow: ["^cat > fixtures/[a-z]+\\.sql <<'EOF'\\n"]
+
 default_action: allow
 on_error: allow
 

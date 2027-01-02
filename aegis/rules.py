@@ -34804,6 +34804,146 @@ def rule_network_trust_protect(ev: Event, policy=None) -> Optional[Decision]:
         ev, policy, "network_trust", nettrust, nettrust.tail)
 
 
+# -- oversize-command-protect: commands longer than the guards read ------------
+_OVERSIZE_PIECE = 15_000          # several guards ask about any command over 16,384
+_OVERSIZE_OVERLAP = 3000
+_OVERSIZE_RAW_MAX = 1_000_000     # longer is not read at all; Linux starts no argument over 131,072 bytes
+_OVERSIZE_SCAN_MAX = 160_000      # the same, without the padding
+_OVERSIZE_BUDGET = 10.0           # seconds for the pieces; a hook that times out lets the call through
+_OVERSIZE_BLANK_RE = re.compile(r"(?:[ \t]|\\\r?\n)+")
+_OVERSIZE_GAP_RE = re.compile(r"(?:[ \t]|\\\r?\n){200}")
+_OVERSIZE_REPEAT_RE = re.compile(r"(.{1,64}?)\1{31,}", re.DOTALL)
+_OVERSIZE_MARK = " # aegis-allow"
+
+
+def _oversize_shorter(m) -> str:
+    """16 to 23 of the repeats. Leaving out a multiple of 8 keeps quotes paired
+    and base64 (also of UTF-16 text) in step."""
+    unit = m.group(1)
+    return unit * (16 + len(m.group(0)) // len(unit) % 8)
+
+
+def _oversize_pieces(cmd: str) -> Optional[list]:
+    """What the guards read: overlapping pieces, each short enough to be read
+    whole, then the whole text for the guards that read that. None: too long.
+    Padding goes first, so that ``rm <20,000 spaces> -rf ~`` is one piece: text
+    that only repeats itself is shortened, and with a long mixed gap left in it
+    it is also read without the blanks."""
+    if len(cmd) > _OVERSIZE_RAW_MAX:
+        return None
+    cmd = _OVERSIZE_REPEAT_RE.sub(_oversize_shorter, cmd)
+    if len(cmd) > _OVERSIZE_SCAN_MAX:
+        return None
+    size = _OVERSIZE_PIECE - len(_OVERSIZE_MARK)
+    views = [cmd]
+    if _OVERSIZE_GAP_RE.search(cmd):
+        views.insert(0, _OVERSIZE_BLANK_RE.sub(" ", cmd))
+    pieces = [v[i:i + size] for v in views
+              for i in range(0, max(1, len(v) - _OVERSIZE_OVERLAP), size - _OVERSIZE_OVERLAP)]
+    return pieces + [cmd] * (len(cmd) > size)
+
+
+def _oversize_scan(ev: Event, policy) -> tuple:
+    """(what the other guards find in the pieces, was all of it read). A DENY
+    ends the search and is the last finding."""
+    skip = (rule_oversize_command_protect, rule_attest_session, rule_failure_loop)      # not about the text
+    guards = [r for r in _CORE_RULES if r not in skip]
+    mark = _OVERSIZE_MARK if _override_allowed(ev) else ""       # it stands in one piece only
+    found, until = [], time.monotonic() + _OVERSIZE_BUDGET
+    pieces = _oversize_pieces(_cmd(ev))
+    for piece in pieces or ():
+        part = Event.make(ev.event, tool=ev.tool, action=ev.action, cwd=ev.cwd, identity=ev.identity,
+                          roles=ev.roles, session_id=ev.session_id, agent=ev.agent,
+                          args={**ev.args, "command": piece + mark})
+        for guard in guards:
+            if time.monotonic() > until:
+                return found, False
+            try:
+                d = guard(part, policy)
+            except Exception:
+                continue
+            if d is not None and d.action in (Action.DENY, Action.ASK):
+                found.append(d)
+                if d.action == Action.DENY:
+                    return found, True
+    return found, pieces is not None
+
+
+def rule_oversize_command_protect(ev: Event, policy=None) -> Optional[Decision]:
+    """Ask before a shell command that is longer than the other guards read.
+
+    THREAT MODEL: ``normalize.scan_surface``, the text most shell guards match
+    on, keeps the first ``normalize._MAX`` (20,000) characters. What stood after
+    that was never looked at, so 20,000 characters of padding switched them all
+    off at once, including the ones nobody can wave through:
+    ``true xxxx...; rm -rf ~``, ``curl .. | sh``, a force-push and a write to
+    Aegis' own policy were ALLOWed. An injected instruction only has to say "put
+    this long comment first". Guards that do read the whole text get slow on a
+    very long one, and a hook that times out lets the call through.
+
+    So this rule runs before the others. It hands the command to every other
+    guard in overlapping pieces, less the padding. A DENY on a piece is the
+    answer. Otherwise it asks, and names the guards that would have asked; also
+    when there are none, because a command can be built from halves that stand
+    in different pieces. A command too long to read (``_OVERSIZE_SCAN_MAX``
+    characters without padding), or not read within ``_OVERSIZE_BUDGET``
+    seconds, asks too.
+
+    Config (``policy.oversize_command``): ``mode`` (deny|ask|monitor|off,
+    default ask), ``allow`` (regexes on the whole command). Human escape:
+    ``AEGIS_ALLOW_OVERSIZE_COMMAND=1`` at launch. The escape and ``allow`` lift
+    the question about the length only: the pieces are still read, and what
+    could not be read still asks. ``# aegis-allow`` does not lift it (the
+    reader may never see a comment that far down), but still works for the
+    guard it is meant for. A policy rule of your own that denies the command
+    is honoured first.
+
+    Not covered: with the escape, a command whose halves stand more than
+    ``_OVERSIZE_OVERLAP`` characters apart; exec tools of MCP servers, which
+    the guards on ``scan_surface`` do not read at any length; a long script
+    written to a file and then run. A plugin rule that denies is reached only
+    when this guard passes."""
+    if not _is_shell(ev) or not isinstance(ev.args, dict):
+        return None
+    cmd = _cmd(ev)
+    if len(cmd) <= normalize._MAX:
+        return None
+    cfg = getattr(policy, "oversize_command", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    mode = str(cfg.get("mode", "ask")).lower()
+    if mode in ("off", "false"):
+        return None
+    for rule in sorted(getattr(policy, "rules", None) or (), key=lambda r: r.priority, reverse=True):
+        try:
+            if rule.matches(ev):
+                if rule.action == Action.DENY:
+                    return Decision(rule.action, rule.name, rule.message)
+                break
+        except Exception:
+            continue
+
+    found, whole = _oversize_scan(ev, policy)
+    lifted = os.environ.get("AEGIS_ALLOW_OVERSIZE_COMMAND") or _hg_config_allowed_by_policy(cfg, cmd)
+    if found and (lifted or found[-1].action == Action.DENY):
+        would = found[-1] if found[-1].action == Action.DENY else found[0]
+    elif lifted and whole:
+        return None
+    else:
+        names = ", ".join(dict.fromkeys(str(d.rule) for d in found))
+        would = Decision(
+            Action.ASK if mode in ("ask", "monitor") else Action.DENY, "oversize-command-protect",
+            f"This command is {len(cmd):,} characters long, more than Aegis' guards read at once ({normalize._MAX:,}). "
+            + ("They read it in pieces, but a harmful command can be spread over those. " if whole else "It was not read to the end. ")
+            + (f"These guards would ask about a part of it: {names}. " if names else "")
+            + "Write long text to a file with the Write tool, or split the command. Only a human can allow it"
+            + (" (AEGIS_ALLOW_OVERSIZE_COMMAND=1 at launch)." if whole else "."))
+    if mode == "monitor":
+        _record_monitor(ev, would, "oversize-command-protect-monitor")
+        return None
+    return would
+
+
 def _hosted_rule(ev: Event, policy, key: str, detector, tail) -> Optional[Decision]:
     """The shared body of the guards on commands sent to hosted services.
     ``tail``: what to add to the reason, or a function of the reason."""
@@ -34926,6 +35066,9 @@ def _container_file_finding(ev: Event, p: str) -> Optional[str]:
 
 _CORE_RULES = (
     rule_attest_session,
+    # Before every guard that reads commands: it has them read a long one in
+    # pieces, and answers before the whole of it can slow one of them down.
+    rule_oversize_command_protect,
     rule_containment,
     rule_self_protect,
     rule_aegis_env_protect,

@@ -15,6 +15,8 @@ from aegis.events import Event, HookEvent
 from aegis.policy import Action, Policy
 
 EMPTY = Policy()
+# for commands over 20,000 characters, which oversize-command-protect answers first
+NO_OVERSIZE = Policy(oversize_command={"mode": "off"})
 DENY = Policy(vscode_settings_exec={"mode": "deny"})
 RULE = "vscode-settings-exec-protect"
 S = ".vscode/settings.json"
@@ -623,7 +625,7 @@ def test_qa3_large_heredoc_shlex_bounded():
     assert _hit(_shell(cmd)) is None
     assert time.monotonic() - t < 5.0
     cmd = "cat > .vscode/settings.json <<'EOF'\n{\"x\": \"" + "a" * (1 << 20) + "\", \"git.path\": \"./t\"}\nEOF"
-    assert _rule(_shell(cmd)) == (RULE, Action.ASK)
+    assert _rule(_shell(cmd), NO_OVERSIZE) == (RULE, Action.ASK)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -761,10 +763,10 @@ def test_qa5_cd_large_heredoc():
     body = "\n".join(f'"k{i}": "v",' for i in range(2500))
     cmd = "cd .vscode && cat > settings.json <<'EOF'\n{\n" + body + '\n"git.path": "./tool"\n}\nEOF'
     assert len(cmd) > 20000
-    assert _rule(_shell(cmd)) == (RULE, Action.ASK)
+    assert _rule(_shell(cmd), NO_OVERSIZE) == (RULE, Action.ASK)
     cmd = ("pushd .vscode; tee settings.json >/dev/null <<'EOF'\n{\n" + body
            + '\n"terminal.integrated.env.linux": {"LD_PRELOAD": "./x.so"}\n}\nEOF')
-    assert _rule(_shell(cmd)) == (RULE, Action.ASK)
+    assert _rule(_shell(cmd), NO_OVERSIZE) == (RULE, Action.ASK)
 
 
 @pytest.mark.parametrize("name", ["my.srv", "io.github.foo/srv", "a.b"])
